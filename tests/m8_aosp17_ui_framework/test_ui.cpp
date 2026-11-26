@@ -143,6 +143,20 @@ void VerifyLegacyHttp(Vm& vm, std::string_view upstream) {
     constexpr auto client_type = "Lorg/apache/http/impl/client/DefaultHttpClient;";
     Require(vm.DexLocation(client_type).starts_with(upstream), "Apache HTTP Legacy is in the primary framework archive");
     wa::interp::ScopedHandleScope roots(vm);
+    const auto to_ascii = [&](std::string_view name) {
+        auto* domain = roots.Hold(vm.NewString(name));
+        return vm.CallStatic("Ljava/net/IDN;", "toASCII", "(Ljava/lang/String;I)Ljava/lang/String;",
+                             std::array{Value::Ref(domain), Value::Int(2)}).ref();
+    };
+    Require(vm.StringUtf8(to_ascii("cdn-1.Example.com.")) == "cdn-1.Example.com.",
+            "IDN preserves a valid ASCII hostname and trailing dot");
+    try {
+        to_ascii("invalid_label.example");
+        throw std::logic_error("IDN accepted an invalid STD3 label");
+    } catch (const wa::interp::ManagedException&) {
+        Require(vm.ExceptionSummary().starts_with("Ljava/lang/IllegalArgumentException;"), vm.ExceptionSummary());
+        vm.ClearException();
+    }
     auto* client = roots.Hold(vm.NewObject(client_type));
     const auto url = roots.Hold(Value::Ref(vm.NewString("https://example.invalid/hello%20%E4%BD%A0")));
     auto* post = roots.Hold(vm.NewObject("Lorg/apache/http/client/methods/HttpPost;",

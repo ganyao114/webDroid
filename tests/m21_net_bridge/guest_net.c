@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <android/multinetwork.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +23,7 @@ static int poll_for(int fd, short events) {
 }
 
 int wa_guest_http(int port, int unused_port) {
+    const net_handle_t hosted_network = (UINT64_C(100) << 32) | UINT64_C(0xcafed00d);
     // Cronet uses a local socketpair to wake its poll loop.
     int wakeup[2];
     char token;
@@ -34,7 +36,7 @@ int wa_guest_http(int port, int unused_port) {
     snprintf(service, sizeof(service), "%d", port);
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_flags = AI_CANONNAME };
     struct addrinfo* address = NULL;
-    CHECK(getaddrinfo("localhost", service, &hints, &address) == 0);
+    CHECK(android_getaddrinfofornetwork(hosted_network, "localhost", service, &hints, &address) == 0);
     CHECK(address && address->ai_family == AF_INET && address->ai_canonname);
     struct sockaddr_in peer = *(const struct sockaddr_in*)address->ai_addr;
     CHECK(ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK && ntohs(peer.sin_port) == port);
@@ -42,6 +44,8 @@ int wa_guest_http(int port, int unused_port) {
 
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(fd >= 0);
+    CHECK(android_setsocknetwork(hosted_network, fd) == 0);
+    CHECK(android_setsocknetwork(hosted_network + (UINT64_C(1) << 32), fd) == -1 && errno == ENETUNREACH);
     CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK));
     int one = 1;
     CHECK(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);

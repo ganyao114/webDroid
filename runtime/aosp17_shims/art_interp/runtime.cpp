@@ -212,10 +212,15 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
   if (!current_thread_field->value.ref()) linker.Initialize(*current_thread_field->owner);
   while (monitor.monitor_depth && !HoldsMonitor(monitor)) {
     if (native_frames) TrySuspendWorker(0, false, nullptr, &monitor, *native_frames);
+    const auto native_wakeup = RunReadyNativeThreads();
+    if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
     const auto next = NextThreadWakeup();
-    if (!next) Fail("Ljava/lang/IllegalStateException;", "No guest thread can release this monitor");
-    if (*next > Clock::now()) std::this_thread::sleep_until(*next);
-    RunReadyThreads(nullptr, nullptr, &monitor);
+    if (!next && !native_wakeup)
+      Fail("Ljava/lang/IllegalStateException;", "No guest thread can release this monitor");
+    const auto until = std::min(next.value_or(Clock::time_point::max()),
+                                native_wakeup.value_or(Clock::time_point::max()));
+    if (until > Clock::now()) std::this_thread::sleep_until(until);
+    if (next && *next <= until) RunReadyThreads(nullptr, nullptr, &monitor);
   }
   monitor.monitor_owner = current_thread_field->value.ref();
   ++monitor.monitor_depth;
@@ -305,11 +310,14 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
       std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(*timeout)))
       : Clock::time_point::max();
   while (!wait.ready && Clock::now() < deadline) {
+    const auto native_wakeup = RunReadyNativeThreads();
+    if (wait.ready) break;
     const auto next = NextThreadWakeup();
-    if (!next && !timeout) Fail("Ljava/lang/IllegalStateException;", "No guest thread can notify this monitor");
-    const auto until = std::min(next.value_or(deadline), deadline);
+    if (!next && !native_wakeup && !timeout)
+      Fail("Ljava/lang/IllegalStateException;", "No guest thread can notify this monitor");
+    const auto until = std::min({next.value_or(deadline), native_wakeup.value_or(deadline), deadline});
     if (until > Clock::now()) std::this_thread::sleep_until(until);
-    if (until < deadline) RunReadyThreads();
+    if (next && *next <= until && until < deadline) RunReadyThreads();
   }
   monitor_wait = wait.previous;
   EnterMonitor(monitor, std::nullopt);
@@ -418,6 +426,10 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       throw;
     }
   }
+}
+
+std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads() {
+  return guest_native ? guest_native->RunReadyThreads() : std::nullopt;
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
@@ -854,7 +866,11 @@ void Vm::RunShutdownHooks() {
   auto* runtime = runtime_->linker.FindField(cls, "currentRuntime", cls.descriptor, true).value.ref();
   runtime_->Invoke(runtime_->linker.FindMethod(cls, "runShutdownHooks", "()V", false), runtime, {});
 }
-void Vm::RunReadyThreads() { runtime_->RunReadyThreads(); }
+void Vm::RunReadyThreads() {
+  runtime_->RunReadyNativeThreads();
+  runtime_->RunReadyThreads();
+}
+void Vm::SetHostAddressLookup(HostAddressLookup lookup) { runtime_->host_address_lookup = lookup; }
 GcStats Vm::Collect() { return runtime_->heap.Collect(*runtime_); }
 void Vm::CollectIfNeeded() {
   if (!runtime_->gc_paused && runtime_->heap.ShouldCollect(runtime_->options.gc_interval))

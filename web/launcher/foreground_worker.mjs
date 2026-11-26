@@ -76,7 +76,7 @@ serveWorker({
         },
         createOverlayCanvas: () => new OffscreenCanvas(1, 1),
         onCanvasChanged: next => { replacedCanvas = next; },
-        onError: error => self.postMessage({ type: 'error', message: error.message }),
+        onError: error => self.postMessage({ type: 'error', message: error?.message || String(error) }),
         onVsync() {
           const { width, height, dpi: densityDpi } = compositor;
           if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {

@@ -36,6 +36,8 @@ struct ApkComponent {
 
 struct LauncherPackage {
     std::string package, label, application, process;
+    std::string version_name;
+    int64_t version_code = 0;
     uint32_t icon = 0;
     uint32_t target_sdk = 0;
     bool enabled = true;

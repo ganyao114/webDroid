@@ -286,6 +286,7 @@ class NetBridge {
   }
 
   get closed() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.CLOSED; }
+  get connected() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.OPEN; }
 
   async ready(timeout = 3000) {
     const deadline = performance.now() + timeout;

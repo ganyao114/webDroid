@@ -1,0 +1,171 @@
+--- a/packages/modules/Connectivity/framework/src/android/net/ConnectivityManager.java
++++ b/packages/modules/Connectivity/framework/src/android/net/ConnectivityManager.java
+@@ -708,13 +708,21 @@
+     }
+ 
+     public boolean isDefaultNetworkActive() {
+-        // The embedded framework has no default radio network.
+         return getActiveNetwork() != null;
+     }
+ 
++    // The embedder provides a single default route for this Android process.
++    private static final Network HOST_NETWORK = new Network(100);
+     private final Handler handler;
+     private final IdentityHashMap<NetworkCallback, Integer> callbacks = new IdentityHashMap<>();
++    private final IdentityHashMap<NetworkCallback, Object> pendingAvailability =
++            new IdentityHashMap<>();
+     private int callbackCount;
++
++    static boolean isHostNetwork(Network network) {
++        return HOST_NETWORK.equals(network)
++                && "true".equals(System.getProperty("org.wasmandroid.hostNetwork"));
++    }
+ 
+     /** @hide */
+     public ConnectivityManager(Context context) {
+@@ -756,8 +764,11 @@
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     @Nullable
+     public NetworkInfo getActiveNetworkInfo() {
+-        // Guest Java traffic has no network interfaces. WebView uses the host browser.
+-        return null;
++        if (!isHostNetwork(HOST_NETWORK)) return null;
++        NetworkInfo info = new NetworkInfo(TYPE_WIFI, 0, "WIFI", "");
++        info.setIsAvailable(true);
++        info.setDetailedState(NetworkInfo.DetailedState.CONNECTED, null, null);
++        return info;
+     }
+ 
+     /**
+@@ -774,7 +785,7 @@
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     @Nullable
+     public Network getActiveNetwork() {
+-        return null;
++        return isHostNetwork(HOST_NETWORK) ? HOST_NETWORK : null;
+     }
+ 
+     /**
+@@ -798,7 +809,7 @@
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     @Nullable
+     public NetworkInfo getNetworkInfo(int networkType) {
+-        return null;
++        return networkType == TYPE_WIFI ? getActiveNetworkInfo() : null;
+     }
+ 
+     /**
+@@ -815,7 +826,7 @@
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     @Nullable
+     public NetworkInfo getNetworkInfo(@Nullable Network network) {
+-        return null;
++        return isHostNetwork(network) ? getActiveNetworkInfo() : null;
+     }
+ 
+     /**
+@@ -834,7 +845,8 @@
+     @NonNull
+     @Deprecated
+     public Network[] getAllNetworks() {
+-        return new Network[0];
++        Network network = getActiveNetwork();
++        return network == null ? new Network[0] : new Network[] {network};
+     }
+ 
+     /**
+@@ -855,7 +867,13 @@
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     @Nullable
+     public NetworkCapabilities getNetworkCapabilities(@Nullable Network network) {
+-        return null;
++        if (!isHostNetwork(network)) return null;
++        return new NetworkCapabilities()
++                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
+     }
+ 
+     /**
+@@ -871,7 +889,7 @@
+      */
+     @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+     public boolean isActiveNetworkMetered() {
+-        return true;
++        return getActiveNetwork() == null;
+     }
+ 
+     /**
+@@ -891,6 +909,7 @@
+                 throw new IllegalArgumentException("NetworkCallback already has a request");
+             }
+             registerCallback(networkCallback, handler);
++            if (notifyAvailable(networkCallback, handler, request)) return;
+             Runnable unavailable = new Runnable() {
+                 @Override public void run() {
+                     synchronized (callbacks) {
+@@ -969,6 +988,7 @@
+             @NonNull NetworkCallback networkCallback, @NonNull Handler handler) {
+         Objects.requireNonNull(request, "request");
+         registerCallback(networkCallback, handler);
++        notifyAvailable(networkCallback, handler, request);
+     }
+ 
+     /**
+@@ -1020,6 +1040,7 @@
+     public void registerDefaultNetworkCallback(@NonNull NetworkCallback networkCallback,
+             @NonNull Handler handler) {
+         registerCallback(networkCallback, handler);
++        notifyAvailable(networkCallback, handler, null);
+     }
+ 
+     /**
+@@ -1038,6 +1059,7 @@
+ 
+         Objects.requireNonNull(networkCallback, "networkCallback");
+         synchronized (callbacks) {
++            pendingAvailability.remove(networkCallback);
+             Runnable pending = pendingRequests.remove(networkCallback);
+             if (pending != null) handler.removeCallbacks(pending);
+             final Integer count = callbacks.remove(networkCallback);
+@@ -1060,6 +1082,26 @@
+             callbacks.put(callback, count == null ? 1 : count + 1);
+             callback.wasRegistered = true;
+             callbackCount++;
++        }
++    }
++
++    private boolean notifyAvailable(NetworkCallback callback, Handler handler, NetworkRequest request) {
++        Network network = getActiveNetwork();
++        NetworkCapabilities capabilities = getNetworkCapabilities(network);
++        if (capabilities == null || (request != null && !request.canBeSatisfiedBy(capabilities))) {
++            return false;
++        }
++        synchronized (callbacks) {
++            if (!callbacks.containsKey(callback)) return false;
++            final Object token = pendingAvailability.computeIfAbsent(callback, key -> new Object());
++            return handler.post(() -> {
++                synchronized (callbacks) {
++                    if (pendingAvailability.get(callback) != token) return;
++                    callback.onAvailable(network);
++                    if (pendingAvailability.get(callback) != token) return;
++                    callback.onCapabilitiesChanged(network, capabilities);
++                }
++            });
+         }
+     }
+ 
+--- a/packages/modules/Connectivity/framework/src/android/net/Network.java
++++ b/packages/modules/Connectivity/framework/src/android/net/Network.java
+@@ -112,7 +112,8 @@
+      * @throws UnknownHostException if the address lookup fails.
+      */
+     public InetAddress[] getAllByName(String host) throws UnknownHostException {
+-        throw new UnknownHostException(host);
++        if (!ConnectivityManager.isHostNetwork(this)) throw new UnknownHostException(host);
++        return InetAddress.getAllByName(host);
+     }
+ 
+     /**

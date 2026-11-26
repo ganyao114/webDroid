@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <iomanip>
 #include <limits>
@@ -218,6 +219,24 @@ class HybridNativeRuntime {
             stats.allocated += allocation.size;
         }
         return stats;
+    }
+
+    std::optional<dbt::Deadline> RunReadyThreads() {
+        std::lock_guard lock(dbt_->mutex);
+        if (dbt_->running->depth) return std::nullopt;
+        const auto deadline = dbt::Clock::now() + std::chrono::milliseconds(2);
+        // Native event loops need time even when the app is waiting in Java
+        // for a JNI callback. Leave the rest of the frame for input and drawing.
+        for (unsigned slice = 0; slice < 32; ++slice) {
+            if (!dbt::RunReadyWorker(*dbt_) || dbt::Clock::now() >= deadline) break;
+        }
+        auto wakeup = dbt::kNoDeadline;
+        for (const auto& [id, thread] : dbt_->bionic->threads) {
+            if (!thread.cpu || thread.running || thread.exited) continue;
+            if (thread.wait.kind == dbt::WaitKind::None || thread.wait.ready) return dbt::Clock::now();
+            wakeup = std::min(wakeup, thread.wait.deadline);
+        }
+        return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }
 
     std::vector<interp::GuestNativeImage> Images() const {
@@ -694,6 +713,10 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
         return runtime_ ? runtime_->ProcessMaps() : std::string{};
     }
 
+    std::optional<dbt::Deadline> RunReadyThreads() override {
+        return runtime_ ? runtime_->RunReadyThreads() : std::nullopt;
+    }
+
     void Shutdown() noexcept override {
         if (runtime_) runtime_->Shutdown();
     }
@@ -721,6 +744,10 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
 
 std::string MountGuestApkLibraries(interp::Vm& vm, const std::string& apk_path,
                                   std::string_view package, std::function<void()>* release_inflaters) {
+    if (dbt::HostedNetworkAvailable()) {
+        vm.SetSystemProperty("org.wasmandroid.hostNetwork", "true");
+        vm.SetHostAddressLookup(dbt::ResolveHostedAddress);
+    }
     auto archive = std::make_shared<ApkArchive>(apk_path);
     vm.SetSystemProperty("java.class.path", apk_path);
     for (const auto arch : kArchitectures) {

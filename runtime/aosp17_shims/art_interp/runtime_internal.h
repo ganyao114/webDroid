@@ -408,6 +408,7 @@ struct Runtime {
   void WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
                        const Object* awaited_monitor = nullptr);
+  std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads();
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
                                   Object* monitor = nullptr);
@@ -446,6 +447,7 @@ struct Runtime {
   decltype(Options::system_properties) system_properties;
   decltype(Options::environment) environment;
   const Options options;
+  HostAddressLookup host_address_lookup = nullptr;
   uint32_t target_sdk_version = 10'000;
   float target_heap_utilization = 0.75f;
   uint64_t native_allocated_bytes = 0;

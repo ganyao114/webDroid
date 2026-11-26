@@ -1,17 +1,19 @@
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { WORKTREE } from '../../tools/chrome_harness/serve.mjs';
-import { cubeName, fallbackDexName, frameworkDexName, launcherName, manifestName, resourcesName, settingsName,
-  systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
+import { cubeName, fallbackDexName, frameworkArchiveName, frameworkDexName, launcherName, manifestName,
+  resourcesName, settingsName, systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
 import { aospRobotoFile } from '../../web/surfaceflinger/atlas_cache.mjs';
 import { stageM6Browser } from '../m6_apk_chrome_e2e/stage_m6_browser.mjs';
 
 const suite = 'tests/m9_launcher3_chrome_e2e';
 export const page = `${suite}/launcher3_e2e.html`;
 export const defaultWasmBuild = resolve(WORKTREE, 'build-wasm');
+export const douyinApkName = 'douyin_arm64.apk';
+export const douyinPage = 'tests/m21_douyin_compat/browser.html';
 const m6 = 'tests/m6_apk_chrome_e2e';
 const m1 = 'tests/m1_chrome_ndk_cube';
 const systemRoot = 'runtime/android_system';
@@ -35,9 +37,12 @@ async function firstFile(paths, required = true) {
   if (required) throw new Error(`Missing build artifact. Checked ${paths.join(', ')}`);
 }
 
-export async function stageM9Browser(root, { wasmBuild = defaultWasmBuild, hostBuild, robotoRoot = robotoSource } = {}) {
+export async function stageM9Browser(root, {
+  wasmBuild = defaultWasmBuild, hostBuild, robotoRoot = robotoSource, includeDouyin = false,
+} = {}) {
   const builds = [wasmBuild, hostBuild].filter(Boolean).map(dir => resolve(dir));
   const artifact = (paths, required) => firstFile(builds.flatMap(dir => paths.map(path => join(dir, path))), required);
+  const douyin = includeDouyin && await firstFile([join(WORKTREE, 'third_party/commercial_apks', douyinApkName)]);
   const [cube, launcher, systemUi, dex, fallback, resources, roboto] = await Promise.all([
     artifact([cubeName, `${m6}/${cubeName}`]),
     artifact([launcherName, `${systemRoot}/launcher/${launcherName}`, `apk/${launcherName}`]),
@@ -74,6 +79,13 @@ export async function stageM9Browser(root, { wasmBuild = defaultWasmBuild, hostB
     [fallback, `build/${fallbackDexName}`], [resources, `build/${resourcesName}`],
     [roboto, `build/fonts/${aospRobotoFile}`], [join(robotoRoot, 'NOTICE'), 'build/fonts/NOTICE'],
     ...apps.map(({ name, path }) => [path, `build/${name}`])];
+  if (douyin) {
+    const archive = await artifact([frameworkArchiveName, `${systemRoot}/upstream-framework/${frameworkArchiveName}`]);
+    copies.push([archive, `build/${frameworkArchiveName}`], [join(WORKTREE, douyinPage), douyinPage]);
+    for (const name of ['android_system_large.mjs', 'android_system_large.wasm']) {
+      copies.push([join(wasmBuild, name), `build/${name}`]);
+    }
+  }
   for (const name of ['libndk_gles3_cube_armv7a.so', 'libndk_gles3_cube_arm64.so']) {
     const file = await artifact([name, `${m6}/ndk/${name}`, `${m1}/ndk/${name}`], false);
     if (file) copies.push([file, `build/${name}`]);
@@ -86,6 +98,16 @@ export async function stageM9Browser(root, { wasmBuild = defaultWasmBuild, hostB
   }));
   const failures = results.filter(result => result.status === 'rejected');
   if (failures.length) throw new Error(failures.map(({ reason }) => reason.message).join('\n'));
+  if (douyin) {
+    const destination = join(root, 'build', douyinApkName);
+    try {
+      await link(douyin, destination);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const [source, staged] = await Promise.all([stat(douyin), lstat(destination)]);
+      if (source.dev !== staged.dev || source.ino !== staged.ino) throw error;
+    }
+  }
   await writeFile(join(root, 'build', manifestName), JSON.stringify({
     resources: resourcesName, launcherSources,
   }));
@@ -94,9 +116,10 @@ export async function stageM9Browser(root, { wasmBuild = defaultWasmBuild, hostB
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { values } = parseArgs({ options: {
     'wasm-build': { type: 'string' }, 'host-build': { type: 'string' }, output: { type: 'string' },
+    'include-douyin': { type: 'boolean' },
   } });
   const wasmBuild = resolve(values['wasm-build'] ?? defaultWasmBuild);
   const root = resolve(values.output ?? join(wasmBuild, 'launcher-browser'));
-  await stageM9Browser(root, { wasmBuild, hostBuild: values['host-build'] });
+  await stageM9Browser(root, { wasmBuild, hostBuild: values['host-build'], includeDouyin: values['include-douyin'] });
   console.log(root);
 }

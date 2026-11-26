@@ -351,7 +351,8 @@ Value LookupInetAddress(Runtime& vm, Object* hostname, bool numeric, int32_t net
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_flags = numeric ? AI_NUMERICHOST : AI_ADDRCONFIG;
   addrinfo* raw = nullptr;
-  const auto status = getaddrinfo(host.c_str(), nullptr, &hints, &raw);
+  const auto lookup = vm.host_address_lookup ? vm.host_address_lookup : ::getaddrinfo;
+  const auto status = lookup(host.c_str(), nullptr, &hints, &raw);
   const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> list(raw, freeaddrinfo);
   if (status) {
     if (numeric) return {};
@@ -493,18 +494,43 @@ Function HostIcuApi(Runtime& vm, const char* name) {
   vm.Fail("Ljava/lang/UnsupportedOperationException;", std::string("Host ICU is unavailable for ") + name);
 }
 
+bool IsValidAsciiDomain(std::u16string_view domain, bool std3) {
+  if (domain.size() > 255) return false;
+  while (!domain.empty()) {
+    const auto separator = domain.find(u'.');
+    const auto label = domain.substr(0, separator);
+    if (label.empty() || label.size() > 63) return false;
+    if (std3 && (label.front() == u'-' || label.back() == u'-' ||
+                 label.find_first_not_of(u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
+                     != std::u16string_view::npos)) {
+      return false;
+    }
+    if (separator == std::u16string_view::npos) break;
+    domain.remove_prefix(separator + 1);
+  }
+  return true;
+}
+
 void InstallIdn(ClassLinker& cl) {
   auto& type = cl.Define("Ljava/net/IDN;", kObject, art::kAccFinal);
   cl.AddField(type, "ALLOW_UNASSIGNED", "I", true, Value::Int(1)).flags |= art::kAccFinal;
-  cl.AddField(type, "USE_STD3_ASCII_RULES", "I", true, Value::Int(2)).flags |= art::kAccFinal;
+  constexpr int32_t std3_rules = 2;
+  cl.AddField(type, "USE_STD3_ASCII_RULES", "I", true, Value::Int(std3_rules)).flags |= art::kAccFinal;
   for (bool ascii : {true, false}) {
     const Builtin convert = [ascii](Runtime& vm, Object*, Values args) {
       const auto& input = vm.NonNull(args[0].ref()).text;
       if (ascii && input == u".") return args[0];
+      const int32_t flags = args.size() == 2 ? args[1].i() : 0;
+      // IDNA2003 leaves ASCII labels unchanged after length and optional STD3 checks.
+      if (ascii && std::ranges::all_of(input, [](char16_t ch) { return ch <= 0x7f; })) {
+        if (!IsValidAsciiDomain(input, (flags & std3_rules) != 0)) {
+          vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid international domain name");
+        }
+        return args[0];
+      }
       if (input.size() > INT32_MAX) vm.Fail("Ljava/lang/OutOfMemoryError;");
       using Convert = int32_t (*)(const char16_t*, int32_t, char16_t*, int32_t, int32_t, void*, int*);
       const auto operation = HostIcuApi<Convert>(vm, ascii ? "uidna_IDNToASCII" : "uidna_IDNToUnicode");
-      const int32_t flags = args.size() == 2 ? args[1].i() : 0;
       std::array<char16_t, 256> buffer;
       int error = 0;
       int32_t length = operation(input.data(), input.size(), buffer.data(), buffer.size(), flags, nullptr, &error);
@@ -1138,10 +1164,6 @@ const Field& InstallThread(Runtime& vm) {
         // Keep a native or locked caller on the stack and let other guest
         // workers run, as when the foreground thread waits for a guest task.
         using Clock = std::chrono::steady_clock;
-        const auto wakeup = vm.NextThreadWakeup();
-        if (!wakeup && !delay_ns) {
-          vm.Fail("Ljava/lang/IllegalStateException;", "The cooperative guest cannot park indefinitely");
-        }
         const auto now = Clock::now();
         const auto max_delay = Clock::time_point::max() - now;
         const auto delay = delay_ns
@@ -1149,9 +1171,18 @@ const Field& InstallThread(Runtime& vm) {
                                       std::chrono::nanoseconds(*delay_ns)))
             : max_delay;
         const auto deadline = now + delay;
-        const auto until = wakeup ? std::min(*wakeup, deadline) : deadline;
+        // A native callback may supply the runnable this Java thread is waiting for.
+        const auto native_wakeup = vm.RunReadyNativeThreads();
+        if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {
+          return Value{};
+        }
+        const auto wakeup = vm.NextThreadWakeup();
+        if (!wakeup && !native_wakeup && !delay_ns) {
+          vm.Fail("Ljava/lang/IllegalStateException;", "The cooperative guest cannot park indefinitely");
+        }
+        const auto until = std::min({wakeup.value_or(deadline), native_wakeup.value_or(deadline), deadline});
         if (until > now) std::this_thread::sleep_until(until);
-        if (wakeup && *wakeup <= deadline) {
+        if (wakeup && *wakeup <= until) {
           vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot]);
           active.fields[park_permit.slot] = {};
         }

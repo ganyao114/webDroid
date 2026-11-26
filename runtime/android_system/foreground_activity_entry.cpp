@@ -706,6 +706,11 @@ struct Session {
             ",\"application\":" + Quote(application_class) +
             ",\"iconName\":" + Quote(icon_name) + ",\"iconLoaded\":" + (icon_loaded ? "true" : "false") +
             numbers;
+        if (const auto active = catalog.find(package_name); active != catalog.end()) {
+            const auto& manifest = active->second.manifest;
+            state += ",\"versionName\":" + Quote(manifest.version_name) +
+                ",\"versionCode\":" + std::to_string(manifest.version_code);
+        }
         const auto native = vm.GetGuestNativeStats();
         const auto loads = vm.GetMethodStats("Ljava/lang/System;", "loadLibrary", "(Ljava/lang/String;)V");
         state += ",\"nativeLoadCalls\":" + std::to_string(loads.invocations) +
@@ -851,6 +856,10 @@ int32_t Api(const char* operation, Call call) {
         return WA_ERR_INVALID;
     } catch (const std::bad_alloc&) {
         last_error = "Foreground process allocation failed";
+#ifdef __EMSCRIPTEN__
+        last_error += " (Wasm heap break " + std::to_string(reinterpret_cast<uintptr_t>(sbrk(0))) +
+            " of " + std::to_string(emscripten_get_heap_size()) + " bytes)";
+#endif
         return WA_ERR_NOMEM;
     } catch (const std::exception& error) {
         last_error = std::string(operation) + ": " + error.what();

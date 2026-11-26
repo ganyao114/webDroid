@@ -1621,6 +1621,7 @@ patches/1154-embedded-padding-change-callback.patch
 patches/1155-embedded-audio-stream-ranges.patch
 patches/1156-embedded-path-measure.patch
 patches/1157-embedded-remote-callbacks.patch
+patches/1158-hosted-connectivity.patch
 patches/1150-embedded-media-codec.patch
 patches/1151-embedded-codec-capabilities.patch
 patches/1152-embedded-video-surfaces.patch

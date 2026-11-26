@@ -27,6 +27,7 @@ constexpr size_t kPacketLimit = 16 << 20;
 EM_JS_DEPS(wa_bionic_net_bridge, "$FS,$UTF8ToString");
 
 EM_JS(int, BrowserNetworkAvailable, (), { return Module['waNetBridge'] ? 1 : 0; });
+EM_JS(int, BrowserNetworkConnected, (), { return Module['waNetBridge']?.connected ? 1 : 0; });
 
 EM_JS(int, AttachBrowserSocket, (int fd, int family, const int* errors, int nonblock,
                                   int fionread, int fionbio), {
@@ -114,6 +115,13 @@ const auto kBrowserErrors = [] {
     return errors;
 }();
 #endif
+
+// ConnectivityManager exposes this same hosted network to Java and NDK clients.
+constexpr uint64_t kHostedNetworkHandle = (UINT64_C(100) << 32) | UINT64_C(0xcafed00d);
+
+bool SupportedNetwork(uint64_t handle) {
+    return !handle || ((handle & ~(UINT64_C(1) << 63)) == kHostedNetworkHandle && HostedNetworkAvailable());
+}
 
 int HostFamily(int family) {
     switch (family) {
@@ -787,13 +795,26 @@ int LookupAddress(const char* node, const char* service, const addrinfo* hints, 
     return getaddrinfo(node, service, hints, result);
 }
 
-void GetAddrInfo(wa_host_call_ctx_t& ctx) {
+template <bool ForNetwork = false> void GetAddrInfo(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
-    const auto node = ctx.args[0] ? mem.String(ctx.args[0]) : "";
-    const auto service = ctx.args[1] ? mem.String(ctx.args[1]) : "";
-    const auto hints_pointer = ctx.args[2];
-    const auto result = ctx.args[3];
+    CallReader args(ctx);
+    if constexpr (ForNetwork) {
+        if (!SupportedNetwork(args.Next(ArgKind::Long))) {
+            SetErrno(dbt, GuestErrno(ENETUNREACH));
+            ctx.ret0 = GuestGai(EAI_SYSTEM);
+            return;
+        }
+    }
+    const auto node_pointer = args.Next(), service_pointer = args.Next();
+    const auto node = node_pointer ? mem.String(node_pointer) : "";
+    const auto service = service_pointer ? mem.String(service_pointer) : "";
+    const auto hints_pointer = args.Next();
+    const auto result = args.Next();
+    if (!result) {
+        ctx.ret0 = GuestGai(EAI_FAIL);
+        return;
+    }
     const auto pointers = AlignUp(20, mem.width());
     addrinfo hints{};
     if (hints_pointer) {
@@ -803,8 +824,8 @@ void GetAddrInfo(wa_host_call_ctx_t& ctx) {
         hints.ai_protocol = mem.Read<int32_t>(hints_pointer + 12);
     }
     addrinfo* first = nullptr;
-    const auto code = LookupAddress(ctx.args[0] ? node.c_str() : nullptr,
-        ctx.args[1] ? service.c_str() : nullptr, hints_pointer ? &hints : nullptr, &first);
+    const auto code = ResolveHostedAddress(node_pointer ? node.c_str() : nullptr,
+        service_pointer ? service.c_str() : nullptr, hints_pointer ? &hints : nullptr, &first);
     ctx.ret0 = GuestGai(code);
     if (code == EAI_SYSTEM)
         SetErrno(dbt, GuestErrno(errno));
@@ -844,6 +865,21 @@ void GetAddrInfo(wa_host_call_ctx_t& ctx) {
         mem.WriteWord(result, 0);
         throw;
     }
+}
+
+void SetSocketNetwork(wa_host_call_ctx_t& ctx) {
+    CallReader args(ctx);
+    const auto network = args.Next(ArgKind::Long);
+    const int fd = HostFd(*ctx.dbt, args.Next());
+    if (fd < 0) return PosixResult(ctx, -1);
+    if (!SupportedNetwork(network)) return Fail(ctx, ENETUNREACH);
+    // The descriptor already uses the sole hosted route.
+#ifdef __EMSCRIPTEN__
+    if (IsBrowserSocket(fd)) return;
+#endif
+    int type;
+    socklen_t size = sizeof(type);
+    PosixResult(ctx, getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size));
 }
 
 uint64_t HostErrnoAddress(wa_dbt& dbt, const GuestMemory& mem) {
@@ -1261,6 +1297,26 @@ template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
 
 } // namespace
 
+bool HostedNetworkAvailable() {
+#ifdef __EMSCRIPTEN__
+    return BrowserNetworkConnected();
+#else
+    ifaddrs* first = nullptr;
+    if (getifaddrs(&first)) return false;
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> addresses(first, freeifaddrs);
+    for (const auto* entry = first; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_addr || (entry->ifa_flags & (IFF_UP | IFF_LOOPBACK)) != IFF_UP) continue;
+        const auto family = entry->ifa_addr->sa_family;
+        if (family == AF_INET || family == AF_INET6) return true;
+    }
+    return false;
+#endif
+}
+
+int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result) {
+    return LookupAddress(name, service, hints, result);
+}
+
 void RegisterNetwork(wa_dbt& dbt) {
     const Builtin c[] = {
         {"socket", Dispatch<Socket<false>>},
@@ -1279,7 +1335,7 @@ void RegisterNetwork(wa_dbt& dbt) {
         {"recvfrom", Dispatch<Transfer<Packet::ReceiveFrom>>},
         {"setsockopt", Dispatch<Options<true>>},
         {"getsockopt", Dispatch<Options<false>>},
-        {"getaddrinfo", Dispatch<GetAddrInfo>},
+        {"getaddrinfo", Dispatch<GetAddrInfo<>>},
         {"gethostbyname", Dispatch<GetHostByName>},
         {"__get_h_errno", Dispatch<HostErrno>},
         {"getifaddrs", Dispatch<GetInterfaces>},
@@ -1302,6 +1358,11 @@ void RegisterNetwork(wa_dbt& dbt) {
         {"__cmsg_nxthdr", Dispatch<CmsgNext>},
     };
     Register(dbt, "libc.so", c);
+    const Builtin android[] = {
+        {"android_getaddrinfofornetwork", Dispatch<GetAddrInfo<true>>},
+        {"android_setsocknetwork", Dispatch<SetSocketNetwork>},
+    };
+    Register(dbt, "libandroid.so", android);
     const auto any = AllocateGuest(dbt, 32);
     if (!any)
         throw GuestFault{WA_ERR_NOMEM};

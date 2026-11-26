@@ -29,7 +29,7 @@ if(EMSCRIPTEN)
     set(guest "${CMAKE_CURRENT_BINARY_DIR}/libwa_m21_net.so")
     add_custom_command(OUTPUT "${guest}"
         COMMAND "${driver}" -std=c11 -O2 -fno-builtin -fPIC -shared -Wl,--no-undefined
-            -Wl,-soname,libwa_m21_net.so "${CMAKE_CURRENT_SOURCE_DIR}/guest_net.c" -o "${guest}"
+            -Wl,-soname,libwa_m21_net.so "${CMAKE_CURRENT_SOURCE_DIR}/guest_net.c" -landroid -o "${guest}"
         DEPENDS guest_net.c VERBATIM)
     add_custom_target(wa_m21_net_guest DEPENDS "${guest}")
     add_executable(test_m21_net_bridge test_net_bridge.cpp)

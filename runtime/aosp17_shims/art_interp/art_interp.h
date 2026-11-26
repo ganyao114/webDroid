@@ -3,6 +3,7 @@
 #include <jni.h>
 
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct addrinfo;
+
 namespace wa::interp {
 
 struct Object;
@@ -21,6 +24,7 @@ struct Method;
 class DirectBufferMemory;
 struct Runtime;
 struct RootScope;
+using HostAddressLookup = int (*)(const char*, const char*, const addrinfo*, addrinfo**);
 
 // References occupy their own slot, so primitive data is never traced as a pointer.
 class Value {
@@ -100,6 +104,7 @@ class GuestNativeLibraries {
   virtual GuestNativeHeapStats HeapStats() const = 0;
   virtual std::vector<GuestNativeImage> Images() const = 0;
   virtual std::string ProcessMaps() const = 0;
+  virtual std::optional<std::chrono::steady_clock::time_point> RunReadyThreads() = 0;
   virtual void Shutdown() noexcept = 0;
 };
 
@@ -189,6 +194,7 @@ class Vm {
   // The source is opened on the first library lookup.
   void SetGuestNativeSource(GuestNativeFactory factory, std::shared_ptr<const void> source);
   void SetSystemProperty(std::string_view name, std::string_view value);
+  void SetHostAddressLookup(HostAddressLookup lookup);
   void SetAndroidTargetSdkVersion(uint32_t version);
   GuestNativeStats GetGuestNativeStats() const;
   std::vector<GuestNativeImage> GetGuestNativeImages() const;

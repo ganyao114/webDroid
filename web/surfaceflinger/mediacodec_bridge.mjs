@@ -414,6 +414,7 @@ export class PcmAudioOutput {
     return {
       audio_frames: this.#header ? (Atomics.load(this.#header, readPosition) - this.#start) >>> 0 : 0,
       audio_state: this.#context?.state,
+      audio_sample_rate: this.#context?.sampleRate,
       audio_error: this.#error,
     };
   }

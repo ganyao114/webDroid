@@ -168,7 +168,9 @@ if(EMSCRIPTEN)
         option(WA_BUILD_LARGE_APK "Build the separate large-APK Wasm32 runtime" ON)
     endif()
     if(TARGET wa_android_system_apk AND WA_BUILD_LARGE_APK)
-        wa_add_android_system_wasm(android_system_large 805306368)
+        set(WA_LARGE_APK_MEMORY_MIB 768 CACHE STRING "Fixed Wasm32 heap size for large APKs in MiB")
+        math(EXPR wa_large_apk_memory "${WA_LARGE_APK_MEMORY_MIB} * 1024 * 1024")
+        wa_add_android_system_wasm(android_system_large ${wa_large_apk_memory})
 
         # The large profile needs Bionic's existing fts wrappers. Emscripten's
         # musl sysroot does not supply fts(3), so link the portable implementation.

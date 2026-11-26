@@ -624,6 +624,10 @@ void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output)
         const auto arm = Find(dbt.get(), "wa_arm_entry");
         CHECK((arm & 1u) == 0 && (getter & 1u) == 1);
         CHECK(Call(dbt.get(), arm, {0x5a}) == (0x5a ^ 0x12));
+    } else {
+        const auto cache_type = Call(dbt.get(), Find(dbt.get(), "wa_read_cache_type"));
+        constexpr auto coherence = (1u << 29) | (1u << 28);
+        CHECK((cache_type & coherence) == coherence);
     }
 
     const std::array<int32_t, 4> first{3, -5, 7, 11};

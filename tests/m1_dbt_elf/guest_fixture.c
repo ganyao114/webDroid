@@ -47,6 +47,12 @@ uint32_t wa_sum6(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uin
 __attribute__((target("arm"))) uint32_t wa_arm_entry(uint32_t value) {
     return value ^ 0x12u;
 }
+#elif defined(__aarch64__)
+uint64_t wa_read_cache_type(void) {
+    uint64_t value;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(value));
+    return value;
+}
 #endif
 
 int32_t wa_neon_dot(const int32_t* a, const int32_t* b) {

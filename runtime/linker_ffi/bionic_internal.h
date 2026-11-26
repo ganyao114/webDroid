@@ -11,12 +11,17 @@
 #include <set>
 #include <tuple>
 
+struct addrinfo;
+
 namespace wa::softmmu {
 class CpuAccess;
 struct Iotlb;
 }
 
 namespace wa::dbt {
+
+bool HostedNetworkAvailable();
+int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
 
 using Clock = std::chrono::steady_clock;
 using Deadline = Clock::time_point;

@@ -781,7 +781,11 @@ int32_t StateService(ExecutionMemory& memory, Exclusive& exclusive, Arm64State& 
             Clock::now().time_since_epoch()).count());
         break;
     case Kind::ReadCounterFrequency: write(request.first_register, 1'000'000'000); break;
-    case Kind::ReadCacheType: write(request.first_register, 0x8444c004); break;
+    case Kind::ReadCacheType:
+        // SoftMMU invalidates translated code on writes, so guests have coherent
+        // instruction and data views. Advertise CTR_EL0.DIC and IDC accordingly.
+        write(request.first_register, 0x8444c004 | (1u << 29) | (1u << 28));
+        break;
     default: return WA_ERR_NOSYS;
     }
     state.pc += 4;

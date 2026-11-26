@@ -424,6 +424,9 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
         manifest.library = std::move(application_library);
     if (indexed) {
         indexed->package = manifest.package;
+        indexed->version_name = manifest.version;
+        indexed->version_code = std::bit_cast<int64_t>(
+            uint64_t{manifest.version_major} << 32 | manifest.version_code);
         indexed->label = label_id ? ResourceString(manager, label_id) : literal_label;
         if (indexed->label.empty())
             indexed->label = indexed->package;

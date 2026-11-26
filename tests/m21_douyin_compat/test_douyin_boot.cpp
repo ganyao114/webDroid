@@ -273,6 +273,39 @@ std::string VerifyActivity(Vm& vm, Object* activity) {
     return vm.StringUtf8(vm.CallVirtual(component, "getClassName", "()Ljava/lang/String;").ref());
 }
 
+std::string VerifyConnectivity(Vm& vm, Object* activity) {
+    ScopedHandleScope roots(vm);
+    auto* service = roots.Hold(vm.NewString("connectivity"));
+    auto* manager = roots.Hold(vm.CallVirtual(activity, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;", std::array{Value::Ref(service)}).ref());
+    Require(manager, "Resolve Android's connectivity service");
+    auto* network = roots.Hold(vm.CallVirtual(manager, "getActiveNetwork", "()Landroid/net/Network;").ref());
+    auto* info = roots.Hold(vm.CallVirtual(manager, "getActiveNetworkInfo", "()Landroid/net/NetworkInfo;").ref());
+    if (!network) {
+        Require(!info, "Unavailable hosted transport reports no active network info");
+        return "unavailable";
+    }
+    Require(info && vm.CallVirtual(info, "isConnected", "()Z").i(), "Hosted network is connected");
+    auto* capabilities = roots.Hold(vm.CallVirtual(manager, "getNetworkCapabilities",
+        "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;", std::array{Value::Ref(network)}).ref());
+    Require(capabilities, "Read hosted network capabilities");
+    constexpr auto kCapabilities = "Landroid/net/NetworkCapabilities;";
+    const auto has_capability = [&](const char* name) {
+        const auto id = vm.ReadStaticField(kCapabilities, name, "I");
+        return vm.CallVirtual(capabilities, "hasCapability", "(I)Z", std::array{id}).i();
+    };
+    const auto wifi = vm.ReadStaticField(kCapabilities, "TRANSPORT_WIFI", "I");
+    Require(vm.CallVirtual(capabilities, "hasTransport", "(I)Z", std::array{wifi}).i() &&
+            has_capability("NET_CAPABILITY_INTERNET") && has_capability("NET_CAPABILITY_VALIDATED"),
+            "Hosted network reports Wi-Fi, internet and validated capabilities");
+    auto* loopback = roots.Hold(vm.NewString("localhost"));
+    auto* address = roots.Hold(vm.CallVirtual(network, "getByName",
+        "(Ljava/lang/String;)Ljava/net/InetAddress;", std::array{Value::Ref(loopback)}).ref());
+    Require(address && vm.CallVirtual(address, "isLoopbackAddress", "()Z").i(),
+            "The Android default network uses the host resolver");
+    return "connected and resolved localhost through host DNS";
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -316,6 +349,10 @@ int main(int argc, char** argv) try {
     Check(wa::system::RunForegroundProbe(VerifyActivity, component.data(), component.size()), "Inspect launched activity");
     Require(std::string_view(component.data()) == kSplash, "Preserve the launcher alias in the activity component");
     std::cout << "Launcher alias " << component.data() << " instantiated MainActivity\n";
+    std::array<char, 96> connectivity{};
+    Check(wa::system::RunForegroundProbe(VerifyConnectivity, connectivity.data(), connectivity.size()),
+          "Verify default Android network");
+    std::cout << "Hosted connectivity " << connectivity.data() << '\n';
 
     bool consent_tapped = false;
     bool feed_tapped = false;
