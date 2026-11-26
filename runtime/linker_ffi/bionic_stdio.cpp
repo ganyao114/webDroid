@@ -268,8 +268,13 @@ template <Character op> void FileChar(wa_host_call_ctx_t& ctx) {
 }
 
 enum class Line { Get, Put, Puts, GetLine };
-template <Line op> void FileLine(wa_host_call_ctx_t& ctx) {
+template <Line op, bool Checked = false> void FileLine(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
+    if constexpr (Checked) {
+        const auto supplied = static_cast<int32_t>(ctx.args[1]);
+        if (supplied < 0 || static_cast<uint64_t>(supplied) > ctx.args[3])
+            throw GuestFault{WA_ERR_FAULT};
+    }
     const auto address = op == Line::Puts
                              ? ctx.dbt->bionic->stdio + FileSize(mem)
                              : ctx.args[op == Line::Get || op == Line::GetLine ? 2 : 1];
@@ -573,6 +578,7 @@ void RegisterStdio(wa_dbt& dbt) {
         {"puts", Dispatch<FileLine<Line::Puts>>},
         {"fputs", Dispatch<FileLine<Line::Put>>},
         {"fgets", Dispatch<FileLine<Line::Get>>},
+        {"__fgets_chk", Dispatch<FileLine<Line::Get, true>>},
         {"getline", Dispatch<FileLine<Line::GetLine>>},
         {"fseek", Dispatch<FilePosition<Position::Seek>>},
         {"fseeko", Dispatch<FilePosition<Position::Seek>>},

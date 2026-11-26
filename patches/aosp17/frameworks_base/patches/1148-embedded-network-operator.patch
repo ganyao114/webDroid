@@ -1,0 +1,17 @@
+--- a/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
++++ b/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
+@@ -95,6 +95,14 @@
+         return null;
+     }
+ 
++    public String getNetworkOperator() {
++        return "";
++    }
++
++    public String getSimOperator() {
++        return "";
++    }
++
+     public String getSimCountryIso() {
+         return "";
+     }

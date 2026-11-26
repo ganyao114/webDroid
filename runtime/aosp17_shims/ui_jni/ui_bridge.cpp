@@ -233,6 +233,8 @@ jobject NewEntry(JNIEnv* env, jclass type, jmethodID constructor, const PackageA
         {.l = string(info.apk_path)},
         {.i = static_cast<jint>(info.icon_resource)},
         {.z = static_cast<jboolean>(info.enabled)},
+        {.l = string(info.application_process)},
+        {.l = string(info.activity_process)},
     };
     return frame.Keep(env->ExceptionCheck() ? nullptr : env->NewObjectA(type, constructor, args));
 }
@@ -240,7 +242,8 @@ jobject NewEntry(JNIEnv* env, jclass type, jmethodID constructor, const PackageA
 jmethodID PackageEntryConstructor(JNIEnv* env, jclass type) {
     return env->GetMethodID(
         type, "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ)V");
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ"
+        "Ljava/lang/String;Ljava/lang/String;)V");
 }
 
 jobjectArray QueryActivities(JNIEnv* env, jclass, jstring action, jstring package, jstring activity,
@@ -412,7 +415,7 @@ jstring LikelyScript(JNIEnv* env, jclass, jstring tag) {
 
 jlong Uptime(JNIEnv* env, jclass) {
     State* state = GetState(env);
-    return state ? static_cast<jlong>(state->uptime_ns) : 0;
+    return state ? static_cast<jlong>(state->ReadUptime(State::UptimeClock::now())) : 0;
 }
 
 jlong FrameInterval(JNIEnv* env, jclass) {
@@ -579,6 +582,22 @@ int32_t State::Commit() {
     recording_images.clear();
     CollectImages();
     return status;
+}
+
+uint64_t State::ReadUptime(UptimeClock::time_point now) const {
+    if (uptime_offset) return uptime_ns;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now - uptime_start).count();
+}
+
+uint64_t State::ObserveHostTime(uint64_t timestamp) {
+    if (!uptime_offset) {
+        const auto startup = ReadUptime(UptimeClock::now());
+        // Keep the first frame at or after startup, then follow the host frame clock.
+        uptime_offset = startup - std::min(startup, timestamp);
+    }
+    const auto guest_time = timestamp + std::min<uint64_t>(*uptime_offset, INT64_MAX - timestamp);
+    uptime_ns = std::max(uptime_ns, guest_time);
+    return guest_time;
 }
 
 } // namespace wa::ui_jni::detail
@@ -777,7 +796,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick) {
         state.interval_ns = tick.frame_time_ns - state.last_frame_ns;
     }
     state.last_frame_ns = tick.frame_time_ns;
-    state.uptime_ns = std::max(state.uptime_ns, tick.frame_time_ns);
+    state.ObserveHostTime(tick.frame_time_ns);
     detail::PumpAudio(state);
     state.CollectImages();
 
@@ -813,7 +832,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick) {
     int outcome;
     try {
         detail::ApplyFontCalibration(vm, state);
-        const Value arguments[] = {Value::Long(tick.frame_time_ns), Value::Int(tick.viewport_w),
+        const Value arguments[] = {Value::Long(state.uptime_ns), Value::Int(tick.viewport_w),
                                    Value::Int(tick.viewport_h), Value::Int(tick.density_dpi),
                                    Value::Int(state.needs_draw)};
         outcome = vm.CallStatic(detail::kRuntime, "doFrame", "(JIIIZ)I", arguments).i();
@@ -876,8 +895,8 @@ size_t UiBridge::DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf) {
     while (wa_input_poll(ring, &event) == 1) {
         ++count;
         const double millis = std::clamp(event.event_time_ms, 0.0, 9.22e12);
-        state.uptime_ns = std::max(state.uptime_ns, static_cast<uint64_t>(millis * 1'000'000.0));
-        const Value time = Value::Long(static_cast<int64_t>(millis));
+        const auto timestamp = state.ObserveHostTime(static_cast<uint64_t>(millis * 1'000'000.0));
+        const Value time = Value::Long(timestamp / 1'000'000);
         const Value action = Value::Int(event.action);
         const Value meta = Value::Int(event.meta_state);
         switch (event.kind) {

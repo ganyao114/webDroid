@@ -1,0 +1,240 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/LinkedTransferQueue.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/LinkedTransferQueue.java
+@@ -35,8 +35,6 @@
+ 
+ package java.util.concurrent;
+ 
+-import java.lang.invoke.MethodHandles;
+-import java.lang.invoke.VarHandle;
+ import java.util.AbstractQueue;
+ import java.util.Arrays;
+ import java.util.Collection;
+@@ -362,16 +360,20 @@
+         final boolean isData;   // false if this is a request node
+ 
+         DualNode(Object item, boolean isData) {
+-            ITEM.set(this, item); // relaxed write before publication
++            this.item = item;
+             this.isData = isData;
+         }
+ 
+-        // Atomic updates
++        // These compare-and-exchange operations do not yield between reading and writing.
+         final Object cmpExItem(Object cmp, Object val) { // try to match
+-            return ITEM.compareAndExchange(this, cmp, val);
++            Object old = item;
++            if (old == cmp) item = val;
++            return old;
+         }
+         final DualNode cmpExNext(DualNode cmp, DualNode val) {
+-            return (DualNode)NEXT.compareAndExchange(this, cmp, val);
++            DualNode old = next;
++            if (old == cmp) next = val;
++            return old;
+         }
+ 
+         /** Returns true if this node has been matched or cancelled  */
+@@ -385,92 +387,40 @@
+          * match.
+          */
+         final void selfLinkItem() {
+-            ITEM.set(this, this);
+-        }
+-
+-        /** The number of times to spin when eligible */
+-        private static final int SPINS = 1 << 7;
++            item = this;
++        }
+ 
+         /**
+-         * The number of nanoseconds for which it is faster to spin
+-         * rather than to use timed park. A rough estimate suffices.
++         * Waits for a match, interruption, or timeout. Only one guest thread
++         * runs at a time, so spinning cannot help a producer or consumer match.
+          */
+-        private static final long SPIN_FOR_TIMEOUT_THRESHOLD = 1L << 10;
+-
+-        /**
+-         * True if system is a uniprocessor, occasionally rechecked.
+-         */
+-        private static boolean isUniprocessor =
+-            (Runtime.getRuntime().availableProcessors() == 1);
+-
+-        /**
+-         * Refresh rate (probablility) for updating isUniprocessor
+-         * field, to reduce the likeihood that multiple calls to await
+-         * will contend invoking Runtime.availableProcessors.  Must be
+-         * a power of two minus one.
+-         */
+-        private static final int UNIPROCESSOR_REFRESH_RATE = (1 << 5) - 1;
+-
+-        /**
+-         * Possibly blocks until matched or caller gives up.
+-         *
+-         * @param e the comparison value for checking match
+-         * @param ns timeout, or Long.MAX_VALUE if untimed
+-         * @param blocker the LockSupport.setCurrentBlocker argument
+-         * @param spin true if should spin when enabled
+-         * @return matched item, or e if unmatched on interrupt or timeout
+-         */
+-        final Object await(Object e, long ns, Object blocker, boolean spin) {
+-            Object m;                      // the match or e if none
+-            boolean timed = (ns != Long.MAX_VALUE);
+-            long deadline = (timed) ? System.nanoTime() + ns : 0L;
+-            boolean upc = isUniprocessor;  // don't spin but later recheck
+-            Thread w = Thread.currentThread();
+-            if (w.isVirtual())             // don't spin
+-                spin = false;
+-            int spins = (spin & !upc) ? SPINS : 0; // negative when may park
+-            while ((m = item) == e) {
+-                if (spins >= 0) {
+-                    if (--spins >= 0)
+-                        Thread.onSpinWait();
+-                    else {                 // prepare to park
+-                        if (spin)          // occasionally recheck
+-                            checkForUniprocessor(upc);
+-                        LockSupport.setCurrentBlocker(blocker);
+-                        waiter = w;        // ensure ordering
+-                        VarHandle.fullFence();
++        final Object await(Object expected, long nanos, Object blocker) {
++            boolean timed = nanos != Long.MAX_VALUE;
++            long deadline = timed ? System.nanoTime() + nanos : 0L;
++            Thread thread = Thread.currentThread();
++            LockSupport.setCurrentBlocker(blocker);
++            waiter = thread;
++            try {
++                Object current;
++                while ((current = item) == expected) {
++                    if (thread.isInterrupted() || (timed && (nanos = deadline - System.nanoTime()) <= 0L))
++                        return cmpExItem(expected, expected == null ? this : null);
++                    if (timed) {
++                        LockSupport.parkNanos(nanos);
++                    } else if (thread instanceof ForkJoinWorkerThread) {
++                        try {
++                            ForkJoinPool.managedBlock(this);
++                        } catch (InterruptedException impossible) {
++                            // This block method reports the interrupted status to the loop.
++                        }
++                    } else {
++                        LockSupport.park();
+                     }
+-                } else if (w.isInterrupted() ||
+-                           (timed &&       // try to cancel with impossible match
+-                            ((ns = deadline - System.nanoTime()) <= 0L))) {
+-                    m = cmpExItem(e, (e == null) ? this : null);
+-                    break;
+-                } else if (timed) {
+-                    if (ns < SPIN_FOR_TIMEOUT_THRESHOLD)
+-                        Thread.onSpinWait();
+-                    else
+-                        LockSupport.parkNanos(ns);
+-                } else if (w instanceof ForkJoinWorkerThread) {
+-                    try {
+-                        ForkJoinPool.managedBlock(this);
+-                    } catch (InterruptedException cannotHappen) { }
+-                } else
+-                    LockSupport.park();
+-            }
+-            if (spins < 0) {
++                }
++                return current;
++            } finally {
++                waiter = null;
+                 LockSupport.setCurrentBlocker(null);
+-                waiter = null;
+-            }
+-            return m;
+-        }
+-
+-        /** Occasionally updates isUniprocessor field */
+-        private void checkForUniprocessor(boolean prev) {
+-            int r = ThreadLocalRandom.nextSecondarySeed();
+-            if ((r & UNIPROCESSOR_REFRESH_RATE) == 0) {
+-                boolean u = (Runtime.getRuntime().availableProcessors() == 1);
+-                if (u != prev)
+-                    isUniprocessor = u;
+             }
+         }
+ 
+@@ -481,23 +431,6 @@
+         public final boolean block() {
+             while (!isReleasable()) LockSupport.park();
+             return true;
+-        }
+-
+-        // VarHandle mechanics
+-        static final VarHandle ITEM;
+-        static final VarHandle NEXT;
+-        static {
+-            try {
+-                Class<?> tn = DualNode.class;
+-                MethodHandles.Lookup l = MethodHandles.lookup();
+-                ITEM = l.findVarHandle(tn, "item", Object.class);
+-                NEXT = l.findVarHandle(tn, "next", tn);
+-            } catch (ReflectiveOperationException e) {
+-                throw new ExceptionInInitializerError(e);
+-            }
+-            // Reduce the risk of rare disastrous classloading in first call to
+-            // LockSupport.park: https://bugs.openjdk.org/browse/JDK-8074773
+-            Class<?> ensureLoaded = LockSupport.class;
+         }
+     }
+ 
+@@ -533,10 +466,14 @@
+     // Atomic updates
+ 
+     final DualNode cmpExTail(DualNode cmp, DualNode val) {
+-        return (DualNode)TAIL.compareAndExchange(this, cmp, val);
++        DualNode old = tail;
++        if (old == cmp) tail = val;
++        return old;
+     }
+     final DualNode cmpExHead(DualNode cmp, DualNode val) {
+-        return (DualNode)HEAD.compareAndExchange(this, cmp, val);
++        DualNode old = head;
++        if (old == cmp) head = val;
++        return old;
+     }
+ 
+     /**
+@@ -551,8 +488,7 @@
+      * Adds a sweepVote and returns true if triggered threshold.
+      */
+     final boolean sweepNow() {
+-        return (SWEEP_THRESHOLD ==
+-                ((int)SWEEPVOTES.getAndAdd(this, 1) & (SWEEP_THRESHOLD)));
++        return (sweepVotes++ & SWEEP_THRESHOLD) == SWEEP_THRESHOLD;
+     }
+ 
+     /**
+@@ -610,8 +546,7 @@
+         }
+         if (s == null || ns <= 0L)
+             m = e;                          // don't wait
+-        else if ((m = s.await(e, ns, this,  // spin if at or near head
+-                              p == null || p.waiter == null)) == e)
++        else if ((m = s.await(e, ns, this)) == e)
+             unsplice(p, s);                 // cancelled
+         else if (m != null)
+             s.selfLinkItem();
+@@ -1615,20 +1550,4 @@
+         Objects.requireNonNull(action);
+         forEachFrom(action, head);
+     }
+-
+-    // VarHandle mechanics
+-    static final VarHandle HEAD;
+-    static final VarHandle TAIL;
+-    static final VarHandle SWEEPVOTES;
+-    static {
+-        try {
+-            Class<?> ltq = LinkedTransferQueue.class, tn = DualNode.class;
+-            MethodHandles.Lookup l = MethodHandles.lookup();
+-            HEAD = l.findVarHandle(ltq, "head", tn);
+-            TAIL = l.findVarHandle(ltq, "tail", tn);
+-            SWEEPVOTES = l.findVarHandle(ltq, "sweepVotes", int.class);
+-        } catch (ReflectiveOperationException e) {
+-            throw new ExceptionInInitializerError(e);
+-        }
+-    }
+ }

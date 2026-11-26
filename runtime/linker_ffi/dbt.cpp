@@ -836,7 +836,8 @@ int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc) {
     // Linux ARM64 exposes these calls with the same arguments as their Bionic thunks.
     using Call = std::pair<uint64_t, std::string_view>;
     constexpr Call calls[] = {
-        {57, "close"}, {62, "lseek"}, {63, "read"}, {64, "write"}, {80, "fstat"}, {113, "clock_gettime"},
+        {57, "close"}, {62, "lseek"}, {63, "read"}, {64, "write"}, {80, "fstat"},
+        {85, "timerfd_create"}, {86, "timerfd_settime"}, {87, "timerfd_gettime"}, {113, "clock_gettime"},
         {132, "sigaltstack"}, {167, "prctl"}, {172, "getpid"}, {174, "getuid"}, {178, "gettid"},
         {215, "munmap"}, {216, "mremap"}, {222, "mmap"}, {226, "mprotect"},
         {227, "msync"}, {233, "madvise"},

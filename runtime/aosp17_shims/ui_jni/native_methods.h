@@ -5,7 +5,9 @@
 #include "../../hal_surfaceflinger/font_advances.h"
 
 #include <array>
+#include <chrono>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -42,6 +44,8 @@ struct AudioTracks;
 struct DocumentRequest;
 
 struct State {
+    using UptimeClock = std::chrono::steady_clock;
+
     JNIEnv* env = nullptr;
     interp::Vm* vm = nullptr;
     wa_sf_t* sf = nullptr;
@@ -56,8 +60,12 @@ struct State {
     bool overlay_drawn = false;
     int32_t result = WA_SF_OK;
     uint64_t uptime_ns = 0;
+    const UptimeClock::time_point uptime_start = UptimeClock::now();
+    std::optional<uint64_t> uptime_offset;
     uint64_t last_frame_ns = 0;
     uint64_t interval_ns = 16'666'667;
+    uint64_t ReadUptime(UptimeClock::time_point now) const;
+    uint64_t ObserveHostTime(uint64_t timestamp);
     PackageCallbacks packages;
     FrameDecorator decorate_frame;
     SystemBars system_bars;

@@ -1,0 +1,48 @@
+--- a/frameworks/base/core/java/android/os/Looper.java
++++ b/frameworks/base/core/java/android/os/Looper.java
+@@ -311,7 +311,11 @@
+             ThreadContext.suspendMainLooper();
+             return;
+         }
+-        me.dispatchDueMessages(SystemClock.uptimeMillis());
++        if (me != getMainLooper() && ThreadContext.isWorker()) {
++            me.loopWorkerMessages();
++        } else {
++            me.dispatchDueMessages(SystemClock.uptimeMillis());
++        }
+     }
+ 
+     static Looper createWorker(Thread thread) {
+@@ -325,6 +329,20 @@
+         mInLoop = true;
+         try {
+             onPrepared.run();
++            loopWorkerMessages();
++        } finally {
++            mInLoop = false;
++            sThreadLocal.remove();
++            sWorkers.remove(this);
++        }
++    }
++
++    private void loopWorkerMessages() {
++        final boolean registeredHere = !sWorkers.contains(this);
++        if (registeredHere) sWorkers.add(this);
++        final boolean wasInLoop = mInLoop;
++        mInLoop = true;
++        try {
+             int dispatched = 0;
+             while (!mQueue.isFinished()) {
+                 long now = SystemClock.uptimeMillis();
+@@ -338,9 +356,8 @@
+                 }
+             }
+         } finally {
+-            mInLoop = false;
+-            sThreadLocal.remove();
+-            sWorkers.remove(this);
++            mInLoop = wasInLoop;
++            if (registeredHere) sWorkers.remove(this);
+         }
+     }
+ 

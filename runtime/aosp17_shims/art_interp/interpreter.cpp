@@ -52,7 +52,7 @@ class ShadowFrame {
   }
 
   ~ShadowFrame() {
-    for (Value monitor : roots_.values) --monitor.ref()->monitor_depth;
+    for (Value monitor : roots_.values) roots_.runtime.UnwindFrameMonitor(*monitor.ref());
     roots_.runtime.register_top = saved_top_;
   }
 
@@ -83,14 +83,19 @@ class ShadowFrame {
   void Restore(std::span<const Value> saved) { std::copy(saved.begin(), saved.end(), slots_.begin()); }
 
   void EnterMonitor(Object& object) {
+    roots_.runtime.EnterMonitor(object, 0);
     roots_.Hold(&object);
-    ++object.monitor_depth;
+  }
+
+  void RestoreMonitor(Object& object, bool reacquire) {
+    if (reacquire) roots_.runtime.EnterMonitor(object, std::nullopt);
+    roots_.Hold(&object);
   }
 
   void ExitMonitor(Object& object) {
     for (auto it = roots_.values.end(); it != roots_.values.begin();) {
       if ((--it)->ref() == &object) {
-        --object.monitor_depth;
+        roots_.runtime.ExitMonitor(object);
         roots_.values.erase(it);
         return;
       }
@@ -572,7 +577,9 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
   } else {
     pc = suspended.front().dex_pc;
     f.Restore(suspended.front().slots);
-    for (Value monitor : suspended.front().monitors) f.EnterMonitor(*monitor.ref());
+    for (Value monitor : suspended.front().monitors) {
+      f.RestoreMonitor(*monitor.ref(), active_worker && active_worker->acquire == monitor.ref());
+    }
   }
   ActiveTraceFrame trace{&method, &pc, active_trace, f.Roots(), call_depth};
   struct RestoreTrace {
@@ -614,9 +621,11 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
     try {
       if (!suspended.empty()) {
         const auto caller = std::exchange(suspended, {});
-        const auto result = ResumeSuspendedLoop(caller.subspan(1));
-        pc += widths[pc];
-        if (move_result_at(pc)) f.Result() = result;
+        if (caller.size() > 1 || !caller.front().repeat_instruction) {
+          const auto result = ResumeSuspendedLoop(caller.subspan(1));
+          pc += widths[pc];
+          if (move_result_at(pc)) f.Result() = result;
+        }
       }
       for (;;) {
         if (pc >= size || widths[pc] == 0) Fail("Ljava/lang/VerifyError;", "Invalid DEX instruction address");

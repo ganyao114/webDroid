@@ -350,7 +350,8 @@ struct InstalledApp {
     PackageActivity Describe(const ApkComponent* activity = nullptr) const {
         return {info.package, activity ? activity->name : "", activity ? activity->label : info.label,
                 mount->path(), activity ? activity->icon : info.icon,
-                activity ? activity->enabled : info.enabled};
+                activity ? activity->enabled : info.enabled,
+                info.process, activity ? activity->process : ""};
     }
 };
 

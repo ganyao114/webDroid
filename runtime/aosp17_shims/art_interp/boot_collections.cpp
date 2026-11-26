@@ -13,6 +13,8 @@ namespace {
 constexpr std::string_view kCollection = "Ljava/util/Collection;";
 constexpr std::string_view kList = "Ljava/util/List;";
 constexpr std::string_view kArrayList = "Ljava/util/ArrayList;";
+constexpr std::string_view kArrayBackedList = "Ljava/util/Arrays$ArrayList;";
+constexpr std::string_view kImmutableList = "Lwa/runtime/ImmutableList;";
 constexpr std::string_view kListIterator = "Ljava/util/ListIterator;";
 constexpr std::string_view kIterator = "Ljava/util/Iterator;";
 constexpr std::string_view kMap = "Ljava/util/Map;";
@@ -202,7 +204,7 @@ Value MakeArray(Runtime& vm, Values values, Object* supplied = nullptr) {
 
 Value MakeList(Runtime& vm, Values values, bool immutable = false) {
   RootScope roots(vm, values);
-  auto* list = vm.heap.Allocate(vm, vm.linker.Resolve(kArrayList));
+  auto* list = vm.heap.Allocate(vm, vm.linker.Resolve(immutable ? kImmutableList : kArrayList));
   list->elements.assign(values.begin(), values.end());
   list->read_only = immutable;
   return Value::Ref(list);
@@ -358,15 +360,28 @@ void InstallList(ClassLinker& cl, Class& iface) {
   InstallListCursor(cl);
   Class& list = cl.Define(kArrayList, "Ljava/util/AbstractList;", 0,
       {kList, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
+  Class& array_backed = cl.Define(kArrayBackedList, "Ljava/util/AbstractList;", art::kAccFinal,
+      {kList, "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
+  Class& immutable = cl.Define(kImmutableList, "Ljava/util/AbstractList;", art::kAccFinal,
+      {kList, "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
   list.fallback_boot_superclass = kObject;
-  const auto add = [&](auto name, auto sig, Builtin body) { cl.AddMethod(list, name, sig, 0, std::move(body)); };
-  add("<init>", "()V", NoOp);
-  add("<init>", "(I)V", [](Runtime& vm, Object* self, Values a) {
+  array_backed.fallback_boot_superclass = kObject;
+  immutable.fallback_boot_superclass = kObject;
+  const auto add_array_list = [&](auto name, auto sig, Builtin body) {
+    cl.AddMethod(list, name, sig, 0, std::move(body));
+  };
+  const auto add = [&](auto name, auto sig, Builtin body) {
+    cl.AddMethod(array_backed, name, sig, 0, body);
+    cl.AddMethod(immutable, name, sig, 0, body);
+    add_array_list(name, sig, std::move(body));
+  };
+  add_array_list("<init>", "()V", NoOp);
+  add_array_list("<init>", "(I)V", [](Runtime& vm, Object* self, Values a) {
     if (a[0].i() < 0) vm.Fail("Ljava/lang/IllegalArgumentException;", "Negative capacity");
     self->elements.reserve(a[0].i());
     return Value{};
   });
-  add("<init>", "(Ljava/util/Collection;)V", [](Runtime& vm, Object* self, Values a) {
+  add_array_list("<init>", "(Ljava/util/Collection;)V", [](Runtime& vm, Object* self, Values a) {
     self->elements = vm.NonNull(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;").ref()).elements;
     return Value{};
   });
@@ -448,11 +463,11 @@ void InstallList(ClassLinker& cl, Class& iface) {
     ++self->modifications;
     return Value{};
   });
-  add("ensureCapacity", "(I)V", [](Runtime&, Object* self, Values a) {
+  add_array_list("ensureCapacity", "(I)V", [](Runtime&, Object* self, Values a) {
     if (a[0].i() > 0) self->elements.reserve(a[0].i());
     return Value{};
   });
-  add("trimToSize", "()V", [](Runtime&, Object* self, Values) {
+  add_array_list("trimToSize", "()V", [](Runtime&, Object* self, Values) {
     self->elements.shrink_to_fit();
     return Value{};
   });
@@ -968,7 +983,7 @@ void InstallArrays(ClassLinker& cl) {
   });
   add("asList", "([Ljava/lang/Object;)Ljava/util/List;", [](Runtime& vm, Object*, Values a) {
     vm.NonNull(a[0].ref());
-    auto* list = vm.heap.Allocate(vm, vm.linker.Resolve(kArrayList));
+    auto* list = vm.heap.Allocate(vm, vm.linker.Resolve(kArrayBackedList));
     list->payload = a[0];
     return Value::Ref(list);
   });

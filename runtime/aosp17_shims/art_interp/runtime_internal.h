@@ -189,6 +189,7 @@ struct Object {
   bool read_only = false;
   bool stack_at_construction = false;
   unsigned monitor_depth = 0;
+  Object* monitor_owner = nullptr;
   uint32_t modifications = 0;
   std::vector<Value> fields;
   std::vector<Value> elements;
@@ -331,6 +332,7 @@ struct Runtime {
     uint32_t dex_pc;
     std::vector<Value> slots;
     std::vector<Value> monitors;
+    bool repeat_instruction = false;
   };
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
     if (args.size() + 1 != method.shorty.size())
@@ -368,13 +370,19 @@ struct Runtime {
   bool HasThread(const Object* thread) const;
   bool WakeThread(Object* thread, bool interrupt);
   bool EnqueueReference(Object& reference);
+  bool HoldsMonitor(const Object& monitor) const;
+  void EnterMonitor(Object& monitor, std::optional<size_t> native_frames);
+  void ExitMonitor(Object& monitor);
+  void UnwindFrameMonitor(Object& monitor);
   void NotifyWaiters(Object& monitor, bool all);
   void WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
-  void RunReadyThreads();
+  void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
+                       const Object* awaited_monitor = nullptr);
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
                                   Object* monitor = nullptr);
   void Promote(Method& method);
+  Object* AllocateUninitialized(Class& type);
   Object* NewObject(Class& cls, Method& constructor, std::span<const Value> args);
   Object* NewArray(Class& cls, int32_t length);
   Object* NewNonMovableArray(Class& cls, int32_t length);
@@ -394,6 +402,8 @@ struct Runtime {
   Object* NewDirectBuffer(int32_t capacity, std::unique_ptr<DirectBufferMemory> memory = {});
   std::optional<DirectBufferView> DirectBuffer(Object* buffer);
   GuestNativeLibraries* NativeLibraries();
+  std::optional<std::string> GetEnvironment(std::string_view name);
+  void SetEnvironment(std::string_view name, std::string_view value, bool overwrite);
   void ReleaseGuestNativeSource() noexcept;
   Object* MakeException(std::string_view type, std::string_view message);
   void CaptureThrowableStack(Object& throwable);
@@ -404,6 +414,7 @@ struct Runtime {
   std::vector<std::string> ExceptionStackTrace() const;
 
   decltype(Options::system_properties) system_properties;
+  decltype(Options::environment) environment;
   const Options options;
   uint32_t target_sdk_version = 10'000;
   float target_heap_utilization = 0.75f;
@@ -466,8 +477,9 @@ struct Runtime {
   const LoopDispatch* loop_dispatch = nullptr;
   std::vector<std::vector<SuspendedFrame>> suspended_loops;
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
-                                                                   const Object* released_monitor = nullptr);
-  void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor);
+                                                                   bool allow_monitors, size_t native_frames);
+  void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
+                        Object* acquire = nullptr, size_t native_frames = 1);
   struct MonitorWait {
     Object& monitor;
     Object* thread;
@@ -484,10 +496,15 @@ struct Runtime {
     bool running = false;
     bool finished = false;
     Object* monitor = nullptr;
+    Object* acquire = nullptr;
+    Object* uncaught = nullptr;
+    bool unwinding_for_suspend = false;
+    const Object* releasing = nullptr;
   };
   std::list<Worker> workers;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;
+  const Field* current_thread_field = nullptr;
   bool gc_paused = false;
   bool inline_caches = true;
 };

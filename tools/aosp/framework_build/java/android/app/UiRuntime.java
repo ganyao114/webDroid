@@ -1,5 +1,6 @@
 package android.app;
 
+import android.app.admin.DevicePolicyManager;
 import android.appwidget.AppWidgetManager;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -79,9 +80,12 @@ public final class UiRuntime {
         final Resources resources;
         final ApplicationInfo info;
         Application application;
+        AppComponentFactory factory = AppComponentFactory.DEFAULT;
+        private ClassLoader classLoader;
         private final DisplayManager displays;
         private final WindowManager windows;
         private final UserManager users = new UserManager();
+        private final DevicePolicyManager devicePolicies = new DevicePolicyManager();
         private final AppWidgetManager widgets = new AppWidgetManager();
         private final ArrayList<Resources> configuredResources = new ArrayList<>();
         private static final class ReceiverRegistration {
@@ -113,6 +117,8 @@ public final class UiRuntime {
         private ActivityManager activities;
         private AlarmManager alarms;
         private android.media.AudioManager audio;
+        private android.accounts.AccountManager accounts;
+        private android.bluetooth.BluetoothManager bluetooth;
         private android.net.ConnectivityManager connectivity;
         private Resources.Theme theme;
         private final ArrayMap<String, ServiceInfo> services;
@@ -162,6 +168,19 @@ public final class UiRuntime {
         }
         @Override public AssetManager getAssets() { return resources.getAssets(); }
         @Override public Resources getResources() { return resources; }
+        @Override public ClassLoader getClassLoader() {
+            return classLoader == null ? super.getClassLoader() : classLoader;
+        }
+        void configureFactory() {
+            if (info.appComponentFactory == null) return;
+            ClassLoader loader = ClassLoader.getSystemClassLoader();
+            try {
+                factory = (AppComponentFactory) loader.loadClass(info.appComponentFactory).newInstance();
+            } catch (ReflectiveOperationException error) {
+                android.util.Log.e("UiRuntime", "Cannot instantiate " + info.appComponentFactory, error);
+            }
+            classLoader = factory.instantiateClassLoader(loader, info);
+        }
         @Override public int getDisplayId() { return getDisplay().getDisplayId(); }
         @Override public String getPackageName() { return info.packageName; }
         @Override public Context getApplicationContext() { return application == null ? this : application; }
@@ -257,8 +276,14 @@ public final class UiRuntime {
                 if (component.getPackageName().equals(getPackageName())
                         && manifestReceivers.contains(component.getClassName())) {
                     new Handler(getMainLooper()).post(() -> {
-                        if (!closing) deliverBroadcast(
-                                instantiate(component.getClassName(), BroadcastReceiver.class), copy, false);
+                        if (closing) return;
+                        try {
+                            BroadcastReceiver receiver = factory.instantiateReceiver(
+                                    getClassLoader(), component.getClassName(), copy);
+                            deliverBroadcast(receiver, copy, false);
+                        } catch (ReflectiveOperationException error) {
+                            throw new IllegalArgumentException("Cannot instantiate " + component, error);
+                        }
                     });
                 }
                 return;
@@ -350,7 +375,12 @@ public final class UiRuntime {
             if (service != null || !create) return service;
             ServiceInfo info = services.get(name.getClassName());
             if (info == null || !this.info.processName.equals(info.processName)) return null;
-            Service instance = instantiate(name.getClassName(), Service.class);
+            Service instance;
+            try {
+                instance = factory.instantiateService(getClassLoader(), name.getClassName(), intent);
+            } catch (ReflectiveOperationException error) {
+                throw new IllegalArgumentException("Cannot instantiate " + name, error);
+            }
             RunningService record = new RunningService(instance, name);
             instance.attachEmbedded(this, name.getClassName(), application, info.getForegroundServiceType(),
                     startId -> stopService(record, startId));
@@ -460,6 +490,9 @@ public final class UiRuntime {
             }
         }
         @Override public String getSystemServiceName(Class<?> type) {
+            if (type == DevicePolicyManager.class) return DEVICE_POLICY_SERVICE;
+            if (type == android.accounts.AccountManager.class) return ACCOUNT_SERVICE;
+            if (type == android.bluetooth.BluetoothManager.class) return BLUETOOTH_SERVICE;
             return type == android.media.AudioManager.class ? AUDIO_SERVICE : super.getSystemServiceName(type);
         }
 
@@ -478,7 +511,16 @@ public final class UiRuntime {
                 if (audio == null) audio = new android.media.AudioManager(this);
                 return audio;
             }
+            if (ACCOUNT_SERVICE.equals(name)) {
+                if (accounts == null) accounts = new android.accounts.AccountManager();
+                return accounts;
+            }
+            if (BLUETOOTH_SERVICE.equals(name)) {
+                if (bluetooth == null) bluetooth = new android.bluetooth.BluetoothManager(this);
+                return bluetooth;
+            }
             if (USER_SERVICE.equals(name)) return users;
+            if (DEVICE_POLICY_SERVICE.equals(name)) return devicePolicies;
             if (APPWIDGET_SERVICE.equals(name)) return widgets;
             if (CONNECTIVITY_SERVICE.equals(name)) {
                 if (connectivity == null) connectivity = new android.net.ConnectivityManager(this);
@@ -552,7 +594,20 @@ public final class UiRuntime {
         final ArrayList<String> receivers = new ArrayList<>();
         String application;
         String activity;
+        String activityClass;
         int theme;
+    }
+
+    private static final class ManifestActivity {
+        final String name;
+        final String className;
+        final int theme;
+
+        ManifestActivity(String name, String className, int theme) {
+            this.name = name;
+            this.className = className;
+            this.theme = theme;
+        }
     }
 
     public static void launch(String apkPath, String requested, String locale, String frameworkApk,
@@ -569,19 +624,24 @@ public final class UiRuntime {
             if (width > 0 && height > 0) resources.updateDisplay(width, height, density);
             Manifest manifest = readManifest(resources, apkPath, requested, withFramework ? 1 : 0);
             manifest.info.nativeLibraryDir = nativeLibraryDir;
+            manifest.info.uid = android.os.Process.myUid();
             AppContext app = new AppContext(resources, manifest.info, manifest);
             context = app;
             Application.setEmbeddedProcessName(manifest.info.processName);
             ActivityThread.bindEmbeddedProcess(manifest.info);
+            app.configureFactory();
             app.application = createApplication(app, manifest.application);
             ActivityThread.currentActivityThread().mInitialApplication = app.application;
             if (Boolean.getBoolean("org.wasmandroid.foreground")) {
-                app.application.getPackageManager().installEmbeddedProviders(app.application);
+                PackageManager manager = app.application.getPackageManager();
+                manager.setEmbeddedAppComponentFactory(app.factory);
+                manager.installEmbeddedProviders(app.application);
             }
-            app.application.onCreate();
-            Activity activity = nativeCreateActivity(manifest.activity);
+            ActivityThread.currentActivityThread().getInstrumentation().callApplicationOnCreate(app.application);
             ComponentName component = new ComponentName(manifest.info.packageName, manifest.activity);
-            activity.attachEmbedded(app, Intent.makeMainActivity(component), manifest.theme);
+            Intent intent = Intent.makeMainActivity(component);
+            Activity activity = createActivity(app, manifest, intent);
+            activity.attachEmbedded(app, intent, manifest.theme);
             PhoneWindow window = activity.attachEmbeddedWindow();
             try (TypedArray attrs = activity.obtainStyledAttributes(
                     new int[] {android.R.attr.windowBackground})) {
@@ -605,16 +665,22 @@ public final class UiRuntime {
     }
 
     private static Application createApplication(AppContext context, String name) {
-        Application application = name == null ? new Application() : instantiate(name, Application.class);
-        application.attach(context);
-        return application;
+        String className = name == null ? "android.app.Application" : name;
+        try {
+            Application application = context.factory.instantiateApplication(context.getClassLoader(), className);
+            application.attach(context);
+            return application;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalArgumentException("Cannot instantiate " + className, error);
+        }
     }
 
-    private static <T> T instantiate(String name, Class<T> type) {
+    private static Activity createActivity(AppContext context, Manifest manifest, Intent intent) {
+        if (context.factory == AppComponentFactory.DEFAULT) return nativeCreateActivity(manifest.activityClass);
         try {
-            return type.cast(Class.forName(name).getDeclaredConstructor().newInstance());
+            return context.factory.instantiateActivity(context.getClassLoader(), manifest.activityClass, intent);
         } catch (ReflectiveOperationException error) {
-            throw new IllegalArgumentException("Cannot instantiate " + name, error);
+            throw new IllegalArgumentException("Cannot instantiate " + manifest.activityClass, error);
         }
     }
 
@@ -636,13 +702,18 @@ public final class UiRuntime {
             result.info.setVersionCode(result.packageInfo.getLongVersionCode());
             result.info.sourceDir = result.info.publicSourceDir = path;
             String desired = requested == null || requested.length() == 0 ? null : fullName(result.info.packageName, requested);
-            String fallback = null;
-            int fallbackTheme = 0;
+            ArrayMap<String, Integer> activityThemes = new ArrayMap<>();
+            ManifestActivity selected = null;
+            ManifestActivity fallback = null;
             for (int event = xml.next(); event != XmlPullParser.END_DOCUMENT; event = xml.next()) {
                 if (event != XmlPullParser.START_TAG) continue;
                 if (xml.getDepth() == 2 && "application".equals(xml.getName())) {
                     String application = xml.getAttributeValue(XmlValues.ANDROID, "name");
                     if (application != null) result.application = fullName(result.info.packageName, application);
+                    result.info.name = result.info.className = result.application;
+                    result.info.enabled = xml.getAttributeBooleanValue(XmlValues.ANDROID, "enabled", true);
+                    String factory = xml.getAttributeValue(XmlValues.ANDROID, "appComponentFactory");
+                    if (factory != null) result.info.appComponentFactory = fullName(result.info.packageName, factory);
                     String process = xml.getAttributeValue(XmlValues.ANDROID, "process");
                     if (process != null && !process.isEmpty()) {
                         result.info.processName = process.startsWith(":") ? result.info.packageName + process : process;
@@ -656,35 +727,46 @@ public final class UiRuntime {
                     if (result.info.labelRes == 0) result.info.nonLocalizedLabel = xml.getAttributeValue(XmlValues.ANDROID, "label");
                 } else if (xml.getDepth() == 2 && "uses-sdk".equals(xml.getName())) {
                     result.info.targetSdkVersion = xml.getAttributeIntValue(XmlValues.ANDROID, "targetSdkVersion", 37);
-                } else if (xml.getDepth() == 3 && xml.getAttributeBooleanValue(XmlValues.ANDROID, "enabled", true)) {
+                } else if (xml.getDepth() == 3 && result.info.enabled) {
                     String tag = xml.getName();
                     String name = xml.getAttributeValue(XmlValues.ANDROID, "name");
-                    if (name != null && "meta-data".equals(tag)) {
+                    if (name == null) continue;
+                    boolean enabled = xml.getAttributeBooleanValue(XmlValues.ANDROID, "enabled", true);
+                    if ("activity".equals(tag) || "activity-alias".equals(tag)) {
+                        name = fullName(result.info.packageName, name);
+                        String className = name;
+                        int theme = xml.getAttributeResourceValue(XmlValues.ANDROID, "theme", 0);
+                        if ("activity".equals(tag)) {
+                            activityThemes.put(name, theme);
+                        } else {
+                            String target = xml.getAttributeValue(XmlValues.ANDROID, "targetActivity");
+                            if (target == null) continue;
+                            className = fullName(result.info.packageName, target);
+                            Integer targetTheme = activityThemes.get(className);
+                            if (targetTheme == null) continue;
+                            if (theme == 0) theme = targetTheme;
+                        }
+                        if (!enabled) continue;
+                        ManifestActivity activity = new ManifestActivity(name, className, theme);
+                        if (fallback == null) fallback = activity;
+                        if (name.equals(desired) || (desired == null && selected == null && isLauncherActivity(xml))) {
+                            selected = activity;
+                        }
+                    } else if (enabled && "meta-data".equals(tag)) {
                         result.info.metaData = readMetadata(res, xml, result.info.metaData);
-                        continue;
-                    }
-                    if (name != null && "service".equals(tag)) {
+                    } else if (enabled && "service".equals(tag)) {
                         ServiceInfo service = readService(res, xml, result.info, name);
                         result.services.put(service.name, service);
-                    } else if (name != null && "receiver".equals(tag)) {
+                    } else if (enabled && "receiver".equals(tag)) {
                         result.receivers.add(fullName(result.info.packageName, name));
-                    }
-                    if (!"activity".equals(tag)) continue;
-                    if (name == null) continue;
-                    name = fullName(result.info.packageName, name);
-                    int theme = xml.getAttributeResourceValue(XmlValues.ANDROID, "theme", 0);
-                    if (fallback == null) { fallback = name; fallbackTheme = theme; }
-                    if (desired != null && desired.equals(name)) {
-                        result.activity = name; result.theme = theme;
-                    } else if (desired == null && result.activity == null && isLauncherActivity(xml)) {
-                        result.activity = name; result.theme = theme;
                     }
                 }
             }
-            if (result.activity == null && desired == null) {
-                result.activity = fallback; result.theme = fallbackTheme;
-            }
-            if (result.activity == null) throw new IllegalArgumentException("Activity absent from manifest " + requested);
+            if (selected == null && desired == null) selected = fallback;
+            if (selected == null) throw new IllegalArgumentException("Activity absent from manifest " + requested);
+            result.activity = selected.name;
+            result.activityClass = selected.className;
+            result.theme = selected.theme;
         }
         return result;
     }

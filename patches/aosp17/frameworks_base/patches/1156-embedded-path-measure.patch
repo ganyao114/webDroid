@@ -1,0 +1,187 @@
+--- a/frameworks/base/graphics/java/android/graphics/PathMeasure.java
++++ b/frameworks/base/graphics/java/android/graphics/PathMeasure.java
+@@ -18,7 +18,9 @@
+ 
+ @android.ravenwood.annotation.RavenwoodKeepWholeClass
+ public class PathMeasure {
+-    private Path mPath;
++    // Each contour stores a closed flag followed by distance, x and y triples.
++    private float[][] mContours = new float[0][];
++    private int mContour;
+ 
+     /**
+      * Create an empty PathMeasure object. To uses this to measure the length
+@@ -29,10 +31,7 @@
+      * undefined if the path is subsequently modified and the measure object
+      * is used. If the path is modified, you must call setPath with the path.
+      */
+-    public PathMeasure() {
+-        mPath = null;
+-        native_instance = native_create(0, false);
+-    }
++    public PathMeasure() {}
+ 
+     /**
+      * Create a PathMeasure object associated with the specified path object
+@@ -49,20 +48,15 @@
+      *        even if its contour was not explicitly closed.
+      */
+     public PathMeasure(Path path, boolean forceClosed) {
+-        // The native implementation does not copy the path, prevent it from being GC'd
+-        mPath = path;
+-        native_instance = native_create(path != null ? path.readOnlyNI() : 0,
+-                                        forceClosed);
++        setPath(path, forceClosed);
+     }
+ 
+     /**
+      * Assign a new path, or null to have none.
+      */
+     public void setPath(Path path, boolean forceClosed) {
+-        mPath = path;
+-        native_setPath(native_instance,
+-                       path != null ? path.readOnlyNI() : 0,
+-                       forceClosed);
++        mContours = path == null ? new float[0][] : sampleContours(path.readOnlyNI(), forceClosed);
++        mContour = 0;
+     }
+ 
+     /**
+@@ -70,7 +64,8 @@
+      * associated with this measure object.
+      */
+     public float getLength() {
+-        return native_getLength(native_instance);
++        float[] contour = currentContour();
++        return contour == null ? 0 : contour[contour.length - 3];
+     }
+ 
+     /**
+@@ -89,7 +84,11 @@
+             tan != null && tan.length < 2) {
+             throw new ArrayIndexOutOfBoundsException();
+         }
+-        return native_getPosTan(native_instance, distance, pos, tan);
++        float[] contour = currentContour();
++        if (contour == null || Float.isNaN(distance)) return false;
++        distance = Math.max(0, Math.min(distance, contour[contour.length - 3]));
++        sample(contour, segmentEnd(contour, distance), distance, pos, tan);
++        return true;
+     }
+ 
+     public static final int POSITION_MATRIX_FLAG = 0x01;    // must match flags in SkPathMeasure.h
+@@ -106,7 +105,16 @@
+      * @param flags Specified what aspects should be returned in the matrix.
+      */
+     public boolean getMatrix(float distance, Matrix matrix, int flags) {
+-        return native_getMatrix(native_instance, distance, matrix.ni(), flags);
++        java.util.Objects.requireNonNull(matrix);
++        float[] pos = (flags & POSITION_MATRIX_FLAG) != 0 ? new float[2] : null;
++        float[] tan = (flags & TANGENT_MATRIX_FLAG) != 0 ? new float[2] : null;
++        if (!getPosTan(distance, pos, tan)) return false;
++        float x = pos == null ? 0 : pos[0];
++        float y = pos == null ? 0 : pos[1];
++        float cos = tan == null ? 1 : tan[0];
++        float sin = tan == null ? 0 : tan[1];
++        matrix.setValues(new float[] {cos, -sin, x, sin, cos, y, 0, 0, 1});
++        return true;
+     }
+ 
+     /**
+@@ -131,18 +139,32 @@
+         if (stopD > length) {
+             stopD = length;
+         }
+-        if (startD >= stopD) {
++        if (!(startD < stopD)) {
+             return false;
+         }
+ 
+-        return native_getSegment(native_instance, startD, stopD, dst.mutateNI(), startWithMoveTo);
++        float[] contour = currentContour();
++        if (contour == null) return false;
++        float[] pos = new float[2];
++        int start = segmentEnd(contour, startD);
++        int stop = segmentEnd(contour, stopD);
++        sample(contour, start, startD, pos, null);
++        if (startWithMoveTo) dst.moveTo(pos[0], pos[1]);
++        else dst.lineTo(pos[0], pos[1]);
++        for (int i = start; i < stop; i += 3) {
++            if (contour[i] > startD) dst.lineTo(contour[i + 1], contour[i + 2]);
++        }
++        sample(contour, stop, stopD, pos, null);
++        dst.lineTo(pos[0], pos[1]);
++        return true;
+     }
+ 
+     /**
+      * Return true if the current contour is closed()
+      */
+     public boolean isClosed() {
+-        return native_isClosed(native_instance);
++        float[] contour = currentContour();
++        return contour != null && contour[0] != 0;
+     }
+ 
+     /**
+@@ -150,24 +172,40 @@
+      * false if we're done with the path.
+      */
+     public boolean nextContour() {
+-        return native_nextContour(native_instance);
+-    }
+-
+-    protected void finalize() throws Throwable {
+-        native_destroy(native_instance);
+-        native_instance = 0;  // Other finalizers can still call us.
+-    }
+-
+-    private static native long native_create(long native_path, boolean forceClosed);
+-    private static native void native_setPath(long native_instance, long native_path, boolean forceClosed);
+-    private static native float native_getLength(long native_instance);
+-    private static native boolean native_getPosTan(long native_instance, float distance, float pos[], float tan[]);
+-    private static native boolean native_getMatrix(long native_instance, float distance, long native_matrix, int flags);
+-    private static native boolean native_getSegment(long native_instance, float startD, float stopD, long native_path, boolean startWithMoveTo);
+-    private static native boolean native_isClosed(long native_instance);
+-    private static native boolean native_nextContour(long native_instance);
+-    private static native void native_destroy(long native_instance);
+-
+-    /* package */private long native_instance;
++        if (mContour < mContours.length) mContour++;
++        return mContour < mContours.length;
++    }
++
++    private float[] currentContour() {
++        return mContour < mContours.length ? mContours[mContour] : null;
++    }
++
++    private static int segmentEnd(float[] contour, float distance) {
++        int low = 1;
++        int high = (contour.length - 1) / 3 - 1;
++        while (low < high) {
++            int mid = (low + high) >>> 1;
++            if (contour[1 + mid * 3] < distance) low = mid + 1;
++            else high = mid;
++        }
++        return 1 + low * 3;
++    }
++
++    private static void sample(float[] contour, int end, float distance, float[] pos, float[] tan) {
++        int start = end - 3;
++        float dx = contour[end + 1] - contour[start + 1];
++        float dy = contour[end + 2] - contour[start + 2];
++        if (pos != null) {
++            float t = (distance - contour[start]) / (contour[end] - contour[start]);
++            pos[0] = contour[start + 1] + dx * t;
++            pos[1] = contour[start + 2] + dy * t;
++        }
++        if (tan != null) {
++            double length = Math.hypot(dx, dy);
++            tan[0] = (float) (dx / length);
++            tan[1] = (float) (dy / length);
++        }
++    }
++
++    private static native float[][] sampleContours(long path, boolean forceClosed);
+ }
+-

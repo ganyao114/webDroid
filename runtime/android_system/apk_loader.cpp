@@ -262,6 +262,7 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
     uint32_t label_id = 0;
     bool main = false, launcher_category = false, home_category = false;
     bool launchable = false, home = false;
+    bool application_enabled = true, activity_enabled = true;
     wa::system::ApkComponent component;
     std::optional<bool> exported;
     for (auto event = xml->next(); event != ResXMLTree::END_DOCUMENT; event = xml->next()) {
@@ -281,14 +282,14 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
                 if (indexed) {
                     component.name = name;
                     component.exported = exported.value_or(!component.filters.empty());
-                    component.enabled &= indexed->enabled;
+                    component.enabled = application_enabled && activity_enabled;
                     indexed->activities.push_back(std::move(component));
                 }
-                if (launchable && manifest.launcher.empty()) {
+                if (application_enabled && activity_enabled && launchable && manifest.launcher.empty()) {
                     manifest.launcher = activity;
                     manifest.library = std::move(activity_library);
                 }
-                if (home && manifest.home.empty())
+                if (application_enabled && activity_enabled && home && manifest.home.empty())
                     manifest.home = activity;
             }
             parents.pop_back();
@@ -332,6 +333,7 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
                 }
             }
         } else if (depth == 1 && tag == u"application") {
+            application_enabled = typed("enabled", Res_value::TYPE_INT_BOOLEAN, 1) != 0;
             const auto label = xml->indexOfAttribute(kAndroid, "label");
             if (label >= 0 && xml->getAttributeDataType(label) == Res_value::TYPE_REFERENCE)
                 label_id = xml->getAttributeData(label);
@@ -343,19 +345,35 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
                 if (indexed->process.empty()) indexed->process = manifest.package;
                 else if (indexed->process.starts_with(':')) indexed->process.insert(0, manifest.package);
                 indexed->icon = typed("icon", Res_value::TYPE_REFERENCE, 0);
-                indexed->enabled = typed("enabled", Res_value::TYPE_INT_BOOLEAN, 1) != 0;
+                indexed->enabled = application_enabled;
             }
         } else if (depth >= 2 && parents[1] == u"application") {
             if (depth == 2 && IsActivity(tag)) {
                 activity = attr("name");
                 activity_library.clear();
                 launchable = home = false;
+                activity_enabled = typed("enabled", Res_value::TYPE_INT_BOOLEAN, 1) != 0;
                 if (indexed) {
                     component = {};
                     component.icon = typed("icon", Res_value::TYPE_REFERENCE, indexed->icon);
                     component.launch_mode = typed("launchMode", Res_value::TYPE_INT_DEC, 0);
                     component.label = attr("label");
-                    component.enabled = typed("enabled", Res_value::TYPE_INT_BOOLEAN, 1) != 0;
+                    component.process = attr("process");
+                    if (component.process.empty()) component.process = indexed->process;
+                    else if (component.process.starts_with(':')) component.process.insert(0, manifest.package);
+                    if (tag == u"activity-alias") {
+                        component.target_activity = wa::system::ActivityClassName(manifest.package, attr("targetActivity"));
+                        const auto target = std::ranges::find(indexed->activities, component.target_activity,
+                                                              &wa::system::ApkComponent::name);
+                        if (target == indexed->activities.end() || !target->target_activity.empty()) {
+                            activity_enabled = false;
+                        } else {
+                            component.launch_mode = target->launch_mode;
+                            component.process = target->process;
+                            component.icon = typed("icon", Res_value::TYPE_REFERENCE, target->icon);
+                            if (component.label.empty()) component.label = target->label;
+                        }
+                    }
                     const auto value = typed("exported", Res_value::TYPE_INT_BOOLEAN, 2);
                     exported = value == 2 ? std::nullopt : std::optional(value != 0);
                 }

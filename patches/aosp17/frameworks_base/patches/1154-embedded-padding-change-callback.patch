@@ -1,0 +1,13 @@
+--- a/frameworks/base/core/java/android/view/View.java
++++ b/frameworks/base/core/java/android/view/View.java
+@@ -22513,9 +22513,8 @@
+         }
+ 
+         internalSetPadding(mUserPaddingLeft, mPaddingTop, mUserPaddingRight, mUserPaddingBottom);
++        mPrivateFlags2 |= PFLAG2_PADDING_RESOLVED;
+         onRtlPropertiesChanged(resolvedLayoutDirection);
+-
+-        mPrivateFlags2 |= PFLAG2_PADDING_RESOLVED;
+     }
+ 
+     /**

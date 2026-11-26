@@ -1,0 +1,368 @@
+#include "foreground_test.h"
+#include "foreground_test_access.h"
+#include "runtime_internal.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using hybrid_test::Check;
+using hybrid_test::Require;
+using wa::interp::Object;
+using wa::interp::ScopedHandleScope;
+using wa::interp::Value;
+using wa::interp::Vm;
+
+constexpr auto kPackage = "com.ss.android.ugc.aweme";
+constexpr auto kSplash = "com.ss.android.ugc.aweme.splash.SplashActivity";
+constexpr auto kMainActivity = "Lcom/ss/android/ugc/aweme/main/MainActivity;";
+constexpr auto kFactory = "Lcom/ss/android/ugc/aweme/app/host/AwemeAppComponentFactory;";
+constexpr auto kPrivacyDialog = "Lcom/ss/android/ugc/aweme/compliance/business/privacydialog/dialog/PrivacyPolicyDialogNew;";
+constexpr int64_t kFrameNanos = 16'666'667;
+constexpr int kObservationFrames = 731;
+
+uint64_t Metric(const std::string& state, std::string_view name) {
+    const auto key = "\"" + std::string(name) + "\":";
+    const auto offset = state.find(key);
+    Require(offset != state.npos, "Missing foreground metric " + std::string(name));
+    return std::stoull(state.substr(offset + key.size()));
+}
+
+void PrintStartup(Vm& vm) {
+    const auto print_method = [&](std::string_view name, std::string_view signature) {
+        const auto stats = vm.GetLinkedDeclaredMethodStats(kFactory, name, signature);
+        std::cout << "Factory " << name << " entered=" << stats.invocations
+                  << " returned=" << stats.returned << '\n';
+    };
+    print_method("instantiateClassLoader",
+                 "(Ljava/lang/ClassLoader;Landroid/content/pm/ApplicationInfo;)Ljava/lang/ClassLoader;");
+    print_method("instantiateApplication",
+                 "(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;");
+    print_method("instantiateProvider",
+                 "(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;");
+    print_method("instantiateActivity",
+                 "(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;");
+    for (const auto& [name, signature] : {
+             std::pair{"onCreate", "(Landroid/os/Bundle;)V"}, {"onStart", "()V"}, {"onResume", "()V"}}) {
+        const auto stats = vm.GetLinkedVirtualMethodStats(kMainActivity, name, signature);
+        std::cout << "MainActivity " << name << " entered=" << stats.invocations
+                  << " returned=" << stats.returned << '\n';
+    }
+    const auto privacy = vm.GetLinkedDeclaredMethodStats(kPrivacyDialog, "show", "()V");
+    std::cout << "Privacy dialog show entered=" << privacy.invocations << " returned=" << privacy.returned << '\n';
+    for (const auto& image : vm.GetGuestNativeImages()) {
+        std::cout << "Native image " << image.name << " base=" << image.mapped_base
+                  << " JNI_OnLoad=" << image.jni_on_load << " host_calls=" << image.host_calls
+                  << " callbacks=" << image.callbacks;
+        if (!image.error.empty()) std::cout << " error=" << image.error;
+        std::cout << '\n';
+    }
+}
+
+void VerifyManifest(Vm& vm) {
+    constexpr auto kResources = "Landroid/content/res/Resources;";
+    constexpr auto kUiRuntime = "Landroid/app/UiRuntime;";
+    ScopedHandleScope roots(vm);
+    const auto location = vm.DexLocation(kMainActivity);
+    auto* apk = roots.Hold(vm.NewString(location.substr(0, location.rfind('!'))));
+    auto* locale = roots.Hold(vm.NewString("zh-CN"));
+    auto* resources = roots.Hold(vm.CallStatic(kResources, "forApk",
+        "(Ljava/lang/String;Ljava/lang/String;I)Landroid/content/res/Resources;",
+        std::array{Value::Ref(apk), Value::Ref(locale), Value::Int(160)}).ref());
+    const auto read_manifest = [&](const char* component) {
+        auto* requested = component ? roots.Hold(vm.NewString(component)) : nullptr;
+        return roots.Hold(vm.CallStatic(kUiRuntime, "readManifest",
+            "(Landroid/content/res/Resources;Ljava/lang/String;Ljava/lang/String;I)Landroid/app/UiRuntime$Manifest;",
+            std::array{Value::Ref(resources), Value::Ref(apk), Value::Ref(requested), Value::Int(0)}).ref());
+    };
+    auto* manifest = read_manifest(nullptr);
+    const auto name = [&](Object* object, const char* field) {
+        return vm.StringUtf8(vm.ReadField(object, field, "Ljava/lang/String;").ref());
+    };
+    Require(name(manifest, "activity") == kSplash &&
+            name(manifest, "activityClass") == "com.ss.android.ugc.aweme.main.MainActivity" &&
+            vm.ReadField(manifest, "theme", "I").i() == 0x7f1200b1, "Resolve Douyin's launcher alias and theme");
+    auto* info = roots.Hold(vm.ReadField(manifest, "info", "Landroid/content/pm/ApplicationInfo;").ref());
+    Require(name(info, "packageName") == kPackage &&
+            name(info, "appComponentFactory") == "com.ss.android.ugc.aweme.app.host.AwemeAppComponentFactory",
+            "Read the declared Douyin package and component factory");
+    auto* version = roots.Hold(vm.ReadField(manifest, "packageInfo", "Landroid/content/pm/PackageInfo;").ref());
+    Require(vm.CallVirtual(version, "getLongVersionCode", "()J").j() == 410301 &&
+            name(version, "versionName") == "41.3.0", "Match Douyin version 41.3.0 (410301)");
+    auto* handover = read_manifest(".main.HonorHandoverMainActivityAlias");
+    Require(name(handover, "activityClass") == "com.ss.android.ugc.aweme.main.MainActivity" &&
+            vm.ReadField(handover, "theme", "I").i() == 0x7f1200b1, "Inherit the target theme for an unthemed alias");
+    try {
+        read_manifest(".splash.PadIconSplashActivity");
+        throw std::runtime_error("Disabled launcher alias was resolved");
+    } catch (const wa::interp::ManagedException&) {
+        const auto error = vm.ExceptionSummary();
+        vm.ClearException();
+        Require(error.find("Activity absent from manifest") != error.npos, error);
+    }
+    vm.CallVirtual(resources, "close", "()V");
+    std::cout << "Manifest verified for Douyin 41.3.0 (410301) and its launcher alias\n";
+}
+
+class ScopedWorkingDirectory {
+  public:
+    ScopedWorkingDirectory() : previous_(std::filesystem::current_path()) {
+        auto pattern = (std::filesystem::temp_directory_path() / "wa-douyin-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) {
+            throw std::system_error(errno, std::generic_category(), "Create Douyin test directory");
+        }
+        directory_ = std::move(pattern);
+        std::error_code error;
+        std::filesystem::current_path(directory_, error);
+        if (error) {
+            std::error_code ignored;
+            std::filesystem::remove(directory_, ignored);
+            throw std::filesystem::filesystem_error("Enter Douyin test directory", directory_, error);
+        }
+    }
+
+    ~ScopedWorkingDirectory() {
+        std::error_code ignored;
+        std::filesystem::current_path(previous_, ignored);
+        std::filesystem::remove_all(directory_, ignored);
+    }
+
+    ScopedWorkingDirectory(const ScopedWorkingDirectory&) = delete;
+    ScopedWorkingDirectory& operator=(const ScopedWorkingDirectory&) = delete;
+
+  private:
+    std::filesystem::path previous_, directory_;
+};
+
+struct LabelPosition {
+    float x, y;
+};
+
+struct Frame {
+    uint32_t sequence = 0;
+    std::map<std::string, LabelPosition, std::less<>> labels;
+};
+
+struct Transform {
+    float x, y, sx, sy;
+};
+
+Frame ReadFrame() {
+    auto* scene = wa_system_app_sf_ctx();
+    const auto release = [scene](const wa_sf_frame_packet_t* frame) { wa_sf_frame_release(scene, frame); };
+    const std::unique_ptr<const wa_sf_frame_packet_t, decltype(release)> packet(wa_sf_frame_acquire(scene), release);
+    if (!packet) return {};
+    Frame frame{.sequence = packet->sequence};
+    const auto* layers = wa_sf_frame_layers(packet.get());
+    for (uint32_t index = 0; index < packet->layer_count; ++index) {
+        const auto& layer = layers[index];
+        if (!(layer.desc.flags & WA_SF_VISIBLE) || layer.desc.alpha <= 0 ||
+            layer.desc.surface_kind != WA_SF_SURFACE_DISPLAY_LIST) continue;
+        const auto* list = wa_sf_frame_list(packet.get(), &layer);
+        Require(list || !layer.list_size, "Missing frame display list");
+        Transform transform{layer.desc.x - layer.desc.scroll_x, layer.desc.y - layer.desc.scroll_y,
+                            layer.desc.scale_x, layer.desc.scale_y};
+        std::vector<Transform> stack;
+        for (size_t offset = 0; offset < layer.list_size;) {
+            wa_canvas_record_t record{};
+            const auto remaining = layer.list_size - offset;
+            Require(remaining >= sizeof(record), "Truncated canvas record");
+            std::memcpy(&record, list + offset, sizeof(record));
+            Require(record.byte_size >= sizeof(record) && record.byte_size <= remaining, "Invalid canvas record");
+            const auto* payload = list + offset + sizeof(record);
+            switch (record.opcode) {
+            case WA_CANVAS_SAVE:
+                stack.push_back(transform);
+                break;
+            case WA_CANVAS_RESTORE:
+                Require(!stack.empty(), "Unbalanced canvas restore");
+                transform = stack.back();
+                stack.pop_back();
+                break;
+            case WA_CANVAS_TRANSLATE:
+            case WA_CANVAS_SCALE: {
+                wa_canvas_xy_t xy{};
+                Require(record.byte_size >= sizeof(record) + sizeof(xy), "Truncated canvas transform");
+                std::memcpy(&xy, payload, sizeof(xy));
+                if (record.opcode == WA_CANVAS_TRANSLATE) {
+                    transform.x += transform.sx * xy.x;
+                    transform.y += transform.sy * xy.y;
+                } else {
+                    transform.sx *= xy.x;
+                    transform.sy *= xy.y;
+                }
+                break;
+            }
+            case WA_CANVAS_DRAW_TEXT: {
+                wa_canvas_text_t text{};
+                Require(record.byte_size >= sizeof(record) + sizeof(text), "Truncated canvas text");
+                std::memcpy(&text, payload, sizeof(text));
+                Require(text.utf8_offset >= sizeof(record) + sizeof(text) &&
+                        text.utf8_offset <= record.byte_size &&
+                        text.utf8_len <= record.byte_size - text.utf8_offset, "Invalid canvas text bounds");
+                if (!text.utf8_len || !(text.argb >> 24)) break;
+                const auto* bytes = reinterpret_cast<const char*>(list + offset + text.utf8_offset);
+                const auto metrics = wa_canvas_measure_text(scene, bytes, text.utf8_len, text.font_size,
+                                                            text.weight, text.font_face);
+                const float width = text.max_width > 0 ? std::min(metrics.advance, text.max_width) : metrics.advance;
+                const LabelPosition position{
+                    transform.x + transform.sx * (text.x + width * (1.f - text.align) / 2.f),
+                    transform.y + transform.sy * (text.y + (metrics.descent - metrics.ascent) / 2.f)};
+                frame.labels.insert_or_assign(std::string(bytes, text.utf8_len), position);
+                break;
+            }
+            default:
+                break;
+            }
+            offset += record.byte_size;
+        }
+    }
+    return frame;
+}
+
+void PrintFrame(const Frame& frame) {
+    std::cout << "Frame " << frame.sequence << " labels";
+    for (const auto& [label, position] : frame.labels) {
+        std::cout << ' ' << std::quoted(label) << "@(" << position.x << ',' << position.y << ')';
+    }
+    std::cout << '\n';
+}
+
+void Tap(LabelPosition point, int tick) {
+    auto* input = wa_sf_input(wa_system_app_sf_ctx());
+    for (auto action : {WA_ACTION_DOWN, WA_ACTION_UP}) {
+        const wa_input_event_t event{.kind = WA_INPUT_MOTION, .action = action,
+            .event_time_ms = tick * kFrameNanos / 1e6 + 2 * action, .x = point.x, .y = point.y};
+        Check(wa_input_push(input, &event), "Queue tap on rendered Douyin label");
+    }
+}
+
+void PullToRefresh(int tick) {
+    auto* input = wa_sf_input(wa_system_app_sf_ctx());
+    constexpr int steps = 8;
+    for (int step = 0; step <= steps; ++step) {
+        const auto action = step == 0 ? WA_ACTION_DOWN : step == steps ? WA_ACTION_UP : WA_ACTION_MOVE;
+        const wa_input_event_t event{.kind = WA_INPUT_MOTION, .action = action,
+            .event_time_ms = tick * kFrameNanos / 1e6 + step * 16., .x = 240, .y = 305.f + step * 37.f};
+        Check(wa_input_push(input, &event), "Queue Douyin feed refresh");
+    }
+    std::cout << "Issued feed pull-to-refresh gesture\n";
+}
+
+std::string VerifyActivity(Vm& vm, Object* activity) {
+    Require(activity->type->descriptor == kMainActivity, "Douyin launches MainActivity");
+    ScopedHandleScope roots(vm);
+    auto* component = roots.Hold(vm.CallVirtual(activity, "getComponentName",
+        "()Landroid/content/ComponentName;").ref());
+    return vm.StringUtf8(vm.CallVirtual(component, "getClassName", "()Ljava/lang/String;").ref());
+}
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    std::cout << std::unitbuf;
+    Require(argc <= 2, "Expected an optional path to the official Douyin APK");
+    const auto apk = std::filesystem::absolute(argc == 2 ? argv[1] : WA_DOUYIN_APK);
+    if (!std::filesystem::exists(apk)) {
+        Require(argc == 1, "Douyin APK is missing at " + apk.string());
+        std::cout << "Douyin APK is absent\n";
+        return 0;
+    }
+    const ScopedWorkingDirectory working_directory;
+    hybrid_test::Foreground foreground(WA_DOUYIN_FRAMEWORK, WA_DOUYIN_FALLBACK, WA_DOUYIN_RESOURCES, "zh-CN");
+    Check(wa::system::RunForegroundVmProbe([](Vm& vm) {
+        vm.SetGuestLibraryObserver([](std::string_view name) {
+            std::cout << "Native library request " << name << '\n';
+        });
+    }), "Observe Java native library requests");
+    const auto status = foreground.Boot(apk);
+    const auto boot_error = status < 0 ? hybrid_test::LastError() : std::string{};
+    auto state = hybrid_test::State();
+    std::cout << "Cold boot status=" << status << ' ' << state << '\n';
+    Require(Metric(state, "dexFiles") == 54 && Metric(state, "dexClasses") == 570034 &&
+            state.contains("\"launchActivity\":\"com.ss.android.ugc.aweme.splash.SplashActivity\""),
+            "Match Douyin launcher and 54 DEX files with 570,034 class definitions");
+    if (status < 0) {
+        std::cerr << boot_error << '\n';
+        if (const auto frame = ReadFrame(); frame.sequence) PrintFrame(frame);
+        Check(wa::system::RunForegroundVmProbe(PrintStartup), "Inspect interrupted startup");
+        Check(wa::system::RunForegroundVmProbe(VerifyManifest), "Verify manifest after interrupted startup");
+        return 1;
+    }
+    Check(wa::system::RunForegroundVmProbe(VerifyManifest), "Verify manifest");
+    Require(Metric(state, "attachBaseContextReturns") == 1 && Metric(state, "providersCreated") > 0 &&
+            Metric(state, "applicationCreateReturns") == 1 && Metric(state, "onCreateCalls") == 1 &&
+            Metric(state, "onStartCalls") == 1 && Metric(state, "onResumeCalls") == 1,
+            "Complete Application attach, providers, Application onCreate and MainActivity lifecycle");
+    Require(Metric(state, "nativeLibraries") > 0 && Metric(state, "nativeLoadReturns") > 0 &&
+            state.contains("\"nativeAbi\":\"arm64-v8a\""), "Execute Douyin's ARM64 native libraries");
+    std::array<char, 128> component{};
+    Check(wa::system::RunForegroundProbe(VerifyActivity, component.data(), component.size()), "Inspect launched activity");
+    Require(std::string_view(component.data()) == kSplash, "Preserve the launcher alias in the activity component");
+    std::cout << "Launcher alias " << component.data() << " instantiated MainActivity\n";
+
+    bool consent_tapped = false;
+    bool feed_tapped = false;
+    int stable_feed_frames = 0;
+    Frame frame;
+    for (int tick = 0; tick < kObservationFrames; ++tick) {
+        auto next = ReadFrame();
+        if (next.sequence != frame.sequence) {
+            const bool labels_changed = !std::ranges::equal(frame.labels | std::views::keys,
+                                                            next.labels | std::views::keys);
+            frame = std::move(next);
+            if (labels_changed) PrintFrame(frame);
+            const auto agree = frame.labels.find("同意");
+            const auto feed = frame.labels.find("推荐");
+            if (agree != frame.labels.end() && (frame.labels.contains("个人信息保护指引") ||
+                                               frame.labels.contains("用户协议及隐私保护"))) {
+                if (!consent_tapped) {
+                    Tap(agree->second, tick);
+                    consent_tapped = true;
+                }
+                stable_feed_frames = 0;
+            } else if (agree == frame.labels.end() && feed != frame.labels.end() && frame.labels.contains("首页")) {
+                if ((!consent_tapped && !feed_tapped && tick >= 180) || (feed_tapped && tick == 400)) {
+                    Tap(feed->second, tick);
+                    feed_tapped = true;
+                }
+                ++stable_feed_frames;
+            } else {
+                stable_feed_frames = 0;
+            }
+        }
+        if (tick == 500 && !frame.labels.contains("同意") && frame.labels.contains("推荐")) PullToRefresh(tick);
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        Check(wa_system_app_tick((tick + 1) * kFrameNanos), "Advance Douyin foreground frame");
+    }
+    frame = ReadFrame();
+    PrintFrame(frame);
+    std::cout << "Privacy prompt tapped=" << consent_tapped << ", recommendation tab tapped=" << feed_tapped << '\n';
+    state = hybrid_test::State();
+    std::cout << "Final foreground state " << state << '\n';
+    Check(wa::system::RunForegroundVmProbe(PrintStartup), "Inspect completed startup and native images");
+    Require(stable_feed_frames >= 3 && frame.labels.contains("推荐") && Metric(state, "inputEventsProcessed") >= 2 &&
+            state.contains("\"finishing\":false"),
+            consent_tapped ? "Dismiss the privacy dialog with a tap and render the recommendation feed"
+                           : "Render the recommendation feed and process touch down/up");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

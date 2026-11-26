@@ -1,0 +1,48 @@
+--- a/libcore/ojluni/src/main/java/java/lang/reflect/Field.java
++++ b/libcore/ojluni/src/main/java/java/lang/reflect/Field.java
+@@ -29,6 +29,7 @@
+ import java.lang.annotation.Annotation;
+ import java.util.Objects;
+ import libcore.reflect.AnnotatedElements;
++import libcore.reflect.GenericSignatureParser;
+ 
+ 
+ /**
+@@ -156,13 +157,31 @@
+      * @since 1.5
+      */
+     public Type getGenericType() {
+-        if (hasGenericSignature()) {
+-            throw new UnsupportedOperationException("Generic signatures are unavailable for embedded fields");
++        // Android-changed: getGenericType() implemented differently.
++        String signatureAttribute = getSignatureAttribute();
++        ClassLoader cl = declaringClass.getClassLoader();
++        GenericSignatureParser parser = new GenericSignatureParser(cl);
++        parser.parseForField(declaringClass, signatureAttribute);
++        Type genericType = parser.fieldType;
++        if (genericType == null) {
++            genericType = getType();
+         }
+-        return getType();
+-    }
+-
+-    private native boolean hasGenericSignature();
++        return genericType;
++    }
++
++    // BEGIN Android-added: getGenericType() implemented differently.
++    String getSignatureAttribute() {
++        String[] annotation = getSignatureAnnotation();
++        if (annotation == null) {
++            return null;
++        }
++        StringBuilder result = new StringBuilder();
++        for (String s : annotation) {
++            result.append(s);
++        }
++        return result.toString();
++    }
++    private native String[] getSignatureAnnotation();
+ 
+     /**
+      * Compares this {@code Field} against the specified object.  Returns

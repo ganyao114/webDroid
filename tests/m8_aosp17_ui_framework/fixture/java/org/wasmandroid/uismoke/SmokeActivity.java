@@ -38,9 +38,14 @@ import android.content.res.TypedArray;
 import android.content.res.XmlResourceParser;
 import android.database.Cursor;
 import android.graphics.BitmapFactory;
+import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.VectorDrawable;
+import android.media.session.MediaController;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.ConditionVariable;
 import android.net.LocalServerSocket;
@@ -96,9 +101,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountedCompleter;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.RecursiveAction;
 import java.util.concurrent.RecursiveTask;
 import java.util.concurrent.Semaphore;
@@ -747,6 +755,152 @@ public final class SmokeActivity extends Activity {
         return 1;
     }
 
+    public static int verifyNestedWorkerLooper() {
+        ConditionVariable prepared = new ConditionVariable();
+        ConditionVariable returned = new ConditionVariable();
+        HandlerThread worker = new HandlerThread("nested-looper") {
+            @Override
+            protected void onLooperPrepared() {
+                prepared.open();
+                Looper.loop();
+                returned.open();
+            }
+        };
+        worker.start();
+        prepared.block();
+        if (returned.block(1)) {
+            worker.quit();
+            return 0;
+        }
+        new Handler(worker.getLooper()).post(() -> worker.quitSafely());
+        returned.block();
+        return 1;
+    }
+
+    public static int verifyNestedThreadWait() {
+        ConditionVariable ready = new ConditionVariable();
+        ConditionVariable finished = new ConditionVariable();
+        Object monitor = new Object();
+        var result = new AtomicInteger();
+        var task = new FutureTask<>(() -> 42);
+        Thread outer = new Thread(() -> {
+            synchronized (monitor) {
+                ready.open();
+                new Thread(task).start();
+                try {
+                    result.set(task.get());
+                } catch (ExecutionException | InterruptedException error) {
+                    throw new AssertionError(error);
+                } finally {
+                    finished.open();
+                }
+            }
+        });
+        outer.start();
+        ready.block();
+        return finished.block(100) && result.get() == 42 ? 1 : 0;
+    }
+
+    public static int verifyLinkedTransferQueue() throws InterruptedException {
+        var queue = new LinkedTransferQueue<Integer>();
+        if (queue.tryTransfer(1, 1, TimeUnit.MILLISECONDS)) return 0;
+        queue.add(2);
+        if (queue.take() != 2) return 0;
+        var value = new AtomicInteger();
+        Thread consumer = new Thread(() -> {
+            try {
+                value.set(queue.take());
+            } catch (InterruptedException error) {
+                throw new AssertionError(error);
+            }
+        });
+        consumer.start();
+        queue.transfer(3);
+        return queue.isEmpty() && value.get() == 3 ? 1 : 0;
+    }
+
+    public static int verifyUncaughtWorkerException() {
+        var handled = new AtomicReference<Throwable>();
+        var worker = new Thread(() -> {
+            throw new IllegalStateException("worker");
+        });
+        worker.setUncaughtExceptionHandler((thread, failure) -> {
+            if (thread == worker) handled.set(failure);
+            throw new IllegalArgumentException("handler");
+        });
+        var finished = new ConditionVariable();
+        worker.start();
+        new Thread(finished::open).start();
+        return finished.block(100) && !worker.isAlive()
+                && handled.get() instanceof IllegalStateException ? 1 : 0;
+    }
+
+    public static int verifyReadyParkedCaller() throws ExecutionException, InterruptedException {
+        var first = new FutureTask<>(() -> 42);
+        var second = new FutureTask<>(() -> 43);
+        new Thread(first).start();
+        new Thread(second).start();
+        return first.get() == 42 && !second.isDone() && second.get() == 43 ? 1 : 0;
+    }
+
+    public static int verifySuspendedMonitorOwnership() {
+        Object lock = new Object();
+        var release = new ConditionVariable();
+        var finished = new ConditionVariable();
+        var state = new AtomicInteger();
+        new Thread(() -> {
+            synchronized (lock) {
+                state.set(1);
+                release.block();
+                if (Thread.holdsLock(lock)) state.compareAndSet(1, 2);
+            }
+        }).start();
+        new Thread(() -> {
+            synchronized (lock) {
+                if (!state.compareAndSet(2, 3)) state.set(-1);
+            }
+            finished.open();
+        }).start();
+        new Thread(release::open).start();
+        return finished.block(100) && state.get() == 3 ? 1 : 0;
+    }
+
+    public static int verifyPathMeasure() {
+        var path = new Path();
+        path.moveTo(0, 0);
+        path.lineTo(3, 4);
+        path.moveTo(20, 1);
+        path.lineTo(22, 1);
+        path.close();
+        var measure = new PathMeasure(path, false);
+        float[] position = new float[2];
+        float[] tangent = new float[2];
+        if (measure.isClosed() || measure.getLength() != 5 || !measure.getPosTan(2.5f, position, tangent)
+                || position[0] != 1.5f || position[1] != 2 || tangent[0] != 0.6f || tangent[1] != 0.8f) return 0;
+        var segment = new Path();
+        if (!measure.getSegment(1, 4, segment, true)
+                || Math.abs(new PathMeasure(segment, false).getLength() - 3) > 0.001f) return 0;
+        if (!measure.nextContour() || !measure.isClosed() || measure.getLength() != 4 || measure.nextContour()) return 0;
+        measure.setPath(path, true);
+        return measure.isClosed() && measure.getLength() == 10 ? 1 : 0;
+    }
+
+    public static int verifyLocalMediaSession() {
+        var session = new MediaSession(active, "smoke");
+        var token = session.getSessionToken();
+        var parcel = Parcel.obtain();
+        token.writeToParcel(parcel, 0);
+        parcel.setDataPosition(0);
+        var controller = new MediaController(active, MediaSession.Token.CREATOR.createFromParcel(parcel));
+        parcel.recycle();
+        session.setPlaybackState(new PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, 42, 1).build());
+        session.setActive(true);
+        boolean playing = session.isActive() && token.equals(controller.getSessionToken())
+                && controller.getPlaybackState().getPosition() == 42;
+        session.release();
+        return playing && !session.isActive() ? 1 : 0;
+    }
+
     public static int verifyReadWriteLock() {
         var lock = new ReentrantReadWriteLock();
         lock.writeLock().lock();
@@ -906,6 +1060,22 @@ public final class SmokeActivity extends Activity {
                 && scalar.equals(new String(littleBytes, little))
                 && scalar.equals(new String(bigBytes, big)) ? 1 : 0;
     }
+
+    public static int verifyStreamingCharsetEncoder() {
+        var encoder = StandardCharsets.UTF_8.newEncoder();
+        var text = java.nio.CharBuffer.wrap("抖\ud83d\ude42");
+        var buffer = ByteBuffer.allocate(4);
+        if (!encoder.encode(text, buffer, false).isOverflow() || text.position() != 1
+                || buffer.position() != 3) return 0;
+        buffer.clear();
+        if (!encoder.encode(text, buffer, true).isUnderflow() || text.hasRemaining()
+                || buffer.position() != 4 || !encoder.flush(buffer).isUnderflow()) return 0;
+        var ascii = StandardCharsets.US_ASCII.newEncoder();
+        var nonAscii = java.nio.CharBuffer.wrap("抖");
+        return ascii.encode(nonAscii, ByteBuffer.allocate(1), true).isUnmappable()
+                && nonAscii.position() == 0 ? 1 : 0;
+    }
+
     public static int verifyTlsProviderUnavailable() throws java.security.NoSuchAlgorithmException {
         try {
             javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
@@ -1102,6 +1272,19 @@ public final class SmokeActivity extends Activity {
         AbstractCollection<String> items = new ArrayList<>();
         return items.add("login") && items.contains("login")
                 && items.getClass().getSuperclass() == AbstractList.class ? 1 : 0;
+    }
+
+    public static int verifyArrayBackedListType() {
+        String[] values = {"first", "second"};
+        var view = java.util.Arrays.asList(values);
+        if (view instanceof ArrayList || List.of("item") instanceof ArrayList) return 0;
+        if (!"first".equals(view.set(0, "changed")) || !"changed".equals(values[0])) return 0;
+        try {
+            view.add("extra");
+            return 0;
+        } catch (UnsupportedOperationException expected) {
+            return new ArrayList<>(view).add("extra") ? 1 : 0;
+        }
     }
 
     public static int verifySlashWrapping() {

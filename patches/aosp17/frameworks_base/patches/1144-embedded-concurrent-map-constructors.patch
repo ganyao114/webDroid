@@ -1,0 +1,25 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
+@@ -59,11 +59,22 @@
+ 
+     public ConcurrentHashMap() {}
+     public ConcurrentHashMap(int capacity) { super(capacity); }
++    public ConcurrentHashMap(int capacity, float loadFactor) {
++        this(capacity, loadFactor, 1);
++    }
++    public ConcurrentHashMap(int capacity, float loadFactor, int concurrencyLevel) {
++        super(initialCapacity(capacity, concurrencyLevel), loadFactor);
++    }
++    private static int initialCapacity(int capacity, int concurrencyLevel) {
++        if (capacity < 0 || concurrencyLevel <= 0) throw new IllegalArgumentException();
++        return Math.max(capacity, concurrencyLevel);
++    }
+     public ConcurrentHashMap(Map<? extends K, ? extends V> map) { putAll(map); }
+ 
+     @Override public V get(Object key) { return super.get(Objects.requireNonNull(key)); }
+     @Override public boolean containsKey(Object key) { return super.containsKey(Objects.requireNonNull(key)); }
+     @Override public boolean containsValue(Object value) { return super.containsValue(Objects.requireNonNull(value)); }
++    public boolean contains(Object value) { return containsValue(value); }
+     @Override public V put(K key, V value) { return super.put(Objects.requireNonNull(key), Objects.requireNonNull(value)); }
+     @Override public void putAll(Map<? extends K, ? extends V> map) {
+         for (Map.Entry<? extends K, ? extends V> entry : map.entrySet()) put(entry.getKey(), entry.getValue());

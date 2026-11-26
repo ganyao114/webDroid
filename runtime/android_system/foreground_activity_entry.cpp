@@ -239,7 +239,8 @@ struct Package {
         return {manifest.package, activity ? activity->name : "",
                 activity ? activity->label : manifest.label, mount->path(),
                 activity ? activity->icon : manifest.icon,
-                activity ? activity->enabled : manifest.enabled};
+                activity ? activity->enabled : manifest.enabled,
+                manifest.process, activity ? activity->process : ""};
     }
 };
 
@@ -333,7 +334,7 @@ struct Session {
             std::array{Value::Ref(base), Value::Ref(activity),
                        Value::Int(static_cast<int32_t>(activity_stack.size() + 1))});
         activity_class = std::move(name);
-        activity_descriptor = Descriptor(activity_class);
+        activity_descriptor = activity->type->descriptor;
         finishing = false;
     }
 
@@ -454,8 +455,10 @@ struct Session {
                 "(Landroid/content/res/Resources;Ljava/lang/String;Ljava/lang/String;I)Landroid/app/UiRuntime$Manifest;",
                 std::array{Value::Ref(resources), Value::Ref(path), Value::Ref(name), Value::Int(1)}).ref());
             const auto theme = Member(manifest, "theme", "I");
-            auto* next = roots.Hold(vm.CallStatic(kUiRuntime, "nativeCreateActivity",
-                "(Ljava/lang/String;)Landroid/app/Activity;", std::array{Value::Ref(name)}).ref());
+            auto* next = roots.Hold(vm.CallStatic(kUiRuntime, "createActivity",
+                "(Landroid/app/UiRuntime$AppContext;Landroid/app/UiRuntime$Manifest;Landroid/content/Intent;)"
+                "Landroid/app/Activity;",
+                std::array{Value::Ref(context), Value::Ref(manifest), Value::Ref(intent)}).ref());
             const bool has_parent = (!cleared_current && !finish) || !activity_stack.empty();
             auto* root = roots.Hold(vm.CallVirtual(next, "attachEmbeddedRoot",
                 "(Landroid/content/Context;Landroid/content/Intent;IZ)Landroid/view/ViewRootImpl;",
@@ -464,7 +467,14 @@ struct Session {
             if (!cleared_current) {
                 ui.StopActivity(vm);
                 if (FinishRequested(current)) DestroyStopped(current, old_root);
-                else activity_stack.push_back({Keep(current), Keep(old_root), request_code, activity_class});
+                else {
+                    if (request_code >= 0) {
+                        auto* caller = roots.Hold(vm.CallVirtual(current, "getComponentName",
+                            "()Landroid/content/ComponentName;").ref());
+                        Member(next, "mEmbeddedCallingActivity", "Landroid/content/ComponentName;") = Value::Ref(caller);
+                    }
+                    activity_stack.push_back({Keep(current), Keep(old_root), request_code, activity_class});
+                }
             }
             SetActive(next, root, std::move(class_name));
             vm.CallVirtual(next, "performCreate", "(Landroid/os/Bundle;)V", std::array{Value{}});
@@ -1005,19 +1015,11 @@ void MountProcessFiles(Vm& vm, const std::string& process) {
     const auto maps = [&vm] { return vm.GuestNativeProcessMaps(); };
     vm.MountReadOnlyGeneratedFile("/proc/self/maps", maps);
     vm.MountReadOnlyGeneratedFile("/proc/1/maps", maps);
-    vm.MountReadOnlyGeneratedFile("/proc/meminfo", [&vm] {
-        // Report the guest's capacity and known runtime allocations in KiB.
-#ifdef __EMSCRIPTEN__
-        const auto total = emscripten_get_heap_size() / 1024;
-        const auto used = reinterpret_cast<uintptr_t>(sbrk(0)) / 1024;
-#else
-        constexpr size_t total = 256 * 1024;
-        size_t used = 0;
-        for (const auto& dex : vm.GetDexStats().files) used += dex.bytes / 1024;
-#endif
-        const auto free = std::to_string(total - std::min<size_t>(used, total));
-        return "MemTotal:\t" + std::to_string(total) + " kB\nMemFree:\t" + free +
-            " kB\nMemAvailable:\t" + free +
+    vm.MountReadOnlyGeneratedFile("/proc/meminfo", [] {
+        const auto memory = wa::interp::GetPlatformMemoryStats();
+        return "MemTotal:\t" + std::to_string(memory.total / 1024) +
+            " kB\nMemFree:\t" + std::to_string(memory.free / 1024) +
+            " kB\nMemAvailable:\t" + std::to_string(memory.available / 1024) +
             " kB\nBuffers:\t0 kB\nCached:\t0 kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n";
     });
 }
@@ -1038,7 +1040,7 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         [&](const auto& candidate) { return SelectActivity(candidate, requested); });
     if (chosen == package.manifest.activities.end()) return WA_ERR_NOENT;
     s.activity_class = chosen->name;
-    s.activity_descriptor = Descriptor(chosen->name);
+    s.activity_descriptor = Descriptor(chosen->target_activity.empty() ? chosen->name : chosen->target_activity);
     s.launch_activity = s.activity_class;
     s.launch_descriptor = s.activity_descriptor;
     s.package_name = pkg;
@@ -1112,6 +1114,7 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         ScopedHandleScope roots(s.vm);
         auto* current = roots.Hold(s.Activity());
         if (!current) throw std::runtime_error("Activity finished during launch");
+        s.activity_descriptor = current->type->descriptor;
         // SystemUI owns the bars outside the foreground scene.
         auto* window = roots.Hold(s.vm.CallVirtual(current, "getWindow", "()Landroid/view/Window;").ref());
         const std::array fit{Value::Int(0)};

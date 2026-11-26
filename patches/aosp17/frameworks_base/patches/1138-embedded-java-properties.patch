@@ -1,0 +1,269 @@
+--- a/libcore/ojluni/src/main/java/java/util/Properties.java
++++ b/libcore/ojluni/src/main/java/java/util/Properties.java
+@@ -48,7 +48,6 @@
+ import java.util.function.Function;
+ 
+ import jdk.internal.access.SharedSecrets;
+-import jdk.internal.misc.Unsafe;
+ import jdk.internal.util.ArraysSupport;
+ 
+ // Android-removed: Dead native2ascii links.
+@@ -146,7 +145,6 @@
+     @java.io.Serial
+     private static final long serialVersionUID = 4112578634029874840L;
+ 
+-    private static final Unsafe UNSAFE = Unsafe.getUnsafe();
+ 
+     /**
+      * A property list that contains default values for any keys not
+@@ -206,9 +204,6 @@
+         super((Void) null);
+         map = new ConcurrentHashMap<>(initialCapacity);
+         this.defaults = defaults;
+-
+-        // Ensure writes can't be reordered
+-        UNSAFE.storeFence();
+     }
+ 
+     /**
+@@ -1302,7 +1297,7 @@
+ 
+     @Override
+     public boolean contains(Object value) {
+-        return map.contains(value);
++        return map.containsValue(value);
+     }
+ 
+     @Override
+--- a/libcore/ojluni/src/main/java/java/util/XMLUtils.java
++++ b/libcore/ojluni/src/main/java/java/util/XMLUtils.java
+@@ -26,14 +26,14 @@
+ 
+ package java.util;
+ 
+-import java.io.*;
+-import org.xml.sax.*;
+-import org.xml.sax.helpers.*;
+-import org.w3c.dom.*;
+-import javax.xml.parsers.*;
+-import javax.xml.transform.*;
+-import javax.xml.transform.dom.*;
+-import javax.xml.transform.stream.*;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import com.android.org.kxml2.io.KXmlParser;
++import com.android.org.kxml2.io.KXmlSerializer;
++import org.xmlpull.v1.XmlPullParser;
++import org.xmlpull.v1.XmlPullParserException;
++import org.xmlpull.v1.XmlSerializer;
+ 
+ /**
+  * A class used to aid in Properties load and save in XML. Keeping this
+@@ -51,164 +51,66 @@
+     private static final String PROPS_DTD_URI =
+     "http://java.sun.com/dtd/properties.dtd";
+ 
+-    private static final String PROPS_DTD =
+-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+-    "<!-- DTD for properties -->"                +
+-    "<!ELEMENT properties ( comment?, entry* ) >"+
+-    "<!ATTLIST properties"                       +
+-        " version CDATA #FIXED \"1.0\">"         +
+-    "<!ELEMENT comment (#PCDATA) >"              +
+-    "<!ELEMENT entry (#PCDATA) >"                +
+-    "<!ATTLIST entry "                           +
+-        " key CDATA #REQUIRED>";
+-
+     /**
+      * Version number for the format of exported properties files.
+      */
+     private static final String EXTERNAL_XML_VERSION = "1.0";
+ 
+-    static void load(Properties props, InputStream in)
+-        throws IOException, InvalidPropertiesFormatException
+-    {
+-        Document doc = null;
++    static void load(Properties props, InputStream in) throws IOException {
++        XmlPullParser xml = new KXmlParser();
++        Map<String, String> entries = new LinkedHashMap<>();
++        // Keep document declarations disabled so a properties file cannot resolve external entities.
+         try {
+-            doc = getLoadingDoc(in);
+-        } catch (SAXException saxe) {
+-            throw new InvalidPropertiesFormatException(saxe);
++            xml.setInput(in, null);
++            xml.nextTag();
++            xml.require(XmlPullParser.START_TAG, null, "properties");
++            String version = xml.getAttributeValue(null, "version");
++            if (version != null && version.compareTo(EXTERNAL_XML_VERSION) > 0) {
++                throw new InvalidPropertiesFormatException("Unsupported properties version " + version);
++            }
++            int event = xml.nextTag();
++            if (event == XmlPullParser.START_TAG && "comment".equals(xml.getName())) {
++                xml.nextText();
++                event = xml.nextTag();
++            }
++            while (event == XmlPullParser.START_TAG) {
++                xml.require(XmlPullParser.START_TAG, null, "entry");
++                String key = xml.getAttributeValue(null, "key");
++                if (key == null) throw new InvalidPropertiesFormatException("Missing entry key");
++                entries.put(key, xml.nextText());
++                event = xml.nextTag();
++            }
++            xml.require(XmlPullParser.END_TAG, null, "properties");
++            if (xml.next() != XmlPullParser.END_DOCUMENT) {
++                throw new InvalidPropertiesFormatException("Unexpected content after properties");
++            }
++        } catch (XmlPullParserException error) {
++            throw new InvalidPropertiesFormatException(error);
+         }
+-        Element propertiesElement = doc.getDocumentElement();
+-        String xmlVersion = propertiesElement.getAttribute("version");
+-        if (xmlVersion.compareTo(EXTERNAL_XML_VERSION) > 0)
+-            throw new InvalidPropertiesFormatException(
+-                "Exported Properties file format version " + xmlVersion +
+-                " is not supported. This java installation can read" +
+-                " versions " + EXTERNAL_XML_VERSION + " or older. You" +
+-                " may need to install a newer version of JDK.");
+-        importProperties(props, propertiesElement);
+-    }
+-
+-    static Document getLoadingDoc(InputStream in)
+-        throws SAXException, IOException
+-    {
+-        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+-        dbf.setIgnoringElementContentWhitespace(true);
+-        // Android-changed: We don't currently have a validating document builder.
+-        // Revert this if the situation changes.
+-        //
+-        // dbf.setValidating(true);
+-        dbf.setCoalescing(true);
+-        dbf.setIgnoringComments(true);
+-        try {
+-            DocumentBuilder db = dbf.newDocumentBuilder();
+-            db.setEntityResolver(new Resolver());
+-            db.setErrorHandler(new EH());
+-            InputSource is = new InputSource(in);
+-            return db.parse(is);
+-        } catch (ParserConfigurationException x) {
+-            throw new Error(x);
+-        }
+-    }
+-
+-    static void importProperties(Properties props, Element propertiesElement) {
+-        NodeList entries = propertiesElement.getChildNodes();
+-        int numEntries = entries.getLength();
+-        int start = numEntries > 0 &&
+-            entries.item(0).getNodeName().equals("comment") ? 1 : 0;
+-        for (int i=start; i<numEntries; i++) {
+-            // Android-changed: Exclude CDATA nodes and the like.
+-            if (!(entries.item(i) instanceof Element)) {
+-                continue;
+-            }
+-            Element entry = (Element)entries.item(i);
+-            if (entry.hasAttribute("key")) {
+-                Node n = entry.getFirstChild();
+-                String val = (n == null) ? "" : n.getNodeValue();
+-                props.setProperty(entry.getAttribute("key"), val);
+-            }
+-        }
++        props.putAll(entries);
+     }
+ 
+     static void save(Properties props, OutputStream os, String comment,
+                      String encoding)
+         throws IOException
+     {
+-        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+-        DocumentBuilder db = null;
+-        try {
+-            db = dbf.newDocumentBuilder();
+-        } catch (ParserConfigurationException pce) {
+-            assert(false);
++        XmlSerializer xml = new KXmlSerializer();
++        xml.setOutput(os, encoding);
++        xml.startDocument(encoding, null);
++        xml.docdecl(" properties SYSTEM \"" + PROPS_DTD_URI + "\"");
++        xml.startTag(null, "properties");
++        xml.attribute(null, "version", EXTERNAL_XML_VERSION);
++        if (comment != null) {
++            xml.startTag(null, "comment").text(comment).endTag(null, "comment");
+         }
+-        Document doc = db.newDocument();
+-        Element properties =  (Element)
+-            doc.appendChild(doc.createElement("properties"));
+-
+-        if (comment != null) {
+-            Element comments = (Element)properties.appendChild(
+-                doc.createElement("comment"));
+-            comments.appendChild(doc.createTextNode(comment));
+-        }
+-
+         synchronized (props) {
+             for (String key : props.stringPropertyNames()) {
+-                Element entry = (Element)properties.appendChild(
+-                    doc.createElement("entry"));
+-                entry.setAttribute("key", key);
+-                entry.appendChild(doc.createTextNode(props.getProperty(key)));
++                xml.startTag(null, "entry").attribute(null, "key", key);
++                xml.text(props.getProperty(key)).endTag(null, "entry");
+             }
+         }
+-        emitDocument(doc, os, encoding);
+-    }
+-
+-    static void emitDocument(Document doc, OutputStream os, String encoding)
+-        throws IOException
+-    {
+-        TransformerFactory tf = TransformerFactory.newInstance();
+-        Transformer t = null;
+-        try {
+-            t = tf.newTransformer();
+-            t.setOutputProperty(OutputKeys.DOCTYPE_SYSTEM, PROPS_DTD_URI);
+-            t.setOutputProperty(OutputKeys.INDENT, "yes");
+-            t.setOutputProperty(OutputKeys.METHOD, "xml");
+-            t.setOutputProperty(OutputKeys.ENCODING, encoding);
+-        } catch (TransformerConfigurationException tce) {
+-            assert(false);
+-        }
+-        DOMSource doms = new DOMSource(doc);
+-        StreamResult sr = new StreamResult(os);
+-        try {
+-            t.transform(doms, sr);
+-        } catch (TransformerException te) {
+-            IOException ioe = new IOException();
+-            ioe.initCause(te);
+-            throw ioe;
+-        }
+-    }
+-
+-    private static class Resolver implements EntityResolver {
+-        public InputSource resolveEntity(String pid, String sid)
+-            throws SAXException
+-        {
+-            if (sid.equals(PROPS_DTD_URI)) {
+-                InputSource is;
+-                is = new InputSource(new StringReader(PROPS_DTD));
+-                is.setSystemId(PROPS_DTD_URI);
+-                return is;
+-            }
+-            throw new SAXException("Invalid system identifier: " + sid);
+-        }
+-    }
+-
+-    private static class EH implements ErrorHandler {
+-        public void error(SAXParseException x) throws SAXException {
+-            throw x;
+-        }
+-        public void fatalError(SAXParseException x) throws SAXException {
+-            throw x;
+-        }
+-        public void warning(SAXParseException x) throws SAXException {
+-            throw x;
+-        }
++        xml.endTag(null, "properties");
++        xml.endDocument();
+     }
+ 
+ }

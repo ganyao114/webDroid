@@ -507,6 +507,13 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyReadWriteLock") == 1, "Cooperative locks preserve hold counts and park permits");
     Require(ReadInt(vm, "verifyThreadStack") == 1, "Thread stack traces report the active guest frames");
     Require(ReadInt(vm, "verifyHandlerThread") == 1, "HandlerThread signals a waiting caller and resumes its callback");
+    Require(ReadInt(vm, "verifyNestedWorkerLooper") == 1, "A nested worker Looper blocks until the queue quits");
+    Require(ReadInt(vm, "verifyNestedThreadWait") == 1, "A worker can wait after notifying an outer monitor waiter");
+    Require(ReadInt(vm, "verifyUncaughtWorkerException") == 1, "A throwing uncaught-exception handler stays on its worker");
+    Require(ReadInt(vm, "verifyReadyParkedCaller") == 1, "An unparked caller resumes before unrelated ready workers");
+    Require(ReadInt(vm, "verifySuspendedMonitorOwnership") == 1, "A parked worker retains its other monitors");
+    Require(ReadInt(vm, "verifyPathMeasure") == 1, "PathMeasure samples, trims, and advances contours");
+    Require(ReadInt(vm, "verifyLinkedTransferQueue") == 1, "A transfer queue handles timeouts and hands an item to a worker");
     Require(ReadInt(vm, "verifyReferenceQueue") == 1, "ReferenceQueue wakes its removal consumer and preserves FIFO state");
     Require(ReadInt(vm, "verifyForkJoin") == 1, "ForkJoin workers join, complete, and compensate for blocking");
     Require(ReadInt(vm, "verifyLocalSockets") == 1, "Guest local sockets bind, transfer streams, and release addresses");
@@ -517,8 +524,10 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyGenericSuperclass") == 1, "Class reflection parses DEX generic superclass signatures");
     Require(ReadInt(vm, "verifyConcurrentKeySet") == 1, "ConcurrentHashMap exposes a mutable backed key set");
     Require(ReadInt(vm, "verifyCopiesList") == 1, "Collections.nCopies keeps an immutable repeated-value view");
+    Require(ReadInt(vm, "verifyArrayBackedListType") == 1, "Array views and immutable lists have distinct runtime types");
     Require(ReadInt(vm, "verifyPriorityQueue") == 1, "PriorityQueue grows while preserving comparator order");
     Require(ReadInt(vm, "verifyUtf32") == 1, "UTF-32 preserves supplementary characters in both byte orders");
+    Require(ReadInt(vm, "verifyStreamingCharsetEncoder") == 1, "Streaming encoding preserves buffer positions and errors");
     Require(ReadInt(vm, "verifyTlsProviderUnavailable") == 1, "Java TLS reports an unavailable trust provider");
     Require(ReadInt(vm, "verifyWebp") == 1, "BitmapFactory decodes WebP bounds, color and transparency");
     Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO paths and directory operations share the guest file system");
@@ -793,6 +802,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyScheduledWorkerWait") == 1, "A scheduled worker can wait for the main Looper");
     Require(ReadInt(vm, "verifyNestedLooper") == 1, "Nested main Looper resumes into its original exception handlers");
     Require(ReadInt(vm, "verifyEmbeddedPackage") == 1, "Embedded package exposes manifest version and mount source");
+    Require(ReadInt(vm, "verifyLocalMediaSession") == 1, "A parcelled local media session token resolves playback state");
     Require(ReadInt(vm, "verifyExecutorAndRegisterShutdownHook") == 1, "Executor honors its rejection policy");
     bridge.DestroyActivity(vm);
     vm.RunShutdownHooks();

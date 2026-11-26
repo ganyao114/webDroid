@@ -422,13 +422,7 @@ JNINativeInterface MakeTable() {
 
   table.AllocObject = [](JNIEnv* env, jclass type) {
     return Guard(env, [&](JniBridge& bridge) {
-      Class& cls = bridge.AsClass(type);
-      Runtime& vm = bridge.Vm();
-      if (cls.IsArray() || cls.IsPrimitive() || (cls.flags & (art::kAccInterface | art::kAccAbstract))) {
-        vm.Fail("Ljava/lang/InstantiationException;", cls.descriptor);
-      }
-      vm.linker.Initialize(cls);
-      return bridge.Local(vm.heap.Allocate(vm, cls));
+      return bridge.Local(bridge.Vm().AllocateUninitialized(bridge.AsClass(type)));
     });
   };
   table.NewObjectV = [](JNIEnv* env, jclass type, jmethodID id, va_list args) {

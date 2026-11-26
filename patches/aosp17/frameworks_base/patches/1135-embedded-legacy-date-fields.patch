@@ -1,0 +1,107 @@
+--- a/libcore/ojluni/src/main/java/java/util/Date.java
++++ b/libcore/ojluni/src/main/java/java/util/Date.java
+@@ -157,6 +157,104 @@
+         fastTime = date;
+     }
+ 
++    @Deprecated
++    public Date(int year, int month, int day) {
++        this(year, month, day, 0, 0, 0);
++    }
++
++    @Deprecated
++    public Date(int year, int month, int day, int hours, int minutes) {
++        this(year, month, day, hours, minutes, 0);
++    }
++
++    @Deprecated
++    public Date(int year, int month, int day, int hours, int minutes, int seconds) {
++        this(new GregorianCalendar(year + 1900, month, day, hours, minutes, seconds).getTimeInMillis());
++    }
++
++    private Calendar localCalendar() {
++        Calendar calendar = new GregorianCalendar();
++        calendar.setTimeInMillis(fastTime);
++        return calendar;
++    }
++
++    private void setCalendarField(int field, int value) {
++        Calendar calendar = localCalendar();
++        calendar.set(field, value);
++        fastTime = calendar.getTimeInMillis();
++    }
++
++    @Deprecated
++    public int getYear() {
++        Calendar calendar = localCalendar();
++        int year = calendar.get(Calendar.YEAR);
++        return (calendar.get(Calendar.ERA) == GregorianCalendar.BC ? 1 - year : year) - 1900;
++    }
++
++    @Deprecated
++    public void setYear(int year) {
++        Calendar calendar = localCalendar();
++        int absoluteYear = year + 1900;
++        calendar.set(Calendar.ERA, absoluteYear <= 0 ? GregorianCalendar.BC : GregorianCalendar.AD);
++        calendar.set(Calendar.YEAR, absoluteYear <= 0 ? 1 - absoluteYear : absoluteYear);
++        fastTime = calendar.getTimeInMillis();
++    }
++
++    @Deprecated
++    public int getMonth() {
++        return localCalendar().get(Calendar.MONTH);
++    }
++
++    @Deprecated
++    public void setMonth(int value) {
++        setCalendarField(Calendar.MONTH, value);
++    }
++
++    @Deprecated
++    public int getDate() {
++        return localCalendar().get(Calendar.DAY_OF_MONTH);
++    }
++
++    @Deprecated
++    public void setDate(int value) {
++        setCalendarField(Calendar.DAY_OF_MONTH, value);
++    }
++
++    @Deprecated
++    public int getDay() {
++        return localCalendar().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY;
++    }
++
++    @Deprecated
++    public int getHours() {
++        return localCalendar().get(Calendar.HOUR_OF_DAY);
++    }
++
++    @Deprecated
++    public void setHours(int value) {
++        setCalendarField(Calendar.HOUR_OF_DAY, value);
++    }
++
++    @Deprecated
++    public int getMinutes() {
++        return localCalendar().get(Calendar.MINUTE);
++    }
++
++    @Deprecated
++    public void setMinutes(int value) {
++        setCalendarField(Calendar.MINUTE, value);
++    }
++
++    @Deprecated
++    public int getSeconds() {
++        return localCalendar().get(Calendar.SECOND);
++    }
++
++    @Deprecated
++    public void setSeconds(int value) {
++        setCalendarField(Calendar.SECOND, value);
++    }
++
+ 
+     /**
+      * Return a copy of this object.

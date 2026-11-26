@@ -1,0 +1,11 @@
+--- a/libcore/ojluni/src/main/java/sun/misc/Unsafe.java
++++ b/libcore/ojluni/src/main/java/sun/misc/Unsafe.java
+@@ -53,6 +53,8 @@
+      */
+     public static native Unsafe getUnsafe();
+ 
++    public native Object allocateInstance(Class<?> type) throws InstantiationException;
++
+     public native long objectFieldOffset(Field f);
+ 
+     public native int arrayBaseOffset(Class clazz);

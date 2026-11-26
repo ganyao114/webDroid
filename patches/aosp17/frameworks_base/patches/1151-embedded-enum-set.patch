@@ -1,0 +1,24 @@
+--- a/libcore/ojluni/src/main/java/java/util/EnumSet.java
++++ b/libcore/ojluni/src/main/java/java/util/EnumSet.java
+@@ -26,7 +26,6 @@
+ 
+ package java.util;
+ 
+-import jdk.internal.access.SharedSecrets;
+ 
+ /**
+  * A specialized {@link Set} implementation for use with enum types.  All of
+@@ -405,12 +404,9 @@
+ 
+     /**
+      * Returns all of the values comprising E.
+-     * The result is uncloned, cached, and shared by all callers.
+      */
+     private static <E extends Enum<E>> E[] getUniverse(Class<E> elementType) {
+-        // Android-changed: Use getEnumConstantsShared directly instead of going
+-        // through SharedSecrets.
+-        return elementType.getEnumConstantsShared();
++        return elementType.getEnumConstants();
+     }
+ 
+     /**
