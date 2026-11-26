@@ -1,11 +1,14 @@
 #include "foreground_test.h"
 #include "foreground_test_access.h"
+#include "guest_audio.h"
 #include "runtime_internal.h"
+#include "wasmandroid/hal_gfx.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -156,20 +160,24 @@ struct LabelPosition {
 };
 
 struct Frame {
+    static constexpr int kSamples = 24;
+    using Pixels = std::array<uint8_t, kSamples * kSamples * 3>;
     uint32_t sequence = 0;
     std::map<std::string, LabelPosition, std::less<>> labels;
+    std::optional<Pixels> video;
 };
 
 struct Transform {
     float x, y, sx, sy;
 };
 
-Frame ReadFrame() {
+Frame ReadFrame(bool sample_video = false) {
     auto* scene = wa_system_app_sf_ctx();
     const auto release = [scene](const wa_sf_frame_packet_t* frame) { wa_sf_frame_release(scene, frame); };
     const std::unique_ptr<const wa_sf_frame_packet_t, decltype(release)> packet(wa_sf_frame_acquire(scene), release);
     if (!packet) return {};
     Frame frame{.sequence = packet->sequence};
+    float sampled_area = 0;
     const auto* layers = wa_sf_frame_layers(packet.get());
     for (uint32_t index = 0; index < packet->layer_count; ++index) {
         const auto& layer = layers[index];
@@ -210,6 +218,37 @@ Frame ReadFrame() {
                 }
                 break;
             }
+            case WA_CANVAS_DRAW_BITMAP: {
+                if (!sample_video) break;
+                wa_canvas_bitmap_t draw;
+                Require(record.byte_size >= sizeof(record) + sizeof(draw), "Truncated bitmap draw");
+                std::memcpy(&draw, payload, sizeof(draw));
+                const float w = (draw.dst.r - draw.dst.l) * transform.sx;
+                const float h = (draw.dst.b - draw.dst.t) * transform.sy;
+                const float x = transform.x + draw.dst.l * transform.sx;
+                const float y = transform.y + draw.dst.t * transform.sy;
+                const float cx = packet->viewport_w * .5f, cy = packet->viewport_h * .42f;
+                if (draw.alpha < .9f || draw.mask != WA_MASK_RECT || w < cx || h < cy * .65f ||
+                    x > cx || x + w < cx || y > cy || y + h < cy || w * h < sampled_area) break;
+                auto* store = wa_sf_bitmaps(scene);
+                const auto* bitmap = wa_bitmap_acquire(store, draw.bitmap_id);
+                if (!bitmap) break;
+                auto& sample = frame.video.emplace();
+                const auto* rgba = wa_bitmap_pixels(bitmap);
+                for (int row = 0; row < Frame::kSamples; ++row) {
+                    const float v = (row + .5f) / Frame::kSamples;
+                    const auto sy = std::clamp(int(std::lerp(draw.src.t, draw.src.b, v)), 0, int(bitmap->height) - 1);
+                    for (int col = 0; col < Frame::kSamples; ++col) {
+                        const float u = (col + .5f) / Frame::kSamples;
+                        const auto sx = std::clamp(int(std::lerp(draw.src.l, draw.src.r, u)), 0, int(bitmap->width) - 1);
+                        const auto* pixel = rgba + sy * bitmap->stride + sx * 4;
+                        std::copy_n(pixel, 3, sample.begin() + (row * Frame::kSamples + col) * 3);
+                    }
+                }
+                wa_bitmap_release(store, bitmap);
+                sampled_area = w * h;
+                break;
+            }
             case WA_CANVAS_DRAW_TEXT: {
                 wa_canvas_text_t text{};
                 Require(record.byte_size >= sizeof(record) + sizeof(text), "Truncated canvas text");
@@ -235,6 +274,12 @@ Frame ReadFrame() {
         }
     }
     return frame;
+}
+
+double PixelDifference(const Frame::Pixels& first, const Frame::Pixels& second) {
+    unsigned sum = 0;
+    for (size_t i = 0; i < first.size(); ++i) sum += std::abs(int(first[i]) - int(second[i]));
+    return double(sum) / first.size();
 }
 
 void PrintFrame(const Frame& frame) {
@@ -382,12 +427,13 @@ int main(int argc, char** argv) try {
     auto next_refresh = Clock::time_point::min();
     unsigned live_refreshes = 0;
     std::string first_author;
-    bool swiped = false;
-    bool next_author_displayed = false;
-    int swipe_after = 0;
+    std::string observed_author;
+    std::optional<Frame::Pixels> initial_pixels;
+    uint64_t pcm_frames = 0, initial_pcm_frames = 0;
+    bool second_video = false;
     Frame frame;
     for (int tick = 0; observe_live ? Clock::now() < deadline : tick < kObservationFrames; ++tick) {
-        auto next = ReadFrame();
+        auto next = ReadFrame(observe_live);
         if (next.sequence != frame.sequence) {
             const bool labels_changed = !std::ranges::equal(frame.labels | std::views::keys,
                                                             next.labels | std::views::keys);
@@ -421,7 +467,8 @@ int main(int argc, char** argv) try {
         }
         if (!observe_live && tick == 500 && !frame.labels.contains("同意") && frame.labels.contains("推荐"))
             PullToRefresh(frame_time(tick));
-        if (observe_live && tick % 50 == 0 && first_author.empty() && live_refreshes < 5 &&
+        if (observe_live && tick % 50 == 0 && observed_author.empty() && live_refreshes < 5 &&
+            std::ranges::none_of(frame.labels, [](const auto& label) { return label.first.starts_with('@'); }) &&
             Clock::now() >= next_refresh && frame.labels.contains("推荐") &&
             !frame.labels.contains("同意")) {
             std::array<char, 16> readiness{};
@@ -439,23 +486,32 @@ int main(int argc, char** argv) try {
             }
         }
         if (observe_live) {
+            std::array<float, 8192> pcm;
+            pcm_frames += wa_audio_ring_read(wa::audio::Ring(), pcm.data(), pcm.size() / 2);
             const auto author = std::ranges::find_if(frame.labels, [](const auto& label) {
                 return label.first.starts_with('@');
             });
-            if (author != frame.labels.end() && first_author.empty()) {
-                first_author = author->first;
-                swipe_after = tick + 90;
-                std::cout << "First live feed author displayed\n";
-            }
-            if (!first_author.empty() && !swiped && tick == swipe_after) {
-                Swipe(frame_time(tick), 645.f, 245.f);
-                swiped = true;
-                std::cout << "Swiped upwards to the next feed item\n";
-            }
-            if (swiped && author != frame.labels.end() && author->first != first_author) {
-                next_author_displayed = true;
-                std::cout << "Second live feed author displayed\n";
-                break;
+            if (author != frame.labels.end() && author->first != first_author && frame.video) {
+                if (!initial_pixels || observed_author != author->first) {
+                    observed_author = author->first;
+                    initial_pixels = frame.video;
+                    initial_pcm_frames = pcm_frames;
+                }
+                const auto motion = PixelDifference(*initial_pixels, *frame.video);
+                const auto audio = pcm_frames - initial_pcm_frames;
+                if (motion >= 3 && audio >= WA_AUDIO_SAMPLE_RATE / 4) {
+                    std::cout << "Host live video " << (first_author.empty() ? 1 : 2) << ' '
+                              << author->first << ", RGB difference " << motion << ", 48 kHz PCM frames "
+                              << audio << std::endl;
+                    if (!first_author.empty()) {
+                        second_video = true;
+                        break;
+                    }
+                    first_author = observed_author;
+                    initial_pixels.reset();
+                    deadline = std::max(deadline, Clock::now() + std::chrono::seconds(120));
+                    Swipe(frame_time(tick), 645.f, 245.f);
+                }
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
@@ -472,8 +528,8 @@ int main(int argc, char** argv) try {
             consent_tapped ? "Dismiss the privacy dialog with a tap and render the recommendation feed"
                            : "Render the recommendation feed and process touch down/up");
     if (observe_live) {
-        Require(!first_author.empty(), "The live recommendation feed did not display a video author");
-        Require(next_author_displayed, "The upward swipe did not display the next live video author");
+        Require(!first_author.empty(), "The first live video did not render changing pixels with PCM");
+        Require(second_video, "The video after the upward swipe did not render changing pixels with PCM");
     }
     return 0;
 } catch (const std::exception& error) {

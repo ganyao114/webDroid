@@ -399,7 +399,7 @@ const GradientData* PaintGradient(const PaintData& paint) {
 
 #include "shader_raster.inc"
 
-void EmitPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
+void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
     if (!HasArea(canvas.data->frame.clip)) return;
     if (canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty()) {
         RasterizePath(canvas, path, paint);
@@ -418,6 +418,58 @@ void EmitPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintD
                                        path.fill >= 2 ? WA_PATH_EVEN_ODD : path.fill, style);
         });
     }
+}
+
+PathGeometry DashedPath(const PathGeometry& path, const DashPathData& effect) {
+    PathGeometry result;
+    result.clip = path.clip;
+    const auto contours = interp::software_raster::Flatten(RasterPathValues(path), path.verbs.size());
+    for (const auto& contour : contours) {
+        if (contour.points.size() < 2) continue;
+        size_t index = 0;
+        double remaining = effect.intervals[0] - effect.phase;
+        bool started = false;
+        const auto next_interval = [&] {
+            while (remaining <= 0) {
+                index = (index + 1) % effect.intervals.size();
+                remaining += effect.intervals[index];
+            }
+        };
+        const auto edges = contour.points.size() - 1 + contour.closed;
+        for (size_t edge = 0; edge < edges; ++edge) {
+            const auto a = contour.points[edge], b = contour.points[(edge + 1) % contour.points.size()];
+            const double length = std::hypot(b.x - a.x, b.y - a.y);
+            if (!std::isfinite(length)) continue;
+            for (double position = 0; position < length;) {
+                next_interval();
+                const auto step = std::min(remaining, length - position);
+                const auto next = position + step;
+                if (next <= position || result.verbs.size() >= 32768) return result;
+                if (!(index & 1)) {
+                    if (!started) result.Move(std::lerp(a.x, b.x, position / length),
+                                              std::lerp(a.y, b.y, position / length));
+                    result.Line(std::lerp(a.x, b.x, next / length), std::lerp(a.y, b.y, next / length));
+                    started = true;
+                } else {
+                    started = false;
+                }
+                remaining -= step;
+                position = next;
+            }
+        }
+    }
+    return result;
+}
+
+void EmitPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
+    if (!paint.dash_effect || !paint.style) return EmitPlainPath(canvas, path, paint);
+    auto stroke = paint;
+    if (paint.style == 2) {
+        stroke.style = 0;
+        EmitPlainPath(canvas, path, stroke);
+    }
+    stroke.style = 1;
+    EmitPlainPath(canvas, DashedPath(path, *paint.dash_effect), stroke);
 }
 
 void MaskCanvasBitmap(JNIEnv* env, jclass, jlong bitmap_id, jlong path_id) {
@@ -510,7 +562,7 @@ void DrawCanvasRect(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r,
         const auto rect = wa_rect_t{l, t, r, b};
         if (!canvas || !p || !HasArea(rect)) return;
         if (canvas.display && DrawGradientShape(canvas, {rect, 0, 0}, *p)) return;
-        if (canvas.bitmap || p->shader || !canvas.data->frame.masks.empty()) {
+        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
             PathGeometry path;
             path.Rect(rect);
             EmitPath(canvas, path, *p);
@@ -528,7 +580,7 @@ void DrawCanvasRoundRect(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jflo
         if (!canvas || !p || !HasArea(rect)) return;
         const auto round = wa_round_rect_t{rect, std::max(0.f, rx), std::max(0.f, ry)};
         if (canvas.display && DrawGradientShape(canvas, round, *p)) return;
-        if (canvas.bitmap || p->shader || !canvas.data->frame.masks.empty()) {
+        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
             PathGeometry path;
             path.RoundRect(rect, {rx, ry, rx, ry, rx, ry, rx, ry});
             EmitPath(canvas, path, *p);
@@ -554,7 +606,7 @@ void DrawCanvasCircle(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y, jfloat 
         const auto canvas = Canvas(env, id);
         const auto* p = Paint(env, paint);
         if (!canvas || !p || !(radius > 0)) return;
-        if (canvas.bitmap || p->shader || !canvas.data->frame.masks.empty()) {
+        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
             PathGeometry path;
             path.Oval({x - radius, y - radius, x + radius, y + radius});
             EmitPath(canvas, path, *p);
@@ -591,7 +643,7 @@ void DrawCanvasPath(JNIEnv* env, jclass, jlong id, jlong path, jlong paint) {
 }
 void EmitLine(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint, float x0, float y0,
               float x1, float y1) {
-    if (canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty()) {
+    if (canvas.bitmap || paint.shader || paint.dash_effect || !canvas.data->frame.masks.empty()) {
         auto p = paint;
         p.style = 1;
         PathGeometry path;

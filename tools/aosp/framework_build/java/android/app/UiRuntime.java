@@ -150,6 +150,8 @@ public final class UiRuntime {
 
         AppContext(Resources resources, ApplicationInfo info, Manifest manifest) {
             this.resources = resources; this.info = info;
+            info.dataDir = super.getDataDir().getPath();
+            info.credentialProtectedDataDir = info.dataDir;
             services = manifest.services;
             manifestReceivers = manifest.receivers;
             packages = PackageManager.forHost(this, services, manifest.packageInfo);

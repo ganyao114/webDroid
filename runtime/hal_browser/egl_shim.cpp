@@ -34,6 +34,7 @@ constexpr int32_t red_size = 0x3024;
 constexpr int32_t depth_size = 0x3025;
 constexpr int32_t stencil_size = 0x3026;
 constexpr int32_t config_id_attribute = 0x3028;
+constexpr int32_t native_visual_id = 0x302e;
 constexpr int32_t samples = 0x3031;
 constexpr int32_t sample_buffers = 0x3032;
 constexpr int32_t surface_type = 0x3033;
@@ -192,6 +193,28 @@ bool choose_config(Handle display, Attributes attributes, Handle& match) {
         matches = matches && attribute_matches;
     }
     match = matches ? config_id : 0;
+    return true;
+}
+
+bool get_config_attrib(Handle display, Handle config, int32_t attribute, int32_t& value) {
+    if (!valid_config(display, config)) return false;
+    const auto& surface = *gfx::surface_config();
+    switch (attribute) {
+    case buffer_size: value = 32; break;
+    case red_size:
+    case green_size:
+    case blue_size:
+    case alpha_size: value = 8; break;
+    case depth_size: value = static_cast<int32_t>(surface.depth_bits); break;
+    case stencil_size: value = 0; break;
+    case config_id_attribute: value = config_id; break;
+    case samples: value = surface.samples > 1 ? static_cast<int32_t>(surface.samples) : 0; break;
+    case sample_buffers: value = surface.samples > 1; break;
+    case surface_type: value = surface_types; break;
+    case renderable_type: value = es_bits; break;
+    case native_visual_id: value = 1; break; // WINDOW_FORMAT_RGBA_8888
+    default: return fail(bad_attribute);
+    }
     return true;
 }
 
@@ -431,6 +454,11 @@ EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* list, EGLConfig* co
         configs[0] = handle(match);
     }
     return EGL_TRUE;
+}
+
+EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint* value) {
+    if (!value) return egl::fail(EGL_BAD_PARAMETER);
+    return egl::get_config_attrib(handle(display), handle(config), attribute, *value);
 }
 
 EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativeWindowType window,

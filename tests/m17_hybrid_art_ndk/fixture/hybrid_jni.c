@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -31,6 +32,16 @@ static uint8_t native_bytes[8] = {0x21};
 
 static jstring native_abi(JNIEnv* env, jclass unused) {
 #if defined(__aarch64__)
+    const unsigned long crypto = (1ul << 3) | (1ul << 4) | (1ul << 5) | (1ul << 6);
+    if ((getauxval(AT_HWCAP) & crypto) != crypto)
+        return ENV(env, NewStringUTF, "ARM64 crypto capabilities missing");
+    uint64_t round;
+    __asm__ volatile(".arch_extension crypto\n\t"
+                     "movi v0.16b, #0\n\t"
+                     "aese v0.16b, v0.16b\n\t"
+                     "umov %0, v0.d[0]" : "=r"(round) : : "v0");
+    if (round != UINT64_C(0x6363636363636363))
+        return ENV(env, NewStringUTF, "ARM64 AES instruction failed");
     return ENV(env, NewStringUTF, "arm64-v8a");
 #else
     return ENV(env, NewStringUTF, "armeabi-v7a");
@@ -270,20 +281,46 @@ static jboolean protect_image_data(JNIEnv* env, jclass unused) {
     return readable && rejected && writable;
 }
 
-static jboolean post_surface(JNIEnv* env, jclass unused, jobject surface) {
+static jboolean post_surface(JNIEnv* env, jclass unused, jobject surface, jboolean rgb565) {
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     if (!window) return JNI_FALSE;
+    // The platform window ABI is used by clients that call the hooks directly.
+    struct {
+        uint32_t magic;
+        int32_t version;
+        void* reserved[4];
+        void (*acquire)(ANativeWindow*);
+        void (*release)(ANativeWindow*);
+        uint32_t flags;
+        int32_t min_swap_interval, max_swap_interval;
+        float xdpi, ydpi;
+        void* oem[4];
+        void* buffer_hooks[4];
+        int (*query)(const ANativeWindow*, int, int*);
+        int (*perform)(ANativeWindow*, int, ...);
+    } *abi = (void*)window;
+    int width = 0, height = 0;
+    const jboolean valid = abi->magic == UINT32_C(0x5f776e64) && abi->version >= sizeof(*abi) &&
+        abi->query(window, 0, &width) == 0 && abi->query(window, 1, &height) == 0 &&
+        width == 3 && height == 2 && abi->perform(window, 13, 2) == 0;
+    if (valid) {
+        abi->acquire(window);
+        abi->release(window);
+    }
     ANativeWindow_Buffer buffer;
     ARect dirty = {0, 0, 3, 2};
-    jboolean ok = ANativeWindow_getWidth(window) == 3 && ANativeWindow_getHeight(window) == 2 &&
-        ANativeWindow_getFormat(window) == WINDOW_FORMAT_RGBA_8888 &&
+    const int format = rgb565 ? WINDOW_FORMAT_RGB_565 : WINDOW_FORMAT_RGBA_8888;
+    jboolean ok = valid && ANativeWindow_getWidth(window) == 3 && ANativeWindow_getHeight(window) == 2 &&
+        abi->perform(window, 0, 0x33) == 0 && ANativeWindow_setBuffersGeometry(window, 3, 2, format) == 0 &&
+        ANativeWindow_getFormat(window) == format &&
         ANativeWindow_lock(window, &buffer, &dirty) == 0;
     if (ok) {
-        ok = buffer.width == 3 && buffer.height == 2 && buffer.stride >= 3 &&
-            buffer.format == WINDOW_FORMAT_RGBA_8888 && buffer.bits;
-        if (ok) ((uint32_t*)buffer.bits)[1] = UINT32_C(0xff776655);
+        ok = buffer.width == 3 && buffer.height == 2 && buffer.stride >= 3 && buffer.format == format && buffer.bits;
+        if (ok && rgb565) ((uint16_t*)buffer.bits)[1] = UINT16_C(0xf81f);
+        if (ok && !rgb565) ((uint32_t*)buffer.bits)[1] = UINT32_C(0xff776655);
         ok = ANativeWindow_unlockAndPost(window) == 0 && ok;
     }
+    if (valid) ok = abi->perform(window, 14, 2) == 0 && ok;
     ANativeWindow_release(window);
     return ok;
 }
@@ -470,7 +507,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* unused) {
         {"verifyAbi", "()Z", verify_abi},
         {"editBitmap", "(Landroid/graphics/Bitmap;)Z", edit_bitmap},
         {"readAsset", "(Landroid/content/res/AssetManager;)Z", read_asset},
-        {"postSurface", "(Landroid/view/Surface;)Z", post_surface},
+        {"postSurface", "(Landroid/view/Surface;Z)Z", post_surface},
         {"pollTimer", "()Z", poll_timer},
         {"protectImageData", "()Z", protect_image_data},
         {"wide", "(IIIIIIIIIJDDDDDDDDDDF)D", wide},

@@ -118,6 +118,7 @@ void RegisterGraphics(wa_dbt& dbt) {
         {"eglGetProcAddress", Dispatch<EglProc>},
         {"eglInitialize", Dispatch<EglUnavailable>},
         {"eglChooseConfig", Dispatch<EglUnavailable>},
+        {"eglGetConfigAttrib", Dispatch<EglUnavailable>},
         {"eglCreateContext", Dispatch<EglUnavailable>},
         {"eglCreateWindowSurface", Dispatch<EglUnavailable>},
         {"eglCreatePbufferSurface", Dispatch<EglUnavailable>},

@@ -26,6 +26,7 @@ struct PaintData;
 struct BitmapData;
 struct NinePatchData;
 struct ShaderData;
+struct DashPathData;
 struct RegionData;
 struct RegionIteratorData;
 struct ColorSpaceData;
@@ -82,6 +83,7 @@ struct State {
     std::shared_ptr<GraphicsPeers<std::shared_ptr<BitmapData>>> bitmaps;
     std::shared_ptr<GraphicsPeers<NinePatchData>> nine_patches;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<const ShaderData>>> shaders;
+    std::shared_ptr<GraphicsPeers<std::shared_ptr<const DashPathData>>> dash_effects;
     std::shared_ptr<GraphicsPeers<RegionData>> regions;
     std::shared_ptr<GraphicsPeers<RegionIteratorData>> region_iterators;
     std::shared_ptr<GraphicsPeers<ColorSpaceData>> color_spaces;

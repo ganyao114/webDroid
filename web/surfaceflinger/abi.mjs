@@ -74,8 +74,10 @@ export class FramePacket {
   }
 
   read(pointer) {
+    // Raw Wasm exports return i32, including addresses in the upper half of memory.
+    pointer >>>= 0;
     const m = this.memory.refresh();
-    if (pointer % 4 || pointer < 0 || pointer + HEADER_SIZE > m.bytes.length ||
+    if (pointer % 4 || pointer + HEADER_SIZE > m.bytes.length ||
         m.u32(pointer) !== 0x31464157 || m.u32(pointer + 4) !== 1) {
       throw new Error('Invalid SurfaceFlinger packet header');
     }
@@ -116,6 +118,7 @@ export class FramePacket {
 
 export class Ring {
   constructor(memory, pointer, capacity, stride) {
+    pointer >>>= 0;
     this.memory = memory;
     this.index = pointer / 4;
     this.first = pointer + 16;
@@ -160,7 +163,7 @@ export class Ring {
 
 export function writeVsync(memory, pointer, number, timeMs, width, height, dpi) {
   const { words } = memory.refresh();
-  const at = pointer / 4;
+  const at = (pointer >>> 0) / 4;
   const previous = Atomics.load(words, at);
   const ns = Math.max(0, Math.round(timeMs * 1e6));
   Atomics.store(words, at, previous | 1);

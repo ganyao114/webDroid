@@ -140,6 +140,17 @@ void egl_choose_config(GuestCall& call) {
     }
 }
 
+void egl_get_config_attrib(GuestCall& call) {
+    const auto output = call.word(3);
+    if (!output) {
+        egl::fail(egl::bad_parameter);
+        return;
+    }
+    int32_t value;
+    if (egl::get_config_attrib(egl_handle(call, 0), egl_handle(call, 1), call.i32(2), value) &&
+        call.write(output, value)) call.result(1);
+}
+
 void egl_create_window_surface(GuestCall& call) {
     AttributeList attrs;
     if (attrs.load(call, call.word(3))) {
@@ -927,6 +938,7 @@ constexpr Binding egl_bindings[] = {
     {"eglGetCurrentSurface", invoke<Scalars<egl::get_current_surface>::run>},
     {"eglInitialize", invoke<egl_initialize>},
     {"eglChooseConfig", invoke<egl_choose_config>},
+    {"eglGetConfigAttrib", invoke<egl_get_config_attrib>},
     {"eglCreateWindowSurface", invoke<egl_create_window_surface>},
     {"eglCreatePbufferSurface", invoke<egl_create_pbuffer_surface>},
     {"eglCreateContext", invoke<egl_create_context>},

@@ -169,7 +169,7 @@ export class AtlasCache {
   }
 
   calibrateFonts(memory, scene) {
-    this.advancesPointer = memory.module._wa_sf_font_advances?.(scene) ?? 0;
+    this.advancesPointer = memory.module._wa_sf_font_advances?.(scene) >>> 0;
     // The final row signals to the guest that it can remeasure with this set.
     for (let face = 0; face < families.length; ++face) {
       for (let weight = 100; weight <= 900; weight += 100) this.calibrate(memory, face, weight);

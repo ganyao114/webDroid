@@ -73,6 +73,21 @@ void LdexpLong(wa_host_call_ctx_t& ctx) {
     ReturnLongDouble(ctx, std::ldexp(value, static_cast<int>(args.Next())));
 }
 
+void SinLong(wa_host_call_ctx_t& ctx) {
+    CallReader args(ctx);
+    const auto value = ctx.arch == WA_ARCH_ARM64 ? FromBinary128(ctx.fp_bits[0], ctx.fp_high[0])
+                                                : ReadFloat<double>(args);
+    errno = 0;
+    const auto result = std::sin(value);
+    if (errno) SetErrno(*ctx.dbt, GuestErrno(errno));
+    ReturnLongDouble(ctx, result);
+}
+
+void IsNan(wa_host_call_ctx_t& ctx) {
+    CallReader args(ctx);
+    ctx.ret0 = std::isnan(ReadFloat<double>(args));
+}
+
 template <class T> void Nan(wa_host_call_ctx_t& ctx) {
     const auto tag = GuestMemory(ctx).String(ctx.args[0]);
     if constexpr (std::is_same_v<T, float>) ReturnFloat(ctx, std::nanf(tag.c_str()));
@@ -189,6 +204,7 @@ void RegisterMath(wa_dbt& dbt) {
 #define FLOAT2(name) MATH(name, float (*)(float, float))
     const Builtin math[] = {
         DOUBLE(sin),
+        {"sinl", Dispatch<SinLong>},
         DOUBLE(cos),
         DOUBLE(tan),
         DOUBLE(asin),
@@ -237,6 +253,7 @@ void RegisterMath(wa_dbt& dbt) {
         FLOAT(exp2f),
         FLOAT(expm1f),
         FLOAT(erff),
+        FLOAT(lgammaf),
         FLOAT(logf),
         FLOAT(log2f),
         FLOAT(log10f),
@@ -254,6 +271,8 @@ void RegisterMath(wa_dbt& dbt) {
         FLOAT2(nextafterf),
         FLOAT2(powf),
         MATH(ilogbf, int (*)(float)),
+        MATH(ilogb, int (*)(double)),
+        {"isnan", Dispatch<IsNan>},
         MATH(ldexp, double (*)(double, int)),
         MATH(ldexpf, float (*)(float, int)),
         MATH(scalbn, double (*)(double, int)),

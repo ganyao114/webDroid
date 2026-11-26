@@ -710,7 +710,7 @@
 -        Objects.requireNonNull(mode, "mode");
 -
 +        if (mWrapped == null) {
-+            throw new UnsupportedOperationException("No content provider for this resolver");
++            throw new FileNotFoundException("No content provider: " + uri);
 +        }
          try {
 -            if (mWrapped != null) return mWrapped.openAssetFile(uri, mode, cancellationSignal);
@@ -837,7 +837,7 @@
 -        Objects.requireNonNull(mimeType, "mimeType");
 -
 +        if (mWrapped == null) {
-+            throw new UnsupportedOperationException("No content provider for this resolver");
++            throw new FileNotFoundException("No content provider: " + uri);
 +        }
          try {
 -            if (mWrapped != null) return mWrapped.openTypedAssetFile(uri, mimeType, opts, cancellationSignal);

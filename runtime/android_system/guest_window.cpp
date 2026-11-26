@@ -25,9 +25,73 @@ void SetWindowError(wa_host_call_ctx_t& ctx, int error) {
     ctx.ret0 = static_cast<uint32_t>(-dbt::GuestErrno(error));
 }
 
+// Mirror the guest pointer layout of AOSP libs/nativewindow/include/system/window.h.
+template<class Word> struct NativeWindowAbi {
+    uint32_t magic = ('_' << 24) | ('w' << 16) | ('n' << 8) | 'd';
+    int32_t version = sizeof(NativeWindowAbi);
+    Word reserved[4]{};
+    Word inc_ref = 0, dec_ref = 0;
+    uint32_t flags = 0;
+    int32_t min_swap_interval = 0, max_swap_interval = 0;
+    float xdpi = 0, ydpi = 0;
+    Word oem[4]{};
+    Word set_swap_interval = 0;
+    Word dequeue_deprecated = 0, lock_deprecated = 0, queue_deprecated = 0;
+    Word query = 0, perform = 0, cancel_deprecated = 0;
+    Word dequeue = 0, queue = 0, cancel = 0;
+};
+static_assert(offsetof(NativeWindowAbi<uint64_t>, query) == 0x90);
+static_assert(offsetof(NativeWindowAbi<uint32_t>, query) == 0x54);
+
+enum class WindowQuery : int32_t {
+    Width = 0, Height = 1, Format = 2, ConcreteType = 5, IsValid = 17,
+};
+enum class WindowPerform : int32_t {
+    SetUsage = 0, SetBuffersGeometry = 5, Lock = 11, UnlockAndPost = 12, Connect = 13, Disconnect = 14,
+};
+
 constexpr int kRgba8888 = ANDROID_BITMAP_FORMAT_RGBA_8888;
+constexpr int kRgbx8888 = 2;
+constexpr int kRgb565 = ANDROID_BITMAP_FORMAT_RGB_565;
+constexpr uint32_t kCpuUsageMask = 0x33; // GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN
 constexpr const char* kTexture = "Landroid/graphics/SurfaceTexture;";
 constexpr const char* kBitmap = "Landroid/graphics/Bitmap;";
+
+size_t PackWindowPixels(std::span<uint8_t> rgba, int32_t format) {
+    if (format != kRgb565) return rgba.size();
+    for (size_t pixel = 0; pixel < rgba.size() / 4; ++pixel) {
+        const auto* color = rgba.data() + pixel * 4;
+        const uint16_t packed = (color[0] >> 3) << 11 | (color[1] >> 2) << 5 | (color[2] >> 3);
+        rgba[pixel * 2] = static_cast<uint8_t>(packed);
+        rgba[pixel * 2 + 1] = static_cast<uint8_t>(packed >> 8);
+    }
+    return rgba.size() / 2;
+}
+
+void UnpackWindowPixels(std::span<uint8_t> rgba, int32_t format) {
+    if (format == kRgb565) {
+        for (size_t count = rgba.size() / 4; count; --count) {
+            const size_t pixel = count - 1;
+            const uint16_t packed = rgba[pixel * 2] | uint16_t(rgba[pixel * 2 + 1]) << 8;
+            const unsigned r = packed >> 11, g = (packed >> 5) & 63, b = packed & 31;
+            auto* color = rgba.data() + pixel * 4;
+            color[0] = (r << 3) | (r >> 2);
+            color[1] = (g << 2) | (g >> 4);
+            color[2] = (b << 3) | (b >> 2);
+            color[3] = 0xff;
+        }
+    } else if (format == kRgbx8888) {
+        for (size_t alpha = 3; alpha < rgba.size(); alpha += 4) rgba[alpha] = 0xff;
+    }
+}
+
+jint WindowExtent(JNIEnv* env, jobject surface, jclass type, bool width) {
+    const auto size = env->GetMethodID(type, "getDefaultSize", "()Landroid/graphics/Point;");
+    const auto point = env->CallObjectMethod(surface, size);
+    if (!point) return 0;
+    const auto field = env->GetFieldID(env->GetObjectClass(point), width ? "x" : "y", "I");
+    return env->GetIntField(point, field);
+}
 
 jobject SurfaceTexture(JNIEnv* env, jobject surface, jclass type) {
     return env->GetObjectField(surface, env->GetFieldID(type, "mTexture", kTexture));
@@ -127,6 +191,14 @@ void HybridJniBridge::RegisterNativeWindow() {
     };
     for (const auto& function : functions)
         dbt::CheckGuest(wa_dbt_register_symbol(&dbt_, "libandroid.so", function.name, function.function, this));
+    const auto hook = [&](std::string_view name, wa_host_symbol_fn function, uint64_t& address) {
+        dbt::CheckGuest(dbt::RegisterHost(dbt_, "ANativeWindow", name, function, this, false, &address));
+    };
+    hook("incRef", WindowCall<WindowOp::Acquire>, window_hooks_.acquire);
+    hook("decRef", WindowCall<WindowOp::Release>, window_hooks_.release);
+    hook("query", WindowCall<WindowOp::Query>, window_hooks_.query);
+    hook("perform", WindowCall<WindowOp::Perform>, window_hooks_.perform);
+    hook("unsupported", WindowCall<WindowOp::Unsupported>, window_hooks_.unsupported);
 }
 
 void HybridJniBridge::ClearWindowLock(GuestWindow& window) {
@@ -149,16 +221,31 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         const auto constructor = env->GetMethodID(type, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
         const auto peer = env->NewObjectA(type, constructor, &texture);
         if (!peer) return;
-        const auto id = NextHandle();
+        const auto create_abi = [&]<class Word>() {
+            NativeWindowAbi<Word> abi;
+            abi.inc_ref = static_cast<Word>(window_hooks_.acquire);
+            abi.dec_ref = static_cast<Word>(window_hooks_.release);
+            abi.query = static_cast<Word>(window_hooks_.query);
+            abi.perform = static_cast<Word>(window_hooks_.perform);
+            const auto unsupported = static_cast<Word>(window_hooks_.unsupported);
+            abi.set_swap_interval = unsupported;
+            abi.dequeue_deprecated = abi.lock_deprecated = abi.queue_deprecated = abi.cancel_deprecated = unsupported;
+            abi.dequeue = abi.queue = abi.cancel = unsupported;
+            auto storage = AllocateMemory(sizeof(abi));
+            memory_.Write(storage->GuestAddress(), abi);
+            return storage;
+        };
+        auto storage = arch_ == WA_ARCH_ARM64 ? create_abi.operator()<uint64_t>() : create_abi.operator()<uint32_t>();
+        const auto address = storage->GuestAddress();
         auto* global = env->NewGlobalRef(peer);
         if (!global) return;
         try {
-            windows_.emplace(id, GuestWindow{.surface = global});
+            windows_.emplace(address, GuestWindow{.surface = global, .abi = std::move(storage)});
         } catch (...) {
             jni_.DeleteGlobal(global);
             throw;
         }
-        ctx.ret0 = id;
+        ctx.ret0 = address;
         return;
     }
 
@@ -183,26 +270,65 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
             windows_.erase(found);
         }
         return;
-    case WindowOp::Width: case WindowOp::Height: {
-        const auto point = env->CallObjectMethod(window.surface,
-            env->GetMethodID(type, "getDefaultSize", "()Landroid/graphics/Point;"));
-        if (point) {
-            const auto point_class = env->GetObjectClass(point);
-            const auto component = env->GetFieldID(point_class, operation == WindowOp::Width ? "x" : "y", "I");
-            ctx.ret0 = env->GetIntField(point, component);
+    case WindowOp::Width: case WindowOp::Height:
+        ctx.ret0 = WindowExtent(env, window.surface, type, operation == WindowOp::Width);
+        return;
+    case WindowOp::Format: ctx.ret0 = window.format; return;
+    case WindowOp::Query: {
+        if (!ctx.args[2]) return SetWindowError(ctx, EINVAL);
+        int32_t value;
+        const auto query = static_cast<WindowQuery>(ctx.args[1]);
+        switch (query) {
+        case WindowQuery::Width: case WindowQuery::Height:
+            value = WindowExtent(env, window.surface, type, query == WindowQuery::Width);
+            break;
+        case WindowQuery::Format: value = window.format; break;
+        case WindowQuery::ConcreteType: value = 1; break; // NATIVE_WINDOW_SURFACE
+        case WindowQuery::IsValid:
+            value = env->CallBooleanMethod(window.surface, env->GetMethodID(type, "isValid", "()Z"));
+            break;
+        default: return SetWindowError(ctx, EINVAL);
         }
+        memory_.Write<int32_t>(ctx.args[2], value);
         return;
     }
-    case WindowOp::Format: ctx.ret0 = kRgba8888; return;
+    case WindowOp::Perform: {
+        const auto op = static_cast<WindowPerform>(ctx.args[1]);
+        const auto api = static_cast<int32_t>(ctx.args[2]);
+        switch (op) {
+        case WindowPerform::SetUsage:
+            if (static_cast<uint32_t>(ctx.args[2]) & ~kCpuUsageMask) return SetWindowError(ctx, ENOTSUP);
+            return; // Window buffers are backed by CPU-readable and writable memory.
+        case WindowPerform::Connect:
+            if (api < 1 || api > 4 || window.connected_api) return SetWindowError(ctx, EINVAL);
+            window.connected_api = api;
+            return;
+        case WindowPerform::Disconnect:
+            if (!api || window.connected_api != api) return SetWindowError(ctx, EINVAL);
+            window.connected_api = 0;
+            return;
+        case WindowPerform::SetBuffersGeometry: case WindowPerform::Lock: case WindowPerform::UnlockAndPost:
+            std::move(ctx.args + 2, ctx.args + 5, ctx.args + 1);
+            DispatchWindow(op == WindowPerform::SetBuffersGeometry ? WindowOp::Geometry :
+                           op == WindowPerform::Lock ? WindowOp::Lock : WindowOp::Post, ctx);
+            return;
+        default: return SetWindowError(ctx, ENOENT);
+        }
+    }
+    case WindowOp::Unsupported: return SetWindowError(ctx, ENOTSUP);
     case WindowOp::Geometry: {
         const auto width = static_cast<int32_t>(ctx.args[1]), height = static_cast<int32_t>(ctx.args[2]);
-        if (width < 0 || height < 0 || (!width != !height) || (ctx.args[3] && ctx.args[3] != kRgba8888))
+        const auto format = static_cast<int32_t>(ctx.args[3]);
+        if (window.canvas) return SetWindowError(ctx, EBUSY);
+        if (width < 0 || height < 0 || (!width != !height) ||
+                (format && format != kRgba8888 && format != kRgbx8888 && format != kRgb565))
             return SetWindowError(ctx, EINVAL);
         if (width && height) {
             const auto texture = SurfaceTexture(env, window.surface, type);
             const auto size = env->GetMethodID(env->GetObjectClass(texture), "setDefaultBufferSize", "(II)V");
             env->CallVoidMethod(texture, size, width, height);
         }
+        if (!env->ExceptionCheck()) window.format = format ? format : kRgba8888;
         return;
     }
     case WindowOp::Lock: {
@@ -236,14 +362,16 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
             }
             std::vector<uint8_t> bytes(size_t(bitmap.info.stride) * bitmap.info.height);
             ui_jni::CopyNativeBitmapPixels(bitmap, bytes, false);
-            auto pixels = AllocateMemory(bytes.size());
-            if (!pixels->Write(0, bytes)) throw dbt::GuestFault{WA_ERR_FAULT};
+            const auto packed = std::span(bytes).first(PackWindowPixels(bytes, window.format));
+            auto pixels = AllocateMemory(packed.size());
+            if (!pixels->Write(0, packed)) throw dbt::GuestFault{WA_ERR_FAULT};
             window.canvas = env->NewGlobalRef(canvas);
             window.bitmap = env->NewGlobalRef(image);
             window.pixels = std::move(pixels);
             if (!window.canvas || !window.bitmap) throw std::bad_alloc();
             const auto stride = bitmap.info.stride / sizeof(uint32_t);
-            const uint32_t header[]{bitmap.info.width, bitmap.info.height, static_cast<uint32_t>(stride), kRgba8888};
+            const uint32_t header[]{bitmap.info.width, bitmap.info.height, static_cast<uint32_t>(stride),
+                                    static_cast<uint32_t>(window.format)};
             const uint32_t reserved[6]{};
             memory_.Write(ctx.args[1], header, sizeof(header));
             memory_.WriteWord(ctx.args[1] + sizeof(header), window.pixels->GuestAddress());
@@ -266,7 +394,9 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         const auto bitmap = ui_jni::AccessNativeBitmap(env, window.bitmap);
         if (!bitmap.data || !bitmap.writable) return SetWindowError(ctx, EINVAL);
         std::vector<uint8_t> bytes(size_t(bitmap.info.stride) * bitmap.info.height);
-        if (!window.pixels->Read(0, bytes)) return SetWindowError(ctx, EFAULT);
+        const auto packed = std::span(bytes).first(window.format == kRgb565 ? bytes.size() / 2 : bytes.size());
+        if (!window.pixels->Read(0, packed)) return SetWindowError(ctx, EFAULT);
+        UnpackWindowPixels(bytes, window.format);
         ui_jni::CopyNativeBitmapPixels(bitmap, bytes, true);
         const auto post = env->GetMethodID(type, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V");
         env->CallVoidMethod(window.surface, post, window.canvas);

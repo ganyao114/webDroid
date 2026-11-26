@@ -36,7 +36,7 @@ struct Uuid {
 static_assert(sizeof(Uuid) == 16);
 
 // Wilhelm's OpenSLES_IID.cpp. Each dynamic symbol holds a guest pointer to its UUID.
-constexpr std::array<std::pair<const char*, Uuid>, kInterfaces> kIids{{
+constexpr std::pair<const char*, Uuid> kIids[]{
     {"SL_IID_OBJECT", {0x79216360, 0xddd7, 0x11db, 0xac16}},
     {"SL_IID_ENGINE", {0x8d97c260, 0xddd4, 0x11db, 0x958f}},
     {"SL_IID_OUTPUTMIX", {0x97750f60, 0xddd7, 0x11db, 0x92b1}},
@@ -45,7 +45,12 @@ constexpr std::array<std::pair<const char*, Uuid>, kInterfaces> kIids{{
     {"SL_IID_BUFFERQUEUE", {0x2bc99cc0, 0xddd4, 0x11db, 0x8d99}},
     {"SL_IID_ANDROIDSIMPLEBUFFERQUEUE", {0x198e4940, 0xc5d7, 0x11df, 0xa2a6}},
     {"SL_IID_ANDROIDCONFIGURATION", {0x89f6a7e0, 0xbeac, 0x11df, 0x8b5c}},
-}};
+    // Exported by Wilhelm even when the device has no effects implementation.
+    {"SL_IID_EFFECTSEND", {0x56e7d200, 0xddd4, 0x11db, 0xaefb}},
+    {"SL_IID_ENVIRONMENTALREVERB", {0xc2e5d5f0, 0x94bd, 0x4763, 0x9cac,
+                                  {0x4e, 0x23, 0x4d, 0x06, 0x83, 0x9e}}},
+    {"SL_IID_RECORD", {0xc5657aa0, 0xdddb, 0x11db, 0x82f7}},
+};
 
 constexpr auto Index(Interface type) { return static_cast<size_t>(type); }
 constexpr auto Mask(Interface type) { return 1u << Index(type); }
@@ -115,7 +120,7 @@ struct OpenSl {
     uint32_t InterfaceMask(const GuestMemory& mem, uint64_t pointer) const {
         if (!pointer) return 0;
         const auto uuid = mem.Read<Uuid>(pointer);
-        for (size_t i = 0; i < kIids.size(); ++i)
+        for (size_t i = 0; i < kInterfaces; ++i)
             if (kIids[i].second == uuid) return 1u << i;
         return 0;
     }
@@ -574,7 +579,7 @@ void RegisterOpenSl(wa_dbt& dbt) {
     const auto page = AllocateGuest(dbt, WA_PAGE_SIZE);
     if (!page) throw GuestFault{WA_ERR_NOMEM};
     auto slot = page;
-    auto uuid = page + kInterfaces * width;
+    auto uuid = page + std::size(kIids) * width;
     for (const auto& [name, id] : kIids) {
         sl->memory.WriteWord(slot, uuid);
         sl->memory.Write(uuid, id);

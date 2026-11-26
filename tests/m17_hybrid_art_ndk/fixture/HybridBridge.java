@@ -25,7 +25,7 @@ final class HybridBridge {
     static native boolean protectImageData();
     static native boolean editBitmap(Bitmap bitmap);
     static native boolean readAsset(AssetManager assets);
-    static native boolean postSurface(Surface surface);
+    static native boolean postSurface(Surface surface, boolean rgb565);
     static native String dynamicBanner(String label, int seed);
     static native int decorated_name(int[] values);
     static native int decorated_name(String value);

@@ -1,4 +1,5 @@
 #include "boot.h"
+#include "wasmandroid/abi.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -576,8 +577,12 @@ void InstallFiles(Runtime& vm) {
       [](Runtime& vm, Object*, Values args) { return DescribeGuestErrno(vm, args[0].i()); });
   cl.AddBootNative("Landroid/system/Os;", "sysconf", "(I)J",
       [](Runtime&, Object*, Values args) {
-        // Linux exposes 100 clock ticks per second through procfs and Bionic.
-        return Value::Long(args[0].i() == 0x0006 ? 100 : -1);
+        switch (args[0].i()) {
+          case 0x0006: return Value::Long(100); // _SC_CLK_TCK
+          case 0x0027: // _SC_PAGESIZE
+          case 0x0028: return Value::Long(WA_PAGE_SIZE); // _SC_PAGE_SIZE
+          default: return Value::Long(-1);
+        }
       });
   cl.AddBootNative("Landroid/system/Os;", "getenv", "(Ljava/lang/String;)Ljava/lang/String;",
       [](Runtime& vm, Object*, Values args) {

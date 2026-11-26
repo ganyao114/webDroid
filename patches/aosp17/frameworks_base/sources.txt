@@ -11,6 +11,7 @@ libcore/xml/src/main/java/org/xmlpull/v1/XmlPullParserException.java
 frameworks/base/core/java/android/content/ContentUris.java
 frameworks/base/core/java/android/content/UriMatcher.java
 frameworks/base/core/java/android/content/MutableContextWrapper.java
+frameworks/base/core/java/android/app/admin/ManagedSubscriptionsPolicy.java
 frameworks/base/core/java/android/os/ConditionVariable.java
 frameworks/base/core/java/com/android/internal/pm/pkg/component/ParsedProviderUtils.java
 frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
@@ -43,6 +44,7 @@ frameworks/base/core/java/android/webkit/CookieManager.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDoneException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteAccessPermException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteFullException.java
+frameworks/base/core/java/android/database/sqlite/SQLiteBlobTooBigException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDatabaseCorruptException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDiskIOException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteConstraintException.java
@@ -277,9 +279,14 @@ frameworks/base/core/java/android/appwidget/AppWidgetProviderInfo.java
 frameworks/base/core/java/android/database/ContentObserver.java
 frameworks/base/core/java/android/database/DataSetObserver.java
 frameworks/base/core/java/android/database/DatabaseUtils.java
+frameworks/base/core/java/android/database/DefaultDatabaseErrorHandler.java
 frameworks/base/core/java/android/database/sqlite/SQLiteClosable.java
+frameworks/base/core/java/android/database/sqlite/SQLiteCursor.java
+frameworks/base/core/java/android/database/sqlite/SQLiteCursorDriver.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+frameworks/base/core/java/android/database/sqlite/SQLiteDirectCursorDriver.java
 frameworks/base/core/java/android/database/sqlite/SQLiteProgram.java
+frameworks/base/core/java/android/database/sqlite/SQLiteQuery.java
 frameworks/base/core/java/android/database/sqlite/SQLiteStatement.java
 frameworks/base/core/java/android/hardware/display/DisplayManager.java
 frameworks/base/core/java/android/os/Build.java
@@ -386,6 +393,7 @@ frameworks/base/graphics/java/android/graphics/Paint.java
 frameworks/base/graphics/java/android/graphics/Path.java
 frameworks/base/graphics/java/android/graphics/PathMeasure.java
 frameworks/base/graphics/java/android/graphics/PathEffect.java
+frameworks/base/graphics/java/android/graphics/DashPathEffect.java
 frameworks/base/graphics/java/android/graphics/PixelFormat.java
 frameworks/base/graphics/java/android/graphics/Point.java
 frameworks/base/graphics/java/android/graphics/PointF.java
@@ -584,6 +592,7 @@ frameworks/base/core/java/android/view/textclassifier/EntityConfidence.java
 frameworks/base/core/java/android/view/textclassifier/TextLinks.java
 frameworks/base/media/java/android/media/AudioAttributes.java
 frameworks/base/media/java/android/media/AudioDeviceCallback.java
+frameworks/base/media/java/android/media/AudioDeviceInfo.java
 frameworks/base/media/java/android/media/AudioFormat.java
 frameworks/base/media/java/android/media/AudioManager.java
 frameworks/base/media/java/android/media/MediaDescription.java
@@ -916,6 +925,7 @@ libcore/ojluni/src/main/java/java/lang/TypeNotPresentException.java
 libcore/ojluni/src/main/java/java/lang/reflect/Modifier.java
 libcore/ojluni/src/main/java/java/lang/reflect/AnnotatedElement.java
 libcore/ojluni/src/main/java/java/lang/reflect/Executable.java
+libcore/ojluni/src/main/java/java/lang/reflect/Parameter.java
 libcore/ojluni/src/main/java/java/lang/reflect/GenericDeclaration.java
 libcore/ojluni/src/main/java/java/lang/reflect/GenericArrayType.java
 libcore/ojluni/src/main/java/java/lang/reflect/GenericSignatureFormatError.java
@@ -1238,6 +1248,7 @@ libcore/ojluni/src/main/java/java/security/Security.java
 libcore/ojluni/src/main/java/java/security/SignatureException.java
 libcore/ojluni/src/main/java/java/security/UnrecoverableEntryException.java
 libcore/ojluni/src/main/java/java/security/UnrecoverableKeyException.java
+libcore/ojluni/src/main/java/java/security/spec/KeySpec.java
 libcore/ojluni/src/main/java/java/security/cert/CRL.java
 libcore/ojluni/src/main/java/java/security/cert/CRLException.java
 libcore/ojluni/src/main/java/java/security/cert/CertPath.java
@@ -1298,6 +1309,14 @@ libcore/ojluni/src/main/java/sun/nio/cs/StreamEncoder.java
 libcore/ojluni/src/main/java/sun/net/util/IPAddressUtil.java
 libcore/ojluni/src/main/java/java/util/Timer.java
 libcore/ojluni/src/main/java/java/util/TimerTask.java
+
+libcore/ojluni/src/main/java/javax/crypto/SecretKey.java
+libcore/ojluni/src/main/java/java/security/spec/AlgorithmParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/GCMParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/IvParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/SecretKeySpec.java
+libcore/ojluni/src/main/java/javax/security/auth/Destroyable.java
+libcore/ojluni/src/main/java/javax/security/auth/DestroyFailedException.java
 
 [java-xml]
 # JAXP DOM APIs and Android's Harmony implementation for XML streams.
@@ -1791,3 +1810,7 @@ patches/1169-embedded-inet-socket-address.patch
 patches/1170-hosted-network-interfaces.patch
 patches/1171-embedded-collection-enumerations.patch
 patches/1172-embedded-https-configuration.patch
+patches/1173-hosted-sqlite-cursor-factories.patch
+patches/1174-hosted-wifi-signal-level.patch
+patches/1175-managed-subscriptions-annotations.patch
+patches/1176-hosted-audio-device-ports.patch

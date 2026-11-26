@@ -3,6 +3,7 @@ package com.wasmandroid.video;
 import android.app.Activity;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
@@ -75,6 +76,15 @@ public class MediaActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!getDataDir().getPath().equals(getApplicationInfo().dataDir)) {
+            throw new AssertionError("Expected application metadata to name the app data directory");
+        }
+        AudioManager manager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        AudioDeviceInfo[] outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        if (outputs.length != 1 || !outputs[0].isSink() || outputs[0].getSampleRates()[0] != 48000 ||
+                manager.getDevices(AudioManager.GET_DEVICES_INPUTS).length != 0) {
+            throw new AssertionError("Expected the embedded 48 kHz output route");
+        }
         mime = hevc() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xff101010);

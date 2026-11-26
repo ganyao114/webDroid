@@ -1,0 +1,377 @@
+--- a/frameworks/base/core/java/android/database/DefaultDatabaseErrorHandler.java
++++ b/frameworks/base/core/java/android/database/DefaultDatabaseErrorHandler.java
+@@ -52,7 +52,6 @@
+      */
+     public void onCorruption(SQLiteDatabase dbObj) {
+         Log.e(TAG, "Corruption reported by sqlite on database: " + dbObj.getPath());
+-        SQLiteDatabase.wipeDetected(dbObj.getPath(), "corruption");
+ 
+         // is the corruption detected even before database could be 'opened'?
+         if (!dbObj.isOpen()) {
+@@ -100,7 +99,7 @@
+         }
+         Log.e(TAG, "deleting the database file: " + fileName);
+         try {
+-            SQLiteDatabase.deleteDatabase(new File(fileName), /*removeCheckFile=*/ false);
++            SQLiteDatabase.deleteDatabase(new File(fileName));
+         } catch (Exception e) {
+             /* print warning and ignore exception */
+             Log.w(TAG, "delete failed: " + e.getMessage());
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -29,6 +29,7 @@
+ import android.content.ContentValues;
+ import android.database.Cursor;
+ import android.database.DatabaseErrorHandler;
++import android.database.DefaultDatabaseErrorHandler;
+ import android.database.SQLException;
+ import android.os.CancellationSignal;
+ import android.text.TextUtils;
+@@ -1442,6 +1443,12 @@
+         if (upper.startsWith("CREATE INDEX ") || upper.startsWith("CREATE UNIQUE INDEX ")
+                 || upper.startsWith("DROP INDEX ")) {
+             // This store scans its in-memory rows and has no secondary indexes.
++            return;
++        }
++        if (upper.startsWith("DELETE FROM ")) {
++            int where = upper.indexOf(" WHERE ", 12);
++            String table = trimmed.substring(12, where < 0 ? trimmed.length() : where).trim();
++            delete(table, where < 0 ? null : trimmed.substring(where + 7), null);
+             return;
+         }
+         if (upper.startsWith("INSERT INTO ")) {
+@@ -2171,6 +2178,8 @@
+     private static final Map<String, Data> databases = new LinkedHashMap<>();
+     private final String path;
+     private final Data data;
++    private final CursorFactory cursorFactory;
++    private final DatabaseErrorHandler errorHandler;
+     private boolean open = true;
+     private boolean readOnly;
+     private int busyTimeout;
+@@ -2181,7 +2190,14 @@
+     private SQLiteDatabase(String path, Data data, OpenParams params) {
+         this.path = path;
+         this.data = data;
++        cursorFactory = params.getCursorFactory();
++        errorHandler = params.getErrorHandler() != null
++                ? params.getErrorHandler() : new DefaultDatabaseErrorHandler();
+         readOnly = (params.getOpenFlags() & OPEN_READONLY) != 0;
++    }
++
++    void onCorruption() {
++        errorHandler.onCorruption(this);
+     }
+ 
+     private void checkOpen() {
+@@ -2236,7 +2252,7 @@
+      */
+     @NonNull
+     public Cursor rawQuery(@NonNull String sql, @Nullable String[] selectionArgs) {
+-        return rawQuery(sql, selectionArgs, null);
++        return rawQueryWithFactory(null, sql, selectionArgs, null, null);
+     }
+ 
+     /**
+@@ -2256,8 +2272,59 @@
+     @NonNull
+     public Cursor rawQuery(@NonNull String sql, @Nullable String[] selectionArgs,
+             @Nullable CancellationSignal cancellationSignal) {
+-        if (cancellationSignal != null) cancellationSignal.throwIfCanceled();
+-        return querySql(sql, selectionArgs);
++        return rawQueryWithFactory(null, sql, selectionArgs, null, cancellationSignal);
++    }
++
++    /**
++     * Runs the provided SQL and returns a cursor over the result set.
++     *
++     * @param cursorFactory the cursor factory to use, or null for the default factory
++     * @param sql the SQL query. The SQL string must not be ; terminated
++     * @param selectionArgs You may include ?s in where clause in the query,
++     *     which will be replaced by the values from selectionArgs. The
++     *     values will be bound as Strings. If selection is null or does not contain ?s then
++     *     selectionArgs may be null.
++     * @param editTable the name of the first table, which is editable
++     * @return A {@link Cursor} object, which is positioned before the first entry. Note that
++     * {@link Cursor}s are not synchronized, see the documentation for more details.
++     */
++    @NonNull
++    public Cursor rawQueryWithFactory(
++            @Nullable CursorFactory cursorFactory, @NonNull String sql,
++            @Nullable String[] selectionArgs, @NonNull String editTable) {
++        return rawQueryWithFactory(cursorFactory, sql, selectionArgs, editTable, null);
++    }
++
++    /**
++     * Runs the provided SQL and returns a cursor over the result set.
++     *
++     * @param cursorFactory the cursor factory to use, or null for the default factory
++     * @param sql the SQL query. The SQL string must not be ; terminated
++     * @param selectionArgs You may include ?s in where clause in the query,
++     *     which will be replaced by the values from selectionArgs. The
++     *     values will be bound as Strings. If selection is null or does not contain ?s then
++     *     selectionArgs may be null.
++     * @param editTable the name of the first table, which is editable
++     * @param cancellationSignal A signal to cancel the operation in progress, or null if none.
++     * If the operation is canceled, then {@link OperationCanceledException} will be thrown
++     * when the query is executed.
++     * @return A {@link Cursor} object, which is positioned before the first entry. Note that
++     * {@link Cursor}s are not synchronized, see the documentation for more details.
++     */
++    @NonNull
++    public Cursor rawQueryWithFactory(
++            @Nullable CursorFactory cursorFactory, @NonNull String sql,
++            @Nullable String[] selectionArgs, @NonNull String editTable,
++            @Nullable CancellationSignal cancellationSignal) {
++        acquireReference();
++        try {
++            SQLiteCursorDriver driver = new SQLiteDirectCursorDriver(this, sql, editTable,
++                    cancellationSignal);
++            return driver.query(cursorFactory != null ? cursorFactory : this.cursorFactory,
++                    selectionArgs);
++        } finally {
++            releaseReference();
++        }
+     }
+ 
+     private static final java.util.regex.Pattern SELECT = java.util.regex.Pattern.compile(
+@@ -2315,7 +2382,7 @@
+         }
+     }
+ 
+-    private Cursor querySql(String sql, String[] args) {
++    Cursor querySql(String sql, Object[] args) {
+         checkOpen();
+         String query = sql.trim();
+         if (query.endsWith(";")) query = query.substring(0, query.length() - 1).trim();
+@@ -2356,7 +2423,7 @@
+         return cursor;
+     }
+ 
+-    private Cursor queryTables(boolean distinct, String name, String[] columns, String selection, String[] args,
++    private Cursor queryTables(boolean distinct, String name, String[] columns, String selection, Object[] args,
+                         String group, String having, String order, String limit, CancellationSignal signal) {
+         if (signal != null) signal.throwIfCanceled();
+         if (group != null || having != null) throw new SQLiteException("Unsupported query clauses");
+@@ -2440,26 +2507,35 @@
+         return largest == null ? 0 : largest;
+     }
+ 
+-    private static boolean matches(ContentValues row, String selection, String[] args) {
++    private static boolean equalValues(Object stored, Object value) {
++        if (stored instanceof byte[] || value instanceof byte[]) {
++            return stored instanceof byte[] left && value instanceof byte[] right
++                    && Arrays.equals(left, right);
++        }
++        return stored == null || value == null ? stored == value : stored.toString().equals(value.toString());
++    }
++
++    private static boolean matches(ContentValues row, String selection, Object[] args) {
+         if (selection == null || selection.isEmpty()) return true;
+         int argument = 0;
+         for (String term : selection.split("\\s+[Aa][Nn][Dd]\\s+")) {
+             int in = term.toUpperCase(Locale.ROOT).indexOf(" IN (");
+             if (in > 0 && term.endsWith(")")) {
+                 String key = term.substring(0, in).trim();
+-                String stored = row.getAsString(key);
++                Object stored = row.get(key);
+                 String candidates = term.substring(in + 5, term.length() - 1).trim();
+                 boolean found = false;
+                 if (candidates.isEmpty()) return false;
+                 for (String candidate : candidates.split(",")) {
+-                    String value = candidate.trim();
+-                    if ("?".equals(value)) {
++                    String literal = candidate.trim();
++                    Object value = literal;
++                    if ("?".equals(literal)) {
+                         if (args == null || argument >= args.length) throw new SQLiteException("Missing selection argument");
+                         value = args[argument++];
+-                    } else if (value.length() >= 2 && value.charAt(0) == '\'' && value.endsWith("'")) {
+-                        value = value.substring(1, value.length() - 1);
++                    } else if (literal.length() >= 2 && literal.charAt(0) == '\'' && literal.endsWith("'")) {
++                        value = literal.substring(1, literal.length() - 1);
+                     }
+-                    found |= stored != null && stored.equals(value);
++                    found |= stored != null && equalValues(stored, value);
+                 }
+                 if (!found) return false;
+                 continue;
+@@ -2469,19 +2545,20 @@
+             String key = term.substring(0, equal).trim();
+             char comparison = key.charAt(key.length() - 1);
+             if (comparison == '!' || comparison == '<' || comparison == '>') key = key.substring(0, key.length() - 1).trim();
+-            String value = term.substring(equal + (term.startsWith("==", equal) ? 2 : 1)).trim();
+-            if ("?".equals(value)) {
++            String literal = term.substring(equal + (term.startsWith("==", equal) ? 2 : 1)).trim();
++            Object value = literal;
++            if ("?".equals(literal)) {
+                 if (args == null || argument >= args.length) throw new SQLiteException("Missing selection argument");
+                 value = args[argument++];
+-            } else if (value.length() >= 2 && value.charAt(0) == '\'' && value.endsWith("'")) {
+-                value = value.substring(1, value.length() - 1);
+-            }
+-            String stored = row.getAsString(key);
++            } else if (literal.length() >= 2 && literal.charAt(0) == '\'' && literal.endsWith("'")) {
++                value = literal.substring(1, literal.length() - 1);
++            }
++            Object stored = row.get(key);
+             if (comparison == '<' || comparison == '>') {
+                 if (stored == null || value == null) return false;
+-                long left = Long.parseLong(stored), right = Long.parseLong(value);
++                long left = Long.parseLong(stored.toString()), right = Long.parseLong(value.toString());
+                 if (comparison == '<' ? left > right : left < right) return false;
+-            } else if ((comparison != '!') != Objects.equals(value, stored)) {
++            } else if ((comparison != '!') != equalValues(stored, value)) {
+                 return false;
+             }
+         }
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteQuery.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteQuery.java
+@@ -16,7 +16,9 @@
+ 
+ package android.database.sqlite;
+ 
++import android.database.Cursor;
+ import android.database.CursorWindow;
++import android.database.DatabaseUtils;
+ import android.os.CancellationSignal;
+ import android.os.OperationCanceledException;
+ import android.util.Log;
+@@ -32,11 +34,42 @@
+     private static final String TAG = "SQLiteQuery";
+ 
+     private final CancellationSignal mCancellationSignal;
++    private Cursor mResult;
+ 
+     SQLiteQuery(SQLiteDatabase db, String query, CancellationSignal cancellationSignal) {
+         super(db, query, null, cancellationSignal);
+ 
+         mCancellationSignal = cancellationSignal;
++    }
++
++    private Cursor result() {
++        if (mCancellationSignal != null) mCancellationSignal.throwIfCanceled();
++        if (mResult == null) {
++            try {
++                mResult = getDatabase().querySql(getSql(), getBindArgs());
++            } catch (SQLiteDatabaseCorruptException ex) {
++                getDatabase().onCorruption();
++                throw ex;
++            }
++        }
++        return mResult;
++    }
++
++    String[] getResultColumnNames() {
++        return result().getColumnNames();
++    }
++
++    void resetResult() {
++        if (mResult != null) {
++            mResult.close();
++            mResult = null;
++        }
++    }
++
++    @Override
++    protected void onAllReferencesReleased() {
++        resetResult();
++        super.onAllReferencesReleased();
+     }
+ 
+     /**
+@@ -59,13 +92,17 @@
+         try {
+             window.acquireReference();
+             try {
+-                int numRows = getSession().executeForCursorWindow(getSql(), getBindArgs(),
+-                        window, startPos, requiredPos, countAllRows, getConnectionFlags(),
+-                        mCancellationSignal);
+-                return numRows;
+-            } catch (SQLiteDatabaseCorruptException ex) {
+-                onCorruption();
+-                throw ex;
++                Cursor result = result();
++                DatabaseUtils.cursorFillWindow(result, startPos, window);
++                if (requiredPos < result.getCount()
++                        && requiredPos >= startPos + window.getNumRows()) {
++                    DatabaseUtils.cursorFillWindow(result, requiredPos, window);
++                    if (window.getNumRows() == 0) {
++                        throw new SQLiteBlobTooBigException("Row does not fit in a cursor window");
++                    }
++                }
++                return countAllRows ? result.getCount()
++                        : window.getStartPosition() + window.getNumRows();
+             } catch (SQLiteException ex) {
+                 Log.e(TAG, "exception: " + ex.getMessage() + "; query: " + getSql());
+                 throw ex;
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDirectCursorDriver.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDirectCursorDriver.java
+@@ -75,7 +75,7 @@
+     }
+ 
+     public void cursorRequeried(Cursor cursor) {
+-        // Do nothing
++        mQuery.resetResult();
+     }
+ 
+     @Override
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteCursor.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteCursor.java
+@@ -20,7 +20,6 @@
+ import android.database.AbstractWindowedCursor;
+ import android.database.CursorWindow;
+ import android.database.DatabaseUtils;
+-import android.os.StrictMode;
+ import android.util.Log;
+ 
+ import com.android.internal.util.Preconditions;
+@@ -104,7 +103,7 @@
+         mColumnNameMap = null;
+         mQuery = query;
+ 
+-        mColumns = query.getColumnNames();
++        mColumns = query.getResultColumnNames();
+     }
+ 
+     /**
+@@ -144,9 +143,6 @@
+             if (mCount == NO_COUNT) {
+                 mCount = mQuery.fillWindow(mWindow, requiredPos, requiredPos, true);
+                 mCursorWindowCapacity = mWindow.getNumRows();
+-                if (SQLiteDebug.NoPreloadHolder.DEBUG_SQL_LOG) {
+-                    Log.d(TAG, "received count(*) from native_fill_window: " + mCount);
+-                }
+             } else {
+                 int startPos = mFillWindowForwardOnly ? requiredPos : DatabaseUtils
+                         .cursorPickFillWindowStartPosition(requiredPos, mCursorWindowCapacity);
+@@ -266,29 +262,4 @@
+     public void setFillWindowForwardOnly(boolean fillWindowForwardOnly) {
+         mFillWindowForwardOnly = fillWindowForwardOnly;
+     }
+-
+-    /**
+-     * Release the native resources, if they haven't been released yet.
+-     */
+-    @Override
+-    protected void finalize() {
+-        try {
+-            // if the cursor hasn't been closed yet, close it first
+-            if (mWindow != null) {
+-                // Report original sql statement
+-                if (StrictMode.vmSqliteObjectLeaksEnabled()) {
+-                    String sql = mQuery.getSql();
+-                    int len = sql.length();
+-                    StrictMode.onSqliteObjectLeaked(
+-                            "Finalizing a Cursor that has not been deactivated or closed. "
+-                            + "database = " + mQuery.getDatabase().getLabel()
+-                            + ", table = " + mEditTable
+-                            + ", query = " + sql.substring(0, (len > 1000) ? 1000 : len),
+-                            null);
+-                }
+-            }
+-        } finally {
+-            super.finalize();
+-        }
+-    }
+ }

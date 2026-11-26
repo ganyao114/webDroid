@@ -99,7 +99,7 @@ jlong FinalizeFamilyBuilder(JNIEnv* env, jclass, jlong id) {
 jlong FontFamilyFinalizer(JNIEnv*, jclass) { return kFinalizeFontFamily; }
 
 void ReleaseAbsentEffect(JNIEnv*, jclass, jlong) {
-    // DrawFilter and PathEffect have no allocating subclasses in this framework build.
+    // DrawFilter has no allocating subclasses in this framework build.
 }
 
 void RegisterGraphicsCompatibility(interp::Vm& vm) {
@@ -120,10 +120,9 @@ void RegisterGraphicsCompatibility(interp::Vm& vm) {
                  Method<AddFamilyFont>(vm, "nAddFont", "(JLjava/nio/ByteBuffer;III)Z"),
                  Method<AddFamilyFont>(vm, "nAddFontWeightStyle", "(JLjava/nio/ByteBuffer;III)Z"),
                  Method<AddFontAxis>(vm, "nAddAxisValue", "(JIF)V"));
-    for (const char* type : {"android/graphics/DrawFilter", "android/graphics/PathEffect"}) {
-        if (vm.HasClass("L" + std::string(type) + ";"))
-            RegisterIfDeclared(vm, type, Method<ReleaseAbsentEffect>(vm, "nativeDestructor", "(J)V"));
-    }
+    if (vm.HasClass("Landroid/graphics/DrawFilter;"))
+        RegisterIfDeclared(vm, "android/graphics/DrawFilter",
+            Method<ReleaseAbsentEffect>(vm, "nativeDestructor", "(J)V"));
 }
 
 } // namespace

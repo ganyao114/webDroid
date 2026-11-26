@@ -20,6 +20,7 @@ Handle get_current_context();
 Handle get_current_surface(int32_t which);
 bool initialize(Handle display, int32_t* major, int32_t* minor);
 bool choose_config(Handle display, Attributes attributes, Handle& match);
+bool get_config_attrib(Handle display, Handle config, int32_t attribute, int32_t& value);
 Handle create_window_surface(Handle display, Handle config, uint64_t window, Attributes attributes);
 Handle create_pbuffer_surface(Handle display, Handle config, Attributes attributes);
 Handle create_context(Handle display, Handle config, Handle share, Attributes attributes);

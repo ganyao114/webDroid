@@ -1,0 +1,33 @@
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/WifiManager.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/WifiManager.java
+@@ -29,6 +29,30 @@
+     public static final int WIFI_STATE_UNKNOWN = 4;
+     public static final String UNKNOWN_SSID = "<unknown ssid>";
+ 
++    private static final int MIN_RSSI = -100;
++    private static final int MAX_RSSI = -55;
++
++    /**
++     * Calculates the level of the signal. This should be used any time a signal
++     * is being shown.
++     *
++     * @param rssi The power of the signal measured in RSSI.
++     * @param numLevels The number of levels to consider in the calculated level.
++     * @return A level of the signal, given in the range of 0 to numLevels-1 (both inclusive).
++     */
++    @Deprecated
++    public static int calculateSignalLevel(int rssi, int numLevels) {
++        if (rssi <= MIN_RSSI) {
++            return 0;
++        } else if (rssi >= MAX_RSSI) {
++            return numLevels - 1;
++        } else {
++            float inputRange = (MAX_RSSI - MIN_RSSI);
++            float outputRange = (numLevels - 1);
++            return (int)((float)(rssi - MIN_RSSI) * outputRange / inputRange);
++        }
++    }
++
+     private final Context mContext;
+ 
+     /** @hide */

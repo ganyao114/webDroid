@@ -533,10 +533,12 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyHandlerThread") == 1, "HandlerThread signals a waiting caller and resumes its callback");
     Require(ReadInt(vm, "verifyNestedWorkerLooper") == 1, "A nested worker Looper blocks until the queue quits");
     Require(ReadInt(vm, "verifyNestedThreadWait") == 1, "A worker can wait after notifying an outer monitor waiter");
+    Require(ReadInt(vm, "verifySynchronizedWorkerSleep") == 1, "A worker can sleep inside a synchronized method");
     Require(ReadInt(vm, "verifyUncaughtWorkerException") == 1, "A throwing uncaught-exception handler stays on its worker");
     Require(ReadInt(vm, "verifyReadyParkedCaller") == 1, "An unparked caller resumes before unrelated ready workers");
     Require(ReadInt(vm, "verifySuspendedMonitorOwnership") == 1, "A parked worker retains its other monitors");
     Require(ReadInt(vm, "verifyPathMeasure") == 1, "PathMeasure samples, trims, and advances contours");
+    Require(ReadInt(vm, "verifyDashPathEffect") == 1, "DashPathEffect paints dashes and leaves transparent gaps");
     Require(ReadInt(vm, "verifyLinkedTransferQueue") == 1, "A transfer queue handles timeouts and hands an item to a worker");
     Require(ReadInt(vm, "verifyReferenceQueue") == 1, "ReferenceQueue wakes its removal consumer and preserves FIFO state");
     Require(ReadInt(vm, "verifyForkJoin") == 1, "ForkJoin workers join, complete, and compensate for blocking");
@@ -554,6 +556,9 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyStreamingCharsetEncoder") == 1, "Streaming encoding preserves buffer positions and errors");
     Require(ReadInt(vm, "verifyCaseInsensitiveHeaders") == 1, "HTTP headers support case-insensitive lookup and ordering");
     Require(ReadInt(vm, "verifyStringBuilderReplacement") == 1, "StringBuilder replaces the clamped range in place");
+    Require(vm.CallStatic("Ljava/lang/Long;", "rotateLeft", "(JI)J",
+                          std::array{Value::Long(1), Value::Int(-1)}).bits() == (uint64_t{1} << 63),
+            "Long.rotateLeft wraps negative rotation distances");
     Require(ReadInt(vm, "verifyTlsTrustProvider") == 1, "JSSE loads the CA store and initializes a BoringSSL client socket");
     Require(ReadInt(vm, "verifyWebp") == 1, "BitmapFactory decodes WebP bounds, color and transparency");
     Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO paths and directory operations share the guest file system");
@@ -561,6 +566,8 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
     Require(ReadInt(vm, "verifyFieldReflection") == 1, "Field reflection reads DEX metadata and respects final fields");
+    Require(ReadInt(vm, "verifyReflectiveArrayStore") == 1,
+            "Reflective array stores use reference checks and primitive widening");
     vm.SetAndroidTargetSdkVersion(34);
     Require(ReadInt(vm, "verifyLegacyFieldReflection") == 1, "Legacy Android apps can reflectively update static final fields");
     vm.SetAndroidTargetSdkVersion(0);
@@ -626,7 +633,11 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyResultReceiver") == 1, "Parcel ResultReceiver delivers results on its Handler");
     Require(ReadInt(vm, "verifyRunningTask") == 1, "ActivityManager reports the current embedded task");
     Require(ReadInt(vm, "verifyHostedNetworkServices") == 1, "Hosted Wi-Fi and telephony services and network interfaces resolve");
+    Require(ReadInt(vm, "verifySQLiteCursorFactories") == 1,
+            "SQLite queries use the selected cursor factory and its bindings");
     Require(ReadInt(vm, "verifyProviderQuery") == 1, "ContentResolver queries installed providers in its user");
+    Require(ReadInt(vm, "verifyResolverMissingProvider") == 1,
+            "ContentResolver reports a missing asset with FileNotFoundException");
     Require(ReadInt(vm, "verifyManifestServiceProcess") == 1, "Only services assigned to the current process start locally");
     Require(ReadBool(vm, "resourcesVerified"),
             "Compiled resources, styles, included layout, and merge inflated");

@@ -1316,7 +1316,10 @@ const Field& InstallThread(Runtime& vm) {
   constexpr auto kString = "Ljava/lang/String;";
   auto& handler = cl.Define(kHandler, kObject, art::kAccInterface | art::kAccAbstract);
   cl.AddMethod(handler, "uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", art::kAccAbstract);
-  auto& thread = cl.Define(kThread, kObject, 0, {"Ljava/lang/Runnable;"});
+  auto& thread = cl.Define(kThread, kObject, 0);
+  // Standalone DEX programs can use Thread without loading the framework DEX.
+  static constexpr std::string_view thread_interfaces[]{"Ljava/lang/Runnable;"};
+  thread.optional_boot_interfaces = thread_interfaces;
   auto& main = cl.AddField(thread, "mainThread", kThread, true);
   auto& current = cl.AddField(thread, "currentThread", kThread, true);
   vm.current_thread_field = &current;
@@ -1549,18 +1552,25 @@ const Field& InstallThread(Runtime& vm) {
         const auto millis = a[0].j();
         if (millis < 0) vm.Fail("Ljava/lang/IllegalArgumentException;", "Negative sleep time");
         if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
-        if (millis > 0 && vm.active_worker) {
-          vm.SuspendWorker(std::min<int64_t>(millis, INT64_MAX / 1'000'000) * 1'000'000, true);
+        if (millis == 0) {
+          std::this_thread::yield();
+          return Value{};
         }
-        if (millis == 0) std::this_thread::yield();
-        else {
-          const auto seconds = std::chrono::seconds(millis / 1000);
-          // Chunk the wait to keep conversions to nanoseconds representable.
-          constexpr auto chunk = std::chrono::hours(1);
-          for (auto remaining = seconds; remaining > std::chrono::seconds::zero(); remaining -= chunk) {
-            std::this_thread::sleep_for(std::min(remaining, std::chrono::seconds(chunk)));
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(millis % 1000));
+        const auto nanos = std::min<int64_t>(millis, INT64_MAX / 1'000'000) * 1'000'000;
+        vm.TrySuspendWorker(nanos, true, nullptr);
+        // Retain the caller's monitors and native frames while other workers run.
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto delay = std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(nanos));
+        const auto deadline = start + std::min(delay, Clock::time_point::max() - start);
+        while (Clock::now() < deadline) {
+          const auto native = vm.RunReadyNativeThreads();
+          if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
+          const auto managed = vm.NextThreadWakeup();
+          const auto until = std::min({deadline, native.value_or(deadline), managed.value_or(deadline)});
+          if (until > Clock::now()) std::this_thread::sleep_until(until);
+          if (managed && *managed <= until && Clock::now() < deadline) vm.RunReadyThreads();
+          if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
         }
         return Value{};
       });

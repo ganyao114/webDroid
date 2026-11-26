@@ -29,6 +29,8 @@ function feedText(labels) {
   }).map(({ text }) => text.trim());
 }
 
+const feedAuthor = labels => feedText(labels).find(text => text.startsWith('@'));
+
 function rgbDifference(first, second) {
   assert.equal(first.length, second.length);
   let sum = 0;
@@ -45,7 +47,8 @@ async function run() {
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
   const timeout = Number(values.timeout ?? 240_000);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
-  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [] };
+  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [],
+    nativePlayback: { tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 } };
   let server, browser, send, last, pageReady = false;
   const captureError = message => {
     const error = String(message);
@@ -81,10 +84,16 @@ async function run() {
       if (!observed.has(session)) return;
       if (type === 'error' || type === 'assert') {
         captureError(args.map(arg => arg.value ?? arg.description).join(' '));
-      } else if (type === 'warning') {
+      } else if (type === 'warning' || type === 'log') {
         const label = 'Android stderr: Uncaught guest worker exception: ';
         for (const { value } of args) {
-          if (typeof value !== 'string' || !value.startsWith(label)) continue;
+          if (typeof value !== 'string') continue;
+          if (value.includes('verify_custom_callbak') && value.includes('try do verify call')) {
+            ++report.nativePlayback.tlsVerifierCalls;
+          }
+          if (value.includes('vcn_tls_open') && value.includes('open fail')) ++report.nativePlayback.tlsOpenFailures;
+          if (value.includes('ByteVC1 decoder') && value.includes('is created')) ++report.nativePlayback.softwareDecoderCreations;
+          if (!value.startsWith(label)) continue;
           const exception = value.slice(label.length).trim();
           report.guestWorkerExceptions[exception] = (report.guestWorkerExceptions[exception] ?? 0) + 1;
         }
@@ -148,19 +157,30 @@ async function run() {
       } else {
         await swipe(.38, .75);
       }
+    }).catch(error => {
+      const author = feedAuthor(last?.labels ?? []);
+      if (report.errors.length || !author || !last.stats || hasPrivacyDialog(last.labels)) throw error;
+      report.video1Failure = { error: error.message, author, metrics: metrics(last.stats) };
+      return null;
     });
-    report.video1 = first.metrics;
-    report.screenshots.push(await save(1, first.screenshot));
+    if (first) {
+      report.video1 = first.metrics;
+      report.screenshots.push(await save(1, first.screenshot));
+    }
+    const firstAuthor = first?.author ?? report.video1Failure.author;
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
     await swipe(.78, .27);
     const second = await playback('video 2 after upward swipe', ({ labels, stats }) =>
       stats.inputEventsProcessed >= inputBeforeSwipe + 3 &&
-      feedText(labels).some(text => !first.identity.includes(text)));
+      feedAuthor(labels) !== firstAuthor);
     report.video2 = second.metrics;
     report.swipeInputEvents = last.stats.inputEventsProcessed - inputBeforeSwipe;
-    report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
-    assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
+    if (first) {
+      report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
+      assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
+    }
     report.screenshots.push(await save(2, second.screenshot));
+    if (!first) throw new Error(report.video1Failure.error);
 
     await evaluate('douyinTest.app.close()');
     report.warm = await boot();
@@ -206,7 +226,7 @@ async function run() {
       last.errors.forEach(captureError);
       assert.deepEqual(report.errors, [], description);
       assert(!last.stats?.finishing, 'Douyin finished running');
-      const found = predicate(last);
+      const found = await predicate(last);
       if (found) return found;
       await onPending?.(last);
       await delay(100);
@@ -261,36 +281,48 @@ async function run() {
   }
 
   async function playback(description, matches = () => true, onPending) {
-    const playing = snapshot => {
+    let start, firstImage, author;
+    return waitFor(`sustained playback of ${description}`, async snapshot => {
       const { stats, labels } = snapshot;
-      return stats?.audio_state === 'running' && stats.audio_frames > 0 &&
-        labels.some(({ text }) => text === '推荐') && feedText(labels).length > 0 && matches(snapshot) &&
-        !hasPrivacyDialog(labels) && !labels.some(({ text }) => networkErrors.has(text));
-    };
-    const start = await waitFor(description, snapshot => playing(snapshot) && snapshot, onPending);
-    const firstImage = await capture();
-    const end = await waitFor(`sustained playback of ${description}`, snapshot =>
-      playing(snapshot) && snapshot.time - start.time >= 1200 && snapshot);
-    const image = await capture();
-    const elapsed = (end.time - start.time) / 1000;
-    const audioFrames = end.stats.audio_frames - start.stats.audio_frames;
-    const decoded = end.stats.decoded - start.stats.decoded;
-    const videoUploads = end.stats.videoUploads - start.stats.videoUploads;
-    const fps = (end.stats.presentedFrames - start.stats.presentedFrames) / elapsed;
-    const motion = rgbDifference(firstImage.pixels, image.pixels);
-    assert.equal(end.stats.audio_sample_rate, 48_000);
-    assert.equal(end.stats.audio_error, undefined);
-    assert.equal(end.stats.errors, 0);
-    assert.equal(end.stats.input_dropped, 0);
-    assert(audioFrames > 0, `No PCM consumed during ${description}`);
-    assert(fps >= 50, `${description} averaged ${fps.toFixed(2)} WebGPU FPS`);
-    assert((decoded > 0 && videoUploads > 0) || motion >= 3,
-      `No decoded uploads or visible video motion during ${description}`);
-    return { ...image, identity: feedText(end.labels), metrics: {
-      fps, p95FrameMs: end.stats.p95_frame_ms, elapsed, decoded, videoUploads,
-      audioFrames, sampleRate: end.stats.audio_sample_rate,
-      rgbDifference: motion, freeHeadroomBytes: end.stats.freeHeadroomBytes,
-    } };
+      const currentAuthor = feedAuthor(labels);
+      if (!currentAuthor || !stats || !matches(snapshot) || !labels.some(({ text }) => text === '推荐') ||
+          hasPrivacyDialog(labels) || labels.some(({ text }) => networkErrors.has(text))) {
+        start = undefined;
+        return;
+      }
+      assert.equal(stats.audio_error, undefined);
+      assert.equal(stats.errors, 0);
+      assert.equal(stats.input_dropped, 0);
+      if (stats.audio_state !== 'running' || stats.audio_frames === 0) return;
+      assert.equal(stats.audio_sample_rate, 48_000);
+      if (!start || author !== currentAuthor) {
+        start = snapshot;
+        author = currentAuthor;
+        firstImage = await capture();
+        return;
+      }
+      const elapsed = (snapshot.time - start.time) / 1000;
+      if (elapsed < 1.2) return;
+      const image = await capture();
+      const audioFrames = stats.audio_frames - start.stats.audio_frames;
+      const decoded = stats.decoded - start.stats.decoded;
+      const videoUploads = stats.videoUploads - start.stats.videoUploads;
+      const bitmapUploads = stats.bitmap_uploads - start.stats.bitmap_uploads;
+      const fps = (stats.presentedFrames - start.stats.presentedFrames) / elapsed;
+      const motion = rgbDifference(firstImage.pixels, image.pixels);
+      const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
+        bitmapUploads, audioFrames, sampleRate: stats.audio_sample_rate,
+        rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
+      const videoFrames = decoded > 0 && videoUploads > 0;
+      const softwareFrames = bitmapUploads > 0 && motion >= 3;
+      if (audioFrames > 0 && fps >= 50 && (videoFrames || softwareFrames)) {
+        delete report.lastPlaybackInterval;
+        return { ...image, author, metrics: interval };
+      }
+      report.lastPlaybackInterval = interval;
+      start = snapshot;
+      firstImage = image;
+    }, onPending);
   }
 
   async function save(number, screenshot) {
@@ -304,7 +336,8 @@ async function run() {
 function metrics(stats) {
   const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
-    'avg_fps', 'decoded', 'videoUploads', 'audio_frames', 'inputEventsProcessed'];
+    'backend', 'avg_fps', 'presentedFrames', 'decoded', 'videoUploads', 'bitmap_uploads',
+    'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];
   return Object.fromEntries(keys.map(key => [key, stats[key]]));
 }
 

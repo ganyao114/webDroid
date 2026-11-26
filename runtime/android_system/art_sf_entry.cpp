@@ -109,7 +109,7 @@ int32_t wa_system_art_register_resource_natives(void) {
 }
 
 int32_t wa_system_art_mount_apk(const uint8_t* bytes, size_t len, char* path, size_t cap) {
-    return ArtCall([&] {
+    return ArtCall([&]() -> int32_t {
         if (!path || !cap) return WA_ERR_INVALID;
         path[0] = '\0';
         if (!bytes || !len || len > static_cast<size_t>(std::numeric_limits<ssize_t>::max())) {
@@ -119,14 +119,14 @@ int32_t wa_system_art_mount_apk(const uint8_t* bytes, size_t len, char* path, si
         auto& session = ActiveArt();
         session.vm.RegisterResourceNatives();
         auto mounted = std::make_unique<MountedApk>(std::span(bytes, len));
+        if (std::string_view(mounted->path()).size() >= cap) return WA_ERR_OVERFLOW;
         wa::interp::ScopedHandleScope roots(session.vm);
         const auto arg = roots.Hold(Value::Ref(session.vm.NewString(mounted->path())));
         auto* assets = roots.Hold(session.vm.CallStatic(kApkAssets, "loadFromPath",
             "(Ljava/lang/String;)Landroid/content/res/ApkAssets;", std::array{arg}).ref());
         session.vm.CallVirtual(assets, "close", "()V");
         session.mounts.push_back(std::move(mounted));
-        CopyText(session.mounts.back()->path(), path, cap);
-        return WA_OK;
+        return CopyText(session.mounts.back()->path(), path, cap);
     });
 }
 

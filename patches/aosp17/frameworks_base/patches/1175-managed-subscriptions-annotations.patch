@@ -1,0 +1,18 @@
+--- a/frameworks/base/core/java/android/app/admin/ManagedSubscriptionsPolicy.java
++++ b/frameworks/base/core/java/android/app/admin/ManagedSubscriptionsPolicy.java
+@@ -17,13 +17,12 @@
+ package android.app.admin;
+ 
+ import android.annotation.IntDef;
++import android.annotation.NonNull;
++import android.annotation.Nullable;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.text.TextUtils;
+ import android.util.Log;
+ 
+-import androidx.annotation.NonNull;
+-import androidx.annotation.Nullable;
+-
+ import com.android.modules.utils.TypedXmlPullParser;
+ import com.android.modules.utils.TypedXmlSerializer;

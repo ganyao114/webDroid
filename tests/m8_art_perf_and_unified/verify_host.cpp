@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     Load(argv[2]);
     Load(argv[3]);
     const auto apk = File(argv[4]);
-    std::array<char, 64> path{};
+    std::array<char, 4096> path{};
     Check(wa_system_art_mount_apk(apk.data(), apk.size(), path.data(), path.size()) == WA_OK, "Mount APK through JNI");
     Check(std::filesystem::file_size(path.data()) == apk.size(), "Mounted APK byte count");
     Check(Stat("apkAssetsNativeCalls") >= 3, "AOSP ApkAssets JNI calls");

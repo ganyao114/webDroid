@@ -3760,6 +3760,8 @@ void InstallNumbers(Runtime& vm) {
       [radix_text](Runtime& vm, Object*, Values a) { return radix_text(vm, a[0].j(), a[1].i()); });
   cl.AddMethod(lng, "bitCount", "(J)I", art::kAccStatic,
       [](Runtime&, Object*, Values a) { return Value::Int(std::popcount(static_cast<uint64_t>(a[0].j()))); });
+  cl.AddMethod(lng, "rotateLeft", "(JI)J", art::kAccStatic,
+      [](Runtime&, Object*, Values a) { return Value::Bits(std::rotl(a[0].bits(), a[1].i())); });
   cl.AddMethod(lng, "rotateRight", "(JI)J", art::kAccStatic,
       [](Runtime&, Object*, Values a) { return Value::Bits(std::rotr(a[0].bits(), a[1].i())); });
   const Builtin parse_int = [](Runtime& vm, Object*, Values a) {
@@ -4148,6 +4150,15 @@ void Runtime::InstallBootClasses() {
   InstallUnicodeScript(linker);
   InstallCollections(*this);
   InstallPlatform(*this);
+  auto& reflect_array = linker.Resolve("Ljava/lang/reflect/Array;");
+  linker.AddMethod(reflect_array, "set", "(Ljava/lang/Object;ILjava/lang/Object;)V", art::kAccStatic,
+      [](Runtime& vm, Object*, Values args) {
+        auto& array = vm.NonNull(args[0].ref());
+        auto* component = array.type->component;
+        if (!component) vm.Fail("Ljava/lang/IllegalArgumentException;", "Argument is not an array");
+        vm.StoreArrayElement(array, args[1].i(), ReflectArgument(vm, args[2], *component));
+        return Value{};
+      });
 }
 
 }  // namespace wa::interp

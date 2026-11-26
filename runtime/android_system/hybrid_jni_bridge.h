@@ -88,9 +88,16 @@ class HybridJniBridge {
         jobject canvas = nullptr;
         jobject bitmap = nullptr;
         unsigned references = 1;
+        int32_t connected_api = 0;
+        int32_t format = 1; // WINDOW_FORMAT_RGBA_8888
+        std::unique_ptr<interp::DirectBufferMemory> abi;
         std::unique_ptr<interp::DirectBufferMemory> pixels;
     };
-    enum class WindowOp { FromSurface, Acquire, Release, Width, Height, Format, Geometry, Lock, Post };
+    struct NativeWindowHooks {
+        uint64_t acquire, release, query, perform, unsupported;
+    } window_hooks_{};
+    enum class WindowOp { FromSurface, Acquire, Release, Width, Height, Format, Geometry, Lock, Post,
+                          Query, Perform, Unsupported };
 
     class Frame;
     static int32_t Trampoline(wa_host_call_ctx_t* ctx, void* user);

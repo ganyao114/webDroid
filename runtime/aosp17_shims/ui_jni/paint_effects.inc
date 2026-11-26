@@ -1,6 +1,32 @@
 namespace {
 
 using ShaderPeer = std::shared_ptr<const ShaderData>;
+using DashPeer = std::shared_ptr<const DashPathData>;
+
+jlong CreateDashPathEffect(JNIEnv* env, jclass, jfloatArray intervals, jfloat phase) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !intervals || !std::isfinite(phase)) return 0;
+        const auto size = env->GetArrayLength(intervals);
+        if (size < 2 || size % 2) return 0;
+        DashPathData data{std::vector<float>(size)};
+        env->GetFloatArrayRegion(intervals, 0, size, data.intervals.data());
+        if (env->ExceptionCheck()) return 0;
+        double period = 0;
+        for (float interval : data.intervals) {
+            if (interval < 0 || !std::isfinite(interval)) return 0;
+            period += interval;
+        }
+        if (period == 0) return 0;
+        data.phase = std::fmod(double(phase), period);
+        if (data.phase < 0) data.phase += period;
+        return Peers<DashPeer, &State::dash_effects>(*state).Insert(std::make_shared<DashPathData>(std::move(data)));
+    });
+}
+
+void ReleasePathEffect(JNIEnv* env, jclass, jlong handle) {
+    if (auto* state = GetState(env); state && state->dash_effects) state->dash_effects->Erase(handle);
+}
 
 jlong StoreShader(State& state, ShaderData shader) {
     return Peers<ShaderPeer, &State::shaders>(state).Insert(
@@ -259,6 +285,11 @@ void RetainColorFilter(JNIEnv*, jclass, jobject, jlong) {
 }
 
 void RegisterPaintEffects(interp::Vm& vm) {
+    if (vm.HasClass("Landroid/graphics/DashPathEffect;"))
+        Register(vm, "android/graphics/DashPathEffect", Method<CreateDashPathEffect>(vm, "nativeCreate", "([FF)J"));
+    if (vm.HasClass("Landroid/graphics/PathEffect;"))
+        RegisterIfDeclared(vm, "android/graphics/PathEffect",
+            Method<ReleasePathEffect>(vm, "nativeDestructor", "(J)V"));
     if (vm.HasClass("Landroid/graphics/ColorFilter;"))
         RegisterIfDeclared(vm, "android/graphics/ColorFilter",
             Method<RetainColorFilter>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/ColorFilter;J)V"));

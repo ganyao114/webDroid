@@ -96,9 +96,13 @@ public final class HybridActivity extends Activity {
         texture.setDefaultBufferSize(3, 2);
         Surface surface = new Surface(texture);
         try {
-            check(HybridBridge.postSurface(surface), "NDK window buffer post");
-            Bitmap posted = (Bitmap) Surface.class.getMethod("getEmbeddedBitmap").invoke(surface);
+            java.lang.reflect.Method getBitmap = Surface.class.getMethod("getEmbeddedBitmap");
+            check(HybridBridge.postSurface(surface, false), "NDK RGBA window buffer post");
+            Bitmap posted = (Bitmap) getBitmap.invoke(surface);
             check(posted.getPixel(1, 0) == 0xff556677, "NDK window writes the presented bitmap");
+            check(HybridBridge.postSurface(surface, true), "NDK RGB565 window buffer post");
+            Bitmap packed = (Bitmap) getBitmap.invoke(surface);
+            check(packed.getPixel(1, 0) == 0xffff00ff, "NDK RGB565 buffer converts to the presented bitmap");
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         } finally {

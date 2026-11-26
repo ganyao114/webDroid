@@ -37,6 +37,8 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.content.res.XmlResourceParser;
 import android.database.Cursor;
+import android.database.sqlite.SQLiteCursor;
+import android.database.sqlite.SQLiteDatabase;
 import android.graphics.BitmapFactory;
 import android.graphics.Path;
 import android.graphics.PathMeasure;
@@ -801,6 +803,18 @@ public final class SmokeActivity extends Activity {
         return finished.block(100) && result.get() == 42 ? 1 : 0;
     }
 
+    private static synchronized boolean sleepHoldingMonitor() throws InterruptedException {
+        long before = System.nanoTime();
+        Thread.sleep(2);
+        return Thread.holdsLock(SmokeActivity.class) && System.nanoTime() - before >= 1_000_000;
+    }
+
+    public static int verifySynchronizedWorkerSleep() throws Exception {
+        var task = new FutureTask<>(SmokeActivity::sleepHoldingMonitor);
+        new Thread(task).start();
+        return task.get(100, TimeUnit.MILLISECONDS) ? 1 : 0;
+    }
+
     public static int verifyLinkedTransferQueue() throws InterruptedException {
         var queue = new LinkedTransferQueue<Integer>();
         if (queue.tryTransfer(1, 1, TimeUnit.MILLISECONDS)) return 0;
@@ -883,6 +897,16 @@ public final class SmokeActivity extends Activity {
         if (!measure.nextContour() || !measure.isClosed() || measure.getLength() != 4 || measure.nextContour()) return 0;
         measure.setPath(path, true);
         return measure.isClosed() && measure.getLength() == 10 ? 1 : 0;
+    }
+
+    public static int verifyDashPathEffect() {
+        var bitmap = android.graphics.Bitmap.createBitmap(28, 5, android.graphics.Bitmap.Config.ARGB_8888);
+        var paint = new android.graphics.Paint();
+        paint.setStrokeWidth(2);
+        paint.setPathEffect(new android.graphics.DashPathEffect(new float[] {4, 3}, 0));
+        new android.graphics.Canvas(bitmap).drawLine(0, 2, 28, 2, paint);
+        return bitmap.getPixel(2, 2) == 0xff000000 && bitmap.getPixel(5, 2) == 0
+                && bitmap.getPixel(9, 2) == 0xff000000 ? 1 : 0;
     }
 
     public static int verifyLocalMediaSession() {
@@ -983,6 +1007,22 @@ public final class SmokeActivity extends Activity {
                 && resolver.query(Uri.parse("content://10@org.wasmandroid.uismoke.default"), null, null, null, null) == null
                 && resolver.query(Uri.parse("content://org.wasmandroid.uismoke.remote"), null, null, null, null) == null
                 && providerQueries == 1 ? 1 : 0;
+    }
+
+    public static int verifyResolverMissingProvider() {
+        var resolver = active.getContentResolver();
+        var uri = Uri.parse("https://example.test/asset");
+        try {
+            resolver.openAssetFileDescriptor(uri, "r");
+            return 0;
+        } catch (java.io.FileNotFoundException expected) {
+            try {
+                resolver.openTypedAssetFileDescriptor(uri, "video/*", null);
+                return 0;
+            } catch (java.io.FileNotFoundException alsoExpected) {
+                return 1;
+            }
+        }
     }
 
     public static class MainService extends android.app.Service {
@@ -1156,6 +1196,39 @@ public final class SmokeActivity extends Activity {
         return builder.replace(1, 8, "xy") == builder && "axy".contentEquals(builder) ? 1 : 0;
     }
 
+    public static int verifySQLiteCursorFactories() {
+        SQLiteDatabase.CursorFactory defaultFactory = (db, driver, table, query) -> {
+            query.bindLong(1, 1);
+            return new SQLiteCursor(driver, table, query);
+        };
+        SQLiteDatabase.CursorFactory override = (db, driver, table, query) -> {
+            if (!"items".equals(table)) throw new AssertionError("Cursor edit table was lost");
+            query.bindLong(1, 2);
+            return new SQLiteCursor(driver, table, query);
+        };
+        try (SQLiteDatabase db = SQLiteDatabase.create(defaultFactory)) {
+            db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)");
+            db.execSQL("INSERT INTO items VALUES (1, 'first')");
+            db.execSQL("INSERT INTO items VALUES (2, 'second')");
+            String sql = "SELECT title FROM items WHERE id = ?";
+            try (Cursor cursor = db.rawQuery(sql, null)) {
+                if (!cursor.moveToFirst() || !"first".equals(cursor.getString(0))) return 0;
+            }
+            try (Cursor result = db.rawQueryWithFactory(override, sql, null, "items")) {
+                if (!(result instanceof SQLiteCursor cursor) || cursor.getDatabase() != db
+                        || cursor.getPosition() != -1 || !cursor.moveToFirst()
+                        || !"second".equals(cursor.getString(0))) return 0;
+                cursor.setSelectionArguments(new String[] { "1" });
+                if (!cursor.requery() || !cursor.moveToFirst()
+                        || !"first".equals(cursor.getString(0))) return 0;
+            }
+            db.execSQL("DELETE FROM items");
+            try (Cursor cursor = db.rawQuery("SELECT title FROM items WHERE id = ?", null)) {
+                return cursor.getCount() == 0 ? 1 : 0;
+            }
+        }
+    }
+
     public static int verifyWebp() {
         // Lossless 2-by-1 image with one translucent and one opaque pixel.
         byte[] webp = {
@@ -1191,6 +1264,8 @@ public final class SmokeActivity extends Activity {
         return dir.toFile().delete() && dir.getParent().toFile().delete() ? 1 : 0;
     }
     public static int verifyOsStat() throws java.io.IOException, android.system.ErrnoException {
+        if (android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) != 4096L
+                || android.system.Os.sysconf(android.system.OsConstants._SC_PAGE_SIZE) != 4096L) return 0;
         var dir = new java.io.File("/data/stat-probe");
         if (!dir.mkdir()) return 0;
         var file = new java.io.File(dir, "file");
@@ -1313,6 +1388,20 @@ public final class SmokeActivity extends Activity {
             field.setInt(null, 42);
             return 0;
         } catch (IllegalAccessException expected) {
+            return 1;
+        }
+    }
+
+    public static int verifyReflectiveArrayStore() {
+        long[] numbers = new long[1];
+        java.lang.reflect.Array.set(numbers, 0, Integer.valueOf(42));
+        String[] strings = new String[1];
+        java.lang.reflect.Array.set(strings, 0, "value");
+        if (numbers[0] != 42 || !"value".equals(strings[0])) return 0;
+        try {
+            java.lang.reflect.Array.set(strings, 0, Integer.valueOf(42));
+            return 0;
+        } catch (IllegalArgumentException expected) {
             return 1;
         }
     }

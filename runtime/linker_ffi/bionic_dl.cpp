@@ -121,14 +121,22 @@ void AuxVal(wa_host_call_ctx_t& ctx) {
     case 6:
         ctx.ret0 = WA_PAGE_SIZE;
         break; // AT_PAGESZ
+    case 16: // AT_HWCAP
+        // Linux AArch64 HWCAP values for the floating-point, NEON and crypto
+        // instructions supported by the guest decoder on both hosts.
+        if (ctx.arch == WA_ARCH_ARM64) {
+            constexpr auto fp = 1u << 0, asimd = 1u << 1, aes = 1u << 3,
+                           pmull = 1u << 4, sha1 = 1u << 5, sha2 = 1u << 6;
+            ctx.ret0 = fp | asimd | aes | pmull | sha1 | sha2;
+        }
+        break;
     case 11:
     case 12:
     case 13:
     case 14: // UIDs and GIDs
-    case 16:
     case 23:
     case 26:
-        break; // HWCAP, SECURE, HWCAP2
+        break; // AT_SECURE, AT_HWCAP2
     default:
         SetErrno(*ctx.dbt, GuestErrno(ENOENT));
         break;

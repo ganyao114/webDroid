@@ -135,7 +135,7 @@ if(EMSCRIPTEN)
     endif()
     list(JOIN exports "," exports)
 
-    function(wa_add_android_system_wasm target memory)
+    function(wa_add_android_system_wasm target memory stack)
         add_executable(${target} system_entry.cpp)
         set_target_properties(${target} PROPERTIES SUFFIX ".mjs"
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -145,7 +145,7 @@ if(EMSCRIPTEN)
             --no-entry -O3 -flto=thin
             -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
             -sUSE_WEBGL2=1 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 -sSHARED_MEMORY=1
-            -sALLOW_MEMORY_GROWTH=0 "-sINITIAL_MEMORY=${memory}" -sSTACK_SIZE=1048576
+            -sALLOW_MEMORY_GROWTH=0 "-sINITIAL_MEMORY=${memory}" "-sSTACK_SIZE=${stack}"
             -sABORTING_MALLOC=0
             "-sEXPORTED_FUNCTIONS=${exports}" "-sEXPORTED_RUNTIME_METHODS=${runtime_methods}")
         if(TARGET wa_android_system_apk)
@@ -163,14 +163,17 @@ if(EMSCRIPTEN)
         endif()
     endfunction()
 
-    wa_add_android_system_wasm(android_system 268435456)
+    wa_add_android_system_wasm(android_system 268435456 1048576)
     if(TARGET wa_android_system_apk)
         option(WA_BUILD_LARGE_APK "Build the separate large-APK Wasm32 runtime" ON)
     endif()
     if(TARGET wa_android_system_apk AND WA_BUILD_LARGE_APK)
         set(WA_LARGE_APK_MEMORY_MIB 768 CACHE STRING "Fixed Wasm32 heap size for large APKs in MiB")
         math(EXPR wa_large_apk_memory "${WA_LARGE_APK_MEMORY_MIB} * 1024 * 1024")
-        wa_add_android_system_wasm(android_system_large ${wa_large_apk_memory})
+        # ART-to-JNI callbacks and cooperative guest thread dispatch share
+        # this stack with the interpreter. Reserve space for their nesting.
+        wa_add_android_system_wasm(android_system_large ${wa_large_apk_memory} 8388608)
+        target_link_options(android_system_large PRIVATE -sSTACK_OVERFLOW_CHECK=1)
 
         # The large profile needs Bionic's existing fts wrappers. Emscripten's
         # musl sysroot does not supply fts(3), so link the portable implementation.

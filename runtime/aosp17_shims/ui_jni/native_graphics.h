@@ -94,6 +94,11 @@ struct FontVariation {
     std::optional<bool> italic;
 };
 
+struct DashPathData {
+    std::vector<float> intervals;
+    double phase = 0;
+};
+
 struct PaintData {
     uint32_t color = 0xff000000u;
     jint flags = 0, style = 0, align = 0, cap = 0, join = 0;
@@ -105,6 +110,7 @@ struct PaintData {
     uint32_t shadow_color = 0;
     jlong shader_handle = 0, color_filter = 0, mask_filter = 0, path_effect = 0, typeface = 0;
     std::shared_ptr<const ShaderData> shader;
+    std::shared_ptr<const DashPathData> dash_effect;
     std::string features;
     FontVariation variation;
 

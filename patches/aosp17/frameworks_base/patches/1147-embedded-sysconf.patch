@@ -9,11 +9,13 @@
  }
 --- a/libcore/luni/src/main/java/android/system/OsConstants.java
 +++ b/libcore/luni/src/main/java/android/system/OsConstants.java
-@@ -764,6 +764,8 @@
+@@ -764,6 +764,10 @@
      @SystemApi(client = MODULE_LIBRARIES)
      public static final int SPLICE_F_MORE;
      public static final int STDERR_FILENO;
 +    public static final int _SC_CLK_TCK = 0x0006;
++    public static final int _SC_PAGESIZE = 0x0027;
++    public static final int _SC_PAGE_SIZE = 0x0028;
 +
      public static final int STDIN_FILENO;
      public static final int STDOUT_FILENO;

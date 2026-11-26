@@ -112,7 +112,7 @@ export class TextureSources {
   bitmap(id) {
     const old = this.cached.get(id);
     if (old?.frame === this.frame) return old.texture;
-    const p = this.module._wa_bitmap_acquire(this.bitmaps, id);
+    const p = this.module._wa_bitmap_acquire(this.bitmaps, id) >>> 0;
     if (!p) return null;
     const m = this.memory.refresh();
     try {
@@ -170,7 +170,7 @@ export class DisplayListRenderer {
   constructor(memory, scene, backend, { codec, webview } = {}) {
     this.packet = new FramePacket(memory);
     this.backend = backend;
-    this.atlas = new AtlasCache(backend, memory.module._wa_sf_font_metrics(scene));
+    this.atlas = new AtlasCache(backend, memory.module._wa_sf_font_metrics(scene) >>> 0);
     this.textures = new TextureSources(backend, memory, scene, codec);
     this.webview = webview;
     this.instances = new Float32Array(256 * INSTANCE_FLOATS);

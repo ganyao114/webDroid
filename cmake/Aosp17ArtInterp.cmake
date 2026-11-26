@@ -39,7 +39,7 @@ _wa_art_static(aosp17_art_interp "${_interp}"
     class_linker.cpp gc_heap.cpp interpreter.cpp runtime.cpp boot.cpp boot_collections.cpp
     boot_platform.cpp boot_files.cpp certificates.cpp deflater.cpp jni.cpp tier1.cpp vm_runtime.cpp)
 target_include_directories(aosp17_art_interp PUBLIC "${_interp}"
-    PRIVATE "${AOSP17_SOURCE_DIR}/art/runtime")
+    PRIVATE "${AOSP17_SOURCE_DIR}/art/runtime" "${CMAKE_CURRENT_LIST_DIR}/../include")
 target_link_libraries(aosp17_art_interp PUBLIC aosp17_libdexfile aosp17_libartbase
     PRIVATE aosp17_core_jni aosp17_zlib)
 include("${CMAKE_CURRENT_LIST_DIR}/Aosp17Certificates.cmake")
