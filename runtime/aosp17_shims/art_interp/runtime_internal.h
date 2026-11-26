@@ -15,6 +15,7 @@
 #include "dex/code_item_accessors.h"
 #include "dex/dex_file.h"
 #include "dex/modifiers.h"
+#include "ziparchive/zip_archive.h"
 
 namespace wa::interp {
 
@@ -252,12 +253,37 @@ class ClassLinker {
 
  private:
   struct DexClass {
-    std::string_view descriptor;
-    const art::DexFile* dex;
+    uint32_t offset;
+    uint32_t length;
+    uint16_t slot;
     uint16_t definition;
-    bool from_apk;
   };
-  enum class DexSource { File, Fallback, Apk, FallbackApk };
+  struct DexSlot {
+    std::string location;
+    size_t bytes = 0;
+    size_t definitions = 0;
+    const art::DexFile* dex = nullptr;
+    ZipEntry64 entry{};
+    size_t number = 0;
+    size_t cache_index = SIZE_MAX;
+  };
+  struct DexIndex {
+    std::vector<char> descriptors;
+    std::vector<DexClass> classes;
+    std::vector<DexSlot> slots;
+    std::shared_ptr<ZipArchive> archive;
+    bool fallback = false;
+    bool cache = false;
+
+    std::string_view Descriptor(const DexClass& entry) const {
+      return {descriptors.data() + entry.offset, entry.length};
+    }
+    void Add(std::string_view descriptor, uint16_t slot, uint16_t definition);
+  };
+  struct DexMatch {
+    size_t index;
+    DexClass entry;
+  };
   struct DescriptorHash {
     using is_transparent = void;
     size_t operator()(std::string_view name) const noexcept {
@@ -265,10 +291,14 @@ class ClassLinker {
     }
   };
   using DexFiles = std::vector<std::unique_ptr<const art::DexFile>>;
-  using DexIndex = std::vector<DexClass>;
 
-  void IndexDexFiles(DexFiles files, DexSource source);
-  const DexClass* FindDexClass(std::string_view descriptor) const;
+  void AddDexIndex(DexIndex index, bool store_directory = false);
+  std::optional<DexMatch> FindDexClass(std::string_view descriptor) const;
+  const art::DexFile* Materialize(const DexMatch& match);
+#ifdef __EMSCRIPTEN__
+  static bool ReadClassDirectory(DexIndex& index);
+  static void StoreClassDirectory(const DexIndex& index);
+#endif
   void Link(Class& cls);
   void LoadMembers(Class& cls);
   void InitializeConstants(Class& cls);

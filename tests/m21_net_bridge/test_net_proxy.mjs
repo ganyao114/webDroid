@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { request } from 'node:http';
+import { createServer } from 'node:net';
+import { test } from 'node:test';
+
+import { startServer } from '../../tools/chrome_harness/serve.mjs';
+import { FrameRing, Net, maxFrameBytes, netFrame, readEndpoints, readFrame, targetBody,
+  wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+
+test('shared frames wrap over the end of the ring and survive index overflow', () => {
+  const ring = new FrameRing(FrameRing.allocate(128 * 1024));
+  Atomics.store(ring.indices, 0, -3);
+  Atomics.store(ring.indices, 1, -3);
+  const first = netFrame(Net.DATA, 1, new Uint8Array(maxFrameBytes - 5).fill(0x3a));
+  const second = netFrame(Net.DNS_RESULT, 2, new Uint8Array(67).fill(0x82));
+  assert(ring.write(first));
+  assert(!ring.write(first));
+  assert(ring.write(second));
+  assert.deepEqual(ring.read(), first);
+  assert.deepEqual(ring.read(), second);
+  assert.equal(ring.read(), undefined);
+});
+
+function upgrade(origin, headers = {}) {
+  return new Promise((done, fail) => {
+    const client = request(`${origin}/ws-net`, { headers: {
+      Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', ...headers,
+    } });
+    client.once('upgrade', (response, socket) => done({ response, socket }));
+    client.once('response', response => { response.resume(); done({ response }); });
+    client.once('error', fail);
+    client.end();
+  });
+}
+
+test('loopback WebSocket rejects foreign origins and invalid frames', async () => {
+  const proxy = await startServer();
+  try {
+    const denied = await upgrade(proxy.origin, { Origin: 'https://example.invalid' });
+    assert.equal(denied.response.statusCode, 403);
+    const deniedHost = await upgrade(proxy.origin, { Host: 'example.invalid' });
+    assert.equal(deniedHost.response.statusCode, 403);
+    const oversized = Buffer.from([0x82, 0xff, 0, 0, 0, 0, 1, 0, 0, 0]);
+    for (const frame of [Buffer.from([0x82, 0]), oversized]) {
+      const { response, socket } = await upgrade(proxy.origin, { Origin: proxy.origin });
+      assert.equal(response.statusCode, 101);
+      assert.equal(response.headers['sec-websocket-accept'], 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+      try {
+        socket.write(frame);
+        const [reply] = await once(socket, 'data');
+        assert.deepEqual(reply.subarray(0, 4), Buffer.from([0x88, 2, 3, 0xea]));
+      } finally {
+        socket.destroy();
+      }
+    }
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('binary proxy resolves DNS, forwards half-close and reclaims TCP sockets', async () => {
+  const proxy = await startServer();
+  const peers = new Set();
+  const tcp = createServer({ allowHalfOpen: true }, socket => {
+    peers.add(socket);
+    socket.on('data', data => socket.write(data));
+    socket.on('end', () => socket.end('fin'));
+    socket.once('close', () => peers.delete(socket));
+  });
+  tcp.listen(0, '127.0.0.1');
+  await once(tcp, 'listening');
+  const ws = new WebSocket(`${proxy.origin.replace('http:', 'ws:')}/ws-net`);
+  ws.binaryType = 'arraybuffer';
+  const queue = [];
+  let wake;
+  ws.addEventListener('message', ({ data }) => { queue.push(readFrame(new Uint8Array(data))); wake?.(); });
+  const opened = once(ws, 'open');
+  const port = tcp.address().port;
+  async function next(type, id) {
+    for (;;) {
+      const index = queue.findIndex(event => event?.type === type && event.id === id);
+      if (index >= 0) return queue.splice(index, 1)[0].body;
+      await new Promise(resolve => { wake = resolve; });
+    }
+  }
+  try {
+    await opened;
+    ws.send(netFrame(Net.DNS_RESOLVE, 1, targetBody('localhost', port, 4)));
+    assert(wireText(await next(Net.DNS_RESULT, 1)).split('\n').includes('127.0.0.1'));
+    ws.send(netFrame(Net.TCP_CONNECT, 2, targetBody('127.0.0.1', port)));
+    assert.equal(readEndpoints(await next(Net.CONNECTED, 2)).peer.port, port);
+    ws.send(netFrame(Net.TCP_SEND, 2, Uint8Array.of(0, 1, 0xff)));
+    assert.deepEqual(await next(Net.DATA, 2), Uint8Array.of(0, 1, 0xff));
+    ws.send(netFrame(Net.TCP_SHUTDOWN, 2, Uint8Array.of(1)));
+    assert.equal(wireText(await next(Net.DATA, 2)), 'fin');
+    await next(Net.EOF, 2);
+    ws.send(netFrame(Net.TCP_CONNECT, 3, targetBody('127.0.0.1', port)));
+    await next(Net.CONNECTED, 3);
+    const active = [...peers].map(socket => once(socket, 'close'));
+    assert(active.length > 0);
+    ws.close();
+    await Promise.all(active);
+  } finally {
+    ws.close();
+    await proxy.close();
+    for (const socket of peers) socket.destroy();
+    await new Promise(done => tcp.close(done));
+  }
+});

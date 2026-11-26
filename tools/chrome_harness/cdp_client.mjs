@@ -97,12 +97,12 @@ export class CdpClient extends EventEmitter {
   }
 }
 
-export async function launchChrome({ buildDir, chromePath = DEFAULT_CHROME, headless = true }) {
+export async function launchChrome({ buildDir, chromePath = DEFAULT_CHROME, headless = true, extraFlags = [] }) {
   const profile = await mkdtemp(join(buildDir, 'chrome-m0-'));
   const flags = [
     '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-    ...(headless ? ['--headless=new'] : []), 'about:blank',
+    ...(headless ? ['--headless=new'] : []), ...extraFlags, 'about:blank',
   ];
   const child = spawn(chromePath, flags, { stdio: ['ignore', 'ignore', 'pipe'] });
   let ended = false;

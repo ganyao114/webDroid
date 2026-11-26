@@ -2,19 +2,118 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <charconv>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 namespace wa::dbt {
 namespace {
 
 constexpr size_t kPacketLimit = 16 << 20;
+
+#ifdef __EMSCRIPTEN__
+EM_JS_DEPS(wa_bionic_net_bridge, "$FS,$UTF8ToString");
+
+EM_JS(int, BrowserNetworkAvailable, (), { return Module['waNetBridge'] ? 1 : 0; });
+
+EM_JS(int, AttachBrowserSocket, (int fd, int family, const int* errors, int nonblock,
+                                  int fionread, int fionbio), {
+    const start = errors >>> 2;
+    return Module['waNetBridge'].attach(FS.getStream(fd), family, {
+        nonblocking: nonblock, fionread, fionbio, words: () => HEAP32,
+        error: code => new FS.ErrnoError(HEAP32[start + code] || HEAP32[start + 5]),
+    });
+});
+
+EM_JS(int, IsBrowserSocket, (int fd), { return FS.getStream(fd)?.waNetSocket ? 1 : 0; });
+
+EM_JS(void, PairBrowserSockets, (int first, int second), {
+    const a = FS.getStream(first).waNetSocket, b = FS.getStream(second).waNetSocket;
+    a.pairWith(b);
+    b.pairWith(a);
+});
+
+EM_JS(int, BrowserConnect, (int fd, int family, const char* host, int port, int nonblock), {
+    const file = FS.getStream(fd);
+    return file.waNetSocket.connect(family, UTF8ToString(host), port, Boolean(file.flags & nonblock));
+});
+
+EM_JS(int, BrowserSend, (int fd, const void* data, size_t size, unsigned flags, int nonblock), {
+    const file = FS.getStream(fd);
+    const start = data >>> 0;
+    return file.waNetSocket.send(HEAPU8.subarray(start, start + (size >>> 0)), flags,
+                                 Boolean(file.flags & nonblock));
+});
+
+EM_JS(int, BrowserReceive, (int fd, void* data, size_t size, unsigned flags, int nonblock), {
+    const file = FS.getStream(fd);
+    const start = data >>> 0;
+    return file.waNetSocket.receive(HEAPU8.subarray(start, start + (size >>> 0)), flags,
+                                    Boolean(file.flags & nonblock));
+});
+
+EM_JS(int, BrowserEndpoint, (int fd, int peer, char* host, size_t capacity, int* family), {
+    const socket = FS.getStream(fd).waNetSocket;
+    socket.bridge.pump();
+    const address = peer ? socket.peer : socket.local;
+    if (!address) return -107; // Bionic ENOTCONN.
+    if (address.host.length >= (capacity >>> 0)) return -22;
+    const start = host >>> 0;
+    for (let i = 0; i < address.host.length; ++i) HEAPU8[start + i] = address.host.charCodeAt(i);
+    HEAPU8[start + address.host.length] = 0;
+    HEAP32[family >>> 2] = socket.family;
+    return address.port;
+});
+
+EM_JS(int, BrowserShutdown, (int fd, int how), { return FS.getStream(fd).waNetSocket.shutdown(how); });
+
+EM_JS(int, BrowserOption, (int fd, int set, int level, int option, int32_t* values, int count), {
+    const socket = FS.getStream(fd).waNetSocket;
+    const data = HEAP32.subarray(values >>> 2, (values >>> 2) + count);
+    const result = socket.option(level, option, set ? Array.from(data) : undefined);
+    if (typeof result === 'number') return result;
+    data.set(result);
+    return 0;
+});
+
+EM_JS(int, BrowserTimeout, (int fd, int set, int index, double* values), {
+    const data = HEAPF64.subarray(values >>> 3, (values >>> 3) + 2);
+    const result = FS.getStream(fd).waNetSocket.timeout(index, set ? Array.from(data) : undefined);
+    if (typeof result === 'number') return result;
+    data.set(result);
+    return 0;
+});
+
+EM_JS(int, BrowserResolve, (const char* host, int port, int family, char* output, size_t length), {
+    const start = output >>> 0;
+    return Module['waNetBridge'].resolve(UTF8ToString(host), port, family,
+                                        HEAPU8.subarray(start, start + (length >>> 0)));
+});
+
+int BrowserResult(int result) {
+    if (result >= 0) return result;
+    errno = HostErrno(-result);
+    return -1;
+}
+
+const auto kBrowserErrors = [] {
+    std::array<int, 134> errors{};
+    for (size_t i = 1; i < errors.size(); ++i) errors[i] = HostErrno(i);
+    return errors;
+}();
+#endif
 
 int HostFamily(int family) {
     switch (family) {
@@ -83,6 +182,20 @@ void SocketFlags(int fd, unsigned flags) {
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+int OpenBrowserSocket(int family, unsigned flags) {
+    // SOCKFS allocates the fd and inode. The bridge supplies its stream operations.
+    const auto fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return -1;
+    SocketFlags(fd, flags);
+    const int result = AttachBrowserSocket(fd, GuestFamily(family), kBrowserErrors.data(),
+                                           O_NONBLOCK, FIONREAD, FIONBIO);
+    if (result >= 0) return fd;
+    close(fd);
+    return BrowserResult(result);
+}
+#endif
+
 int MessageFlags(unsigned flags) {
     int result = 0;
     if (flags & 1)
@@ -148,6 +261,65 @@ struct Address {
         mem.Write<uint32_t>(length, size);
     }
 };
+
+#ifdef __EMSCRIPTEN__
+int ReadBrowserEndpoint(int fd, bool peer, Address& address) {
+    std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
+    int family;
+    const auto port = BrowserResult(BrowserEndpoint(fd, peer, host.data(), host.size(), &family));
+    if (port < 0) return -1;
+    address.data()->sa_family = HostFamily(family);
+    if (family == 1) {
+        address.size = offsetof(sockaddr_un, sun_path);
+        return 0;
+    } else if (family == 2) {
+        auto* in = reinterpret_cast<sockaddr_in*>(&address.value);
+        in->sin_port = htons(port);
+        address.size = sizeof(*in);
+        if (inet_pton(AF_INET, host.data(), &in->sin_addr) == 1) return 0;
+    } else if (family == 10) {
+        auto* in = reinterpret_cast<sockaddr_in6*>(&address.value);
+        in->sin6_port = htons(port);
+        address.size = sizeof(*in);
+        if (auto* zone = std::strchr(host.data(), '%')) {
+            *zone = '\0';
+            in->sin6_scope_id = if_nametoindex(zone + 1);
+        }
+        if (inet_pton(AF_INET6, host.data(), &in->sin6_addr) == 1) return 0;
+    }
+    errno = EAFNOSUPPORT;
+    return -1;
+}
+
+int ConnectBrowserSocket(int fd, const Address& address) {
+    std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
+    const int family = address.data()->sa_family;
+    const void* ip;
+    int port;
+    if (family == AF_INET && address.size >= sizeof(sockaddr_in)) {
+        const auto* in = reinterpret_cast<const sockaddr_in*>(&address.value);
+        ip = &in->sin_addr;
+        port = ntohs(in->sin_port);
+    } else if (family == AF_INET6 && address.size >= sizeof(sockaddr_in6)) {
+        const auto* in = reinterpret_cast<const sockaddr_in6*>(&address.value);
+        ip = &in->sin6_addr;
+        port = ntohs(in->sin6_port);
+    } else {
+        errno = family == AF_INET || family == AF_INET6 ? EINVAL : EAFNOSUPPORT;
+        return -1;
+    }
+    if (!inet_ntop(family, ip, host.data(), host.size())) return -1;
+    if (family == AF_INET6) {
+        const auto* in = reinterpret_cast<const sockaddr_in6*>(&address.value);
+        if (in->sin6_scope_id) {
+            const size_t end = std::strlen(host.data());
+            host[end] = '%';
+            if (!if_indextoname(in->sin6_scope_id, host.data() + end + 1)) return -1;
+        }
+    }
+    return BrowserResult(BrowserConnect(fd, GuestFamily(family), host.data(), port, O_NONBLOCK));
+}
+#endif
 
 void GetInterfaces(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
@@ -218,6 +390,20 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
     if (type <= 0 || (ctx.args[1] & ~UINT64_C(0x8080f)))
         return Fail(ctx, EINVAL);
     if constexpr (Pair) {
+#ifdef __EMSCRIPTEN__
+        if (family == AF_UNIX && type == SOCK_STREAM && protocol == 0 && BrowserNetworkAvailable()) {
+            const auto first = OpenBrowserSocket(family, ctx.args[1]);
+            if (first < 0) return PosixResult(ctx, -1);
+            const auto second = OpenBrowserSocket(family, ctx.args[1]);
+            if (second < 0) {
+                const auto error = errno;
+                close(first);
+                return Fail(ctx, error);
+            }
+            PairBrowserSockets(first, second);
+            return StorePipe(ctx, first, second, ctx.args[3]);
+        }
+#endif
         int descriptors[2];
         if (socketpair(family, type, protocol, descriptors))
             return PosixResult(ctx, -1);
@@ -225,6 +411,13 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
         SocketFlags(descriptors[1], ctx.args[1]);
         StorePipe(ctx, descriptors[0], descriptors[1], ctx.args[3]);
     } else {
+#ifdef __EMSCRIPTEN__
+        if ((family == AF_INET || family == AF_INET6) && BrowserNetworkAvailable()) {
+            if (type != SOCK_STREAM || (protocol && protocol != IPPROTO_TCP))
+                return Fail(ctx, EPROTONOSUPPORT);
+            return PosixResult(ctx, AdoptFd(*ctx.dbt, OpenBrowserSocket(family, ctx.args[1])));
+        }
+#endif
         const auto fd = socket(family, type, protocol);
         SocketFlags(fd, ctx.args[1]);
         PosixResult(ctx, AdoptFd(*ctx.dbt, fd));
@@ -239,6 +432,12 @@ template <bool Bind> void SetAddress(wa_host_call_ctx_t& ctx) {
     const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
     if (fd < 0)
         return PosixResult(ctx, -1);
+#ifdef __EMSCRIPTEN__
+    if (IsBrowserSocket(fd)) {
+        if constexpr (Bind) return Fail(ctx, EOPNOTSUPP);
+        else return PosixResult(ctx, ConnectBrowserSocket(fd, address));
+    }
+#endif
     const auto result =
         Bind ? bind(fd, address.data(), address.size) : connect(fd, address.data(), address.size);
     PosixResult(ctx, result);
@@ -253,6 +452,14 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     Address address;
     address.size = sizeof(address.value);
     int result;
+#ifdef __EMSCRIPTEN__
+    if (IsBrowserSocket(fd)) {
+        if constexpr (op == Addr::Accept || op == Addr::Accept4) return Fail(ctx, EOPNOTSUPP);
+        result = ReadBrowserEndpoint(fd, op == Addr::Peer, address);
+        if (result == 0) address.Write(mem, ctx.args[1], ctx.args[2]);
+        return PosixResult(ctx, result);
+    }
+#endif
     if constexpr (op == Addr::Accept || op == Addr::Accept4) {
         const auto flags = op == Addr::Accept4 ? ctx.args[3] : 0;
         if (flags & ~UINT64_C(0x80800))
@@ -292,6 +499,9 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
         return Fail(ctx, EMSGSIZE);
     std::vector<uint8_t> bytes(size);
     ssize_t result;
+#ifdef __EMSCRIPTEN__
+    const bool browser = IsBrowserSocket(fd);
+#endif
     if constexpr (op == Packet::Send || op == Packet::SendTo) {
         mem.Read(buffer, bytes.data(), bytes.size());
         Address to;
@@ -300,6 +510,10 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
             if (address && !to.Read(mem, address, count))
                 return PosixResult(ctx, -1);
         }
+#ifdef __EMSCRIPTEN__
+        if (browser) result = BrowserResult(BrowserSend(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK));
+        else
+#endif
         result = sendto(fd, bytes.data(), bytes.size(), MessageFlags(flags),
                         to.size ? to.data() : nullptr, to.size);
     } else {
@@ -310,6 +524,12 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
             count = args.Next();
         }
         from.size = sizeof(from.value);
+#ifdef __EMSCRIPTEN__
+        if (browser) {
+            result = BrowserResult(BrowserReceive(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK));
+            if (result >= 0 && address && ReadBrowserEndpoint(fd, true, from) < 0) from.size = 0;
+        } else
+#endif
         result = recvfrom(fd, bytes.data(), bytes.size(), MessageFlags(flags),
                           address ? from.data() : nullptr, address ? &from.size : nullptr);
         if (result >= 0) {
@@ -389,9 +609,24 @@ template <bool Set> void Options(wa_host_call_ctx_t& ctx) {
                 return Fail(ctx, EINVAL);
             value.tv_sec = SignedWord(mem, mem.ReadWord(address));
             value.tv_usec = SignedWord(mem, mem.ReadWord(address + mem.width()));
+#ifdef __EMSCRIPTEN__
+            if (IsBrowserSocket(fd)) {
+                std::array fields{static_cast<double>(value.tv_sec), static_cast<double>(value.tv_usec)};
+                return PosixResult(ctx, BrowserResult(BrowserTimeout(fd, true, name == 21, fields.data())));
+            }
+#endif
             PosixResult(ctx, setsockopt(fd, option->level, option->name, &value, sizeof(value)));
         } else {
             socklen_t size = sizeof(value);
+#ifdef __EMSCRIPTEN__
+            if (IsBrowserSocket(fd)) {
+                std::array<double, 2> fields{};
+                if (BrowserResult(BrowserTimeout(fd, false, name == 21, fields.data())) < 0)
+                    return PosixResult(ctx, -1);
+                value.tv_sec = fields[0];
+                value.tv_usec = fields[1];
+            } else
+#endif
             if (getsockopt(fd, option->level, option->name, &value, &size))
                 return PosixResult(ctx, -1);
             if (length < 2 * mem.width())
@@ -401,6 +636,23 @@ template <bool Set> void Options(wa_host_call_ctx_t& ctx) {
             mem.Write<uint32_t>(size_arg, 2 * mem.width());
         }
     } else {
+#ifdef __EMSCRIPTEN__
+        if (IsBrowserSocket(fd)) {
+            std::array<int32_t, 2> values{};
+            const int count = level == 1 && name == 13 ? 2 : 1;
+            const auto bytes = count * sizeof(values[0]);
+            if (length < bytes) return Fail(ctx, EINVAL);
+            if constexpr (Set) mem.Read(address, values.data(), bytes);
+            const auto result = BrowserResult(BrowserOption(fd, Set, level, name, values.data(), count));
+            if constexpr (!Set) {
+                if (result == 0) {
+                    mem.Write(address, values.data(), bytes);
+                    mem.Write<uint32_t>(size_arg, bytes);
+                }
+            }
+            return PosixResult(ctx, result);
+        }
+#endif
         std::array<uint8_t, 4096> data{};
         if constexpr (Set) {
             mem.Read(address, data.data(), length);
@@ -466,6 +718,75 @@ int AiFlags(int flags) {
     return result;
 }
 
+int LookupAddress(const char* node, const char* service, const addrinfo* hints, addrinfo** result) {
+#ifdef __EMSCRIPTEN__
+    if (BrowserNetworkAvailable()) {
+        addrinfo options = hints ? *hints : addrinfo{};
+        // The proxy performs DNS in the host's network namespace.
+        options.ai_flags &= ~AI_ADDRCONFIG;
+        if (options.ai_family != AF_UNSPEC && options.ai_family != AF_INET && options.ai_family != AF_INET6)
+            return EAI_FAMILY;
+        std::array<uint8_t, 16> numeric{};
+        if (!node || (options.ai_flags & AI_NUMERICHOST) ||
+            inet_pton(AF_INET, node, numeric.data()) == 1 || inet_pton(AF_INET6, node, numeric.data()) == 1) {
+            const int status = getaddrinfo(node, service, &options, result);
+            if (!status && *result)
+                (*result)->ai_canonname = options.ai_flags & AI_CANONNAME ? const_cast<char*>(node) : nullptr;
+            return status;
+        }
+        uint16_t port = 0;
+        if (service) {
+            const std::string_view label(service);
+            const auto parsed = std::from_chars(label.data(), label.data() + label.size(), port);
+            if (parsed.ec != std::errc{} || parsed.ptr != label.data() + label.size()) {
+                if (options.ai_flags & AI_NUMERICSERV) return EAI_NONAME;
+                if (label == "http") service = "80", port = 80;
+                else if (label == "https") service = "443", port = 443;
+                else return EAI_SERVICE;
+            }
+        }
+        const bool mapped = options.ai_family == AF_INET6 && (options.ai_flags & AI_V4MAPPED);
+        const int family = options.ai_family == AF_INET ? 4 : options.ai_family == AF_INET6 && !mapped ? 6 : 0;
+        std::array<char, 32 * (INET6_ADDRSTRLEN + IF_NAMESIZE)> addresses;
+        const int length = BrowserResolve(node, port, family, addresses.data(), addresses.size() - 1);
+        if (length < 0) {
+            const auto error = HostErrno(-length);
+            if (error == ENOENT) return EAI_NONAME;
+            if (error == EAGAIN || error == ETIMEDOUT) return EAI_AGAIN;
+            errno = error;
+            return EAI_SYSTEM;
+        }
+        if (!length) return EAI_NONAME;
+        const bool only_v6 = mapped && !(options.ai_flags & AI_ALL) &&
+                             std::memchr(addresses.data(), ':', length);
+        addresses[length] = '\0';
+        options.ai_flags |= AI_NUMERICHOST;
+        auto** tail = result;
+        for (auto* name = addresses.data(); name < addresses.data() + length;) {
+            auto* next = std::strchr(name, '\n');
+            if (next) *next = '\0';
+            if (!only_v6 || std::strchr(name, ':')) {
+                addrinfo* info = nullptr;
+                const auto status = getaddrinfo(name, service, &options, &info);
+                if (status) {
+                    if (*result) freeaddrinfo(std::exchange(*result, nullptr));
+                    return status;
+                }
+                info->ai_canonname = tail == result && (options.ai_flags & AI_CANONNAME) ?
+                                     const_cast<char*>(node) : nullptr;
+                // Emscripten returns one allocation per address.
+                *tail = info;
+                tail = &info->ai_next;
+            }
+            if (!next) break;
+            name = next + 1;
+        }
+        return *result ? 0 : EAI_NONAME;
+    }
+#endif
+    return getaddrinfo(node, service, hints, result);
+}
+
 void GetAddrInfo(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
@@ -482,9 +803,8 @@ void GetAddrInfo(wa_host_call_ctx_t& ctx) {
         hints.ai_protocol = mem.Read<int32_t>(hints_pointer + 12);
     }
     addrinfo* first = nullptr;
-    const auto code =
-        getaddrinfo(ctx.args[0] ? node.c_str() : nullptr, ctx.args[1] ? service.c_str() : nullptr,
-                    hints_pointer ? &hints : nullptr, &first);
+    const auto code = LookupAddress(ctx.args[0] ? node.c_str() : nullptr,
+        ctx.args[1] ? service.c_str() : nullptr, hints_pointer ? &hints : nullptr, &first);
     ctx.ret0 = GuestGai(code);
     if (code == EAI_SYSTEM)
         SetErrno(dbt, GuestErrno(errno));
@@ -512,6 +832,7 @@ void GetAddrInfo(wa_host_call_ctx_t& ctx) {
             if (canon)
                 mem.Write(canon, item->ai_canonname, name_size);
             Address::Write(mem, sockaddr, item->ai_addr, item->ai_addrlen, item->ai_addrlen);
+            mem.WriteWord(address + pointers + 2 * mem.width(), 0);
             mem.WriteWord(link, address);
             link = address + pointers + 2 * mem.width();
             allocations.push_back(address);
@@ -548,7 +869,7 @@ void GetHostByName(wa_host_call_ctx_t& ctx) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_CANONNAME;
     addrinfo* results = nullptr;
-    const auto error = getaddrinfo(name.c_str(), nullptr, &hints, &results);
+    const auto error = LookupAddress(name.c_str(), nullptr, &hints, &results);
     if (error) {
         int32_t host_error = 3; // NO_RECOVERY
         if (error == EAI_AGAIN) host_error = 2;
@@ -849,6 +1170,9 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
     const size_t stride = mem.width() == 8 ? 64 : 32;
     if (count > 1024)
         return Fail(ctx, EINVAL);
+#ifdef __EMSCRIPTEN__
+    const bool browser = IsBrowserSocket(fd);
+#endif
     for (uint64_t i = 0; i < count; ++i) {
         const auto header = ctx.args[1] + i * stride;
         GuestMessage message(ctx, header);
@@ -857,8 +1181,38 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
                 PosixResult(ctx, -1);
             return;
         }
-        const auto received = Send ? sendmsg(fd, &message.host, flags)
-                                   : recvmsg(fd, &message.host, flags | (i ? MSG_DONTWAIT : 0));
+        ssize_t received;
+#ifdef __EMSCRIPTEN__
+        if (browser) {
+            size_t size = 0;
+            for (const auto& buffer : message.buffers) size += buffer.size();
+            std::vector<uint8_t> data(size);
+            const auto guest_flags = ctx.args[Multiple ? 3 : 2] | (!Send && i ? 0x40 : 0);
+            if constexpr (Send) {
+                auto target = data.begin();
+                for (const auto& buffer : message.buffers) target = std::ranges::copy(buffer, target).out;
+                received = BrowserResult(BrowserSend(fd, data.data(), size, guest_flags, O_NONBLOCK));
+            } else {
+                received = BrowserResult(BrowserReceive(fd, data.data(), size, guest_flags, O_NONBLOCK));
+                if (received >= 0) {
+                    const auto* source = data.data();
+                    size_t remaining = received;
+                    for (auto& buffer : message.buffers) {
+                        if (!remaining) break;
+                        const auto copied = std::min(remaining, buffer.size());
+                        std::memcpy(buffer.data(), source, copied);
+                        source += copied;
+                        remaining -= copied;
+                    }
+                    if (message.name && ReadBrowserEndpoint(fd, true, message.address) == 0)
+                        message.host.msg_namelen = message.address.size;
+                    else message.host.msg_namelen = 0;
+                }
+            }
+        } else
+#endif
+        received = Send ? sendmsg(fd, &message.host, flags)
+                        : recvmsg(fd, &message.host, flags | (i ? MSG_DONTWAIT : 0));
         if (received < 0) {
             if (!i)
                 PosixResult(ctx, received);
@@ -894,7 +1248,15 @@ void CmsgNext(wa_host_call_ctx_t& ctx) {
 }
 
 template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
-    PosixResult(ctx, F(HostFd(*ctx.dbt, ctx.args[0]), ctx.args[1]));
+    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+#ifdef __EMSCRIPTEN__
+    if (fd >= 0 && IsBrowserSocket(fd)) {
+        if constexpr (F == ::shutdown)
+            return PosixResult(ctx, BrowserResult(BrowserShutdown(fd, ctx.args[1])));
+        else return Fail(ctx, EOPNOTSUPP);
+    }
+#endif
+    PosixResult(ctx, F(fd, ctx.args[1]));
 }
 
 } // namespace

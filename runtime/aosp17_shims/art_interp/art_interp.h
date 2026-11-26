@@ -111,12 +111,15 @@ struct DexFileStats {
   std::string location;
   size_t bytes;
   size_t class_definitions;
+  bool loaded = false;
 };
 
 struct DexStats {
   size_t indexed_classes;
   size_t linked_classes;
   std::vector<DexFileStats> files;
+  size_t loaded_dex_files = 0;
+  size_t loaded_dex_bytes = 0;
 };
 
 struct GcStats {

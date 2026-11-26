@@ -5,9 +5,10 @@ import { measureApkReads } from './abi_helpers.mjs';
 import { loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
 import { bootForegroundActivity } from './foreground_java_apk.mjs';
+import { createNetBridge } from './net_bridge.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
-let abi, compositor, access, bootCache, viewport, startedAt;
+let abi, compositor, access, bootCache, netBridge, viewport, startedAt;
 
 function dispose() {
   bootCache?.close();
@@ -18,8 +19,9 @@ function dispose() {
     try {
       abi?.dispose();
     } finally {
+      netBridge?.close();
       access?.close();
-      compositor = abi = access = undefined;
+      compositor = abi = access = netBridge = undefined;
     }
   }
 }
@@ -39,6 +41,7 @@ serveWorker({
       // Wait briefly for cache preloading in parallel with instantiation so warm
       // launches hydrate before synchronous boot blocks the worker event loop.
       const cache = bootCache = createBootCache(launch.package, apk, { dex: true });
+      netBridge = createNetBridge();
       const cacheBudget = new Promise(resolve => setTimeout(resolve, 250));
       const [module, , { size: apkSize, read }] = await Promise.all([
         loadAndroidSystem({
@@ -50,7 +53,9 @@ serveWorker({
         loadAospRoboto({ fonts: self.fonts, defaultView: self }),
         apk,
         Promise.race([cache.ready.catch(() => {}), cacheBudget]),
+        netBridge.ready(),
       ]);
+      module.waNetBridge = netBridge;
       const source = measureApkReads(apkSize, read);
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
