@@ -1,0 +1,165 @@
+#include "foreground_test.h"
+
+#include <cstring>
+#include <iostream>
+#include <map>
+
+namespace {
+
+using namespace hybrid_test;
+
+struct Pump {
+    struct Stream {
+        uint32_t width, height, token = 0;
+    };
+    wa_sf_t* scene;
+    uint32_t expected_kind, expected_flags;
+    std::map<uint32_t, Stream> streams;
+    uint32_t configured = 0, decoded = 0, rendered = 0, discarded = 0, closed = 0, eos = 0;
+
+    void Event(const wa_codec_event_t& event) {
+        Require(wa_codec_push_event(scene, &event) == WA_SF_OK, "Publish deterministic codec event");
+    }
+
+    void Read() {
+        auto* ring = wa_sf_codec_requests(scene);
+        auto read = __atomic_load_n(&ring->header.read_index, __ATOMIC_RELAXED);
+        const auto write = __atomic_load_n(&ring->header.write_index, __ATOMIC_ACQUIRE);
+        while (read != write) {
+            const auto& req = ring->entries[read % WA_CODEC_REQUEST_CAPACITY];
+            const auto id = req.decoder_id;
+            switch (req.action) {
+                case WA_CODEC_CONFIGURE:
+                    Require(req.codec == expected_kind && req.flags == expected_flags &&
+                        req.width == 1280 && req.height == 720 && req.byte_size > 7,
+                        "Codec configuration, CSD representations, and dimensions");
+                    Require(streams.try_emplace(id, Stream{req.width, req.height}).second, "Unique codec stream");
+                    ++configured;
+                    Event({id, WA_CODEC_CONFIGURED, req.width, req.height});
+                    break;
+                case WA_CODEC_ACCESS_UNIT: {
+                    auto& stream = streams.at(id);
+                    if (req.byte_size) {
+                        Require(req.data[0] == 0 && req.data[1] == 0 &&
+                            (req.data[2] == 1 || (req.data[2] == 0 && req.data[3] == 1)),
+                            "Guest copied the access unit at the requested offset");
+                        Require(stream.token || (req.flags & WA_CODEC_KEY_FRAME), "First AU is a key frame");
+                        Event({id, WA_CODEC_DECODED, stream.width, stream.height,
+                               req.timestamp_us, ++stream.token});
+                        ++decoded;
+                    }
+                    if (req.flags & WA_CODEC_END_OF_STREAM) {
+                        ++eos;
+                        Event({id, WA_CODEC_EOS, 0, 0, req.timestamp_us});
+                    }
+                    break;
+                }
+                case WA_CODEC_RELEASE_OUTPUT:
+                    Require(req.duration_us != 0 && req.duration_us <= streams.at(id).token, "Release token");
+                    if (req.flags & WA_CODEC_RENDER) ++rendered;
+                    else ++discarded;
+                    break;
+                case WA_CODEC_CLOSE:
+                    Require(streams.erase(id) == 1, "Close exactly one stream");
+                    // A delayed browser callback from the previous stream must not surface after flush.
+                    Event({id, WA_CODEC_DECODED, 1, 1, -100, 1});
+                    ++closed;
+                    break;
+                default: Require(false, "Unknown codec request");
+            }
+            __atomic_store_n(&ring->header.read_index, ++read, __ATOMIC_RELEASE);
+        }
+    }
+};
+
+struct Frame {
+    uint32_t video = 0;
+    bool command = false, overlay = false, complete = false, stopped = false;
+};
+
+Frame ReadFrame(wa_sf_t* scene, bool texture_view) {
+    const auto* packet = wa_sf_frame_acquire(scene);
+    Require(packet, "SurfaceFlinger packet");
+    Frame result;
+    const auto* layers = wa_sf_frame_layers(packet);
+    for (uint32_t i = 0; i < packet->layer_count; ++i) {
+        const auto& layer = layers[i];
+        if (layer.desc.surface_kind == WA_SF_SURFACE_VIDEO_DECODER) {
+            Require(layer.desc.parent_id && layer.desc.flags & WA_SF_INLINE_VIDEO, "Inline SurfaceFlinger video layer");
+            result.video = layer.desc.resource_id;
+        }
+        const auto* list = wa_sf_frame_list(packet, &layer);
+        for (uint32_t p = 0; p < layer.list_size;) {
+            wa_canvas_record_t header;
+            std::memcpy(&header, list + p, sizeof(header));
+            Require(header.byte_size >= sizeof(header) && header.byte_size <= layer.list_size - p, "DisplayList size");
+            if (header.opcode == WA_CANVAS_DRAW_VIDEO) {
+                wa_canvas_video_t draw;
+                std::memcpy(&draw, list + p + sizeof(header), sizeof(draw));
+                Require(draw.rotation_deg == (texture_view ? 90 : 0) && draw.alpha > 0 &&
+                    draw.alpha <= 1 && draw.dst.r == 256 && draw.dst.b == 240, "View video geometry");
+                if (texture_view) Require(draw.alpha < 0.85f, "TextureView alpha reaches the video draw");
+                result.command = true;
+            }
+            if (header.opcode == WA_CANVAS_DRAW_TEXT) {
+                wa_canvas_text_t text;
+                std::memcpy(&text, list + p + sizeof(header), sizeof(text));
+                const std::string_view label(reinterpret_cast<const char*>(list + p + text.utf8_offset), text.utf8_len);
+                if (label == "VIDEO OVERLAY" || label == "VIDEO") result.overlay |= result.command;
+                if (label == "Playback complete") result.complete = true;
+                if (label == "Playback stopped") result.stopped = true;
+            }
+            p += header.byte_size;
+        }
+    }
+    wa_sf_frame_release(scene, packet);
+    return result;
+}
+
+void Run(char** assets, const char* path, const std::string& suffix, uint32_t kind, uint32_t config, bool texture) {
+    Foreground foreground(assets[0], assets[1], assets[2]);
+    const std::string activity = "com.wasmandroid.video.MediaActivity" + suffix;
+    Check(foreground.Boot(path, activity.c_str()), activity);
+    auto* scene = wa_system_app_sf_ctx();
+    Pump pump{scene, kind, config | WA_CODEC_MANAGED_OUTPUT};
+    for (int64_t frame = 1; frame <= 205; ++frame) {
+        Check(wa_system_app_tick(frame * 16'666'667), "Decode video on frame " + std::to_string(frame));
+        pump.Read();
+    }
+    const auto frame = ReadFrame(scene, texture);
+    Require(frame.video && pump.streams.contains(frame.video) && frame.command && frame.overlay && frame.complete,
+        "Active video layer and later UI overlay at EOS: " + State());
+    Require(pump.configured == 2 && pump.closed == 1 && pump.eos == 1 && pump.decoded >= 186 &&
+        pump.rendered == 184 && pump.discarded == 2, "Decoded, discarded and rendered negotiated video buffers");
+
+    for (const auto action : {WA_ACTION_DOWN, WA_ACTION_UP}) {
+        const wa_input_event_t tap{.kind = WA_INPUT_MOTION, .action = action,
+            .event_time_ms = action == WA_ACTION_DOWN ? 3420.0 : 3421.0, .x = 90, .y = 348};
+        Require(wa_input_push(wa_sf_input(scene), &tap) == WA_SF_OK, "Tap stop video");
+    }
+    for (int64_t frame = 206; frame <= 211; ++frame) {
+        Check(wa_system_app_tick(frame * 16'666'667), "Stop video");
+        pump.Read();
+    }
+    const auto stopped = ReadFrame(scene, texture);
+    Require(pump.closed == 2 && pump.streams.empty() && stopped.stopped && !stopped.video,
+            "Stop/release clears the video layer: " + State());
+    std::cout << activity << " " << path << ": " << pump.decoded << " decoded, "
+              << pump.rendered << " rendered, " << pump.discarded << " discarded\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    Require(argc == 6, "Expected upstream/fallback DEX, framework resources, and ARM64/ARMv7 APKs");
+    Run(argv + 1, argv[4], "", WA_CODEC_H264, WA_CODEC_PARAMETER_SETS, true);
+    Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
+    for (const auto* apk : {argv[4], argv[5]}) {
+        Run(argv + 1, apk, "$NdkAvc", WA_CODEC_H264, WA_CODEC_AVCC, false);
+        Run(argv + 1, apk, "$NdkHevc", WA_CODEC_HEVC, WA_CODEC_PARAMETER_SETS, false);
+    }
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

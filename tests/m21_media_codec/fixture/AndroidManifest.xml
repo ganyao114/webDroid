@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.wasmandroid.video">
+    <application android:label="Media codec test" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".MediaActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".MediaActivity$JavaHevc" android:exported="true"/>
+        <activity android:name=".MediaActivity$NdkAvc" android:exported="true"/>
+        <activity android:name=".MediaActivity$NdkHevc" android:exported="true"/>
+    </application>
+</manifest>

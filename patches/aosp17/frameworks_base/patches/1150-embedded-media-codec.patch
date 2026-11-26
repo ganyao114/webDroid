@@ -1,0 +1,530 @@
+--- a/frameworks/base/media/java/android/media/MediaCodec.java
++++ b/frameworks/base/media/java/android/media/MediaCodec.java
+@@ -16,11 +16,6 @@
+ 
+ package android.media;
+ 
+-import static android.media.codec.Flags.FLAG_NULL_OUTPUT_SURFACE;
+-import static android.media.codec.Flags.FLAG_REGION_OF_INTEREST;
+-import static android.media.codec.Flags.FLAG_SUBSESSION_METRICS;
+-import static android.media.tv.flags.Flags.applyPictureProfiles;
+-import static android.media.tv.flags.Flags.mediaQualityFw;
+ 
+ import android.Manifest;
+ import android.annotation.FlaggedApi;
+@@ -36,16 +31,12 @@
+ import android.graphics.SurfaceTexture;
+ import android.hardware.HardwareBuffer;
+ import android.media.MediaCodecInfo.CodecCapabilities;
+-import android.media.quality.PictureProfile;
+-import android.media.quality.PictureProfileHandle;
+ import android.os.Build;
+ import android.os.Bundle;
+ import android.os.Handler;
+-import android.os.IHwBinder;
+ import android.os.Looper;
+ import android.os.Message;
+ import android.os.PersistableBundle;
+-import android.os.Trace;
+ import android.util.Log;
+ import android.view.Surface;
+ 
+@@ -2029,7 +2020,7 @@
+ 
+                 case CB_METRICS_FLUSHED:
+                 {
+-                    if (GetFlag(() -> android.media.codec.Flags.subsessionMetrics())) {
++                    if (false) {
+                         mCallback.onMetricsFlushed(mCodec, (PersistableBundle)msg.obj);
+                     }
+                     break;
+@@ -2274,7 +2265,6 @@
+      *
+      * @see detachOutputSurface
+      */
+-    @FlaggedApi(FLAG_NULL_OUTPUT_SURFACE)
+     public static final int CONFIGURE_FLAG_DETACHED_SURFACE = 8;
+ 
+     /** @hide */
+@@ -2412,7 +2402,12 @@
+             @Nullable MediaFormat format,
+             @Nullable Surface surface, @Nullable MediaCrypto crypto,
+             @ConfigureFlag int flags) {
+-        configure(format, surface, crypto, null, flags);
++        native_configure(format, surface, crypto, flags);
++        mHasSurface = surface != null;
++        mCrypto = crypto;
++        synchronized (mBufferLock) {
++            mBufferMode = BUFFER_MODE_LEGACY;
++        }
+     }
+ 
+     /**
+@@ -2441,127 +2436,16 @@
+     public void configure(
+             @Nullable MediaFormat format, @Nullable Surface surface,
+             @ConfigureFlag int flags, @Nullable MediaDescrambler descrambler) {
+-        configure(format, surface, null,
+-                descrambler != null ? descrambler.getBinder() : null, flags);
++        if (descrambler != null) {
++            throw new UnsupportedOperationException("Media descrambling is unavailable");
++        }
++        configure(format, surface, (MediaCrypto) null, flags);
+     }
+ 
+     private static final int BUFFER_MODE_INVALID = -1;
+     private static final int BUFFER_MODE_LEGACY = 0;
+     private static final int BUFFER_MODE_BLOCK = 1;
+     private int mBufferMode = BUFFER_MODE_INVALID;
+-
+-    private void configure(
+-            @Nullable MediaFormat format, @Nullable Surface surface,
+-            @Nullable MediaCrypto crypto, @Nullable IHwBinder descramblerBinder,
+-            @ConfigureFlag int flags) {
+-        if (crypto != null && descramblerBinder != null) {
+-            throw new IllegalArgumentException("Can't use crypto and descrambler together!");
+-        }
+-
+-        // at the moment no codecs support detachable surface
+-        boolean canDetach = GetFlag(() -> android.media.codec.Flags.nullOutputSurfaceSupport());
+-        if (GetFlag(() -> android.media.codec.Flags.nullOutputSurface())) {
+-            // Detached surface flag is only meaningful if surface is null. Otherwise, it is
+-            // ignored.
+-            if (surface == null && (flags & CONFIGURE_FLAG_DETACHED_SURFACE) != 0 && !canDetach) {
+-                throw new IllegalArgumentException("Codec does not support detached surface");
+-            }
+-        } else {
+-            // don't allow detaching if API is disabled
+-            canDetach = false;
+-        }
+-
+-        String[] keys = null;
+-        Object[] values = null;
+-
+-        if (format != null) {
+-            Map<String, Object> formatMap = format.getMap();
+-            keys = new String[formatMap.size()];
+-            values = new Object[formatMap.size()];
+-
+-            int i = 0;
+-            for (Map.Entry<String, Object> entry: formatMap.entrySet()) {
+-                if (entry.getKey().equals(MediaFormat.KEY_AUDIO_SESSION_ID)) {
+-                    int sessionId = 0;
+-                    try {
+-                        sessionId = (Integer)entry.getValue();
+-                    }
+-                    catch (Exception e) {
+-                        throw new IllegalArgumentException("Wrong Session ID Parameter!");
+-                    }
+-                    keys[i] = "audio-hw-sync";
+-                    values[i] = AudioSystem.getAudioHwSyncForSession(sessionId);
+-                } else if (applyPictureProfiles() && mediaQualityFw()
+-                        && entry.getKey().equals(MediaFormat.KEY_PICTURE_PROFILE_INSTANCE)) {
+-                    PictureProfile pictureProfile = null;
+-                    try {
+-                        pictureProfile = (PictureProfile) entry.getValue();
+-                    } catch (ClassCastException e) {
+-                        throw new IllegalArgumentException(
+-                                "Cannot cast the instance parameter to PictureProfile!");
+-                    } catch (Exception e) {
+-                        Log.e(TAG, Log.getStackTraceString(e));
+-                        throw new IllegalArgumentException("Unexpected exception when casting the "
+-                                + "instance parameter to PictureProfile!");
+-                    }
+-                    if (pictureProfile == null) {
+-                        throw new IllegalArgumentException(
+-                                "Picture profile instance parameter is null!");
+-                    }
+-                    PictureProfileHandle handle = pictureProfile.getHandle();
+-                    if (handle != PictureProfileHandle.NONE) {
+-                        keys[i] = PARAMETER_KEY_PICTURE_PROFILE_HANDLE;
+-                        values[i] = Long.valueOf(handle.getId());
+-                    }
+-                } else if (applyPictureProfiles() && mediaQualityFw()
+-                        && entry.getKey().equals(MediaFormat.KEY_PICTURE_PROFILE_ID)) {
+-                    String pictureProfileId = null;
+-                    try {
+-                        pictureProfileId = (String) entry.getValue();
+-                    } catch (ClassCastException e) {
+-                        throw new IllegalArgumentException(
+-                                "Cannot cast the KEY_PICTURE_PROFILE_ID parameter to String!");
+-                    } catch (Exception e) {
+-                        Log.e(TAG, Log.getStackTraceString(e));
+-                        throw new IllegalArgumentException("Unexpected exception when casting the "
+-                                + "KEY_PICTURE_PROFILE_ID parameter!");
+-                    }
+-                    if (pictureProfileId == null) {
+-                        throw new IllegalArgumentException(
+-                                "KEY_PICTURE_PROFILE_ID parameter is null!");
+-                    }
+-                    if (!pictureProfileId.isEmpty()) {
+-                        keys[i] = MediaFormat.KEY_PICTURE_PROFILE_ID;
+-                        values[i] = pictureProfileId;
+-                    }
+-                } else {
+-                    keys[i] = entry.getKey();
+-                    values[i] = entry.getValue();
+-                }
+-                ++i;
+-            }
+-        }
+-
+-        mHasSurface = surface != null;
+-        mCrypto = crypto;
+-        synchronized (mBufferLock) {
+-            if ((flags & CONFIGURE_FLAG_USE_BLOCK_MODEL) != 0) {
+-                mBufferMode = BUFFER_MODE_BLOCK;
+-            } else {
+-                mBufferMode = BUFFER_MODE_LEGACY;
+-            }
+-        }
+-
+-        native_configure(keys, values, surface, crypto, descramblerBinder, flags);
+-
+-        if (canDetach) {
+-            // If we were able to configure native codec with a detached surface
+-            // we now know that we have a surface.
+-            if (surface == null && (flags & CONFIGURE_FLAG_DETACHED_SURFACE) != 0) {
+-                mHasSurface = true;
+-            }
+-        }
+-    }
+ 
+     /**
+      * @hide
+@@ -2665,7 +2549,6 @@
+      *            detaching the output surface.
+      *  @see CONFIGURE_FLAG_DETACHED_SURFACE
+      */
+-    @FlaggedApi(FLAG_NULL_OUTPUT_SURFACE)
+     public void detachOutputSurface() {
+         if (!mHasSurface) {
+             throw new IllegalStateException("codec was not configured for an output surface");
+@@ -2674,7 +2557,7 @@
+         // note: we still have a surface in detached mode, so keep mHasSurface
+         // we also technically allow calling detachOutputSurface multiple times in a row
+ 
+-        if (GetFlag(() -> android.media.codec.Flags.nullOutputSurfaceSupport())) {
++        if (false) {
+             native_detachOutputSurface();
+         } else {
+             throw new IllegalStateException("codec does not support detaching output surface");
+@@ -2736,9 +2619,8 @@
+     private native final void native_setCallback(@Nullable Callback cb);
+ 
+     private native final void native_configure(
+-            @Nullable String[] keys, @Nullable Object[] values,
+-            @Nullable Surface surface, @Nullable MediaCrypto crypto,
+-            @Nullable IHwBinder descramblerBinder, @ConfigureFlag int flags);
++            @Nullable MediaFormat format, @Nullable Surface surface,
++            @Nullable MediaCrypto crypto, @ConfigureFlag int flags);
+ 
+     /**
+      * Requests a Surface to use as the input to an encoder, in place of input buffers.  This
+@@ -3144,7 +3026,6 @@
+             int index,
+             int offset, int size, long presentationTimeUs, int flags)
+         throws CryptoException {
+-        Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::queueInputBuffer#java");
+         if ((flags & BUFFER_FLAG_DECODE_ONLY) != 0
+                 && (flags & BUFFER_FLAG_END_OF_STREAM) != 0) {
+             throw new InvalidBufferFlagsException(EOS_AND_DECODE_ONLY_ERROR_MESSAGE);
+@@ -3164,8 +3045,6 @@
+         } catch (CryptoException | IllegalStateException e) {
+             revalidateByteBuffer(mCachedInputBuffers, index, true /* input */);
+             throw e;
+-        } finally {
+-            Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         }
+     }
+ 
+@@ -3206,7 +3085,6 @@
+     public final void queueInputBuffers(
+             int index,
+             @NonNull ArrayDeque<BufferInfo> bufferInfos) {
+-        Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::queueInputBuffers#java");
+         synchronized(mBufferLock) {
+             if (mBufferMode == BUFFER_MODE_BLOCK) {
+                 throw new IncompatibleWithBlockModelException("queueInputBuffers() "
+@@ -3222,8 +3100,6 @@
+         } catch (CryptoException | IllegalStateException | IllegalArgumentException e) {
+             revalidateByteBuffer(mCachedInputBuffers, index, true /* input */);
+             throw e;
+-        } finally {
+-            Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         }
+     }
+ 
+@@ -3484,7 +3360,6 @@
+             @NonNull CryptoInfo info,
+             long presentationTimeUs,
+             int flags) throws CryptoException {
+-        Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::queueSecureInputBuffer#java");
+         if ((flags & BUFFER_FLAG_DECODE_ONLY) != 0
+                 && (flags & BUFFER_FLAG_END_OF_STREAM) != 0) {
+             throw new InvalidBufferFlagsException(EOS_AND_DECODE_ONLY_ERROR_MESSAGE);
+@@ -3504,8 +3379,6 @@
+         } catch (CryptoException | IllegalStateException e) {
+             revalidateByteBuffer(mCachedInputBuffers, index, true /* input */);
+             throw e;
+-        } finally {
+-            Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         }
+     }
+ 
+@@ -3535,7 +3408,6 @@
+             int index,
+             @NonNull ArrayDeque<BufferInfo> bufferInfos,
+             @NonNull ArrayDeque<CryptoInfo> cryptoInfos) {
+-        Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::queueSecureInputBuffers#java");
+         synchronized(mBufferLock) {
+             if (mBufferMode == BUFFER_MODE_BLOCK) {
+                 throw new IncompatibleWithBlockModelException("queueSecureInputBuffers() "
+@@ -3551,8 +3423,6 @@
+         } catch (CryptoException | IllegalStateException | IllegalArgumentException e) {
+             revalidateByteBuffer(mCachedInputBuffers, index, true /* input */);
+             throw e;
+-        } finally {
+-            Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         }
+     }
+ 
+@@ -3580,7 +3450,6 @@
+      * @throws MediaCodec.CodecException upon codec error.
+      */
+     public final int dequeueInputBuffer(long timeoutUs) {
+-        Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::dequeueInputBuffer#java");
+         synchronized (mBufferLock) {
+             if (mBufferMode == BUFFER_MODE_BLOCK) {
+                 throw new IncompatibleWithBlockModelException("dequeueInputBuffer() "
+@@ -3594,7 +3463,6 @@
+                 validateInputByteBufferLocked(mCachedInputBuffers, res);
+             }
+         }
+-        Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         return res;
+     }
+ 
+@@ -3672,7 +3540,6 @@
+                     throw new IllegalStateException("The linear block is invalid");
+                 }
+                 if (mMapped != null) {
+-                    mMapped.setAccessible(false);
+                     mMapped = null;
+                 }
+                 native_recycle();
+@@ -4092,7 +3959,6 @@
+          * Finish building a queue request and queue the buffers with tunings.
+          */
+         public void queue() {
+-            Trace.traceBegin(Trace.TRACE_TAG_VIDEO, "MediaCodec::queueRequest-queue#java");
+             if (!isAccessible()) {
+                 throw new IllegalStateException("The request is stale");
+             }
+@@ -4121,7 +3987,6 @@
+                         mTuningKeys, mTuningValues);
+             }
+             clear();
+-            Trace.traceEnd(Trace.TRACE_TAG_VIDEO);
+         }
+ 
+         @NonNull QueueRequest clear() {
+@@ -4466,7 +4331,6 @@
+             public void free() {
+                 if (mByteBuffer != null) {
+                     // all of our ByteBuffers are direct
+-                    java.nio.NioUtils.freeDirectBuffer(mByteBuffer);
+                     mByteBuffer = null;
+                 }
+                 if (mImage != null) {
+@@ -4544,7 +4408,6 @@
+         } else if (index >= 0 && index < buffers.length) {
+             ByteBuffer buffer = buffers[index];
+             if (buffer != null) {
+-                buffer.setAccessible(false);
+             }
+         }
+     }
+@@ -4558,7 +4421,6 @@
+         } else if (index >= 0 && index < buffers.length) {
+             ByteBuffer buffer = buffers[index];
+             if (buffer != null) {
+-                buffer.setAccessible(true);
+                 buffer.clear();
+             }
+         }
+@@ -4575,7 +4437,6 @@
+             } else if (index >= 0 && index < buffers.length) {
+                 ByteBuffer buffer = buffers[index];
+                 if (buffer != null) {
+-                    buffer.setAccessible(true);
+                 }
+             }
+         }
+@@ -4594,7 +4455,6 @@
+         } else if (index >= 0 && index < buffers.length) {
+             ByteBuffer buffer = buffers[index];
+             if (buffer != null && minInfo.isPresent() && maxInfo.isPresent()) {
+-                buffer.setAccessible(true);
+                 buffer.limit(maxInfo.get().offset + maxInfo.get().size);
+                 buffer.position(minInfo.get().offset);
+             }
+@@ -4611,7 +4471,6 @@
+         } else if (index >= 0 && index < buffers.length) {
+             ByteBuffer buffer = buffers[index];
+             if (buffer != null) {
+-                buffer.setAccessible(true);
+                 buffer.limit(info.offset + info.size).position(info.offset);
+             }
+         }
+@@ -4621,7 +4480,6 @@
+         if (buffers != null) {
+             for (ByteBuffer buffer: buffers) {
+                 if (buffer != null) {
+-                    buffer.setAccessible(false);
+                 }
+             }
+         }
+@@ -4630,7 +4488,6 @@
+     private void freeByteBufferLocked(@Nullable ByteBuffer buffer) {
+         if (buffer != null /* && buffer.isDirect() */) {
+             // all of our ByteBuffers are direct
+-            java.nio.NioUtils.freeDirectBuffer(buffer);
+         }
+     }
+ 
+@@ -4672,7 +4529,6 @@
+                 if (buffer == null || !indices.get(i)) {
+                     continue;
+                 }
+-                buffer.setAccessible(true);
+                 if (!input) {
+                     BufferInfo info = mDequeuedOutputInfos.get(i);
+                     if (info != null) {
+@@ -5378,7 +5234,6 @@
+      * <p>
+      * @see #setParameters(Bundle)
+      */
+-    @FlaggedApi(FLAG_REGION_OF_INTEREST)
+     public static final String PARAMETER_KEY_QP_OFFSET_MAP = "qp-offset-map";
+ 
+     /**
+@@ -5414,7 +5269,6 @@
+      * <p>
+      * @see #setParameters(Bundle)
+      */
+-    @FlaggedApi(FLAG_REGION_OF_INTEREST)
+     public static final String PARAMETER_KEY_QP_OFFSET_RECTS = "qp-offset-rects";
+ 
+     private static final String PARAMETER_KEY_PICTURE_PROFILE_HANDLE = "picture-profile-handle";
+@@ -5436,68 +5290,9 @@
+ 
+         int i = 0;
+         for (final String key: params.keySet()) {
+-            if (key.equals(MediaFormat.KEY_AUDIO_SESSION_ID)) {
+-                int sessionId = 0;
+-                try {
+-                    sessionId = (Integer) params.get(key);
+-                } catch (Exception e) {
+-                    throw new IllegalArgumentException("Wrong Session ID Parameter!");
+-                }
+-                keys[i] = "audio-hw-sync";
+-                values[i] = AudioSystem.getAudioHwSyncForSession(sessionId);
+-            } else if (applyPictureProfiles() && mediaQualityFw()
+-                    && key.equals(MediaFormat.KEY_PICTURE_PROFILE_INSTANCE)) {
+-                PictureProfile pictureProfile = null;
+-                try {
+-                    pictureProfile = (PictureProfile) params.get(key);
+-                } catch (ClassCastException e) {
+-                    throw new IllegalArgumentException(
+-                            "Cannot cast the instance parameter to PictureProfile!");
+-                } catch (Exception e) {
+-                    Log.e(TAG, Log.getStackTraceString(e));
+-                    throw new IllegalArgumentException("Unexpected exception when casting the "
+-                                                       + "instance parameter to PictureProfile!");
+-                }
+-                if (pictureProfile == null) {
+-                    throw new IllegalArgumentException(
+-                            "Picture profile instance parameter is null!");
+-                }
+-                PictureProfileHandle handle = pictureProfile.getHandle();
+-                if (handle != PictureProfileHandle.NONE) {
+-                    keys[i] = PARAMETER_KEY_PICTURE_PROFILE_HANDLE;
+-                    values[i] = Long.valueOf(handle.getId());
+-                }
+-            } else if (applyPictureProfiles() && mediaQualityFw()
+-                    && key.equals(MediaFormat.KEY_PICTURE_PROFILE_ID)) {
+-                String pictureProfileId = null;
+-                try {
+-                    pictureProfileId = (String) params.get(key);
+-                } catch (ClassCastException e) {
+-                    throw new IllegalArgumentException(
+-                            "Cannot cast the KEY_PICTURE_PROFILE_ID parameter to String!");
+-                } catch (Exception e) {
+-                    Log.e(TAG, Log.getStackTraceString(e));
+-                    throw new IllegalArgumentException("Unexpected exception when casting the "
+-                            + "KEY_PICTURE_PROFILE_ID parameter!");
+-                }
+-                if (pictureProfileId == null) {
+-                    throw new IllegalArgumentException("KEY_PICTURE_PROFILE_ID parameter is null!");
+-                }
+-                if (!pictureProfileId.isEmpty()) {
+-                    keys[i] = MediaFormat.KEY_PICTURE_PROFILE_ID;
+-                    values[i] = pictureProfileId;
+-                }
+-            } else {
+-                keys[i] = key;
+-                Object value = params.get(key);
+-
+-                // Bundle's byte array is a byte[], JNI layer only takes ByteBuffer
+-                if (value instanceof byte[]) {
+-                    values[i] = ByteBuffer.wrap((byte[]) value);
+-                } else {
+-                    values[i] = value;
+-                }
+-            }
++            keys[i] = key;
++            Object value = params.get(key);
++            values[i] = value instanceof byte[] ? ByteBuffer.wrap((byte[]) value) : value;
+             ++i;
+         }
+ 
+@@ -5533,7 +5328,7 @@
+      */
+     public void setCallback(@Nullable /* MediaCodec. */ Callback cb, @Nullable Handler handler) {
+         boolean setCallbackStallFlag =
+-            GetFlag(() -> android.media.codec.Flags.setCallbackStall());
++            false;
+         if (cb != null) {
+             synchronized (mListenerLock) {
+                 EventHandler newHandler = getEventHandlerOn(handler, mCallbackHandler);
+@@ -5988,7 +5783,6 @@
+          *                are described in {@link MetricsConstants}. Additional
+          *                vendor-specific fields may also be present.
+          */
+-        @FlaggedApi(FLAG_SUBSESSION_METRICS)
+         public void onMetricsFlushed(
+                 @NonNull MediaCodec codec, @NonNull PersistableBundle metrics) {
+             // default implementation ignores this callback.
+@@ -6079,12 +5873,12 @@
+     private native final void native_finalize();
+ 
+     static {
+-        System.loadLibrary("media_jni");
+         native_init();
+     }
+ 
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+     private long mNativeContext = 0;
++    private ByteBuffer mEmbeddedInputBuffer;
+     private final Lock mNativeContextLock = new ReentrantLock();
+ 
+     private final long lockAndGetContext() {
+@@ -6163,7 +5957,6 @@
+         public void close() {
+             if (mIsImageValid) {
+                 if (mBuffer != null) {
+-                    java.nio.NioUtils.freeDirectBuffer(mBuffer);
+                 }
+                 if (mBufferContext != 0) {
+                     native_closeMediaImage(mBufferContext);

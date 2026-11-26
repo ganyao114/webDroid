@@ -547,6 +547,16 @@ frameworks/base/media/java/android/media/AudioPresentation.java
 frameworks/base/media/java/android/media/AudioRouting.java
 frameworks/base/media/java/android/media/AudioTimestamp.java
 frameworks/base/media/java/android/media/AudioTrack.java
+frameworks/base/media/java/android/media/MediaCodec.java
+frameworks/base/media/java/android/media/MediaCodecInfo.java
+frameworks/base/media/java/android/media/MediaCodecList.java
+frameworks/base/media/java/android/media/MediaCrypto.java
+frameworks/base/media/java/android/media/MediaCryptoException.java
+frameworks/base/media/java/android/media/MediaDrmThrowable.java
+frameworks/base/media/java/android/media/MediaFormat.java
+frameworks/base/core/java/android/util/Range.java
+frameworks/base/core/java/android/util/Rational.java
+frameworks/base/core/java/android/util/Size.java
 frameworks/base/media/java/android/media/NativeRoutingEventHandlerDelegate.java
 frameworks/base/media/java/android/media/PlaybackParams.java
 frameworks/base/media/java/android/media/PlayerBase.java
@@ -1503,3 +1513,6 @@ patches/1109-embedded-thermal-status-listeners.patch
 patches/1110-embedded-media-store.patch
 patches/1120-embedded-audio-track.patch
 patches/1122-embedded-open-document.patch
+patches/1150-embedded-media-codec.patch
+patches/1151-embedded-codec-capabilities.patch
+patches/1152-embedded-video-surfaces.patch

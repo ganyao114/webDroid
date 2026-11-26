@@ -2,6 +2,8 @@
 
 #include "bionic_internal.h"
 #include "bitmap_access.h"
+#include "guest_media.h"
+#include "native_methods.h"
 
 #include <cerrno>
 
@@ -27,7 +29,66 @@ constexpr int kRgba8888 = ANDROID_BITMAP_FORMAT_RGBA_8888;
 constexpr const char* kTexture = "Landroid/graphics/SurfaceTexture;";
 constexpr const char* kBitmap = "Landroid/graphics/Bitmap;";
 
+jobject SurfaceTexture(JNIEnv* env, jobject surface, jclass type) {
+    return env->GetObjectField(surface, env->GetFieldID(type, "mTexture", kTexture));
+}
+
 } // namespace
+
+struct CodecSurface::Peer {
+    JNIEnv* env;
+    jobject texture = nullptr;
+    jmethodID bind = nullptr, unbind = nullptr, present = nullptr;
+    ~Peer() { if (texture) env->DeleteGlobalRef(texture); }
+};
+
+CodecSurface::CodecSurface(std::unique_ptr<Peer> peer) : peer_(std::move(peer)) {}
+CodecSurface::~CodecSurface() = default;
+
+std::unique_ptr<CodecSurface> CodecSurface::FromJava(JNIEnv* env, jobject surface) {
+    if (!surface) return {};
+    const auto type = env->GetObjectClass(surface);
+    const auto valid = env->GetMethodID(type, "isValid", "()Z");
+    if (!valid || !env->CallBooleanMethod(surface, valid)) return {};
+    const auto texture = SurfaceTexture(env, surface, type);
+    if (!texture) return {};
+    const auto texture_type = env->GetObjectClass(texture);
+    auto peer = std::make_unique<Peer>(Peer{.env = env});
+    peer->bind = env->GetMethodID(texture_type, "bindEmbeddedVideo", "(IIZ)V");
+    peer->unbind = env->GetMethodID(texture_type, "unbindEmbeddedVideo", "(I)V");
+    peer->present = env->GetMethodID(texture_type, "postEmbeddedVideoFrame", "(IJ)V");
+    if (!peer->bind || !peer->unbind || !peer->present) return {};
+    peer->texture = env->NewGlobalRef(texture);
+    if (!peer->texture) return {};
+    return std::unique_ptr<CodecSurface>(new CodecSurface(std::move(peer)));
+}
+
+void CodecSurface::Bind(uint32_t stream, int32_t rotation, bool crop) {
+    auto* env = peer_->env;
+    env->CallVoidMethod(peer_->texture, peer_->bind, static_cast<jint>(stream),
+                        static_cast<jint>(rotation), static_cast<jboolean>(crop));
+    if (auto* state = ui_jni::detail::GetState(env)) state->needs_draw = true;
+}
+
+void CodecSurface::Unbind(uint32_t stream) {
+    auto* env = peer_->env;
+    env->CallVoidMethod(peer_->texture, peer_->unbind, static_cast<jint>(stream));
+    if (auto* state = ui_jni::detail::GetState(env)) state->needs_draw = true;
+}
+
+void CodecSurface::Present(uint32_t stream, int64_t timestamp_ns) {
+    peer_->env->CallVoidMethod(peer_->texture, peer_->present, static_cast<jint>(stream),
+                               static_cast<jlong>(timestamp_ns));
+}
+
+JNIEnv* HybridJniBridge::MediaEnvironment() {
+    return jni_.IsVmThread() && !Env()->ExceptionCheck() ? Env() : nullptr;
+}
+
+jobject HybridJniBridge::NativeWindowSurface(uint64_t window) {
+    const auto found = windows_.find(window);
+    return found == windows_.end() ? nullptr : found->second.surface;
+}
 
 template<HybridJniBridge::WindowOp operation>
 int32_t HybridJniBridge::WindowCall(wa_host_call_ctx_t* ctx, void* user) {
@@ -76,16 +137,13 @@ void HybridJniBridge::ClearWindowLock(GuestWindow& window) {
 
 void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx) {
     auto* env = Env();
-    const auto read_texture = [&](jobject surface, jclass type) {
-        return env->GetObjectField(surface, env->GetFieldID(type, "mTexture", kTexture));
-    };
     if (operation == WindowOp::FromSurface) {
         if (ctx.args[0] != jni_env_ || !ctx.args[1]) return;
         const auto surface = Ref(ctx.args[1]);
         const auto type = env->FindClass("android/view/Surface");
         if (!type || !env->IsInstanceOf(surface, type) ||
             !env->CallBooleanMethod(surface, env->GetMethodID(type, "isValid", "()Z"))) return;
-        const jvalue texture{.l = read_texture(surface, type)};
+        const jvalue texture{.l = SurfaceTexture(env, surface, type)};
         // Keep an independent Java Surface so release() on the caller's reference
         // does not invalidate the native handle to the same producer.
         const auto constructor = env->GetMethodID(type, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
@@ -116,7 +174,7 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
     case WindowOp::Release:
         if (--window.references == 0) {
             if (window.canvas) {
-                const auto texture = read_texture(window.surface, type);
+                const auto texture = SurfaceTexture(env, window.surface, type);
                 const auto texture_class = env->GetObjectClass(texture);
                 env->SetObjectField(texture, env->GetFieldID(texture_class, "mWorkingFrame", kBitmap), nullptr);
             }
@@ -141,7 +199,7 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         if (width < 0 || height < 0 || (!width != !height) || (ctx.args[3] && ctx.args[3] != kRgba8888))
             return SetWindowError(ctx, EINVAL);
         if (width && height) {
-            const auto texture = read_texture(window.surface, type);
+            const auto texture = SurfaceTexture(env, window.surface, type);
             const auto size = env->GetMethodID(env->GetObjectClass(texture), "setDefaultBufferSize", "(II)V");
             env->CallVoidMethod(texture, size, width, height);
         }
@@ -151,7 +209,7 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         if (!ctx.args[1] || window.canvas) return SetWindowError(ctx, EINVAL);
         const auto lock = env->GetMethodID(type, "lockCanvas", "(Landroid/graphics/Rect;)Landroid/graphics/Canvas;");
         const auto locked_canvas = env->GetFieldID(type, "mLockedCanvas", "Landroid/graphics/Canvas;");
-        const auto texture = read_texture(window.surface, type);
+        const auto texture = SurfaceTexture(env, window.surface, type);
         const auto working_frame = env->GetFieldID(env->GetObjectClass(texture), "mWorkingFrame", kBitmap);
         std::array<jint, 4> dirty{};
         jobject rect = nullptr;

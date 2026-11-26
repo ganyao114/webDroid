@@ -172,6 +172,7 @@ class HybridNativeRuntime {
                                                            : std::optional<std::string_view>(found->second);
             };
             jni_ = std::make_unique<HybridJniBridge>(*jni, *dbt_, mmu_.get(), arch);
+            media_.BindWindows(*jni_);
         }
     }
 

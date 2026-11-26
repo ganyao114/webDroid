@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { copyFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import { launchChrome } from '../../tools/chrome_harness/cdp_client.mjs';
+import { startServer, WORKTREE } from '../../tools/chrome_harness/serve.mjs';
+import { aospRobotoFile } from '../../web/surfaceflinger/atlas_cache.mjs';
+
+const { values } = parseArgs({ options: {
+  'wasm-build': { type: 'string' }, chrome: { type: 'string' }, headed: { type: 'boolean' }, case: { type: 'string' },
+} });
+const build = resolve(values['wasm-build'] ?? join(WORKTREE, 'build-wasm'));
+const root = await mkdtemp(join(build, 'm21-browser-'));
+const system = join(build, 'runtime/android_system');
+const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc'];
+assert(values.case === undefined || cases.includes(values.case));
+let browser, server;
+
+try {
+  await mkdir(join(root, 'build/fonts'), { recursive: true });
+  await Promise.all([
+    cp(join(WORKTREE, 'web'), join(root, 'web'), { recursive: true }),
+    copyFile(new URL('./browser.html', import.meta.url), join(root, 'index.html')),
+    ...['android_system_large.mjs', 'android_system_large.wasm'].map(name =>
+      copyFile(join(build, name), join(root, 'build', name))),
+    ...['aosp17_upstream_framework.jar', 'framework-res-upstream.apk'].map(name =>
+      copyFile(join(system, 'upstream-framework', name), join(root, 'build', name))),
+    copyFile(join(system, 'aosp17-ui/aosp17_framework_core.dex'), join(root, 'build/aosp17_framework_core.dex')),
+    copyFile(join(build, 'tests/m21_media_codec/media-arm64-v8a.apk'), join(root, 'build/media-arm64-v8a.apk')),
+    copyFile(join(WORKTREE, 'third_party/aosp17/external/roboto-fonts/font/3.005', aospRobotoFile),
+      join(root, 'build/fonts', aospRobotoFile)),
+  ]);
+  server = await startServer({ root });
+  browser = await launchChrome({ buildDir: root, chromePath: values.chrome, headless: !values.headed });
+  const { cdp } = browser;
+  const { product: chrome } = await cdp.send('Browser.getVersion');
+  assert.match(chrome, /^(?:Headless)?Chrome\/158\./);
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const send = (method, params = {}) => cdp.send(method, params, sessionId);
+  const evaluate = async expression => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  const waitFor = async (description, test, timeout = 60_000) => {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const report = await evaluate(`({
+        stats: globalThis.mediaTest?.stats(), errors: globalThis.mediaTestErrors ?? [],
+        labels: globalThis.mediaTest?.labels(), time: performance.now(),
+      })`);
+      assert.deepEqual(report.errors, [], description);
+      if (test(report)) return report;
+      await delay(25);
+    }
+    throw new Error(`Timed out waiting for ${description}: ${JSON.stringify(await evaluate(
+      '({ stats: globalThis.mediaTest?.stats(), labels: globalThis.mediaTest?.labels(), errors: globalThis.mediaTestErrors })'
+    ))}`);
+  };
+  async function click(x, y) {
+    for (const type of ['mousePressed', 'mouseReleased'])
+      await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, x, y });
+  }
+  await send('Page.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 480, height: 480, deviceScaleFactor: 1, mobile: false });
+
+  for (const suffix of values.case === undefined ? cases : [values.case]) {
+    const name = suffix.slice(1) || 'JavaAvc';
+    const ndk = suffix.startsWith('$Ndk');
+    const trace = new Map();
+    const collect = ({ value }) => {
+      for (const event of value) {
+        if (/VideoToolbox|MojoVideoDecoder|FFmpegVideoDecoder/.test(event.name))
+          trace.set(event.name, (trace.get(event.name) ?? 0) + 1);
+      }
+    };
+    cdp.on('Tracing.dataCollected', collect);
+    await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
+    await send('Page.navigate', { url: `${server.origin}/?case=${encodeURIComponent(suffix)}` });
+    await waitFor('foreground worker WebGPU', ({ stats }) => stats?.backend === 'webgpu');
+    await click(12, 16);
+    const a = await waitFor('30 uploaded VideoFrames', ({ stats }) => stats?.videoUploads >= 30);
+    const b = await waitFor('108 further uploaded VideoFrames', ({ stats }) => stats?.videoUploads >= a.stats.videoUploads + 108);
+    const videoFps = (b.stats.videoUploads - a.stats.videoUploads) * 1000 / (b.time - a.time);
+    assert(videoFps >= 54 && videoFps <= 66, `${name} video presentation ${videoFps.toFixed(2)} FPS`);
+    const done = await waitFor('codec EOS and 48 kHz audio', ({ labels, stats }) =>
+      labels?.some(({ text }) => text === 'Playback complete') &&
+      stats.audio_frames >= 48000 && stats.audio_state === 'running');
+    assert.equal(done.stats.backend, 'webgpu');
+    assert.equal(done.stats.configured, 2);
+    assert.equal(done.stats.errors, 0);
+    assert.equal(done.stats.unsupported, 0);
+    assert.equal(done.stats.audio_error, undefined);
+    const { decoded, presented, videoUploads } = done.stats;
+    assert(decoded >= 186 && presented >= 184 && videoUploads >= 177,
+      `${name} decoded ${decoded}, released for display ${presented}, uploaded ${videoUploads}`);
+    const screenshot = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    const pixels = await evaluate(`(async () => {
+      const img = await createImageBitmap(await (await fetch('data:image/png;base64,${screenshot.data}')).blob());
+      const canvas = new OffscreenCanvas(img.width, img.height);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const at = (x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+      return { red: at(120, ${ndk ? 112 : 89}), green: at(${ndk ? 216 : 120},
+        ${ndk ? 110 : 222}), overlay: at(173, 170),
+        outside: at(40, 55), width: img.width, height: img.height };
+    })()`);
+    assert(pixels.red[0] > 170 && pixels.red[1] < 50 && pixels.red[2] < 50, JSON.stringify(pixels));
+    assert(pixels.green[1] > 75 && pixels.green[0] < 50 && pixels.green[2] < 50, JSON.stringify(pixels));
+    assert(pixels.overlay[2] > 220 && pixels.overlay[0] < 70, JSON.stringify(pixels));
+    assert(pixels.outside.slice(0, 3).every(channel => channel < 45), JSON.stringify(pixels));
+
+    const finished = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
+    await cdp.send('Tracing.end');
+    await finished;
+    cdp.off('Tracing.dataCollected', collect);
+    if (process.platform === 'darwin') {
+      assert(trace.get('VideoToolboxVideoDecoder') > 0, 'Chrome must use the VideoToolbox decoder');
+    }
+    const stop = done.labels.find(({ text }) => text.toLowerCase() === 'stop video');
+    assert(stop, JSON.stringify(done.labels));
+    await click(stop.x, stop.y);
+    await waitFor('stop and release', ({ labels }) => labels?.some(({ text }) => text === 'Playback stopped'));
+    await evaluate('globalThis.mediaTest.close()');
+    await writeFile(join(build, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
+    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, decoderTrace: Object.fromEntries(trace),
+      ...done.stats }));
+  }
+} finally {
+  await browser?.close();
+  await server?.close();
+  await rm(root, { recursive: true, force: true });
+}

@@ -18,6 +18,7 @@ _Static_assert(sizeof(wa_canvas_shadow_t) == 28, "shadow ABI");
 _Static_assert(sizeof(wa_canvas_path_t) == 20, "path ABI");
 _Static_assert(sizeof(wa_canvas_bitmap_t) == 48, "bitmap ABI");
 _Static_assert(sizeof(wa_canvas_text_t) == 40, "text ABI");
+_Static_assert(sizeof(wa_canvas_video_t) == 32, "video ABI");
 
 wa_canvas_t *wa_canvas_begin(wa_sf_t *sf, uint32_t id) {
     if (!sf || !sf->in_transaction || !id || sf->canvas.data || sf->txn_error)
@@ -33,6 +34,7 @@ wa_canvas_t *wa_canvas_begin(wa_sf_t *sf, uint32_t id) {
             return NULL;
         }
     }
+    wa_sf_remove_inline_video(sf, id);
     sf->canvas = (wa_canvas_t){sf, (uint32_t)slot, bank, 0, 0, WA_SF_OK, sf->lists[slot][bank]};
     return &sf->canvas;
 }
@@ -138,6 +140,39 @@ static int valid_round(wa_round_rect_t r) {
 
 static int valid_paint(wa_paint_t p) {
     return p.style <= WA_PAINT_STROKE && valid_radius(p.stroke_width);
+}
+
+int32_t wa_canvas_draw_video(wa_canvas_t *c, const wa_canvas_video_t *video) {
+    if (!c || !c->data || c->status)
+        return c && c->data ? c->status : WA_SF_STATE;
+    if (!video || !video->decoder_id || !valid_rect(video->dst) ||
+        video->dst.r <= video->dst.l || video->dst.b <= video->dst.t ||
+        !isfinite(video->rotation_deg) || !(video->alpha >= 0 && video->alpha <= 1))
+        return fail(c, WA_SF_INVALID);
+    wa_layer_state_t *layers = c->sf->staged;
+    uint32_t parent = layers[c->slot].desc.layer_id;
+    for (uint32_t i = 0; i < WA_SF_MAX_LAYERS; ++i) {
+        const wa_sf_layer_desc_t *d = &layers[i].desc;
+        if ((d->flags & WA_SF_INLINE_VIDEO) && d->parent_id == parent &&
+            d->resource_id == video->decoder_id)
+            return emit(c, WA_CANVAS_DRAW_VIDEO, video, sizeof(*video));
+    }
+    int slot = wa_sf_find_layer(layers, 0);
+    if (slot < 0)
+        return fail(c, WA_SF_FULL);
+    // The UI bridge reserves UINT32_MAX for its window overlay.
+    uint32_t id = UINT32_MAX - 1;
+    while (wa_sf_find_layer(layers, id) >= 0)
+        --id;
+    layers[slot].desc = (wa_sf_layer_desc_t){
+        .layer_id = id, .parent_id = parent,
+        .x = video->dst.l, .y = video->dst.t,
+        .width = video->dst.r - video->dst.l, .height = video->dst.b - video->dst.t,
+        .scale_x = 1, .scale_y = 1, .alpha = video->alpha, .flags = WA_SF_VISIBLE | WA_SF_INLINE_VIDEO,
+        .surface_kind = WA_SF_SURFACE_VIDEO_DECODER, .resource_id = video->decoder_id,
+    };
+    layers[slot].size = 0;
+    return emit(c, WA_CANVAS_DRAW_VIDEO, video, sizeof(*video));
 }
 
 int32_t wa_canvas_clip_rect(wa_canvas_t *c, wa_rect_t rect) {

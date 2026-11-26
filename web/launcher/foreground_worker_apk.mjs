@@ -1,4 +1,5 @@
 import { Memory } from '../surfaceflinger/abi.mjs';
+import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
@@ -41,6 +42,7 @@ export class ForegroundWorkerApk {
   #observer;
   #host;
   #input;
+  #audio;
   #webview;
   #overlays = new Map();
   #size;
@@ -74,11 +76,15 @@ export class ForegroundWorkerApk {
     const { frameworkDex, fallbackDex, resources } = assets;
     const catalog = [...(packages ?? [])].filter(([name]) => name !== launch.apkName);
     this.#size = viewport();
-    const { memory, input, webviewRequests, webviewEvents } = await worker.request('open', {
+    const { memory, input, audioRing, webviewRequests, webviewEvents } = await worker.request('open', {
       handle, canvas: offscreen, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
       packages: catalog, launch, locale, backend,
     }, [offscreen]);
     if (signal.aborted) return;
+    const audio = this.#audio = new PcmAudioOutput({ wasmMemory: { buffer: memory } }, audioRing);
+    for (const event of ['pointerdown', 'pointerup', 'keydown']) {
+      host.addEventListener(event, () => audio.unlock(), { capture: true, signal });
+    }
     const shared = new Memory({ HEAPU8: new Uint8Array(memory) });
     const writer = new AndroidInputWriter(shared, input);
     this.#webview = new BrowserIframeWebViewProvider(shared, webviewRequests, webviewEvents, host, {
@@ -173,7 +179,7 @@ export class ForegroundWorkerApk {
     canvas.style.opacity = active.has(0) ? '0' : '';
   }
 
-  stats() { return this.#state; }
+  stats() { return this.#audio ? { ...this.#state, ...this.#audio.stats() } : this.#state; }
   labels() { return this.#labels; }
   pixels() { return this.#ready ? this.#worker.request('pixels') : null; }
   sendBack() {
@@ -188,6 +194,7 @@ export class ForegroundWorkerApk {
     this.#abort.abort();
     this.#observer?.disconnect();
     this.#input?.dispose();
+    this.#audio?.dispose();
     this.#webview?.dispose();
     this.#overlays.clear();
     this.#host?.remove();

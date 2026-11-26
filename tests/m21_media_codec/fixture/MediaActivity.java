@@ -1,0 +1,315 @@
+package com.wasmandroid.video;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.SurfaceTexture;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+import android.os.Bundle;
+import android.view.Choreographer;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.TextureView;
+import android.view.View;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+
+public class MediaActivity extends Activity {
+    private static final int WIDTH = 1280;
+    private static final int HEIGHT = 720;
+    private static final int VIDEO_X = 16;
+    private static final int VIDEO_Y = 32;
+    private static final int FLUSH_AFTER = 6;
+    private static final int DECODE_AHEAD = 4;
+    private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+    private ByteBuffer[] legacy;
+    private MediaCodec javaCodec;
+    private long ndkCodec;
+    private AudioTrack audio;
+    private final short[] tone = new short[800];
+    private final Choreographer.FrameCallback frame = this::tick;
+    private Surface ownedSurface;
+    private TextureView textureView;
+    private TextView status;
+    private String mime;
+    private byte[] config;
+    private byte[][] samples;
+    private boolean[] keyFrames;
+    private int submitted;
+    private int dequeued;
+    private boolean sentEos;
+    private boolean formatChanged;
+    private boolean flushed;
+    private boolean complete;
+    private boolean running;
+
+    public static class JavaHevc extends MediaActivity {
+        @Override boolean hevc() { return true; }
+        @Override boolean recordDescription() { return true; }
+    }
+
+    public static class NdkAvc extends MediaActivity {
+        @Override boolean ndk() { return true; }
+        @Override boolean recordDescription() { return true; }
+    }
+
+    public static class NdkHevc extends MediaActivity {
+        @Override boolean hevc() { return true; }
+        @Override boolean ndk() { return true; }
+    }
+
+    boolean hevc() { return false; }
+    boolean ndk() { return false; }
+    boolean recordDescription() { return false; }
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        mime = hevc() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xff101010);
+        if (ndk()) {
+            System.loadLibrary("m21_codec");
+            SurfaceView view = new SurfaceView(this);
+            view.getHolder().addCallback(new SurfaceHolder.Callback() {
+                @Override public void surfaceCreated(SurfaceHolder holder) { open(holder.getSurface()); }
+                @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+                @Override public void surfaceDestroyed(SurfaceHolder holder) { stop(); }
+            });
+            place(root, view, VIDEO_X, VIDEO_Y, 256, 240);
+        } else {
+            textureView = new TextureView(this);
+            textureView.setAlpha(0.8f);
+            textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
+                    ownedSurface = new Surface(texture);
+                    open(ownedSurface);
+                }
+                @Override public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) {}
+                @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+                    stop();
+                    return true;
+                }
+                @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
+            });
+            place(root, textureView, VIDEO_X, VIDEO_Y, 256, 240);
+        }
+
+        TextView overlay = new TextView(this);
+        overlay.setBackgroundColor(0xff244fff);
+        overlay.setTextColor(Color.WHITE);
+        overlay.setText("VIDEO OVERLAY");
+        place(root, overlay, 105, 133, 82, 48);
+        status = new TextView(this);
+        status.setTextColor(Color.WHITE);
+        status.setText("Waiting for video");
+        place(root, status, VIDEO_X, 280, 256, 40);
+        Button stop = new Button(this);
+        stop.setText("Stop video");
+        stop.setOnClickListener(view -> stop());
+        place(root, stop, VIDEO_X, 326, 180, 48);
+        setContentView(root);
+    }
+
+    private static void place(FrameLayout root, View view, int x, int y, int width, int height) {
+        FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(width, height);
+        layout.leftMargin = x;
+        layout.topMargin = y;
+        root.addView(view, layout);
+    }
+
+    private static byte[] bytes(DataInputStream input) throws IOException {
+        byte[] bytes = new byte[input.readInt()];
+        input.readFully(bytes);
+        return bytes;
+    }
+
+    private void open(Surface surface) {
+        if (running) return;
+        byte[] csd0;
+        try (DataInputStream input = new DataInputStream(getAssets().open(hevc() ? "hevc.clip" : "avc.clip"))) {
+            csd0 = bytes(input);
+            config = bytes(input);
+            byte[] description = bytes(input);
+            if (recordDescription()) {
+                csd0 = description;
+                config = description;
+            }
+            int count = input.readInt();
+            samples = new byte[count][];
+            keyFrames = new boolean[count];
+            for (int i = 0; i < count; ++i) {
+                keyFrames[i] = input.readBoolean();
+                samples[i] = bytes(input);
+            }
+            if (ndk()) {
+                ndkCodec = nativeOpen(mime, surface, csd0, WIDTH, HEIGHT);
+                check(ndkCodec != 0, "Configure and start NDK decoder");
+            } else {
+                MediaFormat format = MediaFormat.createVideoFormat(mime, WIDTH, HEIGHT);
+                format.setInteger(MediaFormat.KEY_ROTATION, 90);
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+                if (!recordDescription()) format.setByteBuffer("csd-1", ByteBuffer.wrap(config));
+                String name = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format);
+                check(name != null && name.startsWith("c2.webdroid.webcodecs."), "Find hardware decoder");
+                javaCodec = hevc() ? MediaCodec.createByCodecName(name) : MediaCodec.createDecoderByType(mime);
+                MediaCodecInfo hardware = javaCodec.getCodecInfo();
+                check(hardware.isHardwareAccelerated() && !hardware.isSoftwareOnly() && !hardware.isEncoder(),
+                        "Hardware codec attributes");
+                MediaCodecInfo.CodecCapabilities caps = hardware.getCapabilitiesForType(mime);
+                check(caps.colorFormats[0] == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                        && caps.isFormatSupported(format), "Surface capabilities");
+                javaCodec.configure(format, surface, null, 0);
+                javaCodec.start();
+                if (hevc()) legacy = javaCodec.getInputBuffers();
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        audio = new AudioTrack(AudioManager.STREAM_MUSIC, 48000, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, 16384, AudioTrack.MODE_STREAM);
+        check(audio.getState() == AudioTrack.STATE_INITIALIZED, "48 kHz AudioTrack");
+        for (int i = 0; i < tone.length; ++i) tone[i] = (short) ((i % 100 < 50) ? 1000 : -1000);
+        audio.play();
+        submitted = dequeued = 0;
+        flushed = sentEos = formatChanged = complete = false;
+        running = true;
+        status.setText("Decoding video");
+        Choreographer.getInstance().postFrameCallback(frame);
+    }
+
+    private static void check(boolean result, String operation) {
+        if (!result) throw new IllegalStateException(operation);
+    }
+
+    private boolean queue(byte[] bytes, int flags, long pts) {
+        if (ndk()) {
+            int result = nativeQueue(ndkCodec, bytes, pts, flags);
+            check(result == 0 || result == -1, "Queue NDK buffer " + result);
+            return result == 0;
+        }
+        int index = javaCodec.dequeueInputBuffer(0);
+        if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return false;
+        check(index >= 0, "Dequeue Java input buffer");
+        if (bytes.length != 0) {
+            ByteBuffer data = (legacy != null ? legacy[index] : javaCodec.getInputBuffer(index));
+            data.position(3);
+            data.put(bytes);
+        }
+        javaCodec.queueInputBuffer(index, 3, bytes.length, pts, flags);
+        return true;
+    }
+
+    private long output(boolean render) {
+        if (ndk()) {
+            return nativeOutput(ndkCodec, render, WIDTH, HEIGHT);
+        }
+        int index = javaCodec.dequeueOutputBuffer(info, 0);
+        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+            MediaFormat actual = javaCodec.getOutputFormat();
+            check(actual.getInteger(MediaFormat.KEY_WIDTH) == WIDTH
+                    && actual.getInteger(MediaFormat.KEY_HEIGHT) == HEIGHT
+                    && actual.getInteger(MediaFormat.KEY_COLOR_FORMAT) ==
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, "Java output format " + actual);
+            return index;
+        }
+        if (index < 0) return index;
+        boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+        check(info.offset == 0 && (eos ? info.size == 0 : info.size > 0), "Java output buffer info");
+        check(javaCodec.getOutputBuffer(index) == null, "Surface output stays on GPU");
+        javaCodec.releaseOutputBuffer(index, render && !eos);
+        return eos ? -3 : info.presentationTimeUs;
+    }
+
+    private void drainFrame() {
+        long pts = output(dequeued != 0);
+        if (pts == -2) {
+            formatChanged = true;
+            pts = output(dequeued != 0);
+        }
+        if (pts == -1) return;
+        if (pts == -3) {
+            check(formatChanged && dequeued == samples.length, "EOS after all decoded frames");
+            complete = true;
+            status.setText("Playback complete");
+            return;
+        }
+        check(formatChanged && pts == dequeued * 1000000L / 60, "Video timestamp " + pts);
+        ++dequeued;
+    }
+
+    private void tick(long time) {
+        if (!running) return;
+        audio.write(tone, 0, tone.length, AudioTrack.WRITE_NON_BLOCKING);
+        if (!complete) {
+            // Give the decoder a head start and release at most one frame per vsync.
+            if (submitted >= DECODE_AHEAD) drainFrame();
+
+            if (!flushed && dequeued == FLUSH_AFTER) {
+                if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
+                else javaCodec.flush();
+                submitted = dequeued = 0;
+                formatChanged = false;
+                flushed = true;
+                if (textureView != null) {
+                    Surface replacement = new Surface(textureView.getSurfaceTexture());
+                    javaCodec.setOutputSurface(replacement);
+                    ownedSurface.release();
+                    ownedSurface = replacement;
+                }
+            }
+            if (config != null && queue(config, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0)) config = null;
+            int limit = flushed ? samples.length : FLUSH_AFTER;
+            if (config == null && submitted < limit) {
+                if (queue(samples[submitted], keyFrames[submitted] ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0,
+                          submitted * 1000000L / 60)) ++submitted;
+            } else if (submitted == samples.length && !sentEos) {
+                sentEos = queue(new byte[0], MediaCodec.BUFFER_FLAG_END_OF_STREAM, submitted * 1000000L / 60);
+            }
+        }
+        Choreographer.getInstance().postFrameCallback(frame);
+    }
+
+    private void stop() {
+        if (!running) return;
+        running = false;
+        Choreographer.getInstance().removeFrameCallback(frame);
+        if (ndkCodec != 0) {
+            check(nativeClose(ndkCodec) == 0, "Stop/delete NDK decoder");
+            ndkCodec = 0;
+        }
+        if (javaCodec != null) {
+            javaCodec.stop();
+            javaCodec.release();
+            javaCodec = null;
+        }
+        audio.stop();
+        audio.release();
+        if (ownedSurface != null) {
+            ownedSurface.release();
+            ownedSurface = null;
+        }
+        status.setText("Playback stopped");
+    }
+
+    @Override protected void onDestroy() {
+        stop();
+        super.onDestroy();
+    }
+
+    private static native long nativeOpen(String mime, Surface surface, byte[] csd0, int width, int height);
+    private static native int nativeQueue(long codec, byte[] frame, long pts, int flags);
+    private static native long nativeOutput(long codec, boolean render, int width, int height);
+    private static native int nativeFlush(long codec);
+    private static native int nativeClose(long codec);
+}

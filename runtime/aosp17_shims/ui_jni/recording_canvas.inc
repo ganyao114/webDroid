@@ -964,4 +964,15 @@ bool RegisterModernCanvas(interp::Vm& vm) {
     return true;
 }
 
+jboolean DrawVideoFrame(JNIEnv* env, jclass, jlong id, jint decoder, jint width, jint height,
+                        jint rotation, jboolean crop, jint alpha) {
+    const auto canvas = Canvas(env, id);
+    if (!canvas.display) return JNI_FALSE;
+    const wa_canvas_video_t video{static_cast<uint32_t>(decoder), static_cast<uint32_t>(crop),
+        {0, 0, static_cast<float>(width), static_cast<float>(height)}, static_cast<float>(rotation),
+        canvas.data->frame.alpha * std::clamp(alpha, 0, 255) / 255.f};
+    canvas.state->result = wa_canvas_draw_video(canvas.display, &video);
+    return canvas.state->result == WA_SF_OK;
+}
+
 } // namespace
