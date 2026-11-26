@@ -1105,13 +1105,15 @@ void InstallReflection(Runtime& vm, Class& cls) {
   });
   const auto parse_class_signature = [system_loader](Runtime& vm, Object* self, RootScope& roots) -> Object* {
     const auto& type = *self->represented_class;
-    const auto* annotation = ClassSystemAnnotation(type, "Ldalvik/annotation/Signature;");
-    if (annotation) annotation = FindAnnotationValue(vm, *type.dex, annotation, "value");
-    if (!annotation) return nullptr;
-    const auto parts = roots.Hold(ReadAnnotationValue(vm, *type.dex, annotation,
-        vm.linker.Resolve("[Ljava/lang/String;"), 0));
-    std::u16string signature;
-    for (const Value part : parts.ref()->elements) signature += vm.NonNull(part.ref()).text;
+    std::u16string signature = DecodeUtf8(type.builtin_generic_signature);
+    if (signature.empty()) {
+      const auto* annotation = ClassSystemAnnotation(type, "Ldalvik/annotation/Signature;");
+      if (annotation) annotation = FindAnnotationValue(vm, *type.dex, annotation, "value");
+      if (!annotation) return nullptr;
+      const auto parts = roots.Hold(ReadAnnotationValue(vm, *type.dex, annotation,
+          vm.linker.Resolve("[Ljava/lang/String;"), 0));
+      for (const Value part : parts.ref()->elements) signature += vm.NonNull(part.ref()).text;
+    }
     const auto text = roots.Hold(vm.NewString(std::move(signature)));
     const auto loader = roots.Hold(system_loader(vm, nullptr, {}));
     auto& parser = vm.linker.Resolve("Llibcore/reflect/GenericSignatureParser;");
@@ -2858,6 +2860,31 @@ void InstallStrings(Runtime& vm) {
   auto& cl = vm.linker;
   auto& str = cl.Define(kString, kObject, art::kAccFinal,
                        {"Ljava/lang/CharSequence;", "Ljava/lang/Comparable;", "Ljava/io/Serializable;"});
+  constexpr auto kComparator = "Ljava/util/Comparator;";
+  auto& insensitive_order = cl.AddField(str, "CASE_INSENSITIVE_ORDER", kComparator, true);
+  insensitive_order.flags |= art::kAccPublic | art::kAccFinal;
+  auto& case_comparator = cl.Define("Ljava/lang/String$CaseInsensitiveComparator;", kObject, art::kAccFinal,
+                                   {kComparator, "Ljava/io/Serializable;"});
+  auto& serial_version = cl.AddField(case_comparator, "serialVersionUID", "J", true,
+                                    Value::Long(8575799808933029326LL));
+  serial_version.flags |= art::kAccPrivate | art::kAccFinal;
+  cl.AddMethod(str, "<clinit>", "()V", art::kAccStatic,
+      [&insensitive_order, &case_comparator](Runtime& vm, Object*, Values) {
+        insensitive_order.value = Value::Ref(vm.heap.Allocate(vm, vm.linker.Resolve(case_comparator.descriptor)));
+        return Value{};
+      });
+  const Builtin compare_insensitive = [](Runtime& vm, Object*, Values args) {
+    const auto& left = vm.NonNull(args[0].ref());
+    const auto& right = vm.NonNull(args[1].ref());
+    if (left.type->descriptor != kString || right.type->descriptor != kString) {
+      vm.Fail("Ljava/lang/ClassCastException;", "String.CASE_INSENSITIVE_ORDER requires Strings");
+    }
+    return Value::Int(CompareText(left.text, right.text, true));
+  };
+  cl.AddMethod(case_comparator, "compare", "(Ljava/lang/String;Ljava/lang/String;)I", 0, compare_insensitive);
+  cl.AddMethod(case_comparator, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", 0, compare_insensitive);
+  cl.AddMethod(case_comparator, "readResolve", "()Ljava/lang/Object;", art::kAccPrivate,
+               [&insensitive_order](Runtime&, Object*, Values) { return insensitive_order.value; });
   const auto add = [&](auto name, auto sig, Builtin fn) { cl.AddMethod(str, name, sig, 0, std::move(fn)); };
   add("<init>", "()V", Void);
   add("<init>", "(Ljava/lang/String;)V", [](Runtime& vm, Object* self, Values a) {
@@ -3340,6 +3367,15 @@ void InstallStrings(Runtime& vm) {
       self->text.erase(a[0].i(), length);
       return Value::Ref(self);
     });
+    cl.AddMethod(builder, "replace", std::string("(IILjava/lang/String;)") + name, 0,
+        [](Runtime& vm, Object* self, Values args) {
+          const int32_t end = std::min<int32_t>(self->text.size(), args[1].i());
+          const int32_t start = args[0].i();
+          const auto length = Substring(vm, *self, start, end).size();
+          const auto& replacement = vm.NonNull(args[2].ref()).text;
+          self->text.replace(start, length, replacement);
+          return Value::Ref(self);
+        });
     cl.AddMethod(builder, "deleteCharAt", std::string("(I)") + name, 0,
         [](Runtime& vm, Object* self, Values a) {
           const size_t index = static_cast<uint32_t>(a[0].i());
@@ -3597,6 +3633,15 @@ void InstallNumbers(Runtime& vm) {
     cl.AddMethod(cls, "compareTo", "(Ljava/lang/Object;)I", 0, compare);
     cl.AddMethod(cls, "compare", std::string("(") + type + type + ")I", art::kAccStatic,
         [type](Runtime&, Object*, Values a) { return Value::Int(CompareBoxes(type, a[0], a[1])); });
+    if (type == 'B' || type == 'S') {
+      const auto unsigned_value = [type](Value a) {
+        return static_cast<uint32_t>(a.i()) & (type == 'B' ? 0xffu : 0xffffu);
+      };
+      cl.AddMethod(cls, "toUnsignedInt", arg + "I", art::kAccStatic,
+          [unsigned_value](Runtime&, Object*, Values a) { return Value::Int(unsigned_value(a[0])); });
+      cl.AddMethod(cls, "toUnsignedLong", arg + "J", art::kAccStatic,
+          [unsigned_value](Runtime&, Object*, Values a) { return Value::Long(unsigned_value(a[0])); });
+    }
     cl.AddMethod(cls, "toString", "()Ljava/lang/String;", 0, [type](Runtime& vm, Object* self, Values) {
       return StringValue(vm, BoxText(type, self->payload));
     });

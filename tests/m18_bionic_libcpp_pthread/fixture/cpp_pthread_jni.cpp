@@ -211,6 +211,70 @@ jint FinishReferenceTest(JNIEnv*, jobject) {
            sem_destroy(&reference_ready) || sem_destroy(&reference_release) || result;
 }
 
+struct MonitorCallbacks {
+    jobject activity;
+    jmethodID wait, notify;
+    sem_t started;
+};
+
+void* AwaitNotification(void* opaque) {
+    auto& callbacks = *static_cast<MonitorCallbacks*>(opaque);
+    JNIEnv* env = nullptr;
+    const bool attached = java_vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+    const bool started = sem_post(&callbacks.started) == 0;
+    const bool notified = attached && started && env->CallBooleanMethod(callbacks.activity, callbacks.wait);
+    const bool exception = attached && env->ExceptionCheck();
+    if (exception) env->ExceptionDescribe();
+    if (attached) java_vm->DetachCurrentThread();
+    return notified ? nullptr : reinterpret_cast<void*>(uintptr_t{exception ? 5u : attached && started ? 4u : 3u});
+}
+
+void* SendNotification(void* opaque) {
+    auto& callbacks = *static_cast<MonitorCallbacks*>(opaque);
+    if (sem_wait(&callbacks.started)) return opaque;
+    JNIEnv* env = nullptr;
+    if (java_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return opaque;
+    env->CallVoidMethod(callbacks.activity, callbacks.notify);
+    const bool success = !env->ExceptionCheck();
+    java_vm->DetachCurrentThread();
+    return success ? nullptr : reinterpret_cast<void*>(uintptr_t{6});
+}
+
+jint RunMonitorTest(JNIEnv* env, jobject activity) {
+    jclass type = env->GetObjectClass(activity);
+    MonitorCallbacks callbacks{env->NewGlobalRef(activity),
+        env->GetMethodID(type, "awaitNativeNotification", "()Z"),
+        env->GetMethodID(type, "notifyFromNative", "()V"), {}};
+    if (!callbacks.activity || !callbacks.wait || !callbacks.notify || sem_init(&callbacks.started, 0, 0)) {
+        env->DeleteGlobalRef(callbacks.activity);
+        return 1;
+    }
+    pthread_t waiter, notifier;
+    void* result = nullptr;
+    int error = pthread_create(&notifier, nullptr, SendNotification, &callbacks);
+    if (!error) {
+        const bool waiter_started = pthread_create(&waiter, nullptr, AwaitNotification, &callbacks) == 0;
+        if (!waiter_started) {
+            error = 2;
+            sem_post(&callbacks.started);
+        } else if (pthread_join(waiter, &result)) {
+            error = 3;
+        } else if (result) {
+            error = static_cast<int>(reinterpret_cast<uintptr_t>(result));
+        }
+        if (pthread_join(notifier, &result) || result) error = 6;
+    }
+    sem_destroy(&callbacks.started);
+    env->DeleteGlobalRef(callbacks.activity);
+    return error;
+}
+
+jint RunLooperTest(JNIEnv* env, jobject activity) {
+    const auto type = env->GetObjectClass(activity);
+    const auto dispatch = env->GetMethodID(type, "dispatchNativeLooper", "()Z");
+    return !dispatch || !env->CallBooleanMethod(activity, dispatch);
+}
+
 struct CheckImages {
     bool libcxx = false;
     bool fixture = false;
@@ -439,6 +503,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
         {"runChecks", "()I", reinterpret_cast<void*>(Run)},
         {"beginReferenceTest", "()I", reinterpret_cast<void*>(BeginReferenceTest)},
         {"finishReferenceTest", "()I", reinterpret_cast<void*>(FinishReferenceTest)},
+        {"runMonitorTest", "()I", reinterpret_cast<void*>(RunMonitorTest)},
+        {"runLooperTest", "()I", reinterpret_cast<void*>(RunLooperTest)},
     };
     return env->RegisterNatives(activity, methods, sizeof(methods) / sizeof(*methods)) == JNI_OK
         ? JNI_VERSION_1_6 : JNI_ERR;

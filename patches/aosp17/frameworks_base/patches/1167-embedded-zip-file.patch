@@ -1,0 +1,613 @@
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
+@@ -35,17 +35,9 @@
+ import java.io.RandomAccessFile;
+ import java.io.UncheckedIOException;
+-import java.lang.ref.Cleaner.Cleanable;
++import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+-import java.nio.DirectByteBuffer;
+-import java.nio.channels.FileChannel;
+-import java.nio.channels.FileChannel.MapMode;
+ import java.nio.charset.CharacterCodingException;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+-import java.nio.file.FileSystem;
+-import java.nio.file.FileSystems;
+-import java.nio.file.InvalidPathException;
+-import java.nio.file.attribute.BasicFileAttributes;
+-import java.nio.file.Files;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+@@ -54,5 +46,4 @@
+ import java.util.Deque;
+ import java.util.Enumeration;
+-import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.Iterator;
+@@ -69,18 +60,9 @@
+ import java.util.function.IntFunction;
+ import java.util.jar.JarEntry;
+-import java.util.jar.JarFile;
+ import java.util.stream.Stream;
+ import java.util.stream.StreamSupport;
+-import jdk.internal.access.SharedSecrets;
+-import jdk.internal.misc.VM;
+-import jdk.internal.ref.CleanerFactory;
+ import jdk.internal.vm.annotation.Stable;
+-import sun.misc.Cleaner;
+-import sun.nio.ch.FileChannelImpl;
+-import sun.nio.fs.DefaultFileSystemProvider;
+-import sun.security.action.GetPropertyAction;
+ import sun.security.util.SignatureFileVerifier;
+ 
+-import dalvik.system.CloseGuard;
+ import dalvik.system.ZipPathValidator;
+ 
+@@ -297,5 +279,5 @@
+         boolean isZipPathValidatorEnabled = enableZipPathValidator && !ZipPathValidator.isClear();
+         this.res = new CleanableResource(
+-                this, ZipCoder.get(charset), file, mode, isZipPathValidatorEnabled);
++                ZipCoder.get(charset), file, mode, isZipPathValidatorEnabled);
+ 
+         // Android-removed: Skip perf counters.
+@@ -473,5 +455,5 @@
+         private volatile boolean closeRequested;
+         private boolean eof = false;
+-        private final Cleanable cleanable;
++        private final InflaterCleanupAction cleanup;
+ 
+         ZipFileInflaterInputStream(ZipFileInputStream zfin,
+@@ -487,6 +469,5 @@
+             // super(zfin, inf, size);
+             super(zfin, inf, size, /* ownsInflater */ false);
+-            this.cleanable = CleanerFactory.cleaner().register(this,
+-                    new InflaterCleanupAction(inf, res));
++            this.cleanup = new InflaterCleanupAction(inf, res);
+         }
+ 
+@@ -495,9 +476,12 @@
+                 return;
+             closeRequested = true;
+-            super.close();
+-            synchronized (res.istreams) {
+-                res.istreams.remove(this);
+-            }
+-            cleanable.clean();
++            try {
++                super.close();
++            } finally {
++                synchronized (res.istreams) {
++                    res.istreams.remove(this);
++                }
++                cleanup.run();
++            }
+         }
+ 
+@@ -651,7 +635,5 @@
+ 
+     private String getEntryName(int pos) {
+-        // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //byte[] cen = res.zsrc.cen;
+-        DirectByteBuffer cen = res.zsrc.cen;
++        ByteBuffer cen = res.zsrc.cen;
+         int nlen = CENNAM(cen, pos);
+         ZipCoder zc = res.zsrc.zipCoderForPos(pos);
+@@ -700,7 +682,5 @@
+     /* Check ensureOpen() before invoking this method */
+     private ZipEntry getZipEntry(String name, int pos) {
+-        // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //byte[] cen = res.zsrc.cen;
+-        DirectByteBuffer cen = res.zsrc.cen;
++        ByteBuffer cen = res.zsrc.cen;
+         int nlen = CENNAM(cen, pos);
+         int elen = CENEXT(cen, pos);
+@@ -721,12 +701,5 @@
+             name = zc.toString(cen, pos + CENHDR, nlen);
+         }
+-        ZipEntry e;
+-        if (this instanceof JarFile) {
+-            // Android-changed: access method directly.
+-            // e = Source.JUJA.entryFor((JarFile)this, name);
+-            e = ((JarFile) this).entryFor(name);
+-        } else {
+-            e = new ZipEntry(name);
+-        }
++        ZipEntry e = new ZipEntry(name);
+         e.flag = CENFLG(cen, pos);
+         e.xdostime = CENTIM(cen, pos);
+@@ -742,10 +715,7 @@
+         if (elen != 0) {
+             int start = pos + CENHDR + nlen;
+-            // BEGIN Android-changed: don't keep CEN bytes in heap memory after initialization.
+-            //e.setExtra0(Arrays.copyOfRange(cen, start, start + elen), true, false);
+-            byte[] bytes = new byte[elen];
+-            cen.get(start, bytes, 0, elen);
+-            e.setExtra0(bytes, true, false);
+-            // END Android-changed: don't keep CEN bytes in heap memory after initialization.
++            byte[] extra = new byte[elen];
++            cen.get(start, extra, 0, extra.length);
++            e.setExtra0(extra, true, false);
+         }
+         if (clen != 0) {
+@@ -778,28 +748,11 @@
+         Deque<Inflater> inflaterCache;
+ 
+-        final Cleanable cleanable;
+-
+-        // Android-added: CloseGuard support.
+-        final CloseGuard guard = CloseGuard.get();
+-
+         Source zsrc;
+ 
+-        CleanableResource(ZipFile zf, ZipCoder zc, File file, int mode) throws IOException {
+-            this(zf, zc, file, mode, false);
+-        }
+-
+-        // Android-added: added extra enableZipPathValidator argument.
+-        CleanableResource(ZipFile zf, ZipCoder zc, File file,
+-                int mode, boolean enableZipPathValidator) throws IOException {
+-            this.cleanable = CleanerFactory.cleaner().register(zf, this);
++        CleanableResource(ZipCoder zc, File file, int mode,
++                boolean enableZipPathValidator) throws IOException {
+             this.istreams = Collections.newSetFromMap(new WeakHashMap<>());
+             this.inflaterCache = new ArrayDeque<>();
+-            this.zsrc = Source.get(file, (mode & OPEN_DELETE) != 0, zc, enableZipPathValidator);
+-            // Android-added: CloseGuard support.
+-            this.guard.open("ZipFile.close");
+-        }
+-
+-        void clean() {
+-            cleanable.clean();
++            this.zsrc = new Source(file, (mode & OPEN_DELETE) != 0, zc, enableZipPathValidator);
+         }
+ 
+@@ -839,13 +792,8 @@
+         public void run() {
+             IOException ioe = null;
+-            // Android-added: CloseGuard support.
+-            guard.warnIfOpen();
+-
+             // Release cached inflaters and close the cache first
+             Deque<Inflater> inflaters = this.inflaterCache;
+             if (inflaters != null) {
+                 synchronized (inflaters) {
+-                    // no need to double-check as only one thread gets a
+-                    // chance to execute run() (Cleaner guarantee)...
+                     Inflater inf;
+                     while ((inf = inflaters.poll()) != null) {
+@@ -879,5 +827,5 @@
+                 synchronized (zsrc) {
+                     try {
+-                        Source.release(zsrc);
++                        zsrc.close();
+                         zsrc = null;
+                     } catch (IOException e) {
+@@ -903,16 +851,9 @@
+      */
+     public void close() throws IOException {
+-        if (closeRequested) {
+-            return;
+-        }
+-        closeRequested = true;
+-
+         synchronized (this) {
+-            // Close streams, release their inflaters, release cached inflaters
+-            // and release zip source
++            if (closeRequested) return;
++            closeRequested = true;
+             try {
+-                // Android-added: CloseGuard support.
+-                res.guard.close();
+-                res.clean();
++                res.run();
+             } catch (UncheckedIOException ioe) {
+                 throw ioe.getCause();
+@@ -948,6 +889,5 @@
+ 
+         // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //ZipFileInputStream(byte[] cen, int cenpos) {
+-        ZipFileInputStream(DirectByteBuffer cen, int cenpos) {
++        ZipFileInputStream(ByteBuffer cen, int cenpos) {
+             rem = CENSIZ(cen, cenpos);
+             size = CENLEN(cen, cenpos);
+@@ -963,6 +903,5 @@
+ 
+         // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //private void checkZIP64(byte[] cen, int cenpos) {
+-        private void checkZIP64(DirectByteBuffer cen, int cenpos) {
++        private void checkZIP64(ByteBuffer cen, int cenpos) {
+             int off = cenpos + CENHDR + CENNAM(cen, cenpos);
+             int end = off + CENEXT(cen, cenpos);
+@@ -1275,11 +1214,9 @@
+         private static final int[] EMPTY_META_VERSIONS = new int[0];
+ 
+-        private final Key key;               // the key in files
++        private final boolean zipPathValidatorEnabled;
+         private final @Stable ZipCoder zc;   // zip coder used to decode/encode
+ 
+-        private int refs = 1;
+-
+         private RandomAccessFile zfile;      // zfile of the underlying zip file
+-        private DirectByteBuffer cen;        // CEN & ENDHDR
++        private ByteBuffer cen;        // CEN & ENDHDR
+         private int cenlen;                  // length of CEN & ENDHDR
+         private long cenpos;                 // position of CEN & ENDHDR
+@@ -1314,13 +1251,9 @@
+ 
+         // Checks the entry at offset pos in the CEN, calculates the Entry values as per above,
+-        // then returns the length of the entry name.
+-        // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //private int checkAndAddEntry(int pos, int index)
+-        private int checkAndAddEntry(byte[] cen, int pos, int index)
++        // then returns the decoded entry name.
++        private String checkAndAddEntry(ByteBuffer cen, int pos, int index, byte[] entryName)
+             throws ZipException
+         {
+-            // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-            //byte[] cen = this.cen;
+-            if (CENSIG(cen, pos) != CENSIG) {
++            if (get32(cen, pos) != CENSIG) {
+                 zerror("invalid CEN header (bad signature)");
+             }
+@@ -1335,5 +1268,5 @@
+             int entryPos = pos + CENHDR;
+             int nlen = CENNAM(cen, pos);
+-            if (entryPos + nlen > cen.length - ENDHDR) {
++            if (entryPos + nlen > cen.limit() - ENDHDR) {
+                 zerror("invalid CEN header (bad header size)");
+             }
+@@ -1348,7 +1281,10 @@
+             }
+ 
++            ZipCoder zcp = zipCoderForPos(pos);
++            String name;
+             try {
+-                ZipCoder zcp = zipCoderForPos(cen, pos);
+-                int hash = zcp.checkedHash(cen, entryPos, nlen);
++                cen.get(entryPos, entryName, 0, nlen);
++                name = zcp.toString(entryName, 0, nlen);
++                int hash = ZipCoder.hash(name);
+                 int hsh = (hash & 0x7fffffff) % tablelen;
+                 int next = table[hsh];
+@@ -1358,8 +1294,15 @@
+                 entries[index++] = next;
+                 entries[index  ] = pos;
+-            } catch (Exception e) {
+-                zerror("invalid CEN header (bad entry name)");
+-            }
+-            return nlen;
++            } catch (IllegalArgumentException badName) {
++                throw new ZipException("invalid CEN header (bad entry name)");
++            }
++            if (zcp.isUTF8()) {
++                if (name.indexOf(0) >= 0) zerror("Filename contains NUL byte: " + name);
++            } else {
++                for (int i = 0; i < nlen; i++) {
++                    if (entryName[i] == 0) zerror("Filename contains NUL byte: " + name);
++                }
++            }
++            return name;
+         }
+ 
+@@ -1381,5 +1324,5 @@
+             int extraEndOffset = startingOffset + extraFieldLen;
+             // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-            //if (extraEndOffset > cen.length) {
++            //if (extraEndOffset > cen.limit()) {
+             if (extraEndOffset > cen.limit()) {
+                 zerror("Invalid CEN header (extra data field size too long)");
+@@ -1435,6 +1378,5 @@
+                 throws ZipException {
+             // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-            // byte[] cen = this.cen;
+-            DirectByteBuffer cen = this.cen;
++            ByteBuffer cen = this.cen;
+             // if ZIP64_EXTID blocksize == 0, which may occur with some older
+             // versions of Apache Ant and Commons Compress, validate csize and size
+@@ -1506,141 +1448,10 @@
+         private int tablelen;                // number of hash heads
+ 
+-        // Android-changed: isZipFilePathValidatorEnabled added as Key part. Key is used as key in
+-        // files HashMap, so not including it could lead to opening ZipFile w/o entry names
+-        // validation.
+-        private static class Key {
+-            final BasicFileAttributes attrs;
+-            File file;
+-            final boolean utf8;
+-            // Android-added: isZipFilePathValidatorEnabled added as Key part.
+-            final boolean isZipFilePathValidatorEnabled;
+-
+-            public Key(File file, BasicFileAttributes attrs, ZipCoder zc) {
+-                this(file, attrs, zc, /* isZipFilePathValidatorEnabled= */ false);
+-            }
+-
+-            // Android-added: added constructor with isZipFilePathValidatorEnabled argument.
+-            public Key(File file, BasicFileAttributes attrs, ZipCoder zc,
+-                    boolean isZipFilePathValidatorEnabled) {
+-                this.attrs = attrs;
+-                this.file = file;
+-                this.utf8 = zc.isUTF8();
+-                this.isZipFilePathValidatorEnabled = isZipFilePathValidatorEnabled;
+-            }
+-
+-            public int hashCode() {
+-                long t = utf8 ? 0 : Long.MAX_VALUE;
+-                t += attrs.lastModifiedTime().toMillis();
+-                // Android-changed: include izZipFilePathValidatorEnabled in hash computation.
+-                // return ((int)(t ^ (t >>> 32))) + file.hashCode();
+-                return ((int)(t ^ (t >>> 32))) + file.hashCode()
+-                        + Boolean.hashCode(isZipFilePathValidatorEnabled);
+-            }
+-
+-            public boolean equals(Object obj) {
+-                if (obj instanceof Key key) {
+-                    if (key.utf8 != utf8) {
+-                        return false;
+-                    }
+-                    if (!attrs.lastModifiedTime().equals(key.attrs.lastModifiedTime())) {
+-                        return false;
+-                    }
+-                    // Android-added: include isZipFilePathValidatorEnabled as equality part.
+-                    if (key.isZipFilePathValidatorEnabled != isZipFilePathValidatorEnabled) {
+-                        return false;
+-                    }
+-                    Object fk = attrs.fileKey();
+-                    if (fk != null) {
+-                        return fk.equals(key.attrs.fileKey());
+-                    } else {
+-                        return file.equals(key.file);
+-                    }
+-                }
+-                return false;
+-            }
+-        }
+-        private static final HashMap<Key, Source> files = new HashMap<>();
+-        /**
+-         * Use the platform's default file system to avoid
+-         * issues when the VM is configured to use a custom file system provider.
+-         */
+-        private static final java.nio.file.FileSystem builtInFS =
+-        // Android-changed: Temporary patch until DefaultFileSystemProvider is updated to 17.
+-        //         DefaultFileSystemProvider.theFileSystem();
+-                FileSystems.getDefault();
+-
+-        // Android-changed: pass izZipFilePathValidatorEnabled argument.
+-        // static Source get(File file, boolean toDelete, ZipCoder zc) throws IOException {
+-        static Source get(File file, boolean toDelete, ZipCoder zc,
+-                boolean isZipPathValidatorEnabled) throws IOException {
+-            final Key key;
+-            try {
+-                // BEGIN Android-changed: isZipFilePathValidatorEnabled passed as part of Key.
+-                /*
+-                key = new Key(file,
+-                        Files.readAttributes(builtInFS.getPath(file.getPath()),
+-                                BasicFileAttributes.class), zc);
+-                */
+-                key = new Key(file,
+-                        Files.readAttributes(builtInFS.getPath(file.getPath()),
+-                                BasicFileAttributes.class), zc, isZipPathValidatorEnabled);
+-                // END Android-changed: isZipFilePathValidatorEnabled passed as part of Key.
+-            } catch (InvalidPathException ipe) {
+-                throw new IOException(ipe);
+-            }
+-            Source src;
+-            synchronized (files) {
+-                src = files.get(key);
+-                if (src != null) {
+-                    src.refs++;
+-                    return src;
+-                }
+-            }
+-            src = new Source(key, toDelete, zc);
+-
+-            synchronized (files) {
+-                if (files.containsKey(key)) {    // someone else put in first
+-                    src.close();                 // close the newly created one
+-                    src = files.get(key);
+-                    src.refs++;
+-                    return src;
+-                }
+-                files.put(key, src);
+-                return src;
+-            }
+-        }
+-
+-        static void release(Source src) throws IOException {
+-            synchronized (files) {
+-                if (src != null && --src.refs == 0) {
+-                    files.remove(src.key);
+-                    src.close();
+-                }
+-            }
+-        }
+-
+-        private Source(Key key, boolean toDelete, ZipCoder zc) throws IOException {
++        private Source(File file, boolean toDelete, ZipCoder zc, boolean zipPathValidatorEnabled)
++                throws IOException {
+             this.zc = zc;
+-            this.key = key;
+-            if (toDelete) {
+-                // BEGIN Android-changed: we are not targeting Windows, keep else branch only. Also
+-                // open file with O_CLOEXEC flag set.
+-                /*
+-                if (isWindows) {
+-                    this.zfile = SharedSecrets.getJavaIORandomAccessFileAccess()
+-                                              .openAndDelete(key.file, "r");
+-                } else {
+-                    this.zfile = new RandomAccessFile(key.file, "r");
+-                    key.file.delete();
+-                }
+-                */
+-                this.zfile = new RandomAccessFile(key.file, "r", /* setCloExecFlag= */ true);
+-                key.file.delete();
+-                // END Android-changed: we are not targeting Windows, keep else branch only.
+-            } else {
+-                // Android-changed: open with O_CLOEXEC flag set.
+-                // this.zfile = new RandomAccessFile(key.file, "r");
+-                this.zfile = new RandomAccessFile(key.file, "r", /* setCloExecFlag= */ true);
+-            }
++            this.zipPathValidatorEnabled = zipPathValidatorEnabled;
++            this.zfile = new RandomAccessFile(file, "r", /* setCloExecFlag= */ true);
++            if (toDelete) file.delete();
+             try {
+                 initCEN(null, -1);
+@@ -1670,11 +1481,5 @@
+             zfile.close();
+             zfile = null;
+-            if (cen != null) {
+-                Cleaner cleaner = cen.cleaner();
+-                if (cleaner != null) {
+-                    cleaner.clean();
+-                }
+-                cen = null;
+-            }
++            cen = null;
+             entries = null;
+             table = null;
+@@ -1819,10 +1624,5 @@
+ 
+         // Reads zip file central directory.
+-        // BEGIN Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //private void initCEN(int knownTotal) throws IOException {
+-        private void initCEN(byte[] cen, int knownTotal) throws IOException {
+-            // Prefer locals for better performance during startup
+-            //byte[] cen;
+-            // END Android-changed: don't keep CEN bytes in heap memory after initialization.
++        private void initCEN(ByteBuffer cen, int knownTotal) throws IOException {
+             if (knownTotal == -1) {
+                 End end = findEND();
+@@ -1848,19 +1648,13 @@
+                     zerror("invalid END header (central directory size too large)");
+                 }
+-                // BEGIN Android-changed: don't keep CEN bytes in heap memory after initialization.
+-                // cen = this.cen = new byte[(int)(end.cenlen + ENDHDR)];
+-                // if (readFullyAt(cen, 0, cen.length, cenpos) != end.cenlen + ENDHDR) {
+-                //     zerror("read CEN tables failed");
+-                // }
+                 cenlen = (int) (end.cenlen + ENDHDR);
+-                FileChannelImpl channel = (FileChannelImpl) zfile.getChannel();
+-                // http://b/425897917. Reading CEN of ZipFile is uninterruptible.
+-                channel.setUninterruptible();
+-                DirectByteBuffer cenBuf = this.cen = (DirectByteBuffer) channel
+-                        .map(MapMode.READ_ONLY, cenpos, cenlen);
+-                cenBuf.order(ByteOrder.LITTLE_ENDIAN);
+-                cen = new byte[cenlen];
+-                cenBuf.get(0, cen, 0, cenlen);
+-                // END Android-changed: don't keep CEN bytes in heap memory after initialization.
++                cen = this.cen = ByteBuffer.allocateDirect(cenlen).order(ByteOrder.LITTLE_ENDIAN);
++                byte[] chunk = new byte[Math.min(BUF_SIZE, cenlen)];
++                for (int offset = 0; offset < cenlen;) {
++                    int count = Math.min(chunk.length, cenlen - offset);
++                    readFullyAt(chunk, 0, count, cenpos + offset);
++                    cen.put(offset, chunk, 0, count);
++                    offset += count;
++                }
+                 this.total = end.centot;
+             } else {
+@@ -1890,10 +1684,9 @@
+             int pos = 0;
+             int entryPos = CENHDR;
+-            // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-            //int limit = cen.length - ENDHDR;
+             int limit = cenlen - ENDHDR;
+             manifestNum = 0;
+             // Android-added: duplicate entries are not allowed. See CVE-2013-4787 and b/8219321
+             Set<String> entriesNames = new HashSet<>();
++            byte[] entryName = new byte[0xffff];
+             while (entryPos <= limit) {
+                 if (idx >= entriesLength) {
+@@ -1906,28 +1699,10 @@
+ 
+                 // Checks the entry and adds values to entries[idx ... idx+2]
+-                int nlen = checkAndAddEntry(cen, pos, idx);
+-
+-                // BEGIN Android-added: duplicate entries are not allowed. See CVE-2013-4787
+-                // and b/8219321.
+-                // zipCoderForPos takes USE_UTF8 flag into account.
+-                ZipCoder zcp = zipCoderForPos(cen, entryPos);
+-                String name = zcp.toString(cen, pos + CENHDR, nlen);
+-                if (!entriesNames.add(name)) {
+-                    zerror("Duplicate entry name: " + name);
+-                }
+-                // END Android-added: duplicate entries are not allowed. See CVE-2013-4787
+-                // and b/8219321
+-                // BEGIN Android-added: don't allow NUL in entry names. We can handle it in Java fine,
+-                // but it is of questionable utility as a valid pathname can't contain NUL.
+-                for (int nameIdx = 0; nameIdx < nlen; ++nameIdx) {
+-                    byte b = cen[pos + CENHDR + nameIdx];
+-
+-                    if (b == 0) {
+-                        zerror("Filename contains NUL byte: " + name);
+-                    }
+-                }
+-                // END Android-added: don't allow NUL in entry names.
++                String name = checkAndAddEntry(cen, pos, idx, entryName);
++                int nlen = CENNAM(cen, pos);
++                if (!entriesNames.add(name)) zerror("Duplicate entry name: " + name);
++
+                 // BEGIN Android-changed: validation of zip entry names.
+-                if (key.isZipFilePathValidatorEnabled && !ZipPathValidator.isClear()) {
++                if (zipPathValidatorEnabled && !ZipPathValidator.isClear()) {
+                     ZipPathValidator.getInstance().onZipEntryAccess(name);
+                 }
+@@ -1936,11 +1711,11 @@
+ 
+                 // Adds name to metanames.
+-                if (isMetaName(cen, entryPos, nlen)) {
++                if (isMetaName(entryName, 0, nlen)) {
+                     // nlen is at least META_INF_LENGTH
+-                    if (isManifestName(cen, entryPos + META_INF_LEN, nlen - META_INF_LEN)) {
++                    if (isManifestName(entryName, META_INF_LEN, nlen - META_INF_LEN)) {
+                         manifestPos = pos;
+                         manifestNum++;
+                     } else {
+-                        if (isSignatureRelated(cen, entryPos, nlen)) {
++                        if (isSignatureRelated(entryName, 0, nlen)) {
+                             if (signatureNames == null)
+                                 signatureNames = new ArrayList<>(4);
+@@ -1951,5 +1726,5 @@
+                         // and store it for later. This optimizes lookup
+                         // performance in multi-release jar files
+-                        int version = getMetaVersion(cen, entryPos + META_INF_LEN, nlen - META_INF_LEN);
++                        int version = getMetaVersion(entryName, META_INF_LEN, nlen - META_INF_LEN);
+                         if (version > 0) {
+                             if (metaVersionsSet == null)
+@@ -1983,5 +1758,5 @@
+                 metaVersions = EMPTY_META_VERSIONS;
+             }
+-            if (pos + ENDHDR != cen.length) {
++            if (pos + ENDHDR != cen.limit()) {
+                 zerror("invalid CEN header (bad header size)");
+             }
+@@ -1989,6 +1764,5 @@
+ 
+         // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        //private int nextEntryPos(byte[] cen, int pos, int entryPos, int nlen) {
+-        private int nextEntryPos(byte[] cen, int pos, int entryPos, int nlen) {
++        private int nextEntryPos(ByteBuffer cen, int pos, int entryPos, int nlen) {
+             return entryPos + nlen + CENCOM(cen, pos) + CENEXT(cen, pos);
+         }
+@@ -2048,15 +1822,4 @@
+ 
+         private ZipCoder zipCoderForPos(int pos) {
+-            if (zc.isUTF8()) {
+-                return zc;
+-            }
+-            if ((CENFLG(cen, pos) & USE_UTF8) != 0) {
+-                return ZipCoder.UTF8;
+-            }
+-            return zc;
+-        }
+-
+-        // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-        private ZipCoder zipCoderForPos(byte[] cen, int pos) {
+             if (zc.isUTF8()) {
+                 return zc;
+@@ -2192,5 +1955,5 @@
+          * @param size number of bytes in central directory
+          */
+-        private static int countCENHeaders(byte[] cen, int size) {
++        private static int countCENHeaders(ByteBuffer cen, int size) {
+             int count = 0;
+             for (int p = 0;

@@ -31,6 +31,8 @@ set(_wa_upstream_classes "${_wa_upstream_output}/aosp17_upstream_framework_class
 set(_wa_upstream_res "${_wa_upstream_output}/framework-res-upstream.apk")
 file(GLOB _wa_upstream_patches CONFIGURE_DEPENDS
     "${_wa_upstream_profile}/*.patch" "${_wa_upstream_profile}/patches/*.patch")
+file(GLOB_RECURSE _wa_upstream_provider CONFIGURE_DEPENDS
+    "${_wa_ui_root}/tools/aosp/framework_build/provider/*.java")
 # Keep the legacy filename first because standalone framework builds use it as the depfile target.
 add_custom_command(OUTPUT "${_wa_upstream_legacy_dex}" "${_wa_upstream_dex}"
     "${_wa_upstream_classes}" "${_wa_upstream_res}"
@@ -41,7 +43,8 @@ add_custom_command(OUTPUT "${_wa_upstream_legacy_dex}" "${_wa_upstream_dex}"
         --javac "${WA_JAVAC_EXECUTABLE}" --android-jar "${WA_ANDROID_JAR}"
         --d8 "${WA_D8_EXECUTABLE}" --aapt2 "${WA_AAPT2_EXECUTABLE}"
         --out-dir "${_wa_upstream_output}" --depfile "${_wa_upstream_output}/framework.d"
-    DEPENDS "${_wa_upstream_builder}" "${_wa_upstream_profile}/sources.txt" ${_wa_upstream_patches}
+    DEPENDS "${_wa_upstream_builder}" "${_wa_upstream_profile}/sources.txt"
+        ${_wa_upstream_patches} ${_wa_upstream_provider}
     DEPFILE "${_wa_upstream_output}/framework.d"
     COMMENT "Building the upstream framework DEX archive and resource APK"
     VERBATIM)

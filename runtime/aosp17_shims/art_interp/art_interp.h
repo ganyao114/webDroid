@@ -16,6 +16,7 @@
 #include <vector>
 
 struct addrinfo;
+struct sockaddr;
 
 namespace wa::interp {
 
@@ -25,6 +26,12 @@ class DirectBufferMemory;
 struct Runtime;
 struct RootScope;
 using HostAddressLookup = int (*)(const char*, const char*, const addrinfo*, addrinfo**);
+struct HostStreamSockets {
+  int (*open)(const sockaddr*, size_t);
+  int (*finish)(int);
+  int (*set_option)(int, int, int, int);
+  int (*shutdown)(int, int);
+};
 
 // References occupy their own slot, so primitive data is never traced as a pointer.
 class Value {
@@ -195,6 +202,7 @@ class Vm {
   void SetGuestNativeSource(GuestNativeFactory factory, std::shared_ptr<const void> source);
   void SetSystemProperty(std::string_view name, std::string_view value);
   void SetHostAddressLookup(HostAddressLookup lookup);
+  void SetHostStreamSockets(const HostStreamSockets& sockets);
   void SetAndroidTargetSdkVersion(uint32_t version);
   GuestNativeStats GetGuestNativeStats() const;
   std::vector<GuestNativeImage> GetGuestNativeImages() const;

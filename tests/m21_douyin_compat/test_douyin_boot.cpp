@@ -36,6 +36,7 @@ constexpr auto kFactory = "Lcom/ss/android/ugc/aweme/app/host/AwemeAppComponentF
 constexpr auto kPrivacyDialog = "Lcom/ss/android/ugc/aweme/compliance/business/privacydialog/dialog/PrivacyPolicyDialogNew;";
 constexpr int64_t kFrameNanos = 16'666'667;
 constexpr int kObservationFrames = 731;
+constexpr auto kCronetContext = "Lcom/ttnet/org/chromium/net/impl/CronetUrlRequestContext;";
 
 uint64_t Metric(const std::string& state, std::string_view name) {
     const auto key = "\"" + std::string(name) + "\":";
@@ -244,24 +245,29 @@ void PrintFrame(const Frame& frame) {
     std::cout << '\n';
 }
 
-void Tap(LabelPosition point, int tick) {
+void Tap(LabelPosition point, int64_t nanos) {
     auto* input = wa_sf_input(wa_system_app_sf_ctx());
     for (auto action : {WA_ACTION_DOWN, WA_ACTION_UP}) {
         const wa_input_event_t event{.kind = WA_INPUT_MOTION, .action = action,
-            .event_time_ms = tick * kFrameNanos / 1e6 + 2 * action, .x = point.x, .y = point.y};
+            .event_time_ms = nanos / 1e6 + 2 * action, .x = point.x, .y = point.y};
         Check(wa_input_push(input, &event), "Queue tap on rendered Douyin label");
     }
 }
 
-void PullToRefresh(int tick) {
+void Swipe(int64_t nanos, float start_y, float end_y) {
     auto* input = wa_sf_input(wa_system_app_sf_ctx());
     constexpr int steps = 8;
     for (int step = 0; step <= steps; ++step) {
         const auto action = step == 0 ? WA_ACTION_DOWN : step == steps ? WA_ACTION_UP : WA_ACTION_MOVE;
         const wa_input_event_t event{.kind = WA_INPUT_MOTION, .action = action,
-            .event_time_ms = tick * kFrameNanos / 1e6 + step * 16., .x = 240, .y = 305.f + step * 37.f};
-        Check(wa_input_push(input, &event), "Queue Douyin feed refresh");
+            .event_time_ms = nanos / 1e6 + step * 16., .x = 240,
+            .y = start_y + (end_y - start_y) * step / steps};
+        Check(wa_input_push(input, &event), "Queue Douyin feed gesture");
     }
+}
+
+void PullToRefresh(int64_t nanos) {
+    Swipe(nanos, 305.f, 601.f);
     std::cout << "Issued feed pull-to-refresh gesture\n";
 }
 
@@ -303,7 +309,15 @@ std::string VerifyConnectivity(Vm& vm, Object* activity) {
         "(Ljava/lang/String;)Ljava/net/InetAddress;", std::array{Value::Ref(loopback)}).ref());
     Require(address && vm.CallVirtual(address, "isLoopbackAddress", "()Z").i(),
             "The Android default network uses the host resolver");
-    return "connected and resolved localhost through host DNS";
+    auto* properties = roots.Hold(vm.CallVirtual(manager, "getLinkProperties",
+        "(Landroid/net/Network;)Landroid/net/LinkProperties;", std::array{Value::Ref(network)}).ref());
+    const auto count = [&](const char* method) {
+        auto* list = roots.Hold(vm.CallVirtual(properties, method, "()Ljava/util/List;").ref());
+        return vm.CallVirtual(list, "size", "()I").i();
+    };
+    Require(properties, "Read hosted link properties");
+    return "connected, DNS servers=" + std::to_string(count("getDnsServers")) +
+           ", routes=" + std::to_string(count("getRoutes")) + ", localhost resolved";
 }
 
 } // namespace
@@ -349,7 +363,7 @@ int main(int argc, char** argv) try {
     Check(wa::system::RunForegroundProbe(VerifyActivity, component.data(), component.size()), "Inspect launched activity");
     Require(std::string_view(component.data()) == kSplash, "Preserve the launcher alias in the activity component");
     std::cout << "Launcher alias " << component.data() << " instantiated MainActivity\n";
-    std::array<char, 96> connectivity{};
+    std::array<char, 128> connectivity{};
     Check(wa::system::RunForegroundProbe(VerifyConnectivity, connectivity.data(), connectivity.size()),
           "Verify default Android network");
     std::cout << "Hosted connectivity " << connectivity.data() << '\n';
@@ -357,8 +371,22 @@ int main(int argc, char** argv) try {
     bool consent_tapped = false;
     bool feed_tapped = false;
     int stable_feed_frames = 0;
+    const bool observe_live = std::getenv("WA_DOUYIN_LIVE") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto frame_time = [&](int tick) {
+        return observe_live ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()
+                            : tick * kFrameNanos;
+    };
+    auto deadline = start + std::chrono::seconds(190);
+    auto next_refresh = Clock::time_point::min();
+    unsigned live_refreshes = 0;
+    std::string first_author;
+    bool swiped = false;
+    bool next_author_displayed = false;
+    int swipe_after = 0;
     Frame frame;
-    for (int tick = 0; tick < kObservationFrames; ++tick) {
+    for (int tick = 0; observe_live ? Clock::now() < deadline : tick < kObservationFrames; ++tick) {
         auto next = ReadFrame();
         if (next.sequence != frame.sequence) {
             const bool labels_changed = !std::ranges::equal(frame.labels | std::views::keys,
@@ -370,13 +398,20 @@ int main(int argc, char** argv) try {
             if (agree != frame.labels.end() && (frame.labels.contains("个人信息保护指引") ||
                                                frame.labels.contains("用户协议及隐私保护"))) {
                 if (!consent_tapped) {
-                    Tap(agree->second, tick);
+                    Tap(agree->second, frame_time(tick));
                     consent_tapped = true;
+                    if (observe_live) {
+                        const auto now = Clock::now();
+                        deadline = std::max(deadline, now + std::chrono::seconds(120));
+                        next_refresh = now + std::chrono::seconds(6);
+                        live_refreshes = 0;
+                        std::cout << "Accepted the privacy prompt" << std::endl;
+                    }
                 }
                 stable_feed_frames = 0;
             } else if (agree == frame.labels.end() && feed != frame.labels.end() && frame.labels.contains("首页")) {
                 if ((!consent_tapped && !feed_tapped && tick >= 180) || (feed_tapped && tick == 400)) {
-                    Tap(feed->second, tick);
+                    Tap(feed->second, frame_time(tick));
                     feed_tapped = true;
                 }
                 ++stable_feed_frames;
@@ -384,9 +419,47 @@ int main(int argc, char** argv) try {
                 stable_feed_frames = 0;
             }
         }
-        if (tick == 500 && !frame.labels.contains("同意") && frame.labels.contains("推荐")) PullToRefresh(tick);
+        if (!observe_live && tick == 500 && !frame.labels.contains("同意") && frame.labels.contains("推荐"))
+            PullToRefresh(frame_time(tick));
+        if (observe_live && tick % 50 == 0 && first_author.empty() && live_refreshes < 5 &&
+            Clock::now() >= next_refresh && frame.labels.contains("推荐") &&
+            !frame.labels.contains("同意")) {
+            std::array<char, 16> readiness{};
+            Check(wa::system::RunForegroundProbe([](Vm& vm, Object*) -> std::string {
+                return vm.GetLinkedDeclaredMethodStats(kCronetContext, "onContextInitCompleted", "()V").returned
+                    ? "initialized" : "pending";
+            }, readiness.data(), readiness.size()), "Inspect Cronet context initialization");
+            if (std::string_view(readiness.data()) == "initialized") {
+                const auto refresh = frame.labels.find("刷新");
+                if (refresh != frame.labels.end()) Tap(refresh->second, frame_time(tick));
+                else PullToRefresh(frame_time(tick));
+                std::cout << "Refreshed the recommendation tab after Cronet initialization\n";
+                ++live_refreshes;
+                next_refresh = Clock::now() + std::chrono::seconds(28);
+            }
+        }
+        if (observe_live) {
+            const auto author = std::ranges::find_if(frame.labels, [](const auto& label) {
+                return label.first.starts_with('@');
+            });
+            if (author != frame.labels.end() && first_author.empty()) {
+                first_author = author->first;
+                swipe_after = tick + 90;
+                std::cout << "First live feed author displayed\n";
+            }
+            if (!first_author.empty() && !swiped && tick == swipe_after) {
+                Swipe(frame_time(tick), 645.f, 245.f);
+                swiped = true;
+                std::cout << "Swiped upwards to the next feed item\n";
+            }
+            if (swiped && author != frame.labels.end() && author->first != first_author) {
+                next_author_displayed = true;
+                std::cout << "Second live feed author displayed\n";
+                break;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
-        Check(wa_system_app_tick((tick + 1) * kFrameNanos), "Advance Douyin foreground frame");
+        Check(wa_system_app_tick(frame_time(tick + 1)), "Advance Douyin foreground frame");
     }
     frame = ReadFrame();
     PrintFrame(frame);
@@ -398,6 +471,10 @@ int main(int argc, char** argv) try {
             state.contains("\"finishing\":false"),
             consent_tapped ? "Dismiss the privacy dialog with a tap and render the recommendation feed"
                            : "Render the recommendation feed and process touch down/up");
+    if (observe_live) {
+        Require(!first_author.empty(), "The live recommendation feed did not display a video author");
+        Require(next_author_displayed, "The upward swipe did not display the next live video author");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

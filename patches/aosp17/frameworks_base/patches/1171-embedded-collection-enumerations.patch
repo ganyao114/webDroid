@@ -1,0 +1,61 @@
+--- a/libcore/ojluni/src/main/java/java/util/Collections.java
++++ b/libcore/ojluni/src/main/java/java/util/Collections.java
+@@ -40,6 +40,58 @@
+     private EmbeddedSynchronizedCollections() {}
+ 
+     /**
++     * Returns an enumeration over the specified collection.  This provides
++     * interoperability with legacy APIs that require an enumeration
++     * as input.
++     *
++     * <p>The iterator returned from a call to {@link Enumeration#asIterator()}
++     * does not support removal of elements from the specified collection.  This
++     * is necessary to avoid unintentionally increasing the capabilities of the
++     * returned enumeration.
++     *
++     * @param  <T> the class of the objects in the collection
++     * @param c the collection for which an enumeration is to be returned.
++     * @return an enumeration over the specified collection.
++     * @see Enumeration
++     */
++    public static <T> Enumeration<T> enumeration(final Collection<T> c) {
++        return new Enumeration<>() {
++            private final Iterator<T> i = c.iterator();
++
++            public boolean hasMoreElements() {
++                return i.hasNext();
++            }
++
++            public T nextElement() {
++                return i.next();
++            }
++        };
++    }
++
++    /**
++     * Returns an array list containing the elements returned by the
++     * specified enumeration in the order they are returned by the
++     * enumeration.  This method provides interoperability between
++     * legacy APIs that return enumerations and new APIs that require
++     * collections.
++     *
++     * @param <T> the class of the objects returned by the enumeration
++     * @param e enumeration providing elements for the returned
++     *          array list
++     * @return an array list containing the elements returned
++     *         by the specified enumeration.
++     * @since 1.4
++     * @see Enumeration
++     * @see ArrayList
++     */
++    public static <T> ArrayList<T> list(Enumeration<T> e) {
++        ArrayList<T> l = new ArrayList<>();
++        while (e.hasMoreElements())
++            l.add(e.nextElement());
++        return l;
++    }
++
++    /**
+      * Returns an iterator that has no elements.  More precisely,
+      *
+      * <ul>

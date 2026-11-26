@@ -120,6 +120,10 @@ public final class UiRuntime {
         private android.accounts.AccountManager accounts;
         private android.bluetooth.BluetoothManager bluetooth;
         private android.net.ConnectivityManager connectivity;
+        private android.net.wifi.WifiManager wifi;
+        private android.telephony.TelephonyManager telephony;
+        private android.location.LocationManager location;
+        private android.hardware.camera2.CameraManager camera;
         private Resources.Theme theme;
         private final ArrayMap<String, ServiceInfo> services;
         private final ArrayList<String> manifestReceivers;
@@ -493,6 +497,10 @@ public final class UiRuntime {
             if (type == DevicePolicyManager.class) return DEVICE_POLICY_SERVICE;
             if (type == android.accounts.AccountManager.class) return ACCOUNT_SERVICE;
             if (type == android.bluetooth.BluetoothManager.class) return BLUETOOTH_SERVICE;
+            if (type == android.net.wifi.WifiManager.class) return WIFI_SERVICE;
+            if (type == android.telephony.TelephonyManager.class) return TELEPHONY_SERVICE;
+            if (type == android.location.LocationManager.class) return LOCATION_SERVICE;
+            if (type == android.hardware.camera2.CameraManager.class) return CAMERA_SERVICE;
             return type == android.media.AudioManager.class ? AUDIO_SERVICE : super.getSystemServiceName(type);
         }
 
@@ -525,6 +533,22 @@ public final class UiRuntime {
             if (CONNECTIVITY_SERVICE.equals(name)) {
                 if (connectivity == null) connectivity = new android.net.ConnectivityManager(this);
                 return connectivity;
+            }
+            if (WIFI_SERVICE.equals(name)) {
+                if (wifi == null) wifi = new android.net.wifi.WifiManager(this);
+                return wifi;
+            }
+            if (TELEPHONY_SERVICE.equals(name)) {
+                if (telephony == null) telephony = new android.telephony.TelephonyManager(this);
+                return telephony;
+            }
+            if (LOCATION_SERVICE.equals(name)) {
+                if (location == null) location = new android.location.LocationManager(this);
+                return location;
+            }
+            if (CAMERA_SERVICE.equals(name)) {
+                if (camera == null) camera = new android.hardware.camera2.CameraManager(this);
+                return camera;
             }
             if (CLIPBOARD_SERVICE.equals(name)) {
                 if (clipboard == null) clipboard = new ClipboardManager(this, new Handler(getMainLooper()));

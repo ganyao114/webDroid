@@ -1,0 +1,59 @@
+--- a/libcore/ojluni/src/main/java/java/net/Socket.java
++++ b/libcore/ojluni/src/main/java/java/net/Socket.java
+@@ -121,43 +121,11 @@
+      */
+     public Socket(Proxy proxy) {
+-        // Create a copy of Proxy as a security measure
+         if (proxy == null) {
+             throw new IllegalArgumentException("Invalid Proxy");
+         }
+-        Proxy p = proxy == Proxy.NO_PROXY ? Proxy.NO_PROXY
+-                                          : sun.net.ApplicationProxy.create(proxy);
+-        Proxy.Type type = p.type();
+-        // Android-changed: Removed HTTP proxy support.
+-        // if (type == Proxy.Type.SOCKS || type == Proxy.Type.HTTP) {
+-        if (type == Proxy.Type.SOCKS) {
+-            SecurityManager security = System.getSecurityManager();
+-            InetSocketAddress epoint = (InetSocketAddress) p.address();
+-            if (epoint.getAddress() != null) {
+-                checkAddress (epoint.getAddress(), "Socket");
+-            }
+-            if (security != null) {
+-                if (epoint.isUnresolved())
+-                    epoint = new InetSocketAddress(epoint.getHostName(), epoint.getPort());
+-                if (epoint.isUnresolved())
+-                    security.checkConnect(epoint.getHostName(), epoint.getPort());
+-                else
+-                    security.checkConnect(epoint.getAddress().getHostAddress(),
+-                                  epoint.getPort());
+-            }
+-            // Android-changed: Removed HTTP proxy support.
+-            // impl = type == Proxy.Type.SOCKS ? new SocksSocketImpl(p)
+-            //                                : new HttpConnectSocketImpl(p);
+-            impl = new SocksSocketImpl(p);
+-            impl.setSocket(this);
+-        } else {
+-            if (p == Proxy.NO_PROXY) {
+-                if (factory == null) {
+-                    impl = new PlainSocketImpl();
+-                    impl.setSocket(this);
+-                } else
+-                    setImpl();
+-            } else
+-                throw new IllegalArgumentException("Invalid Proxy");
+-        }
++        if (proxy != Proxy.NO_PROXY) {
++            throw new UnsupportedOperationException("Java socket proxies require a platform socket provider");
++        }
++        setImpl();
+     }
+ 
+@@ -556,7 +524,5 @@
+             checkOldImpl();
+         } else {
+-            // No need to do a checkOldImpl() here, we know it's an up to date
+-            // SocketImpl!
+-            impl = new SocksSocketImpl();
++            impl = new EmbeddedSocketImpl();
+         }
+         if (impl != null)

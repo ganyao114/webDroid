@@ -1,0 +1,517 @@
+--- a/libcore/ojluni/src/main/java/java/util/zip/Inflater.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/Inflater.java
+@@ -27,14 +27,8 @@
+ package java.util.zip;
+ 
+-import dalvik.annotation.optimization.ReachabilitySensitive;
+-import dalvik.system.CloseGuard;
+-import java.lang.ref.Cleaner.Cleanable;
+-import java.lang.ref.Reference;
+ import java.nio.ByteBuffer;
+ import java.nio.ReadOnlyBufferException;
+ import java.util.Objects;
+ 
+-import jdk.internal.ref.CleanerFactory;
+-import sun.nio.ch.DirectBuffer;
+ 
+ /**
+@@ -99,7 +93,10 @@
+ public class Inflater {
+ 
+-    private final InflaterZStreamRef zsRef;
+-    private ByteBuffer input = ZipUtils.defaultBuf;
+-    private byte[] inputArray;
++    private static final byte[] EMPTY_INPUT = new byte[0];
++    private static final int BUFFER_CHUNK = 64 * 1024;
++    private final Object zsRef = new Object();
++    private boolean closed;
++    private ByteBuffer input;
++    private byte[] inputArray = EMPTY_INPUT;
+     private int inputPos, inputLim;
+     private boolean finished;
+@@ -108,8 +105,4 @@
+     private long bytesWritten;
+ 
+-    // Android-added: CloseGuard support.
+-    @ReachabilitySensitive
+-    private final CloseGuard guard = CloseGuard.get();
+-
+     /*
+      * These fields are used as an "out" parameter from JNI when a
+@@ -119,12 +112,4 @@
+     private int outputConsumed;
+ 
+-    // Android-removed: initIDs handled in register method.
+-    /*
+-    static {
+-        ZipUtils.loadLibrary();
+-        initIDs();
+-    }
+-    */
+-
+     /**
+      * Creates a new decompressor. If the parameter 'nowrap' is true then
+@@ -139,7 +124,5 @@
+      */
+     public Inflater(boolean nowrap) {
+-        this.zsRef = new InflaterZStreamRef(this, init(nowrap));
+-        // Android-added: CloseGuard support.
+-        guard.open("end");
++        init(nowrap);
+     }
+ 
+@@ -236,5 +219,5 @@
+         synchronized (zsRef) {
+             ensureOpen();
+-            setDictionary(zsRef.address(), dictionary, off, len);
++            setDictionaryBytes(dictionary, off, len);
+             needDict = false;
+         }
+@@ -273,15 +256,10 @@
+             int remaining = Math.max(dictionary.limit() - position, 0);
+             ensureOpen();
+-            if (dictionary.isDirect()) {
+-                long address = ((DirectBuffer) dictionary).address();
+-                try {
+-                    setDictionaryBuffer(zsRef.address(), address + position, remaining);
+-                } finally {
+-                    Reference.reachabilityFence(dictionary);
+-                }
++            if (dictionary.hasArray()) {
++                setDictionaryBytes(dictionary.array(), dictionary.arrayOffset() + position, remaining);
+             } else {
+-                byte[] array = ZipUtils.getBufferArray(dictionary);
+-                int offset = ZipUtils.getBufferOffset(dictionary);
+-                setDictionary(zsRef.address(), array, offset + position, remaining);
++                byte[] bytes = new byte[remaining];
++                dictionary.duplicate().get(bytes);
++                setDictionaryBytes(bytes, 0, remaining);
+             }
+             dictionary.position(position + remaining);
+@@ -382,48 +360,26 @@
+             ensureOpen();
+             ByteBuffer input = this.input;
++            final int inputPos = input == null ? this.inputPos : input.position();
+             long result;
+-            int inputPos;
+             try {
+                 if (input == null) {
+-                    inputPos = this.inputPos;
+-                    try {
+-                        result = inflateBytesBytes(zsRef.address(),
+-                            inputArray, inputPos, inputLim - inputPos,
+-                            output, off, len);
+-                    } catch (DataFormatException e) {
+-                        this.inputPos = inputPos + inputConsumed;
+-                        throw e;
+-                    }
++                    result = inflateBytesBytes(inputArray, inputPos, inputLim - inputPos, output, off, len);
++                } else if (input.hasArray()) {
++                    result = inflateBytesBytes(input.array(), input.arrayOffset() + inputPos,
++                                               input.remaining(), output, off, len);
+                 } else {
+-                    inputPos = input.position();
+-                    try {
+-                        int inputRem = Math.max(input.limit() - inputPos, 0);
+-                        if (input.isDirect()) {
+-                            try {
+-                                long inputAddress = ((DirectBuffer) input).address();
+-                                result = inflateBufferBytes(zsRef.address(),
+-                                    inputAddress + inputPos, inputRem,
+-                                    output, off, len);
+-                            } finally {
+-                                Reference.reachabilityFence(input);
+-                            }
+-                        } else {
+-                            byte[] inputArray = ZipUtils.getBufferArray(input);
+-                            int inputOffset = ZipUtils.getBufferOffset(input);
+-                            result = inflateBytesBytes(zsRef.address(),
+-                                inputArray, inputOffset + inputPos, inputRem,
+-                                output, off, len);
+-                        }
+-                    } catch (DataFormatException e) {
+-                        input.position(inputPos + inputConsumed);
+-                        throw e;
+-                    }
++                    byte[] chunk = new byte[Math.min(BUFFER_CHUNK, input.remaining())];
++                    input.duplicate().get(chunk);
++                    result = inflateBytesBytes(chunk, 0, chunk.length, output, off, len);
+                 }
+             } catch (DataFormatException e) {
++                if (input == null) {
++                    this.inputPos = inputPos + inputConsumed;
++                } else {
++                    input.position(inputPos + inputConsumed);
++                }
+                 bytesRead += inputConsumed;
+-                inputConsumed = 0;
+-                int written = outputConsumed;
+-                bytesWritten += written;
+-                outputConsumed = 0;
++                bytesWritten += outputConsumed;
++                inputConsumed = outputConsumed = 0;
+                 throw e;
+             }
+@@ -517,111 +473,19 @@
+         synchronized (zsRef) {
+             ensureOpen();
+-            ByteBuffer input = this.input;
+-            long result;
+-            int inputPos;
+-            int outputPos = output.position();
+-            int outputRem = Math.max(output.limit() - outputPos, 0);
++            int position = output.position();
++            long startWritten = bytesWritten;
++            if (output.hasArray()) {
++                try {
++                    return inflate(output.array(), output.arrayOffset() + position, output.remaining());
++                } finally {
++                    output.position(position + (int) (bytesWritten - startWritten));
++                }
++            }
++            byte[] chunk = new byte[Math.min(BUFFER_CHUNK, output.remaining())];
+             try {
+-                if (input == null) {
+-                    inputPos = this.inputPos;
+-                    try {
+-                        if (output.isDirect()) {
+-                            long outputAddress = ((DirectBuffer) output).address();
+-                            try {
+-                                result = inflateBytesBuffer(zsRef.address(),
+-                                    inputArray, inputPos, inputLim - inputPos,
+-                                    outputAddress + outputPos, outputRem);
+-                            } finally {
+-                                Reference.reachabilityFence(output);
+-                            }
+-                        } else {
+-                            byte[] outputArray = ZipUtils.getBufferArray(output);
+-                            int outputOffset = ZipUtils.getBufferOffset(output);
+-                            result = inflateBytesBytes(zsRef.address(),
+-                                inputArray, inputPos, inputLim - inputPos,
+-                                outputArray, outputOffset + outputPos, outputRem);
+-                        }
+-                    } catch (DataFormatException e) {
+-                        this.inputPos = inputPos + inputConsumed;
+-                        throw e;
+-                    }
+-                } else {
+-                    inputPos = input.position();
+-                    int inputRem = Math.max(input.limit() - inputPos, 0);
+-                    try {
+-                        if (input.isDirect()) {
+-                            long inputAddress = ((DirectBuffer) input).address();
+-                            try {
+-                                if (output.isDirect()) {
+-                                    long outputAddress = ((DirectBuffer) output).address();
+-                                    try {
+-                                        result = inflateBufferBuffer(zsRef.address(),
+-                                            inputAddress + inputPos, inputRem,
+-                                            outputAddress + outputPos, outputRem);
+-                                    } finally {
+-                                        Reference.reachabilityFence(output);
+-                                    }
+-                                } else {
+-                                    byte[] outputArray = ZipUtils.getBufferArray(output);
+-                                    int outputOffset = ZipUtils.getBufferOffset(output);
+-                                    result = inflateBufferBytes(zsRef.address(),
+-                                        inputAddress + inputPos, inputRem,
+-                                        outputArray, outputOffset + outputPos, outputRem);
+-                                }
+-                            } finally {
+-                                Reference.reachabilityFence(input);
+-                            }
+-                        } else {
+-                            byte[] inputArray = ZipUtils.getBufferArray(input);
+-                            int inputOffset = ZipUtils.getBufferOffset(input);
+-                            if (output.isDirect()) {
+-                                long outputAddress = ((DirectBuffer) output).address();
+-                                try {
+-                                    result = inflateBytesBuffer(zsRef.address(),
+-                                        inputArray, inputOffset + inputPos, inputRem,
+-                                        outputAddress + outputPos, outputRem);
+-                                } finally {
+-                                    Reference.reachabilityFence(output);
+-                                }
+-                            } else {
+-                                byte[] outputArray = ZipUtils.getBufferArray(output);
+-                                int outputOffset = ZipUtils.getBufferOffset(output);
+-                                result = inflateBytesBytes(zsRef.address(),
+-                                    inputArray, inputOffset + inputPos, inputRem,
+-                                    outputArray, outputOffset + outputPos, outputRem);
+-                            }
+-                        }
+-                    } catch (DataFormatException e) {
+-                        input.position(inputPos + inputConsumed);
+-                        throw e;
+-                    }
+-                }
+-            } catch (DataFormatException e) {
+-                bytesRead += inputConsumed;
+-                inputConsumed = 0;
+-                int written = outputConsumed;
+-                output.position(outputPos + written);
+-                bytesWritten += written;
+-                outputConsumed = 0;
+-                throw e;
++                return inflate(chunk);
++            } finally {
++                output.put(chunk, 0, (int) (bytesWritten - startWritten));
+             }
+-            int read = (int) (result & 0x7fff_ffffL);
+-            int written = (int) (result >>> 31 & 0x7fff_ffffL);
+-            if ((result >>> 62 & 1) != 0) {
+-                finished = true;
+-            }
+-            if ((result >>> 63 & 1) != 0) {
+-                needDict = true;
+-            }
+-            if (input != null) {
+-                input.position(inputPos + read);
+-            } else {
+-                this.inputPos = inputPos + read;
+-            }
+-            // Note: this method call also serves to keep the byteBuffer ref alive
+-            output.position(outputPos + written);
+-            bytesWritten += written;
+-            bytesRead += read;
+-            return written;
+         }
+     }
+@@ -634,5 +498,5 @@
+         synchronized (zsRef) {
+             ensureOpen();
+-            return getAdler(zsRef.address());
++            return adler();
+         }
+     }
+@@ -696,9 +560,8 @@
+         synchronized (zsRef) {
+             ensureOpen();
+-            reset(zsRef.address());
+-            // Android-added: CloseGuard support.
+-            guard.close();
+-            input = ZipUtils.defaultBuf;
+-            inputArray = null;
++            resetStream();
++            input = null;
++            inputArray = EMPTY_INPUT;
++            inputPos = inputLim = 0;
+             finished = false;
+             needDict = false;
+@@ -716,9 +579,10 @@
+     public void end() {
+         synchronized (zsRef) {
+-            zsRef.clean();
+-            // Android-added: CloseGuard support.
+-            guard.close();
+-            input = ZipUtils.defaultBuf;
+-            inputArray = null;
++            if (closed) return;
++            closeStream();
++            closed = true;
++            input = null;
++            inputArray = EMPTY_INPUT;
++            inputPos = inputLim = 0;
+         }
+     }
+@@ -727,61 +591,14 @@
+     private void ensureOpen () {
+         assert Thread.holdsLock(zsRef);
+-        if (zsRef.address() == 0)
++        if (closed)
+             throw new NullPointerException("Inflater has been closed");
+     }
+ 
+-    // Android-changed: initIDs handled in register method.
+-    // private native static void initIDs();
+-    private static native long init(boolean nowrap);
+-    private static native void setDictionary(long addr, byte[] b, int off,
+-                                             int len);
+-    private static native void setDictionaryBuffer(long addr, long bufAddress, int len);
+-    private native long inflateBytesBytes(long addr,
+-        byte[] inputArray, int inputOff, int inputLen,
+-        byte[] outputArray, int outputOff, int outputLen) throws DataFormatException;
+-    private native long inflateBytesBuffer(long addr,
+-        byte[] inputArray, int inputOff, int inputLen,
+-        long outputAddress, int outputLen) throws DataFormatException;
+-    private native long inflateBufferBytes(long addr,
+-        long inputAddress, int inputLen,
+-        byte[] outputArray, int outputOff, int outputLen) throws DataFormatException;
+-    private native long inflateBufferBuffer(long addr,
+-        long inputAddress, int inputLen,
+-        long outputAddress, int outputLen) throws DataFormatException;
+-    private static native int getAdler(long addr);
+-    private static native void reset(long addr);
+-    private static native void end(long addr);
+-
+-    /**
+-     * A reference to the native zlib's z_stream structure. It also
+-     * serves as the "cleaner" to clean up the native resource when
+-     * the Inflater is ended, closed or cleaned.
+-     */
+-    static class InflaterZStreamRef implements Runnable {
+-
+-        private long address;
+-        private final Cleanable cleanable;
+-
+-        private InflaterZStreamRef(Inflater owner, long addr) {
+-            this.cleanable = (owner != null) ? CleanerFactory.cleaner().register(owner, this) : null;
+-            this.address = addr;
+-        }
+-
+-        long address() {
+-            return address;
+-        }
+-
+-        void clean() {
+-            cleanable.clean();
+-        }
+-
+-        public synchronized void run() {
+-            long addr = address;
+-            address = 0;
+-            if (addr != 0) {
+-                end(addr);
+-            }
+-        }
+-
+-    }
++    private native void init(boolean nowrap);
++    private native void setDictionaryBytes(byte[] dictionary, int offset, int length);
++    private native long inflateBytesBytes(byte[] input, int inputOffset, int inputLength,
++            byte[] output, int outputOffset, int outputLength) throws DataFormatException;
++    private native int adler();
++    private native void resetStream();
++    private native void closeStream();
+ }
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipUtils.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipUtils.java
+@@ -27,5 +27,4 @@
+ 
+ import java.nio.ByteBuffer;
+-import java.nio.DirectByteBuffer;
+ import java.nio.file.attribute.FileTime;
+ import java.time.DateTimeException;
+@@ -38,5 +37,4 @@
+ import static java.util.zip.ZipConstants.ENDHDR;
+ 
+-import jdk.internal.misc.Unsafe;
+ 
+ class ZipUtils {
+@@ -175,5 +173,5 @@
+      * Fetches unsigned 16-bit value from buffer at current position.
+      */
+-    public static final int get16(DirectByteBuffer bb, int pos) {
++    public static final int get16(ByteBuffer bb, int pos) {
+         return bb.getShort(pos) & 0xffff;
+     }
+@@ -191,5 +189,5 @@
+      * Fetches unsigned 32-bit value from buffer at current position.
+      */
+-    public static final long get32(DirectByteBuffer bb, int pos) {
++    public static final long get32(ByteBuffer bb, int pos) {
+         return bb.getInt(pos) & 0xffffffffL;
+     }
+@@ -208,5 +206,5 @@
+      * The bytes are assumed to be in Intel (little-endian) byte order.
+      */
+-    public static final long get64(DirectByteBuffer bb, int pos) {
++    public static final long get64(ByteBuffer bb, int pos) {
+         return bb.getLong(pos) & 0xffffffffffffffffL;
+     }
+@@ -290,31 +288,31 @@
+     static final int  CENVEM(byte[] b, int pos) { return SH(b, pos + 4); }
+     static final int  CENVEM_FA(byte[] b, int pos) { return CH(b, pos + 5); } // file attribute compatibility
+-    static final int  CENVEM_FA(DirectByteBuffer b, int pos) { return b.get(pos + 5); } // file attribute compatibility
++    static final int  CENVEM_FA(ByteBuffer b, int pos) { return b.get(pos + 5); } // file attribute compatibility
+     static final int  CENVER(byte[] b, int pos) { return SH(b, pos + 6); }
+     static final int  CENFLG(byte[] b, int pos) { return SH(b, pos + 8); }
+-    static final int  CENFLG(DirectByteBuffer b, int pos) { return get16(b, pos + 8); }
++    static final int  CENFLG(ByteBuffer b, int pos) { return get16(b, pos + 8); }
+     static final int  CENHOW(byte[] b, int pos) { return SH(b, pos + 10);}
+-    static final int  CENHOW(DirectByteBuffer b, int pos) { return get16(b, pos + 10);}
++    static final int  CENHOW(ByteBuffer b, int pos) { return get16(b, pos + 10);}
+     static final long CENTIM(byte[] b, int pos) { return LG(b, pos + 12);}
+-    static final long CENTIM(DirectByteBuffer b, int pos) { return get32(b, pos + 12);}
++    static final long CENTIM(ByteBuffer b, int pos) { return get32(b, pos + 12);}
+     static final long CENCRC(byte[] b, int pos) { return LG(b, pos + 16);}
+-    static final long CENCRC(DirectByteBuffer b, int pos) { return get32(b, pos + 16);}
++    static final long CENCRC(ByteBuffer b, int pos) { return get32(b, pos + 16);}
+     static final long CENSIZ(byte[] b, int pos) { return LG(b, pos + 20);}
+-    static final long CENSIZ(DirectByteBuffer b, int pos) { return get32(b, pos + 20);}
++    static final long CENSIZ(ByteBuffer b, int pos) { return get32(b, pos + 20);}
+     static final long CENLEN(byte[] b, int pos) { return LG(b, pos + 24);}
+-    static final long CENLEN(DirectByteBuffer b, int pos) { return get32(b, pos + 24);}
++    static final long CENLEN(ByteBuffer b, int pos) { return get32(b, pos + 24);}
+     static final int  CENNAM(byte[] b, int pos) { return SH(b, pos + 28);}
+-    static final int  CENNAM(DirectByteBuffer b, int pos) { return get16(b, pos + 28);}
++    static final int  CENNAM(ByteBuffer b, int pos) { return get16(b, pos + 28);}
+     static final int  CENEXT(byte[] b, int pos) { return SH(b, pos + 30);}
+-    static final int  CENEXT(DirectByteBuffer b, int pos) { return get16(b, pos + 30);}
++    static final int  CENEXT(ByteBuffer b, int pos) { return get16(b, pos + 30);}
+     static final int  CENCOM(byte[] b, int pos) { return SH(b, pos + 32);}
+-    static final int  CENCOM(DirectByteBuffer b, int pos) { return get16(b, pos + 32);}
++    static final int  CENCOM(ByteBuffer b, int pos) { return get16(b, pos + 32);}
+     static final int  CENDSK(byte[] b, int pos) { return SH(b, pos + 34);}
+     static final int  CENATT(byte[] b, int pos) { return SH(b, pos + 36);}
+     static final long CENATX(byte[] b, int pos) { return LG(b, pos + 38);}
+     static final int  CENATX_PERMS(byte[] b, int pos) { return SH(b, pos + 40);} // posix permission data
+-    static final int  CENATX_PERMS(DirectByteBuffer b, int pos) { return get16(b, pos + 40);} // posix permission data
++    static final int  CENATX_PERMS(ByteBuffer b, int pos) { return get16(b, pos + 40);} // posix permission data
+     static final long CENOFF(byte[] b, int pos) { return LG(b, pos + 42);}
+-    static final long CENOFF(DirectByteBuffer b, int pos) { return get32(b, pos + 42);}
++    static final long CENOFF(ByteBuffer b, int pos) { return get32(b, pos + 42);}
+     // END Android-changed: don't keep CEN bytes in heap memory after initialization.
+ 
+@@ -332,15 +330,3 @@
+     */
+ 
+-    private static final Unsafe unsafe = Unsafe.getUnsafe();
+-
+-    private static final long byteBufferArrayOffset = unsafe.objectFieldOffset(ByteBuffer.class, "hb");
+-    private static final long byteBufferOffsetOffset = unsafe.objectFieldOffset(ByteBuffer.class, "offset");
+-
+-    static byte[] getBufferArray(ByteBuffer byteBuffer) {
+-        return (byte[]) unsafe.getReference(byteBuffer, byteBufferArrayOffset);
+-    }
+-
+-    static int getBufferOffset(ByteBuffer byteBuffer) {
+-        return unsafe.getInt(byteBuffer, byteBufferOffsetOffset);
+-    }
+ }
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipCoder.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipCoder.java
+@@ -28,5 +28,4 @@
+ import java.nio.ByteBuffer;
+ import java.nio.CharBuffer;
+-import java.nio.DirectByteBuffer;
+ import java.nio.charset.Charset;
+ import java.nio.charset.CharsetDecoder;
+@@ -77,5 +76,5 @@
+ 
+     // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-    String toString(DirectByteBuffer bb, int off, int length) {
++    String toString(ByteBuffer bb, int off, int length) {
+         try {
+             return decoder().decode(bb.slice(off, length)).toString();
+@@ -155,5 +154,5 @@
+ 
+     // Android-changed: don't keep CEN bytes in heap memory after initialization.
+-    boolean hasTrailingSlash(DirectByteBuffer bb, int end) {
++    boolean hasTrailingSlash(ByteBuffer bb, int end) {
+         byte[] slashBytes = slashBytes();
+         for (int i = end - slashBytes.length; i < end; i++) {
+@@ -230,5 +229,5 @@
+         // Android-changed: don't keep CEN bytes in heap memory after initialization.
+         @Override
+-        String toString(DirectByteBuffer bb, int off, int length) {
++        String toString(ByteBuffer bb, int off, int length) {
+             byte[] bytes = new byte[length];
+             bb.get(off, bytes, 0, length);
+@@ -284,5 +283,5 @@
+         // Android-changed: don't keep CEN bytes in heap memory after initialization.
+         @Override
+-        boolean hasTrailingSlash(DirectByteBuffer bb, int end) {
++        boolean hasTrailingSlash(ByteBuffer bb, int end) {
+             return end > 0 && bb.get(end - 1) == '/';
+         }

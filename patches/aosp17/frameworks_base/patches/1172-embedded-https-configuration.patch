@@ -1,0 +1,85 @@
+--- a/libcore/ojluni/src/main/java/javax/net/ssl/HttpsURLConnection.java
++++ b/libcore/ojluni/src/main/java/javax/net/ssl/HttpsURLConnection.java
+@@ -29,6 +29,7 @@
+ import java.net.URL;
+ import java.net.HttpURLConnection;
+ import java.security.Principal;
++import java.security.cert.CertificateEncodingException;
+ import java.security.cert.X509Certificate;
+ 
+ /**
+@@ -178,40 +179,29 @@
+         }
+     }
+ 
+-    // BEGIN Android-changed: Use holder class idiom for a lazily-created OkHttp hostname verifier.
+-    // The RI default hostname verifier is a static member of the class, which means
+-    // it's created when the class is initialized.  As well, its default verifier
+-    // just fails all verification attempts, whereas we use OkHttp's verifier.
+-    /*
+-     * Holds the default instance so class preloading doesn't create an instance of
+-     * it.
+-     */
+-    private static final String OK_HOSTNAME_VERIFIER_CLASS
+-        = "com.android.okhttp.internal.tls.OkHostnameVerifier";
++    private static native boolean verifyCertificateName(byte[] certificate, String host);
++
++    private static boolean verifyHostedName(String host, SSLSession session) {
++        if (host == null || session == null) return false;
++        try {
++            var certificates = session.getPeerCertificates();
++            return certificates != null && certificates.length != 0
++                    && certificates[0] instanceof X509Certificate certificate
++                    && verifyCertificateName(certificate.getEncoded(), host);
++        } catch (SSLPeerUnverifiedException | CertificateEncodingException unavailable) {
++            return false;
++        }
++    }
++
+     private static class NoPreloadHolder {
+-        public static HostnameVerifier defaultHostnameVerifier;
+-        static {
+-            try {
+-                /**
+-                  * <code>HostnameVerifier</code> provides a callback mechanism so that
+-                  * implementers of this interface can supply a policy for
+-                  * handling the case where the host to connect to and
+-                  * the server name from the certificate mismatch.
+-                  */
+-                defaultHostnameVerifier = (HostnameVerifier)
+-                        Class.forName(OK_HOSTNAME_VERIFIER_CLASS)
+-                        .getField("INSTANCE").get(null);
+-            } catch (Exception e) {
+-                throw new AssertionError("Failed to obtain okhttp HostnameVerifier", e);
+-            }
+-        }
++        static final HostnameVerifier strictHostnameVerifier = HttpsURLConnection::verifyHostedName;
++        static HostnameVerifier defaultHostnameVerifier = strictHostnameVerifier;
+     }
+ 
+     /**
+      * The <code>hostnameVerifier</code> for this object.
+      */
+     protected HostnameVerifier hostnameVerifier = NoPreloadHolder.defaultHostnameVerifier;
+-    // END Android-changed: Use holder class idiom for a lazily-created OkHttp hostname verifier.
+ 
+     // Android-changed: Modified the documentation to explain side effects / discourage method use.
+     /**
+@@ -336,15 +326,8 @@
+      * @hide
+      */
+     public static HostnameVerifier getStrictHostnameVerifier() {
+-        try {
+-            return (HostnameVerifier) Class
+-                .forName(OK_HOSTNAME_VERIFIER_CLASS)
+-                .getMethod("strictInstance")
+-                .invoke(null);
+-        } catch (Exception e) {
+-            return null;
+-        }
+-     }
++        return NoPreloadHolder.strictHostnameVerifier;
++    }
+     // END Android-added: Core platform API to obtain a strict hostname verifier
+ 
+     /**

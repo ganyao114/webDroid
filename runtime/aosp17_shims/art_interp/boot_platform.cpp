@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -9,13 +10,17 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <numbers>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -26,8 +31,12 @@
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
 #elif defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <mach/mach.h>
 #elif defined(__linux__)
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/sysinfo.h>
 #endif
 
@@ -35,6 +44,11 @@
 #include "software_raster.h"
 
 namespace wa::interp {
+
+struct StreamSocket {
+  int fd = -1;
+  ~StreamSocket() { if (fd >= 0) close(fd); }
+};
 
 PlatformMemoryStats GetPlatformMemoryStats() {
 #if defined(__EMSCRIPTEN__)
@@ -148,6 +162,47 @@ void InstallMath(ClassLinker& cl, std::string_view descriptor) {
       [](Runtime&, Object*, Values a) { return Value::Float(std::fabs(a[0].f())); });
   cl.AddMethod(math, "abs", "(D)D", art::kAccStatic,
       [](Runtime&, Object*, Values a) { return Value::Double(std::fabs(a[0].d())); });
+  const auto exact = [&]<typename Operation>(const char* name, Operation operation) {
+    cl.AddMethod(math, name, "(II)I", art::kAccStatic, [operation](Runtime& vm, Object*, Values a) {
+      int32_t result;
+      if (operation(a[0].i(), a[1].i(), &result)) vm.Fail("Ljava/lang/ArithmeticException;", "integer overflow");
+      return Value::Int(result);
+    });
+    cl.AddMethod(math, name, "(JJ)J", art::kAccStatic, [operation](Runtime& vm, Object*, Values a) {
+      int64_t result;
+      if (operation(a[0].j(), a[1].j(), &result)) vm.Fail("Ljava/lang/ArithmeticException;", "long overflow");
+      return Value::Long(result);
+    });
+  };
+  exact("addExact", [](auto x, auto y, auto* result) { return __builtin_add_overflow(x, y, result); });
+  exact("subtractExact", [](auto x, auto y, auto* result) { return __builtin_sub_overflow(x, y, result); });
+  exact("multiplyExact", [](auto x, auto y, auto* result) { return __builtin_mul_overflow(x, y, result); });
+  cl.AddMethod(math, "multiplyExact", "(JI)J", art::kAccStatic, [](Runtime& vm, Object*, Values a) {
+    int64_t result;
+    if (__builtin_mul_overflow(a[0].j(), a[1].i(), &result)) vm.Fail("Ljava/lang/ArithmeticException;", "long overflow");
+    return Value::Long(result);
+  });
+  const auto floor_operation = [](Runtime& vm, int64_t x, int64_t y, bool divide) {
+    if (y == 0) vm.Fail("Ljava/lang/ArithmeticException;", "/ by zero");
+    if (x == INT64_MIN && y == -1) return divide ? x : int64_t{0};
+    const auto remainder = x % y;
+    const bool round_down = remainder != 0 && (remainder < 0) != (y < 0);
+    return divide ? x / y - round_down : remainder + (round_down ? y : 0);
+  };
+  for (const bool divide : {true, false}) {
+    const auto* name = divide ? "floorDiv" : "floorMod";
+    cl.AddMethod(math, name, "(II)I", art::kAccStatic, [floor_operation, divide](Runtime& vm, Object*, Values a) {
+      return Value::Int(static_cast<int32_t>(floor_operation(vm, a[0].i(), a[1].i(), divide)));
+    });
+    cl.AddMethod(math, name, "(JJ)J", art::kAccStatic, [floor_operation, divide](Runtime& vm, Object*, Values a) {
+      return Value::Long(floor_operation(vm, a[0].j(), a[1].j(), divide));
+    });
+    cl.AddMethod(math, name, divide ? "(JI)J" : "(JI)I", art::kAccStatic,
+        [floor_operation, divide](Runtime& vm, Object*, Values a) {
+          const auto result = floor_operation(vm, a[0].j(), a[1].i(), divide);
+          return divide ? Value::Long(result) : Value::Int(static_cast<int32_t>(result));
+        });
+  }
   const auto ulp = [](auto value) {
     using Float = decltype(value);
     using Limits = std::numeric_limits<Float>;
@@ -314,6 +369,95 @@ SocketAddress ReadSocketAddress(Runtime& vm, Object* address, int port) {
   return MakeSocketAddress(vm, bytes, port, scope);
 }
 
+int StreamFd(Runtime& vm, Object* self) {
+  const auto it = vm.stream_sockets.find(self);
+  if (it == vm.stream_sockets.end()) vm.Fail("Ljava/net/SocketException;", "Socket is not connected");
+  return it->second->fd;
+}
+
+[[noreturn]] void SocketFailure(Runtime& vm, int error, bool connecting = false) {
+  const char* type = error == ETIMEDOUT ? "Ljava/net/SocketTimeoutException;" :
+      connecting && error == ECONNREFUSED ? "Ljava/net/ConnectException;" :
+      connecting && (error == ENETUNREACH || error == EHOSTUNREACH) ? "Ljava/net/NoRouteToHostException;" :
+      "Ljava/net/SocketException;";
+  vm.Fail(type, std::strerror(error));
+}
+
+void InstallStreamSockets(Runtime& vm) {
+  constexpr auto owner = "Ljava/net/EmbeddedSocketImpl;";
+  auto& linker = vm.linker;
+  linker.AddBootNative(owner, "open", "(Ljava/net/InetAddress;I)V", [](Runtime& vm, Object* self, Values args) {
+    if (!vm.host_stream_sockets.open) vm.Fail("Ljava/net/SocketException;", "No hosted TCP transport is available");
+    const auto address = ReadSocketAddress(vm, &vm.NonNull(args[0].ref()), args[1].i());
+    auto socket = std::make_shared<StreamSocket>();
+    socket->fd = vm.host_stream_sockets.open(address.Address(), address.length);
+    if (socket->fd < 0) SocketFailure(vm, errno, true);
+    vm.stream_sockets.insert_or_assign(self, std::move(socket));
+    return Value{};
+  });
+  linker.AddBootNative(owner, "finishConnect", "()Z", [](Runtime& vm, Object* self, Values) {
+    const auto result = vm.host_stream_sockets.finish(StreamFd(vm, self));
+    if (result < 0 && errno != EINTR) SocketFailure(vm, errno, true);
+    return Value::Int(result > 0);
+  });
+  for (const bool write : {false, true}) {
+    linker.AddBootNative(owner, write ? "send" : "receive", "([BII)I", [write](Runtime& vm, Object* self, Values args) {
+      const auto fd = StreamFd(vm, self);
+      auto& array = vm.NonNull(args[0].ref());
+      const auto offset = args[1].i();
+      const auto length = args[2].i();
+      if (offset < 0 || length < 0 || static_cast<uint64_t>(offset) + length > vm.ArrayLength(array))
+        vm.Fail("Ljava/lang/IndexOutOfBoundsException;");
+      if (length == 0) return Value::Int(0);
+      std::array<uint8_t, 16 * 1024> buffer;
+      const auto count = std::min<int>(length, buffer.size());
+      if (write) {
+        for (int i = 0; i < count; ++i) buffer[i] = vm.ArrayElement(array, offset + i).i();
+      }
+      const auto processed = write
+#if defined(MSG_NOSIGNAL) && !defined(__EMSCRIPTEN__)
+          ? ::send(fd, buffer.data(), count, MSG_NOSIGNAL)
+#else
+          ? ::write(fd, buffer.data(), count)
+#endif
+          : ::read(fd, buffer.data(), count);
+      if (processed < 0) {
+        const auto error = errno;
+        if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) return Value::Int(-2);
+        SocketFailure(vm, error);
+      }
+      if (!write) {
+        if (processed == 0) return Value::Int(-1);
+        for (int i = 0; i < processed; ++i) vm.StoreArrayElement(array, offset + i, Value::Int(static_cast<int8_t>(buffer[i])));
+      }
+      return Value::Int(processed);
+    });
+  }
+  linker.AddBootNative(owner, "available", "()I", [](Runtime& vm, Object* self, Values) {
+    int available = 0;
+    if (ioctl(StreamFd(vm, self), FIONREAD, &available) < 0) SocketFailure(vm, errno);
+    return Value::Int(available);
+  });
+  linker.AddBootNative(owner, "applyOption", "(II)V", [](Runtime& vm, Object* self, Values args) {
+    const auto fd = StreamFd(vm, self);
+    const int id = args[0].i();
+    const int level = id == 1 ? IPPROTO_TCP : SOL_SOCKET;
+    const int option = id == 1 ? TCP_NODELAY : id == 8 ? SO_KEEPALIVE : id == 4097 ? SO_SNDBUF :
+                       id == 4098 ? SO_RCVBUF : id == 4 ? SO_REUSEADDR : -1;
+    if (option < 0) vm.Fail("Ljava/net/SocketException;", "Unsupported TCP socket option");
+    if (vm.host_stream_sockets.set_option(fd, level, option, args[1].i()) < 0) SocketFailure(vm, errno);
+    return Value{};
+  });
+  linker.AddBootNative(owner, "shutdown", "(I)V", [](Runtime& vm, Object* self, Values args) {
+    if (vm.host_stream_sockets.shutdown(StreamFd(vm, self), args[0].i()) < 0) SocketFailure(vm, errno);
+    return Value{};
+  });
+  linker.AddBootNative(owner, "dispose", "()V", [](Runtime& vm, Object* self, Values) {
+    vm.stream_sockets.erase(self);
+    return Value{};
+  });
+}
+
 Value NewInetAddress(Runtime& vm, const sockaddr& address, Object* hostname) {
   const bool ipv6 = address.sa_family == AF_INET6;
   const size_t length = ipv6 ? sizeof(in6_addr) : sizeof(in_addr);
@@ -329,6 +473,149 @@ Value NewInetAddress(Runtime& vm, const sockaddr& address, Object* hostname) {
   const int scope = ipv6 && ip6->sin6_scope_id ? static_cast<int>(ip6->sin6_scope_id) : -1;
   const Value args[]{Value::Ref(hostname), Value::Ref(array), Value::Int(scope)};
   return vm.Invoke(method, nullptr, args);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+std::span<const uint8_t> IpBytes(const sockaddr& address) {
+  if (address.sa_family == AF_INET) {
+    const auto& ip = reinterpret_cast<const sockaddr_in&>(address).sin_addr;
+    return {reinterpret_cast<const uint8_t*>(&ip), sizeof(ip)};
+  }
+  if (address.sa_family != AF_INET6) return {};
+  const auto& ip = reinterpret_cast<const sockaddr_in6&>(address).sin6_addr;
+  return {reinterpret_cast<const uint8_t*>(&ip), sizeof(ip)};
+}
+
+std::string ResolverInterface(const std::vector<sockaddr_storage>& servers, const ifaddrs* interfaces) {
+  for (const auto& server : servers) {
+    const auto& address = reinterpret_cast<const sockaddr&>(server);
+    const int socket_fd = socket(address.sa_family, SOCK_DGRAM, 0);
+    if (socket_fd < 0) continue;
+    const socklen_t size = address.sa_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    sockaddr_storage local{};
+    socklen_t local_size = sizeof(local);
+    const auto result = connect(socket_fd, &address, size) == 0 &&
+        getsockname(socket_fd, reinterpret_cast<sockaddr*>(&local), &local_size) == 0;
+    close(socket_fd);
+    if (!result) continue;
+    const auto bytes = IpBytes(reinterpret_cast<const sockaddr&>(local));
+    for (auto* item = interfaces; item; item = item->ifa_next) {
+      if (item->ifa_addr && (item->ifa_flags & (IFF_UP | IFF_LOOPBACK)) == IFF_UP &&
+          std::ranges::equal(bytes, IpBytes(*item->ifa_addr))) return item->ifa_name;
+    }
+  }
+  return {};
+}
+
+Value PopulateHostedLinkProperties(Runtime& vm, Object*, Values args) {
+  auto* properties = args[0].ref();
+  std::ifstream resolver("/etc/resolv.conf");
+  std::vector<sockaddr_storage> servers;
+  std::string domains;
+  for (std::string line; std::getline(resolver, line);) {
+    if (const auto comment = line.find('#'); comment != line.npos) line.resize(comment);
+    std::istringstream fields(line);
+    std::string key, value;
+    if (!(fields >> key >> value)) continue;
+    if (key == "search" || key == "domain") {
+      domains = value;
+      while (fields >> value) domains += ' ' + value;
+    } else if (key == "nameserver") {
+      addrinfo hints{};
+      hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+      hints.ai_socktype = SOCK_DGRAM;
+      addrinfo* raw = nullptr;
+      if (getaddrinfo(value.c_str(), "53", &hints, &raw) != 0) continue;
+      const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> result(raw, freeaddrinfo);
+      if (!result || result->ai_addrlen > sizeof(sockaddr_storage) || IpBytes(*result->ai_addr).empty()) continue;
+      auto& server = servers.emplace_back();
+      std::memcpy(&server, result->ai_addr, result->ai_addrlen);
+    }
+  }
+  for (const auto& server : servers) {
+    const auto ip = NewInetAddress(vm, reinterpret_cast<const sockaddr&>(server), nullptr);
+    const Value value[]{ip};
+    CallVirtual(vm, properties, "addDnsServer", "(Ljava/net/InetAddress;)Z", value);
+  }
+  if (!domains.empty()) {
+    const Value value[]{StringValue(vm, domains)};
+    CallVirtual(vm, properties, "setDomains", "(Ljava/lang/String;)V", value);
+  }
+
+  ifaddrs* raw = nullptr;
+  if (getifaddrs(&raw) != 0) return {};
+  const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> interfaces(raw, freeifaddrs);
+  const auto name = ResolverInterface(servers, raw);
+  if (name.empty()) return {};
+  RootScope roots(vm, args);
+  const auto interface_name = roots.Hold(StringValue(vm, name));
+  CallVirtual(vm, properties, "setInterfaceName", "(Ljava/lang/String;)V", {&interface_name, 1});
+  auto& link = vm.linker.Resolve("Landroid/net/LinkAddress;");
+  auto& link_constructor = vm.linker.FindMethod(link, "<init>", "(Ljava/net/InetAddress;I)V", false);
+  auto& prefix = vm.linker.Resolve("Landroid/net/IpPrefix;");
+  auto& prefix_constructor = vm.linker.FindMethod(prefix, "<init>", "(Ljava/net/InetAddress;I)V", false);
+  auto& route = vm.linker.Resolve("Landroid/net/RouteInfo;");
+  auto& route_constructor = vm.linker.FindMethod(route, "<init>",
+      "(Landroid/net/IpPrefix;Ljava/net/InetAddress;Ljava/lang/String;)V", false);
+  for (auto* item = raw; item; item = item->ifa_next) {
+    if (!item->ifa_name || name != item->ifa_name || !item->ifa_addr || !item->ifa_netmask) continue;
+    const auto mask = IpBytes(*item->ifa_netmask);
+    if (mask.empty() || mask.size() != IpBytes(*item->ifa_addr).size()) continue;
+    int width = 0;
+    for (const auto byte : mask) width += std::popcount(byte);
+    RootScope entry(vm);
+    const auto address = entry.Hold(NewInetAddress(vm, *item->ifa_addr, nullptr));
+    const Value link_args[]{address, Value::Int(width)};
+    const Value link_address = entry.Hold(Value::Ref(vm.NewObject(link, link_constructor, link_args)));
+    CallVirtual(vm, properties, "addLinkAddress", "(Landroid/net/LinkAddress;)Z", {&link_address, 1});
+    const auto destination = entry.Hold(Value::Ref(vm.NewObject(prefix, prefix_constructor, link_args)));
+    const Value route_args[]{destination, Value::Ref(nullptr), interface_name};
+    const Value connected = entry.Hold(Value::Ref(vm.NewObject(route, route_constructor, route_args)));
+    CallVirtual(vm, properties, "addRoute", "(Landroid/net/RouteInfo;)Z", {&connected, 1});
+  }
+  return {};
+}
+#endif
+
+Value HostedInterfaceAddresses(Runtime& vm, Object*, Values) {
+  auto& array_type = vm.linker.Resolve("[Landroid/system/StructIfaddrs;");
+#ifdef __EMSCRIPTEN__
+  // The browser's TCP bridge does not expose the host's network interfaces.
+  return Value::Ref(vm.NewArray(array_type, 0));
+#else
+  ifaddrs* first = nullptr;
+  if (getifaddrs(&first) != 0) SocketFailure(vm, errno);
+  const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> interfaces(first, freeifaddrs);
+  std::vector<const ifaddrs*> ip_addresses;
+  for (auto* item = first; item; item = item->ifa_next) {
+    if (item->ifa_name && item->ifa_addr && !IpBytes(*item->ifa_addr).empty()) ip_addresses.push_back(item);
+  }
+
+  RootScope roots(vm);
+  auto* entries = roots.Hold(vm.NewArray(array_type, ip_addresses.size()));
+  auto& type = *array_type.component;
+  auto& constructor = vm.linker.FindMethod(type, "<init>",
+      "(Ljava/lang/String;ILjava/net/InetAddress;Ljava/net/InetAddress;Ljava/net/InetAddress;[B)V", false);
+  for (size_t i = 0; i < ip_addresses.size(); ++i) {
+    const auto& item = *ip_addresses[i];
+    RootScope fields(vm);
+    const auto name = fields.Hold(StringValue(vm, item.ifa_name));
+    const auto address = fields.Hold(NewInetAddress(vm, *item.ifa_addr, nullptr));
+    const auto mask = item.ifa_netmask && !IpBytes(*item.ifa_netmask).empty()
+        ? fields.Hold(NewInetAddress(vm, *item.ifa_netmask, nullptr)) : Value{};
+    const auto broadcast = (item.ifa_flags & IFF_BROADCAST) && item.ifa_broadaddr &&
+        item.ifa_broadaddr->sa_family == AF_INET
+        ? fields.Hold(NewInetAddress(vm, *item.ifa_broadaddr, nullptr)) : Value{};
+    int flags = 0;
+    for (const auto [host, android] : {std::pair{IFF_UP, 1}, {IFF_LOOPBACK, 8},
+         {IFF_POINTOPOINT, 16}, {IFF_RUNNING, 64}, {IFF_MULTICAST, 4096}}) {
+      if (item.ifa_flags & host) flags |= android;
+    }
+    const Value args[]{name, Value::Int(flags), address, mask, broadcast, Value{}};
+    vm.StoreArrayElement(*entries, i, Value::Ref(vm.NewObject(type, constructor, args)));
+  }
+  return Value::Ref(entries);
+#endif
 }
 
 Value LookupInetAddress(Runtime& vm, Object* hostname, bool numeric, int32_t network) {
@@ -431,6 +718,30 @@ bool ProbeInetAddress(Runtime& vm, Values args, bool icmp) {
 }
 
 void InstallInetAddresses(ClassLinker& cl) {
+  constexpr auto interfaces = "Ljava/net/NetworkInterface;";
+  cl.AddBootNative(interfaces, "getHostedIfaddrs", "()[Landroid/system/StructIfaddrs;", HostedInterfaceAddresses);
+  cl.AddBootNative(interfaces, "getHostedIndex", "(Ljava/lang/String;)I", [](Runtime& vm, Object*, Values args) {
+#ifdef __EMSCRIPTEN__
+    return Value::Int(0);
+#else
+    const auto name = EncodeUtf8(vm.NonNull(args[0].ref()).text);
+    return Value::Int(if_nametoindex(name.c_str()));
+#endif
+  });
+  cl.AddBootNative(interfaces, "getMTU", "()I", [](Runtime& vm, Object* self, Values) -> Value {
+#ifdef __EMSCRIPTEN__
+    SocketFailure(vm, ENOPROTOOPT);
+#else
+    const auto& name_field = vm.linker.FindField(*self->type, "name", "Ljava/lang/String;", false);
+    const auto name = EncodeUtf8(vm.NonNull(self->fields[name_field.slot].ref()).text);
+    ifreq request{};
+    if (name.size() >= sizeof(request.ifr_name)) SocketFailure(vm, ENODEV);
+    std::memcpy(request.ifr_name, name.c_str(), name.size() + 1);
+    StreamSocket socket{::socket(AF_INET, SOCK_DGRAM, 0)};
+    if (socket.fd < 0 || ioctl(socket.fd, SIOCGIFMTU, &request) < 0) SocketFailure(vm, errno);
+    return Value::Int(request.ifr_mtu);
+#endif
+  });
   constexpr auto implementation = "Ljava/net/Inet6AddressImpl;";
   cl.AddBootNative(implementation, "lookupHostedAddresses", "(Ljava/lang/String;I)[Ljava/net/InetAddress;",
       [](Runtime& vm, Object*, Values args) { return LookupInetAddress(vm, args[0].ref(), false, args[1].i()); });
@@ -1094,8 +1405,11 @@ const Field& InstallThread(Runtime& vm) {
       });
   cl.AddMethod(context, "suspendMainLooper", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) -> Value { vm.SuspendMainLooper(); });
-  cl.AddMethod(context, "isWorker", "()Z", art::kAccStatic,
-      [](Runtime& vm, Object*, Values) { return Value::Int(vm.active_worker != nullptr); });
+  cl.AddMethod(context, "canSuspendWorker", "()Z", art::kAccStatic, [](Runtime& vm, Object*, Values) {
+    // A JNI callback may be nested under a Java worker and still have a native
+    // frame on the stack. Its Looper can dispatch pending work without parking.
+    return Value::Int(vm.worker_dispatch && vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1).has_value());
+  });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) { vm.RunReadyThreads(); return Value{}; });
   cl.AddMethod(context, "yieldWorker", "()V", art::kAccStatic,
@@ -1881,6 +2195,14 @@ void InstallAndroid(Runtime& vm) {
 }  // namespace
 
 void InstallPlatform(Runtime& vm) {
+#if defined(__APPLE__) || defined(__linux__)
+  vm.linker.AddBootNative("Landroid/net/ConnectivityManager;", "populateHostedLinkProperties",
+      "(Landroid/net/LinkProperties;)V", PopulateHostedLinkProperties);
+#else
+  // The browser proxy exposes name lookup and sockets without guest interface addresses.
+  vm.linker.AddBootNative("Landroid/net/ConnectivityManager;", "populateHostedLinkProperties",
+      "(Landroid/net/LinkProperties;)V", [](Runtime&, Object*, Values) { return Value{}; });
+#endif
   InstallSystem(vm);
   InstallInetAddresses(vm.linker);
   InstallIdn(vm.linker);
@@ -1892,7 +2214,9 @@ void InstallPlatform(Runtime& vm) {
   InstallAtomicUpdaters(vm.linker);
   InstallManagedUnsafe(vm.linker);
   InstallFiles(vm);
-  InstallDeflater(vm);
+  InstallStreamSockets(vm);
+  InstallCertificates(vm);
+  InstallZlibStreams(vm);
   software_raster::Install(vm.linker);
   InstallAndroid(vm);
 }

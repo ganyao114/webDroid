@@ -12,6 +12,7 @@
 #include <tuple>
 
 struct addrinfo;
+struct sockaddr;
 
 namespace wa::softmmu {
 class CpuAccess;
@@ -21,6 +22,10 @@ struct Iotlb;
 namespace wa::dbt {
 
 bool HostedNetworkAvailable();
+int OpenHostedStreamSocket(const sockaddr* address, size_t size);
+int FinishHostedStreamSocket(int fd);
+int SetHostedStreamSocketOption(int fd, int level, int option, int value);
+int ShutdownHostedStreamSocket(int fd, int how);
 int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
 
 using Clock = std::chrono::steady_clock;

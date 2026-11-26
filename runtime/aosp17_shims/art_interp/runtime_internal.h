@@ -135,6 +135,7 @@ enum class InitState { Uninitialized, Initializing, Initialized, Failed };
 struct Class {
   std::string descriptor;
   char kind = 'L';
+  std::string_view builtin_generic_signature;
   std::string_view fallback_boot_superclass;
   std::span<const std::string_view> optional_boot_interfaces;
   const art::DexFile* dex = nullptr;
@@ -216,7 +217,9 @@ class DirectBufferMemory {
 };
 
 using DirectArrays = std::unordered_map<const Object*, std::unique_ptr<DirectBufferMemory>>;
-struct DeflaterStream;
+struct ZlibStream;
+struct TlsClient;
+struct StreamSocket;
 
 struct DirectBufferView {
   std::unique_ptr<DirectBufferMemory>* backing;
@@ -448,6 +451,7 @@ struct Runtime {
   decltype(Options::environment) environment;
   const Options options;
   HostAddressLookup host_address_lookup = nullptr;
+  HostStreamSockets host_stream_sockets{};
   uint32_t target_sdk_version = 10'000;
   float target_heap_utilization = 0.75f;
   uint64_t native_allocated_bytes = 0;
@@ -482,7 +486,9 @@ struct Runtime {
   std::set<std::string, std::less<>> read_only_paths;
   std::optional<std::span<const uint8_t>> ReadGuestFile(std::string_view path) const;
   std::unordered_map<const Object*, FileHandle> file_handles;
-  std::unordered_map<const Object*, std::shared_ptr<DeflaterStream>> deflater_streams;
+  std::unordered_map<const Object*, std::shared_ptr<ZlibStream>> zlib_streams;
+  std::unordered_map<const Object*, std::shared_ptr<TlsClient>> tls_clients;
+  std::unordered_map<const Object*, std::shared_ptr<StreamSocket>> stream_sockets;
   std::unordered_map<const Object*, std::shared_ptr<const void>> regex_programs;
   int32_t next_file_descriptor = 3;
   RootScope* roots = nullptr;

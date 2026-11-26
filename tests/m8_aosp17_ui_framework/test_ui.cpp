@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -518,6 +520,14 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     const std::array<uint8_t, 4> mounted{0x10, 0x23, 0x45, 0x67};
     vm.MountReadOnlyFile("/data/mounted.bin", mounted);
     Require(ReadInt(vm, "verifyFileStreams") == 1, "Guest stream and read-only file operations");
+    std::ifstream zip_fixture(apk, std::ios::binary);
+    const std::vector<uint8_t> zip_bytes{std::istreambuf_iterator<char>(zip_fixture), {}};
+    Require(!zip_bytes.empty(), "Read the smoke APK for the guest ZipFile test");
+    vm.MountReadOnlyFile("/data/zip-probe.apk", zip_bytes);
+    Require(ReadInt(vm, "verifyZipFile") == 1, "ZipFile reads stored and deflated entries on the guest filesystem");
+    Require(ReadInt(vm, "verifyDuration") == 1, "Duration normalizes negative offsets and parses ISO durations");
+    Require(ReadInt(vm, "verifyGenericCollections") == 1, "Core collections expose generic interfaces to deserializers");
+    Require(ReadInt(vm, "verifyEmbeddedStorage") == 1, "Environment reports the guest's emulated storage volume");
     Require(ReadInt(vm, "verifyReadWriteLock") == 1, "Cooperative locks preserve hold counts and park permits");
     Require(ReadInt(vm, "verifyThreadStack") == 1, "Thread stack traces report the active guest frames");
     Require(ReadInt(vm, "verifyHandlerThread") == 1, "HandlerThread signals a waiting caller and resumes its callback");
@@ -542,7 +552,9 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyPriorityQueue") == 1, "PriorityQueue grows while preserving comparator order");
     Require(ReadInt(vm, "verifyUtf32") == 1, "UTF-32 preserves supplementary characters in both byte orders");
     Require(ReadInt(vm, "verifyStreamingCharsetEncoder") == 1, "Streaming encoding preserves buffer positions and errors");
-    Require(ReadInt(vm, "verifyTlsProviderUnavailable") == 1, "Java TLS reports an unavailable trust provider");
+    Require(ReadInt(vm, "verifyCaseInsensitiveHeaders") == 1, "HTTP headers support case-insensitive lookup and ordering");
+    Require(ReadInt(vm, "verifyStringBuilderReplacement") == 1, "StringBuilder replaces the clamped range in place");
+    Require(ReadInt(vm, "verifyTlsTrustProvider") == 1, "JSSE loads the CA store and initializes a BoringSSL client socket");
     Require(ReadInt(vm, "verifyWebp") == 1, "BitmapFactory decodes WebP bounds, color and transparency");
     Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO paths and directory operations share the guest file system");
     Require(ReadInt(vm, "verifyOsStat") == 1, "Android stat reports guest file metadata and typed path errors");
@@ -613,6 +625,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "lifecycle") == 123, "Launch ran onCreate/onStart/onResume");
     Require(ReadInt(vm, "verifyResultReceiver") == 1, "Parcel ResultReceiver delivers results on its Handler");
     Require(ReadInt(vm, "verifyRunningTask") == 1, "ActivityManager reports the current embedded task");
+    Require(ReadInt(vm, "verifyHostedNetworkServices") == 1, "Hosted Wi-Fi and telephony services and network interfaces resolve");
     Require(ReadInt(vm, "verifyProviderQuery") == 1, "ContentResolver queries installed providers in its user");
     Require(ReadInt(vm, "verifyManifestServiceProcess") == 1, "Only services assigned to the current process start locally");
     Require(ReadBool(vm, "resourcesVerified"),

@@ -6,7 +6,25 @@ target_link_libraries(test_m21_lazy_dex PRIVATE aosp17_art_interp)
 
 set(commercial_apks "${CMAKE_SOURCE_DIR}/third_party/commercial_apks")
 set(dex_cases weixin8080_arm64 douyin_arm64)
+get_target_property(tls_framework aosp17_upstream_framework WA_FRAMEWORK_DEX)
+get_target_property(tls_fallback aosp17_framework_core WA_FRAMEWORK_DEX)
+add_executable(test_m21_tls_trust test_tls_trust.cpp)
+target_compile_features(test_m21_tls_trust PRIVATE cxx_std_23)
+target_link_libraries(test_m21_tls_trust PRIVATE aosp17_art_interp wa_linker_ffi ssl)
+add_dependencies(test_m21_tls_trust aosp17_framework_core)
 if(EMSCRIPTEN)
+    set_target_properties(test_m21_tls_trust PROPERTIES SUFFIX ".mjs")
+    target_link_libraries(test_m21_tls_trust PRIVATE svm_wasm)
+    target_compile_definitions(test_m21_tls_trust PRIVATE
+        WA_TLS_FRAMEWORK="/framework.jar" WA_TLS_FALLBACK="/fallback.dex" WA_TLS_FIXTURE="/localhost.pem")
+    target_link_options(test_m21_tls_trust PRIVATE
+        -pthread -fwasm-exceptions -flto=thin -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node
+        -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=2097152
+        -sEXPORTED_RUNTIME_METHODS=FS,callMain,HEAPU8)
+    add_test(NAME test_m21_tls_trust_wasm COMMAND "${WA_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/run_tls_trust_wasm.mjs" "$<TARGET_FILE:test_m21_tls_trust>"
+        "${tls_framework}" "${tls_fallback}")
+    set_tests_properties(test_m21_tls_trust_wasm PROPERTIES TIMEOUT 45)
     set_target_properties(test_m21_lazy_dex PROPERTIES SUFFIX ".mjs")
     target_link_options(test_m21_lazy_dex PRIVATE
         --no-entry -pthread -fwasm-exceptions -flto=thin -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
@@ -48,6 +66,13 @@ if(EMSCRIPTEN)
             SKIP_REGULAR_EXPRESSION "Chrome is absent" TIMEOUT 120)
     endforeach()
 else()
+    target_compile_definitions(test_m21_tls_trust PRIVATE
+        WA_TLS_FRAMEWORK="${tls_framework}"
+        WA_TLS_FALLBACK="${tls_fallback}"
+        WA_TLS_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/localhost-cert.pem"
+        WA_TLS_FIXTURE_KEY="${CMAKE_CURRENT_SOURCE_DIR}/localhost-key.pem")
+    add_test(NAME test_m21_tls_trust COMMAND test_m21_tls_trust)
+    set_tests_properties(test_m21_tls_trust PROPERTIES TIMEOUT 30)
     foreach(apk IN LISTS dex_cases)
         add_test(NAME test_m21_lazy_dex_${apk} COMMAND test_m21_lazy_dex "${commercial_apks}/${apk}.apk")
         set_tests_properties(test_m21_lazy_dex_${apk} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

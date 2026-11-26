@@ -1076,14 +1076,86 @@ public final class SmokeActivity extends Activity {
                 && nonAscii.position() == 0 ? 1 : 0;
     }
 
-    public static int verifyTlsProviderUnavailable() throws java.security.NoSuchAlgorithmException {
-        try {
-            javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
-            return 0;
-        } catch (java.security.ProviderException expected) {
-            return 1;
+    public static int verifyCaseInsensitiveHeaders() {
+        var headers = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
+        headers.put("Content-Type", "application/json");
+        headers.put("Cache-Control", "no-store");
+        return "application/json".equals(headers.get("content-type"))
+                && "Cache-Control".equals(headers.firstKey()) ? 1 : 0;
+    }
+
+    public static int verifyTlsTrustProvider() throws Exception {
+        var factory = javax.net.ssl.TrustManagerFactory.getInstance("X509");
+        factory.init((java.security.KeyStore) null);
+        var managers = factory.getTrustManagers();
+        var system = java.security.KeyStore.getInstance("AndroidCAStore");
+        system.load(null, null);
+        if (managers.length != 1 || !(managers[0] instanceof javax.net.ssl.X509TrustManager manager)
+                || system.size() == 0 || system.size() != manager.getAcceptedIssuers().length) return 0;
+        var context = javax.net.ssl.SSLContext.getInstance("TLS");
+        context.init(null, managers, null);
+        try (var socket = context.getSocketFactory().createSocket()) {
+            return socket instanceof javax.net.ssl.SSLSocket tls && tls.getEnabledProtocols().length == 2
+                    && tls.getEnabledCipherSuites().length > 0 ? 1 : 0;
         }
     }
+
+    public static int verifyZipFile() throws IOException {
+        try (var archive = new java.util.zip.ZipFile("/data/zip-probe.apk")) {
+            var dex = archive.getEntry("classes.dex");
+            var manifest = archive.getEntry("AndroidManifest.xml");
+            if (dex == null || manifest == null || archive.getEntry("missing") != null) return 0;
+            try (var stored = archive.getInputStream(dex); var deflated = archive.getInputStream(manifest)) {
+                return java.util.Arrays.equals(stored.readNBytes(4), new byte[] {'d', 'e', 'x', '\n'})
+                        && java.util.Arrays.equals(deflated.readNBytes(4), new byte[] {3, 0, 8, 0}) ? 1 : 0;
+            }
+        }
+    }
+
+    public static int verifyDuration() {
+        var normalized = java.time.Duration.ofSeconds(2, -1);
+        var parsed = java.time.Duration.parse("PT1.25S");
+        return normalized.getSeconds() == 1 && normalized.getNano() == 999_999_999
+                && parsed.toMillis() == 1250 && java.time.Duration.ofMillis(-1500).plusMillis(2000).toMillis() == 500
+                ? 1 : 0;
+    }
+
+    public static int verifyGenericCollections() {
+        var parents = java.util.List.class.getGenericInterfaces();
+        var parameters = java.util.List.class.getTypeParameters();
+        return parents.length == 1 && parameters.length == 1
+                && parents[0] instanceof java.lang.reflect.ParameterizedType parent
+                && parent.getRawType() == java.util.Collection.class
+                && parameters[0].equals(parent.getActualTypeArguments()[0]) ? 1 : 0;
+    }
+
+    public static int verifyEmbeddedStorage() {
+        return android.os.Environment.isExternalStorageEmulated() ? 1 : 0;
+    }
+
+    public static int verifyHostedNetworkServices() throws java.net.SocketException {
+        var wifi = (android.net.wifi.WifiManager) active.getSystemService(Context.WIFI_SERVICE);
+        var phone = (android.telephony.TelephonyManager) active.getSystemService(Context.TELEPHONY_SERVICE);
+        if (wifi.getConnectionInfo() == null || !phone.getNetworkOperatorName().isEmpty()) return 0;
+        var sample = java.util.List.of("first", "second");
+        if (!java.util.Collections.list(java.util.Collections.enumeration(sample)).equals(sample)) return 0;
+        var interfaces = java.net.NetworkInterface.getNetworkInterfaces();
+        if (interfaces != null) {
+            while (interfaces.hasMoreElements()) {
+                var network = interfaces.nextElement();
+                if (network.getName().isEmpty() || network.getIndex() <= 0 || !network.getInetAddresses().hasMoreElements()) {
+                    return 0;
+                }
+            }
+        }
+        return 1;
+    }
+
+    public static int verifyStringBuilderReplacement() {
+        var builder = new StringBuilder("abc");
+        return builder.replace(1, 8, "xy") == builder && "axy".contentEquals(builder) ? 1 : 0;
+    }
+
     public static int verifyWebp() {
         // Lossless 2-by-1 image with one translucent and one opaque pixel.
         byte[] webp = {

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build the source-selected Android 17 framework and service DEX files offline."""
+"""Build the source-selected Android 17 framework and service DEX files."""
 
 import argparse
+import base64
 from collections import defaultdict
 import hashlib
 import json
@@ -13,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -31,12 +33,19 @@ JAVA_BASE_ADAPTERS = {
     Path("java/util/Collections.java"): Path("java/util/EmbeddedSynchronizedCollections.java"),
 }
 SPARSE_LIBCORE_ROOTS = (JAVA_BASE, LIBCORE_LUNI, LIBCORE_JSON, LIBCORE_DALVIK, LIBCORE_XML)
-SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/media/java")
+SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/media/java",
+                          "frameworks/base/location/java")
 CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
+WIFI_PROJECT = "packages/modules/Wifi"
+WIFI_REVISION = "67beff9acf0e91046d2a9a36a68cb06ef263d1f1"  # android-17.0.0_r1
+WIFI_SOURCES = {
+    "WifiInfo.java": "a81a51deac8a566f83f83c2e45c109867ea0bdce685cfec8438f985946a19728",
+    "WifiManager.java": "c48f5c3282136520698aae59e00615b1bb3c9169641ede5643c78287aba40d6f",
+}
 APACHE_HTTP_PROJECT = "external/apache-http"
 MEDIA_PROVIDER_PROJECT = "packages/providers/MediaProvider"
 UPSTREAM_JAVA_PROJECTS = ("frameworks/base/", "libcore/", CONNECTIVITY_PROJECT + "/",
-                          APACHE_HTTP_PROJECT + "/", MEDIA_PROVIDER_PROJECT + "/")
+                          WIFI_PROJECT + "/", APACHE_HTTP_PROJECT + "/", MEDIA_PROVIDER_PROJECT + "/")
 PROGRAM_GROUPS = ("framework", "java-base", "java-xml", "services")
 SPARSE_CONNECTIVITY_ROOT = CONNECTIVITY_PROJECT + "/staticlibs/framework"
 CONNECTIVITY_FRAMEWORK_T = CONNECTIVITY_PROJECT + "/framework-t/src"
@@ -203,7 +212,7 @@ def digest(data):
 
 
 def read_sparse_source(args, name, inputs, project, source_root):
-    """Read the pinned source from Git or a byte-identical SDK source mirror."""
+    """Read the checkout's exact Git blob without modifying the sparse checkout."""
     repo = args.aosp_root / project
     git = ("git", "--no-optional-locks", "-C", repo)
     env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
@@ -220,24 +229,64 @@ def read_sparse_source(args, name, inputs, project, source_root):
         return local.stdout
     # Only use the SDK source bundle when Git confirms that every byte matches
     # the selected upstream blob.
+    def matches(data):
+        return subprocess.check_output(
+            [*git, "hash-object", "--stdin"], input=data, env=env).strip() == blob
+
     mirror = args.sdk_sources / Path(name).relative_to(source_root)
-    data = mirror.read_bytes()
-    actual = subprocess.check_output([*git, "hash-object", "--stdin"], input=data, env=env)
-    if actual.strip() != blob and name in SPARSE_SOURCE_MIRRORS:
-        mirror_patch = PROFILE / "patches" / SPARSE_SOURCE_MIRRORS[name]
-        inputs.add(mirror_patch)
-        staged = {name: data}
-        apply_patch(mirror_patch, staged)
-        data = staged[name]
-        actual = subprocess.check_output([*git, "hash-object", "--stdin"], input=data, env=env)
-    if actual.strip() != blob:
-        raise ValueError(f"{mirror}: does not match {project}/{tree_path} at HEAD")
-    inputs.add(mirror)
+    if mirror.is_file():
+        data = mirror.read_bytes()
+        if matches(data):
+            inputs.add(mirror)
+            return data
+        if name in SPARSE_SOURCE_MIRRORS:
+            mirror_patch = PROFILE / "patches" / SPARSE_SOURCE_MIRRORS[name]
+            inputs.update((mirror, mirror_patch))
+            staged = {name: data}
+            apply_patch(mirror_patch, staged)
+            if matches(staged[name]):
+                return staged[name]
+
+    commit = subprocess.check_output([*git, "rev-parse", "HEAD"], env=env, text=True).strip()
+    url = f"https://android.googlesource.com/platform/{project}/+/{commit}/{tree_path}?format=TEXT"
+    return cached_upstream_source(args, inputs, url, blob.decode("ascii"), matches)
+
+
+def cached_upstream_source(args, inputs, url, cache_key, matches):
+    cache = args.out_dir / ".upstream-sources" / cache_key
+    if cache.is_file():
+        data = cache.read_bytes()
+        if matches(data):
+            inputs.add(cache)
+            return data
+    with urlopen(url, timeout=30) as response:
+        data = base64.b64decode(response.read(), validate=True)
+    if not matches(data):
+        raise ValueError(f"{url}: does not match the selected upstream source")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as staged_blob:
+        staged_blob.write(data)
+    Path(staged_blob.name).replace(cache)
+    inputs.add(cache)
     return data
 
 
 def read_upstream_java(args, name, inputs):
     path = args.aosp_root / name
+    if name.startswith(f"{WIFI_PROJECT}/framework/java/android/net/wifi/"):
+        expected = WIFI_SOURCES[path.name]
+
+        def matches(data):
+            return digest(data) == expected
+
+        if path.is_file():
+            data = path.read_bytes()
+            if matches(data):
+                inputs.add(path)
+                return data
+        tree_path = Path(name).relative_to(WIFI_PROJECT).as_posix()
+        url = f"https://android.googlesource.com/platform/{WIFI_PROJECT}/+/{WIFI_REVISION}/{tree_path}?format=TEXT"
+        return cached_upstream_source(args, inputs, url, expected, matches)
     if not path.is_file():
         for project, roots in SPARSE_SOURCE_ROOTS.items():
             for root in roots:
@@ -815,6 +864,14 @@ def build(args, stage):
           sourcepath=guest_api, debug_info="none")
     thread_api = "org/wasmandroid/ui/ThreadContext"
     boot_thread_context = stage_java(java_base, thread_api + ".java", thread_context.read_bytes())
+    provider_dir = COMPATIBILITY / "provider"
+    runtime_sources = []
+    for path in sorted(provider_dir.rglob("*.java")):
+        inputs.add(path)
+        name = path.relative_to(provider_dir)
+        data = path.read_bytes()
+        staged["java-base"].append(stage_java(java_base, name, data))
+        runtime_sources.append({"path": path.relative_to(REPO).as_posix(), "sha256": digest(data)})
     java_base_inputs = os.pathsep.join(map(str, (java_base, annotations, framework)))
     javac(args, [*staged["java-base"], boot_thread_context], core_library, sdk_classpath,
           "--patch-module", f"java.base={java_base_inputs}", debug_info="none")
@@ -868,6 +925,7 @@ def build(args, stage):
               "sdk_compile_only_annotations": sdk_sources,
               "sdk_runtime_interfaces": [],
               "sdk_runtime_sources": sdk_runtime_sources,
+              "runtime_sources": runtime_sources,
               "toolchain_sha256": {name: digest(path.read_bytes()) for name, path in toolchain.items()},
               "artifacts": {name: digest((stage / name).read_bytes())
                             for name in outputs(args) if name != PROVENANCE}}

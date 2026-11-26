@@ -871,6 +871,7 @@ void Vm::RunReadyThreads() {
   runtime_->RunReadyThreads();
 }
 void Vm::SetHostAddressLookup(HostAddressLookup lookup) { runtime_->host_address_lookup = lookup; }
+void Vm::SetHostStreamSockets(const HostStreamSockets& sockets) { runtime_->host_stream_sockets = sockets; }
 GcStats Vm::Collect() { return runtime_->heap.Collect(*runtime_); }
 void Vm::CollectIfNeeded() {
   if (!runtime_->gc_paused && runtime_->heap.ShouldCollect(runtime_->options.gc_interval))

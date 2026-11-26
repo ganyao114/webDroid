@@ -19,7 +19,10 @@ void InstallCollections(Runtime& vm);
 void InstallPlatform(Runtime& vm);
 void InstallVmRuntime(Runtime& vm);
 void InstallFiles(Runtime& vm);
-void InstallDeflater(Runtime& vm);
+void MountReadOnlyGuestFile(Runtime& vm, std::string_view path, std::span<const uint8_t> bytes);
+void MountSystemCaFiles(Runtime& vm);
+void InstallCertificates(Runtime& vm);
+void InstallZlibStreams(Runtime& vm);
 Value CallVirtual(Runtime& vm, Object* obj, std::string_view name, std::string_view signature,
                   Values args = {});
 bool JavaEquals(Runtime& vm, Object* left, Object* right);

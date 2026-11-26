@@ -1,0 +1,43 @@
+--- a/frameworks/base/core/java/android/os/Environment.java
++++ b/frameworks/base/core/java/android/os/Environment.java
+@@ -21,4 +21,7 @@
+ import android.annotation.TestApi;
+ import android.compat.annotation.UnsupportedAppUsage;
++
++import android.os.storage.StorageManager;
++import android.os.storage.StorageVolume;
+ 
+ import java.io.File;
+@@ -584,3 +587,19 @@
+         return cur;
+     }
++
++    /** Returns whether the primary shared storage is emulated. */
++    public static boolean isExternalStorageEmulated() {
++        final File externalDir = sCurrentUser.getExternalDirs()[0];
++        return isExternalStorageEmulated(externalDir);
++    }
++
++    /** Returns whether the shared storage for the supplied path is emulated. */
++    public static boolean isExternalStorageEmulated(@NonNull File path) {
++        final StorageVolume volume = StorageManager.getStorageVolume(path, UserHandle.myUserId());
++        if (volume != null) {
++            return volume.isEmulated();
++        } else {
++            throw new IllegalArgumentException("Failed to find storage device at " + path);
++        }
++    }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
++++ b/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
+@@ -96,4 +96,10 @@
+     }
+ 
++    /** Returns the alphabetic name of the currently registered operator. */
++    public String getNetworkOperatorName() {
++        // No radio or subscription is exposed to the guest.
++        return "";
++    }
++
+     public String getNetworkOperator() {
+         return "";

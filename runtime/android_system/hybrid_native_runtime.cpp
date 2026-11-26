@@ -223,10 +223,9 @@ class HybridNativeRuntime {
 
     std::optional<dbt::Deadline> RunReadyThreads() {
         std::lock_guard lock(dbt_->mutex);
-        if (dbt_->running->depth) return std::nullopt;
         const auto deadline = dbt::Clock::now() + std::chrono::milliseconds(2);
-        // Native event loops need time even when the app is waiting in Java
-        // for a JNI callback. Leave the rest of the frame for input and drawing.
+        // A JNI callback can wait in Java for a different pthread. The DBT
+        // scheduler skips threads whose suspended native calls are on the stack.
         for (unsigned slice = 0; slice < 32; ++slice) {
             if (!dbt::RunReadyWorker(*dbt_) || dbt::Clock::now() >= deadline) break;
         }
@@ -747,6 +746,8 @@ std::string MountGuestApkLibraries(interp::Vm& vm, const std::string& apk_path,
     if (dbt::HostedNetworkAvailable()) {
         vm.SetSystemProperty("org.wasmandroid.hostNetwork", "true");
         vm.SetHostAddressLookup(dbt::ResolveHostedAddress);
+        vm.SetHostStreamSockets({dbt::OpenHostedStreamSocket, dbt::FinishHostedStreamSocket,
+                                 dbt::SetHostedStreamSocketOption, dbt::ShutdownHostedStreamSocket});
     }
     auto archive = std::make_shared<ApkArchive>(apk_path);
     vm.SetSystemProperty("java.class.path", apk_path);

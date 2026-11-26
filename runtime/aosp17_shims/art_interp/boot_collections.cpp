@@ -29,6 +29,7 @@ constexpr auto kMapEntry = "Lwa/runtime/MapEntry;";
 constexpr auto kReadOnlyList = "Lwa/runtime/UnmodifiableList;";
 constexpr auto kReadOnlyCursor = "Lwa/runtime/UnmodifiableIterator;";
 constexpr auto kReadOnlyMap = "Lwa/runtime/UnmodifiableMap;";
+constexpr auto kReadOnlySet = "Lwa/runtime/UnmodifiableSet;";
 constexpr auto kReadOnlyEntry = "Lwa/runtime/UnmodifiableEntry;";
 constexpr auto kReadOnlyCollectionCursor = "Lwa/runtime/UnmodifiableCollectionIterator;";
 constexpr auto kReadOnlyEntryCursor = "Lwa/runtime/UnmodifiableEntryIterator;";
@@ -58,12 +59,17 @@ struct Interfaces {
 
 Interfaces DeclareInterfaces(ClassLinker& cl) {
   auto& iterator = cl.Define(kIterator, kObject, kInterface);
+  // Preserve the libcore declarations for generic reflection on these boot interfaces.
+  iterator.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;";
   Abstract(cl, iterator, {{"hasNext", "()Z"}, {"next", "()Ljava/lang/Object;"}});
   cl.AddMethod(iterator, "remove", "()V", 0, Unsupported);
-  Abstract(cl, cl.Define(kListIterator, kObject, kInterface, {kIterator}), {
+  auto& list_iterator = cl.Define(kListIterator, kObject, kInterface, {kIterator});
+  list_iterator.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Iterator<TE;>;";
+  Abstract(cl, list_iterator, {
       {"hasPrevious", "()Z"}, {"previous", "()Ljava/lang/Object;"}, {"nextIndex", "()I"},
       {"previousIndex", "()I"}, {"set", "(Ljava/lang/Object;)V"}, {"add", "(Ljava/lang/Object;)V"}});
   auto& iterable = cl.Define("Ljava/lang/Iterable;", kObject, kInterface);
+  iterable.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
   Abstract(cl, iterable, {{"iterator", "()Ljava/util/Iterator;"}});
   cl.AddMethod(iterable, "forEach", "(Ljava/util/function/Consumer;)V", 0,
       [](Runtime& vm, Object* self, Values a) {
@@ -81,6 +87,7 @@ Interfaces DeclareInterfaces(ClassLinker& cl) {
         return vm.Invoke(factory, nullptr, std::array{Value::Ref(cursor), Value::Int(0)});
       });
   auto& collection = cl.Define(kCollection, kObject, kInterface, {"Ljava/lang/Iterable;"});
+  collection.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/lang/Iterable<TE;>;";
   cl.AddMethod(collection, "stream", "()Ljava/util/stream/Stream;", 0,
       [](Runtime& vm, Object* self, Values) {
         auto& stream = vm.linker.Resolve("Ljava/util/stream/Stream;");
@@ -93,14 +100,17 @@ Interfaces DeclareInterfaces(ClassLinker& cl) {
       {"remove", "(Ljava/lang/Object;)Z"}, {"contains", "(Ljava/lang/Object;)Z"},
       {"toArray", "()[Ljava/lang/Object;"}, {"toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;"}});
   auto& list = cl.Define(kList, kObject, kInterface, {kCollection});
+  list.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Collection<TE;>;";
   Abstract(cl, list, {
       {"get", "(I)Ljava/lang/Object;"}, {"set", "(ILjava/lang/Object;)Ljava/lang/Object;"},
       {"add", "(ILjava/lang/Object;)V"}, {"remove", "(I)Ljava/lang/Object;"},
       {"indexOf", "(Ljava/lang/Object;)I"}, {"lastIndexOf", "(Ljava/lang/Object;)I"},
       {"listIterator", "()Ljava/util/ListIterator;"}, {"listIterator", "(I)Ljava/util/ListIterator;"},
       {"addAll", "(ILjava/util/Collection;)Z"}, {"subList", "(II)Ljava/util/List;"}});
-  cl.Define(kSet, kObject, kInterface, {kCollection});
+  auto& set = cl.Define(kSet, kObject, kInterface, {kCollection});
+  set.builtin_generic_signature = list.builtin_generic_signature;
   auto& map = cl.Define(kMap, kObject, kInterface);
+  map.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;";
   Abstract(cl, map, {
       {"size", "()I"}, {"isEmpty", "()Z"}, {"clear", "()V"},
       {"get", "(Ljava/lang/Object;)Ljava/lang/Object;"}, {"containsKey", "(Ljava/lang/Object;)Z"},
@@ -148,7 +158,9 @@ Interfaces DeclareInterfaces(ClassLinker& cl) {
         }
         return Value{};
       });
-  Abstract(cl, cl.Define(kEntry, kObject, kInterface), {
+  auto& entry = cl.Define(kEntry, kObject, kInterface);
+  entry.builtin_generic_signature = map.builtin_generic_signature;
+  Abstract(cl, entry, {
       {"getKey", "()Ljava/lang/Object;"}, {"getValue", "()Ljava/lang/Object;"},
       {"setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"}});
   auto& comparator = cl.Define(kComparator, kObject, kInterface);
@@ -1196,7 +1208,7 @@ void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
   }
 
   for (auto [kind, name, descriptor] :
-       {std::tuple{Keys, "keySet", "Lwa/runtime/UnmodifiableSet;"},
+       {std::tuple{Keys, "keySet", kReadOnlySet},
         {MappedValues, "values", "Lwa/runtime/UnmodifiableCollection;"},
         {Entries, "entrySet", "Lwa/runtime/UnmodifiableEntrySet;"}}) {
     const auto iface = kind == MappedValues ? kCollection : kSet;
@@ -1307,6 +1319,13 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   cl.AddMethod(collections, "binarySearch", "(Ljava/util/List;Ljava/lang/Object;Ljava/util/Comparator;)I",
                art::kAccStatic, binary_search);
   InstallUnmodifiableMap(cl, collections);
+  for (const auto [name, signature] : {std::pair{"enumeration", "(Ljava/util/Collection;)Ljava/util/Enumeration;"},
+       {"list", "(Ljava/util/Enumeration;)Ljava/util/ArrayList;"}}) {
+    cl.AddMethod(collections, name, signature, art::kAccStatic, [name, signature](Runtime& vm, Object*, Values args) {
+      auto& views = vm.linker.Resolve("Ljava/util/EmbeddedSynchronizedCollections;");
+      return vm.Invoke(vm.linker.FindMethod(views, name, signature, true), nullptr, args);
+    });
+  }
   for (const auto& [name, type] : {std::pair{"synchronizedCollection", kCollection},
                                   {"synchronizedList", kList}, {"synchronizedSet", kSet}}) {
     const auto signature = std::string("(").append(type).append(")").append(type);
@@ -1317,7 +1336,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
         });
   }
   cl.AddMethod(collections, "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;", art::kAccStatic,
-      [](Runtime& vm, Object*, Values a) { return WrapReadOnly(vm, "Lwa/runtime/UnmodifiableSet;", a[0]); });
+      [](Runtime& vm, Object*, Values a) { return WrapReadOnly(vm, kReadOnlySet, a[0]); });
   auto& map_set = cl.Define("Ljava/util/Collections$SetFromMap;", kObject, art::kAccFinal,
       {kSet, "Ljava/io/Serializable;"});
   auto& set_map = cl.AddField(map_set, "m", kMap, false);
@@ -1415,6 +1434,25 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
     cl.AddMethod(cl.Resolve(kMap), "of", "(" + parameters + ")Ljava/util/Map;", art::kAccStatic, map_of);
     parameters += "Ljava/lang/Object;Ljava/lang/Object;";
   }
+  const Builtin set_of = [](Runtime& vm, Object*, Values elements) {
+    RootScope roots(vm);
+    auto* set = roots.Hold(vm.heap.Allocate(vm, vm.linker.Resolve(kHashSet)));
+    for (const auto element : elements) {
+      vm.NonNull(element.ref());
+      const auto match = Lookup(vm, *set, element.ref());
+      if (match.entry) vm.Fail("Ljava/lang/IllegalArgumentException;", "Duplicate element");
+      InsertEntry(vm, *set, match.hash, element, {});
+    }
+    return WrapReadOnly(vm, kReadOnlySet, Value::Ref(set));
+  };
+  auto& set_interface = cl.Resolve(kSet);
+  parameters.clear();
+  for (int size = 0; size <= 10; ++size) {
+    cl.AddMethod(set_interface, "of", "(" + parameters + ")Ljava/util/Set;", art::kAccStatic, set_of);
+    parameters += "Ljava/lang/Object;";
+  }
+  cl.AddMethod(set_interface, "of", "([Ljava/lang/Object;)Ljava/util/Set;", art::kAccStatic,
+      [set_of](Runtime& vm, Object*, Values args) { return set_of(vm, nullptr, vm.NonNull(args[0].ref()).elements); });
   cl.AddMethod(collections, "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         vm.NonNull(a[0].ref());

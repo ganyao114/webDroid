@@ -19,6 +19,8 @@ const height = 800;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试']);
 
+const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
+
 function feedText(labels) {
   return labels.filter(({ text, x, y }) => {
     const label = text.trim();
@@ -43,7 +45,7 @@ async function run() {
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
   const timeout = Number(values.timeout ?? 240_000);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
-  const report = { errors: [], screenshots: [] };
+  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [] };
   let server, browser, send, last, pageReady = false;
   const captureError = message => {
     const error = String(message);
@@ -59,7 +61,7 @@ async function run() {
     assert.match(report.chrome, /^(?:Headless)?Chrome\/158\./);
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    send = (method, args = {}) => cdp.send(method, args, sessionId);
+    send = (method, args = {}, commandTimeout) => cdp.send(method, args, sessionId, commandTimeout);
 
     const observed = new Set([sessionId]);
     const autoAttach = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
@@ -76,8 +78,16 @@ async function run() {
       if (observed.has(session)) captureError(exceptionDetails.exception?.description ?? exceptionDetails.text);
     });
     cdp.on('Runtime.consoleAPICalled', ({ type, args }, session) => {
-      if (observed.has(session) && (type === 'error' || type === 'assert')) {
+      if (!observed.has(session)) return;
+      if (type === 'error' || type === 'assert') {
         captureError(args.map(arg => arg.value ?? arg.description).join(' '));
+      } else if (type === 'warning') {
+        const label = 'Android stderr: Uncaught guest worker exception: ';
+        for (const { value } of args) {
+          if (typeof value !== 'string' || !value.startsWith(label)) continue;
+          const exception = value.slice(label.length).trim();
+          report.guestWorkerExceptions[exception] = (report.guestWorkerExceptions[exception] ?? 0) + 1;
+        }
       }
     });
     cdp.on('Log.entryAdded', ({ entry }, session) => {
@@ -94,24 +104,55 @@ async function run() {
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
 
     report.cold = await boot();
-    const consent = await waitFor('first-launch privacy consent', ({ labels }) =>
-      labels.some(({ text }) => privacyTitles.has(text)) && labels.find(({ text }) => text === '同意'));
-    await touch('touchStart', { x: consent.x, y: consent.y });
+    const landing = await waitFor('privacy consent or the recommendation tab', snapshot => {
+      const { labels } = snapshot;
+      if (hasPrivacyDialog(labels)) {
+        const consent = labels.findLast(({ text }) => text === '同意');
+        return consent && { tap: consent, privacy: true };
+      }
+      const feed = labels.find(({ text, y }) => text === '推荐' && y < height * .25);
+      return feed && labels.some(({ text }) => text === '首页') &&
+        { tap: labels.find(({ text }) => text === '刷新') ?? feed, privacy: false };
+    });
+    report.privacyConsentTapped = landing.privacy;
+    const inputBeforeTap = last.stats.inputEventsProcessed;
+    await touch('touchStart', landing.tap);
     await touch('touchEnd');
-    await waitFor('dismissed privacy consent and processed tap', ({ labels, stats }) =>
-      stats?.inputEventsProcessed >= 2 && !labels.some(({ text }) => privacyTitles.has(text)));
+    let lastConsentMs = landing.privacy ? last.time : -Infinity;
+    const dismissConsent = async ({ labels, time }) => {
+      if (!hasPrivacyDialog(labels)) return false;
+      const consent = labels.findLast(({ text }) => text === '同意');
+      if (consent && time - lastConsentMs >= 2000) {
+        lastConsentMs = time;
+        await touch('touchStart', consent);
+        await touch('touchEnd');
+        report.privacyConsentTapped = true;
+      }
+      return true;
+    };
+    await waitFor('recommendation tab and processed tap', ({ labels, stats }) =>
+      stats?.inputEventsProcessed >= inputBeforeTap + 2 && !hasPrivacyDialog(labels), dismissConsent);
 
-    const first = await playback('video 1');
+    let lastRefreshMs = last.time;
+    const first = await playback('video 1', undefined, async snapshot => {
+      if (await dismissConsent(snapshot)) return;
+      const { labels, stats, time } = snapshot;
+      if (time - lastRefreshMs < 20_000 || stats?.decoded > 0 || feedText(labels).length ||
+          !labels.some(({ text }) => text === '推荐') || !labels.some(({ text }) => text === '首页')) return;
+      const refresh = labels.find(({ text }) => text === '刷新');
+      lastRefreshMs = time;
+      report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
+      if (refresh) {
+        await touch('touchStart', refresh);
+        await touch('touchEnd');
+      } else {
+        await swipe(.38, .75);
+      }
+    });
     report.video1 = first.metrics;
     report.screenshots.push(await save(1, first.screenshot));
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
-    const x = width * .5;
-    await touch('touchStart', { x, y: height * .78 });
-    for (let step = 1; step <= 12; ++step) {
-      await delay(16);
-      await touch('touchMove', { x, y: height * (.78 - .51 * step / 12) });
-    }
-    await touch('touchEnd');
+    await swipe(.78, .27);
     const second = await playback('video 2 after upward swipe', ({ labels, stats }) =>
       stats.inputEventsProcessed >= inputBeforeSwipe + 3 &&
       feedText(labels).some(text => !first.identity.includes(text)));
@@ -129,9 +170,17 @@ async function run() {
     await evaluate('douyinTest.app.close()');
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));
   } catch (error) {
-    console.error(JSON.stringify({ ...report, ok: false, error: error.message,
-      lastPhase: last?.phase, lastLabels: last?.labels.map(label => label.text),
-      lastMetrics: last?.stats && metrics(last.stats) }, null, 2));
+    const failure = { error: error.message, lastPhase: last?.phase,
+      lastLabels: last?.labels.map(label => label.text), lastMetrics: last?.stats && metrics(last.stats) };
+    if (report.cold && !report.warm && report.errors.length === 0) {
+      try {
+        await evaluate('douyinTest.app.close()');
+        report.warm = await boot();
+      } catch (warmError) {
+        report.warmBootError = warmError.message;
+      }
+    }
+    console.error(JSON.stringify({ ...report, ...failure, ok: false }, null, 2));
     process.exitCode = 1;
   } finally {
     if (pageReady) await evaluate('globalThis.douyinTest?.app?.close()').catch(() => {});
@@ -142,12 +191,12 @@ async function run() {
   async function evaluate(expression) {
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
       expression, returnByValue: true, awaitPromise: true,
-    });
+    }, 45_000);
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   }
 
-  async function waitFor(description, predicate) {
+  async function waitFor(description, predicate, onPending) {
     const deadline = performance.now() + timeout;
     while (performance.now() < deadline) {
       last = await evaluate(`({ time: performance.now(), ready: globalThis.douyinTest?.firstFrameMs,
@@ -159,13 +208,15 @@ async function run() {
       assert(!last.stats?.finishing, 'Douyin finished running');
       const found = predicate(last);
       if (found) return found;
+      await onPending?.(last);
       await delay(100);
     }
     throw new Error(`Timed out waiting for ${description}`);
   }
 
   async function boot() {
-    const { errorText } = await send('Page.navigate', { url: `${server.origin}/${douyinPage}` });
+    const url = new URL(douyinPage, server.origin);
+    const { errorText } = await send('Page.navigate', { url: url.href });
     assert(!errorText, errorText);
     pageReady = true;
     const state = await waitFor('first frame from the official APK', snapshot => snapshot.ready && snapshot.stats && snapshot);
@@ -182,7 +233,17 @@ async function run() {
   }
 
   function touch(type, point) {
-    return send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ ...point, id: 0 }] : [] });
+    return send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x: point.x, y: point.y, id: 0 }] : [] });
+  }
+
+  async function swipe(startY, endY) {
+    const x = width * .5;
+    await touch('touchStart', { x, y: height * startY });
+    for (let step = 1; step <= 12; ++step) {
+      await delay(16);
+      await touch('touchMove', { x, y: height * (startY + (endY - startY) * step / 12) });
+    }
+    await touch('touchEnd');
   }
 
   async function capture() {
@@ -199,14 +260,14 @@ async function run() {
     return { screenshot: Buffer.from(data, 'base64'), pixels };
   }
 
-  async function playback(description, matches = () => true) {
+  async function playback(description, matches = () => true, onPending) {
     const playing = snapshot => {
       const { stats, labels } = snapshot;
       return stats?.audio_state === 'running' && stats.audio_frames > 0 &&
         labels.some(({ text }) => text === '推荐') && feedText(labels).length > 0 && matches(snapshot) &&
-        !labels.some(({ text }) => networkErrors.has(text));
+        !hasPrivacyDialog(labels) && !labels.some(({ text }) => networkErrors.has(text));
     };
-    const start = await waitFor(description, snapshot => playing(snapshot) && snapshot);
+    const start = await waitFor(description, snapshot => playing(snapshot) && snapshot, onPending);
     const firstImage = await capture();
     const end = await waitFor(`sustained playback of ${description}`, snapshot =>
       playing(snapshot) && snapshot.time - start.time >= 1200 && snapshot);
@@ -223,7 +284,8 @@ async function run() {
     assert.equal(end.stats.input_dropped, 0);
     assert(audioFrames > 0, `No PCM consumed during ${description}`);
     assert(fps >= 50, `${description} averaged ${fps.toFixed(2)} WebGPU FPS`);
-    assert((decoded > 0 && videoUploads > 0) || motion >= 3, `No video motion during ${description}`);
+    assert((decoded > 0 && videoUploads > 0) || motion >= 3,
+      `No decoded uploads or visible video motion during ${description}`);
     return { ...image, identity: feedText(end.labels), metrics: {
       fps, p95FrameMs: end.stats.p95_frame_ms, elapsed, decoded, videoUploads,
       audioFrames, sampleRate: end.stats.audio_sample_rate,

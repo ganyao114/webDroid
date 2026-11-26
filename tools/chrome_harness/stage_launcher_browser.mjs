@@ -5,8 +5,8 @@ import { parseArgs } from 'node:util';
 import { defaultWasmBuild, stageM9Browser } from '../../tests/m9_launcher3_chrome_e2e/stage_browser.mjs';
 import { frameworkArchiveName, frameworkDexName, manifestName } from '../../web/launcher/assets.mjs';
 
-export async function stageLauncherBrowser(root, wasmBuild = defaultWasmBuild) {
-  await stageM9Browser(root, { wasmBuild });
+export async function stageLauncherBrowser(root, wasmBuild = defaultWasmBuild, { includeDouyin = false } = {}) {
+  await stageM9Browser(root, { wasmBuild, includeDouyin });
   const build = join(root, 'build');
   const manifest = join(build, manifestName);
   await Promise.all([
@@ -23,9 +23,10 @@ export async function stageLauncherBrowser(root, wasmBuild = defaultWasmBuild) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { values } = parseArgs({ options: {
     'build-dir': { type: 'string' }, 'out-dir': { type: 'string' },
+    'include-douyin': { type: 'boolean' },
   } });
   const wasmBuild = resolve(values['build-dir'] ?? defaultWasmBuild);
   const root = resolve(values['out-dir'] ?? join(wasmBuild, 'launcher-browser'));
-  await stageLauncherBrowser(root, wasmBuild);
+  await stageLauncherBrowser(root, wasmBuild, { includeDouyin: values['include-douyin'] });
   console.log(root);
 }

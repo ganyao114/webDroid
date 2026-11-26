@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -117,7 +118,8 @@ const auto kBrowserErrors = [] {
 #endif
 
 // ConnectivityManager exposes this same hosted network to Java and NDK clients.
-constexpr uint64_t kHostedNetworkHandle = (UINT64_C(100) << 32) | UINT64_C(0xcafed00d);
+constexpr uint32_t kHostedNetworkId = 100;
+constexpr uint64_t kHostedNetworkHandle = (uint64_t{kHostedNetworkId} << 32) | UINT64_C(0xcafed00d);
 
 bool SupportedNetwork(uint64_t handle) {
     return !handle || ((handle & ~(UINT64_C(1) << 63)) == kHostedNetworkHandle && HostedNetworkAvailable());
@@ -795,26 +797,34 @@ int LookupAddress(const char* node, const char* service, const addrinfo* hints, 
     return getaddrinfo(node, service, hints, result);
 }
 
-template <bool ForNetwork = false> void GetAddrInfo(wa_host_call_ctx_t& ctx) {
+enum class ResolverNetwork { Default, Handle, Id };
+
+template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    if constexpr (ForNetwork) {
-        if (!SupportedNetwork(args.Next(ArgKind::Long))) {
-            SetErrno(dbt, GuestErrno(ENETUNREACH));
-            ctx.ret0 = GuestGai(EAI_SYSTEM);
-            return;
-        }
-    }
+    const auto network = Network == ResolverNetwork::Handle ? args.Next(ArgKind::Long) : 0;
     const auto node_pointer = args.Next(), service_pointer = args.Next();
-    const auto node = node_pointer ? mem.String(node_pointer) : "";
-    const auto service = service_pointer ? mem.String(service_pointer) : "";
     const auto hints_pointer = args.Next();
+    bool supported = SupportedNetwork(network);
+    if constexpr (Network == ResolverNetwork::Id) {
+        const uint32_t id = args.Next() & UINT32_C(0x7fffffff);
+        args.Next(); // Android's per-network routing mark.
+        supported = id == 0 || (id == kHostedNetworkId && HostedNetworkAvailable());
+    }
     const auto result = args.Next();
     if (!result) {
         ctx.ret0 = GuestGai(EAI_FAIL);
         return;
     }
+    if (!supported) {
+        mem.WriteWord(result, 0);
+        SetErrno(dbt, GuestErrno(ENETUNREACH));
+        ctx.ret0 = GuestGai(EAI_SYSTEM);
+        return;
+    }
+    const auto node = node_pointer ? mem.String(node_pointer) : "";
+    const auto service = service_pointer ? mem.String(service_pointer) : "";
     const auto pointers = AlignUp(20, mem.width());
     addrinfo hints{};
     if (hints_pointer) {
@@ -1317,6 +1327,80 @@ int ResolveHostedAddress(const char* name, const char* service, const addrinfo* 
     return LookupAddress(name, service, hints, result);
 }
 
+int OpenHostedStreamSocket(const sockaddr* address, size_t size) {
+    const int family = address->sa_family;
+    int fd;
+    int result;
+#ifdef __EMSCRIPTEN__
+    if (!BrowserNetworkConnected() || size > sizeof(sockaddr_storage)) {
+        errno = ENETDOWN;
+        return -1;
+    }
+    fd = OpenBrowserSocket(family, 0x80800);
+    if (fd < 0) return -1;
+    Address endpoint;
+    std::memcpy(&endpoint.value, address, size);
+    endpoint.size = size;
+    result = ConnectBrowserSocket(fd, endpoint);
+#else
+    fd = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return -1;
+    SocketFlags(fd, 0x80800);
+    result = connect(fd, address, static_cast<socklen_t>(size));
+#endif
+    if (result == 0 || errno == EINPROGRESS || errno == EALREADY) return fd;
+    const int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
+
+int FinishHostedStreamSocket(int fd) {
+    pollfd ready{.fd = fd, .events = POLLOUT, .revents = 0};
+    const int result = poll(&ready, 1, 0);
+    if (result <= 0) return result;
+    int32_t error = 0;
+#ifdef __EMSCRIPTEN__
+    if (BrowserResult(BrowserOption(fd, 0, 1, 4, &error, 1)) < 0) return -1;
+    if (error) error = HostErrno(error);
+#else
+    socklen_t size = sizeof(error);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return -1;
+#endif
+    if (error == 0) return 1;
+    errno = error;
+    return -1;
+}
+
+int SetHostedStreamSocketOption(int fd, int level, int option, int value) {
+#ifdef __EMSCRIPTEN__
+    int guest_level = 1;
+    int guest_option;
+    if (level == IPPROTO_TCP && option == TCP_NODELAY) {
+        guest_level = 6;
+        guest_option = 1;
+    } else if (level == SOL_SOCKET && option == SO_KEEPALIVE) guest_option = 9;
+    else if (level == SOL_SOCKET && option == SO_SNDBUF) guest_option = 7;
+    else if (level == SOL_SOCKET && option == SO_RCVBUF) guest_option = 8;
+    else if (level == SOL_SOCKET && option == SO_REUSEADDR) guest_option = 2;
+    else {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    return BrowserResult(BrowserOption(fd, 1, guest_level, guest_option, &value, 1));
+#else
+    return setsockopt(fd, level, option, &value, sizeof(value));
+#endif
+}
+
+int ShutdownHostedStreamSocket(int fd, int how) {
+#ifdef __EMSCRIPTEN__
+    return BrowserResult(BrowserShutdown(fd, how));
+#else
+    return shutdown(fd, how);
+#endif
+}
+
 void RegisterNetwork(wa_dbt& dbt) {
     const Builtin c[] = {
         {"socket", Dispatch<Socket<false>>},
@@ -1336,6 +1420,7 @@ void RegisterNetwork(wa_dbt& dbt) {
         {"setsockopt", Dispatch<Options<true>>},
         {"getsockopt", Dispatch<Options<false>>},
         {"getaddrinfo", Dispatch<GetAddrInfo<>>},
+        {"android_getaddrinfofornet", Dispatch<GetAddrInfo<ResolverNetwork::Id>>},
         {"gethostbyname", Dispatch<GetHostByName>},
         {"__get_h_errno", Dispatch<HostErrno>},
         {"getifaddrs", Dispatch<GetInterfaces>},
@@ -1359,7 +1444,7 @@ void RegisterNetwork(wa_dbt& dbt) {
     };
     Register(dbt, "libc.so", c);
     const Builtin android[] = {
-        {"android_getaddrinfofornetwork", Dispatch<GetAddrInfo<true>>},
+        {"android_getaddrinfofornetwork", Dispatch<GetAddrInfo<ResolverNetwork::Handle>>},
         {"android_setsocknetwork", Dispatch<SetSocketNetwork>},
     };
     Register(dbt, "libandroid.so", android);

@@ -1,0 +1,493 @@
+--- a/libcore/ojluni/src/main/java/java/security/Security.java
++++ b/libcore/ojluni/src/main/java/java/security/Security.java
+@@ -68,72 +68,8 @@
+ 
+     static {
+-// BEGIN Android-changed: doPrivileged is stubbed on Android.
+-// Also, because props is final it must be assigned in the static block, not a method.
+-        /*
+-        // doPrivileged here because there are multiple
+-        // things in initialize that might require privs.
+-        // (the FileInputStream call and the File.exists call,
+-        // the securityPropFile call, etc)
+-        AccessController.doPrivileged(new PrivilegedAction<Void>() {
+-            public Void run() {
+-                initialize();
+-                return null;
+-            }
+-        });
+-    }
+-
+-    private static void initialize() {
+-        */
+-// END Android-changed: doPrivileged is stubbed on Android.
+         props = new Properties();
+-        boolean loadedProps = false;
+-        // BEGIN Android-changed: Use a resource file, Android logging, and only one file.
+-        InputStream is = null;
+-        try {
+-            /*
+-             * Android keeps the property file in a resource file.
+-             */
+-            InputStream propStream = Security.class.getResourceAsStream("security.properties");
+-            if (propStream == null) {
+-                System.logE("Could not find 'security.properties'.");
+-            } else {
+-                is  = new BufferedInputStream(propStream);
+-                props.load(is);
+-                loadedProps = true;
+-            }
+-        } catch (IOException ex) {
+-            System.logE("Could not load 'security.properties'", ex);
+-        } finally {
+-            if (is != null) {
+-                try {
+-                    is.close();
+-                } catch (IOException ignored) {}
+-            }
+-        }
+-        // END Android-changed: Use a resource file, Android logging, and only one file.
+-
+-        if (!loadedProps) {
+-            initializeStatic();
+-        }
+-    }
+-
+-    /*
+-     * Initialize to default values, if <java.home>/lib/java.security
+-     * is not found.
+-     */
+-    private static void initializeStatic() {
+-        // Android-changed: Use Conscrypt and BC, not the sun.security providers.
+-        /*
+-        props.put("security.provider.1", "sun.security.provider.Sun");
+-        props.put("security.provider.2", "sun.security.rsa.SunRsaSign");
+-        props.put("security.provider.3", "com.sun.net.ssl.internal.ssl.Provider");
+-        props.put("security.provider.4", "com.sun.crypto.provider.SunJCE");
+-        props.put("security.provider.5", "sun.security.jgss.SunProvider");
+-        props.put("security.provider.6", "com.sun.security.sasl.Provider");
+-        */
+-        props.put("security.provider.1", "com.android.org.conscrypt.OpenSSLProvider");
+-        props.put("security.provider.2", "sun.security.provider.CertPathProvider");
+-        props.put("security.provider.3", "com.android.org.bouncycastle.jce.provider.BouncyCastleProvider");
+-        props.put("security.provider.4", "com.android.org.conscrypt.JSSEProvider");
++        props.setProperty("security.provider.1", EmbeddedTlsProvider.class.getName());
++        props.setProperty("ssl.TrustManagerFactory.algorithm", "PKIX");
++        props.setProperty("keystore.type", EmbeddedTlsProvider.MEMORY_STORE);
+     }
+ 
+@@ -689,9 +625,4 @@
+      */
+     public static String getProperty(String key) {
+-        SecurityManager sm = System.getSecurityManager();
+-        if (sm != null) {
+-            sm.checkPermission(new SecurityPermission("getProperty."+
+-                                                      key));
+-        }
+         String name = props.getProperty(key);
+         if (name != null)
+--- a/libcore/ojluni/src/main/java/sun/security/jca/Providers.java
++++ b/libcore/ojluni/src/main/java/sun/security/jca/Providers.java
+@@ -29,4 +29,5 @@
+ import dalvik.system.VMRuntime;
+ import java.security.NoSuchAlgorithmException;
++import java.security.EmbeddedTlsProvider;
+ import java.security.Provider;
+ import java.util.Arrays;
+@@ -45,5 +46,5 @@
+ 
+     private static final ThreadLocal<ProviderList> threadLists =
+-        new InheritableThreadLocal<>();
++        new ThreadLocal<>();
+ 
+     // number of threads currently using thread-local provider lists
+@@ -60,21 +61,5 @@
+ 
+     static {
+-        // set providerList to empty list first in case initialization somehow
+-        // triggers a getInstance() call (although that should not happen)
+-        providerList = ProviderList.EMPTY;
+-        providerList = ProviderList.fromSecurityProperties();
+-
+-        // BEGIN Android-added: Initialize all providers and assert that this succeeds.
+-        // removeInvalid is specified to try initializing all configured providers
+-        // and removing those that aren't instantiable. This has the side effect
+-        // of eagerly initializing all providers.
+-        final int numConfiguredProviders = providerList.size();
+-        providerList = providerList.removeInvalid();
+-        if (numConfiguredProviders != providerList.size()) {
+-            throw new AssertionError("Unable to configure default providers");
+-        }
+-        // END Android-added: Initialize all providers and assert that this succeeds.
+-        // Android-added: Set BC provider instance
+-        SYSTEM_BOUNCY_CASTLE_PROVIDER = providerList.getProvider("BC");
++        providerList = ProviderList.newList(new EmbeddedTlsProvider());
+     }
+ 
+@@ -376,11 +361,11 @@
+                     <= maximumAllowableApiLevelForBcDeprecation) {
+                 // This application is allowed to access these functions, only print a warning
+-                System.logE(" ******** DEPRECATED FUNCTIONALITY ********");
+-                System.logE(" * The implementation of the " + key + " algorithm from");
+-                System.logE(" * the BC provider is deprecated in this version of Android.");
+-                System.logE(" * It will be removed in a future version of Android and your");
+-                System.logE(" * application will no longer be able to request it.  Please see");
+-                System.logE(" * https://android-developers.googleblog.com/2018/03/cryptography-changes-in-android-p.html");
+-                System.logE(" * for more details.");
++                System.err.println(" ******** DEPRECATED FUNCTIONALITY ********");
++                System.err.println(" * The implementation of the " + key + " algorithm from");
++                System.err.println(" * the BC provider is deprecated in this version of Android.");
++                System.err.println(" * It will be removed in a future version of Android and your");
++                System.err.println(" * application will no longer be able to request it.  Please see");
++                System.err.println(" * https://android-developers.googleblog.com/2018/03/cryptography-changes-in-android-p.html");
++                System.err.println(" * for more details.");
+             } else {
+                 throw new NoSuchAlgorithmException("The BC provider no longer provides an"
+--- a/libcore/ojluni/src/main/java/java/security/Provider.java
++++ b/libcore/ojluni/src/main/java/java/security/Provider.java
+@@ -667,8 +667,4 @@
+     private void check(String directive) {
+         checkInitialized();
+-        SecurityManager security = System.getSecurityManager();
+-        if (security != null) {
+-            security.checkSecurityAccess(directive);
+-        }
+     }
+ 
+--- a/libcore/ojluni/src/main/java/java/security/cert/CertificateFactory.java
++++ b/libcore/ojluni/src/main/java/java/security/cert/CertificateFactory.java
+@@ -252,5 +252,4 @@
+         try {
+             // Android-added: Check for Bouncy Castle deprecation
+-            Providers.checkBouncyCastleDeprecation(provider, "CertificateFactory", type);
+             Instance instance = GetInstance.getInstance("CertificateFactory",
+                 CertificateFactorySpi.class, type, provider);
+@@ -295,5 +294,4 @@
+         try {
+             // Android-added: Check for Bouncy Castle deprecation
+-            Providers.checkBouncyCastleDeprecation(provider, "CertificateFactory", type);
+             Instance instance = GetInstance.getInstance("CertificateFactory",
+                 CertificateFactorySpi.class, type, provider);
+--- a/libcore/ojluni/src/main/java/java/security/cert/Certificate.java
++++ b/libcore/ojluni/src/main/java/java/security/cert/Certificate.java
+@@ -35,5 +35,4 @@
+ import java.security.SignatureException;
+ 
+-import sun.security.x509.X509CertImpl;
+ 
+ /**
+@@ -112,6 +111,6 @@
+         }
+         try {
+-            byte[] thisCert = X509CertImpl.getEncodedInternal(this);
+-            byte[] otherCert = X509CertImpl.getEncodedInternal((Certificate)other);
++            byte[] thisCert = getEncoded();
++            byte[] otherCert = ((Certificate) other).getEncoded();
+ 
+             return Arrays.equals(thisCert, otherCert);
+@@ -131,5 +130,5 @@
+         if (h == -1) {
+             try {
+-                h = Arrays.hashCode(X509CertImpl.getEncodedInternal(this));
++                h = Arrays.hashCode(getEncoded());
+             } catch (CertificateException e) {
+                 h = 0;
+--- a/libcore/ojluni/src/main/java/java/security/cert/X509Certificate.java
++++ b/libcore/ojluni/src/main/java/java/security/cert/X509Certificate.java
+@@ -33,5 +33,5 @@
+ import javax.security.auth.x500.X500Principal;
+ 
+-import sun.security.x509.X509CertImpl;
++import java.security.EmbeddedTlsProvider;
+ 
+ /**
+@@ -246,5 +246,9 @@
+     public X500Principal getIssuerX500Principal() {
+         if (issuerX500Principal == null) {
+-            issuerX500Principal = X509CertImpl.getIssuerX500Principal(this);
++            try {
++                issuerX500Principal = EmbeddedTlsProvider.decode(getEncoded()).getIssuerX500Principal();
++            } catch (CertificateException e) {
++                throw new java.security.ProviderException("Invalid certificate encoding", e);
++            }
+         }
+         return issuerX500Principal;
+@@ -289,5 +293,9 @@
+     public X500Principal getSubjectX500Principal() {
+         if (subjectX500Principal == null) {
+-            subjectX500Principal = X509CertImpl.getSubjectX500Principal(this);
++            try {
++                subjectX500Principal = EmbeddedTlsProvider.decode(getEncoded()).getSubjectX500Principal();
++            } catch (CertificateException e) {
++                throw new java.security.ProviderException("Invalid certificate encoding", e);
++            }
+         }
+         return subjectX500Principal;
+@@ -506,5 +514,9 @@
+      */
+     public List<String> getExtendedKeyUsage() throws CertificateParsingException {
+-        return X509CertImpl.getExtendedKeyUsage(this);
++        try {
++            return EmbeddedTlsProvider.decode(getEncoded()).getExtendedKeyUsage();
++        } catch (CertificateException e) {
++            throw new CertificateParsingException("Invalid certificate encoding", e);
++        }
+     }
+ 
+@@ -603,5 +615,9 @@
+     public Collection<List<?>> getSubjectAlternativeNames()
+         throws CertificateParsingException {
+-        return X509CertImpl.getSubjectAlternativeNames(this);
++        try {
++            return EmbeddedTlsProvider.decode(getEncoded()).getSubjectAlternativeNames();
++        } catch (CertificateException e) {
++            throw new CertificateParsingException("Invalid certificate encoding", e);
++        }
+     }
+ 
+@@ -645,5 +661,9 @@
+     public Collection<List<?>> getIssuerAlternativeNames()
+         throws CertificateParsingException {
+-        return X509CertImpl.getIssuerAlternativeNames(this);
++        try {
++            return EmbeddedTlsProvider.decode(getEncoded()).getIssuerAlternativeNames();
++        } catch (CertificateException e) {
++            throw new CertificateParsingException("Invalid certificate encoding", e);
++        }
+     }
+ 
+--- a/frameworks/base/core/java/android/net/http/X509TrustManagerExtensions.java
++++ b/frameworks/base/core/java/android/net/http/X509TrustManagerExtensions.java
+@@ -20,7 +20,5 @@
+ import android.annotation.Nullable;
+ import android.annotation.SuppressLint;
+-import android.security.net.config.UserCertificateSource;
+ 
+-import com.android.org.conscrypt.TrustManagerImpl;
+ 
+ import java.lang.reflect.InvocationTargetException;
+@@ -43,6 +41,4 @@
+ public class X509TrustManagerExtensions {
+ 
+-    private final TrustManagerImpl mDelegate;
+-    // Methods to use when mDelegate is not a TrustManagerImpl and duck typing is being used.
+     private final X509TrustManager mTrustManager;
+     private final Method mCheckServerTrusted;
+@@ -57,14 +53,4 @@
+      */
+     public X509TrustManagerExtensions(X509TrustManager tm) throws IllegalArgumentException {
+-        if (tm instanceof TrustManagerImpl) {
+-            mDelegate = (TrustManagerImpl) tm;
+-            mTrustManager = null;
+-            mCheckServerTrusted = null;
+-            mCheckServerTrustedOcspAndTlsData = null;
+-            mIsSameTrustConfiguration = null;
+-            return;
+-        }
+-        // Use duck typing if possible.
+-        mDelegate = null;
+         mTrustManager = tm;
+         // Check that the hostname aware checkServerTrusted is present.
+@@ -112,21 +98,17 @@
+     public List<X509Certificate> checkServerTrusted(X509Certificate[] chain, String authType,
+                                                     String host) throws CertificateException {
+-        if (mDelegate != null) {
+-            return mDelegate.checkServerTrusted(chain, authType, host);
+-        } else {
+-            try {
+-                return (List<X509Certificate>) mCheckServerTrusted.invoke(mTrustManager, chain,
+-                        authType, host);
+-            } catch (IllegalAccessException e) {
+-                throw new CertificateException("Failed to call checkServerTrusted", e);
+-            } catch (InvocationTargetException e) {
+-                if (e.getCause() instanceof CertificateException) {
+-                    throw (CertificateException) e.getCause();
+-                }
+-                if (e.getCause() instanceof RuntimeException) {
+-                    throw (RuntimeException) e.getCause();
+-                }
+-                throw new CertificateException("checkServerTrusted failed", e.getCause());
++        try {
++            return (List<X509Certificate>) mCheckServerTrusted.invoke(mTrustManager, chain,
++                    authType, host);
++        } catch (IllegalAccessException e) {
++            throw new CertificateException("Failed to call checkServerTrusted", e);
++        } catch (InvocationTargetException e) {
++            if (e.getCause() instanceof CertificateException) {
++                throw (CertificateException) e.getCause();
+             }
++            if (e.getCause() instanceof RuntimeException) {
++                throw (RuntimeException) e.getCause();
++            }
++            throw new CertificateException("checkServerTrusted failed", e.getCause());
+         }
+     }
+@@ -157,8 +139,4 @@
+             throws CertificateException {
+         List<X509Certificate> result;
+-        if (mDelegate != null) {
+-            result = mDelegate.checkServerTrusted(chain, ocspData, tlsSctData, authType, host);
+-            return result == null ? Collections.emptyList() : result;
+-        }
+         if (mCheckServerTrustedOcspAndTlsData == null) {
+             throw new IllegalArgumentException("Required method"
+@@ -194,5 +172,6 @@
+      */
+     public boolean isUserAddedCertificate(X509Certificate cert) {
+-        return UserCertificateSource.getInstance().findBySubjectAndPublicKey(cert) != null;
++        // The hosted system store supports system CAs and per-manager trust stores.
++        return false;
+     }
+ 
+--- a/libcore/ojluni/src/main/java/sun/security/x509/AVA.java
++++ b/libcore/ojluni/src/main/java/sun/security/x509/AVA.java
+@@ -35,7 +35,5 @@
+ import java.util.*;
+ 
+-import sun.security.action.GetBooleanAction;
+ import sun.security.util.*;
+-import sun.security.pkcs.PKCS9Attribute;
+ 
+ 
+@@ -67,6 +65,5 @@
+     // avoid breaking preexisting certificates generated with sun.security APIs.
+     private static final boolean PRESERVE_OLD_DC_ENCODING =
+-        AccessController.doPrivileged(new GetBooleanAction
+-            ("com.sun.security.preserveOldDCEncoding"));
++        "true".equalsIgnoreCase(System.getProperty("com.sun.security.preserveOldDCEncoding"));
+ 
+     /**
+@@ -86,4 +83,7 @@
+     // currently not private, accessed directly from RDN
+     final ObjectIdentifier oid;
++    static final ObjectIdentifier EMAIL_ADDRESS_OID =
++            ObjectIdentifier.newInternal(new int[] {1, 2, 840, 113549, 1, 9, 1});
++
+     final DerValue value;
+ 
+@@ -377,5 +377,5 @@
+         // encode as PrintableString unless value contains
+         // non-PrintableString chars
+-        if (this.oid.equals((Object)PKCS9Attribute.EMAIL_ADDRESS_OID) ||
++        if (this.oid.equals((Object)AVA.EMAIL_ADDRESS_OID) ||
+             (this.oid.equals((Object)X500Name.DOMAIN_COMPONENT_OID) &&
+                 PRESERVE_OLD_DC_ENCODING == false)) {
+@@ -518,5 +518,5 @@
+         // encode as PrintableString unless value contains
+         // non-PrintableString chars
+-        if (this.oid.equals((Object)PKCS9Attribute.EMAIL_ADDRESS_OID) ||
++        if (this.oid.equals((Object)AVA.EMAIL_ADDRESS_OID) ||
+             (this.oid.equals((Object)X500Name.DOMAIN_COMPONENT_OID) &&
+                 PRESERVE_OLD_DC_ENCODING == false)) {
+@@ -1372,6 +1372,6 @@
+         new AVAKeyword("GENERATION",   X500Name.GENERATIONQUALIFIER_OID,
+                                                                   false, false);
+-        new AVAKeyword("EMAIL", PKCS9Attribute.EMAIL_ADDRESS_OID, false, false);
+-        new AVAKeyword("EMAILADDRESS", PKCS9Attribute.EMAIL_ADDRESS_OID,
++        new AVAKeyword("EMAIL", AVA.EMAIL_ADDRESS_OID, false, false);
++        new AVAKeyword("EMAILADDRESS", AVA.EMAIL_ADDRESS_OID,
+                                                                   false, false);
+         new AVAKeyword("UID",          X500Name.userid_oid,       false, true);
+--- a/libcore/ojluni/src/main/java/sun/security/x509/X500Name.java
++++ b/libcore/ojluni/src/main/java/sun/security/x509/X500Name.java
+@@ -1388,56 +1388,10 @@
+     }
+ 
+-    /**
+-     * Constructor object for use by asX500Principal().
+-     */
+-    private static final Constructor<X500Principal> principalConstructor;
+-
+-    /**
+-     * Field object for use by asX500Name().
+-     */
+-    private static final Field principalField;
+-
+-    /**
+-     * Retrieve the Constructor and Field we need for reflective access
+-     * and make them accessible.
+-     */
+-    static {
+-        PrivilegedExceptionAction<Object[]> pa =
+-                new PrivilegedExceptionAction<Object[]>() {
+-            public Object[] run() throws Exception {
+-                Class<X500Principal> pClass = X500Principal.class;
+-                Class<?>[] args = new Class<?>[] { X500Name.class };
+-                Constructor<X500Principal> cons = pClass.getDeclaredConstructor(args);
+-                cons.setAccessible(true);
+-                Field field = pClass.getDeclaredField("thisX500Name");
+-                field.setAccessible(true);
+-                return new Object[] {cons, field};
+-            }
+-        };
+-        try {
+-            Object[] result = AccessController.doPrivileged(pa);
+-            @SuppressWarnings("unchecked")
+-            Constructor<X500Principal> constr =
+-                    (Constructor<X500Principal>)result[0];
+-            principalConstructor = constr;
+-            principalField = (Field)result[1];
+-        } catch (Exception e) {
+-            throw new InternalError("Could not obtain X500Principal access", e);
+-        }
+-    }
+-
+-    /**
+-     * Get an X500Principal backed by this X500Name.
+-     *
+-     * Note that we are using privileged reflection to access the hidden
+-     * package private constructor in X500Principal.
+-     */
+     public X500Principal asX500Principal() {
+         if (x500Principal == null) {
+             try {
+-                Object[] args = new Object[] {this};
+-                x500Principal = principalConstructor.newInstance(args);
+-            } catch (Exception e) {
+-                throw new RuntimeException("Unexpected exception", e);
++                x500Principal = new X500Principal(getEncodedInternal());
++            } catch (IOException e) {
++                throw new IllegalArgumentException("Invalid X.500 name", e);
+             }
+         }
+@@ -1445,18 +1399,10 @@
+     }
+ 
+-    /**
+-     * Get the X500Name contained in the given X500Principal.
+-     *
+-     * Note that the X500Name is retrieved using reflection.
+-     */
+-    public static X500Name asX500Name(X500Principal p) {
++    public static X500Name asX500Name(X500Principal principal) {
+         try {
+-            X500Name name = (X500Name)principalField.get(p);
+-            name.x500Principal = p;
+-            return name;
+-        } catch (Exception e) {
+-            throw new RuntimeException("Unexpected exception", e);
+-        }
+-    }
+-
++            return new X500Name(principal.getEncoded());
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Invalid X.500 name", e);
++        }
++    }
+ }
+--- a/libcore/ojluni/src/main/java/sun/security/util/DerValue.java
++++ b/libcore/ojluni/src/main/java/sun/security/util/DerValue.java
+@@ -29,5 +29,4 @@
+ import java.math.BigInteger;
+ import java.util.Date;
+-import sun.misc.IOUtils;
+ 
+ /**
+@@ -401,5 +400,6 @@
+             throw new IOException("extra data given to DerValue constructor");
+ 
+-        byte[] bytes = IOUtils.readFully(in, length, true);
++        byte[] bytes = in.readNBytes(length);
++        if (bytes.length != length) throw new EOFException("Incomplete DER value");
+ 
+         buffer = new DerInputBuffer(bytes);

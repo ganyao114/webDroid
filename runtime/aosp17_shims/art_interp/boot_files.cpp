@@ -112,11 +112,19 @@ Value DescribeGuestErrno(Runtime& vm, int32_t error) {
   }
 }
 
+bool IsReadOnlyPath(const Runtime& vm, std::string_view path) {
+  for (; !path.empty(); path = Parent(path)) {
+    if (vm.read_only_paths.contains(path)) return true;
+    if (path == "/") break;
+  }
+  return false;
+}
+
 bool CreateGuestFile(Runtime& vm, std::string_view path) {
   if (vm.guest_files.contains(path)) return false;
   if (path.empty()) vm.Fail("Ljava/io/IOException;", "Invalid file path");
   const auto parent = vm.guest_files.find(Parent(path));
-  if (parent == vm.guest_files.end() || parent->second || vm.read_only_paths.contains(path)) {
+  if (parent == vm.guest_files.end() || parent->second || IsReadOnlyPath(vm, path)) {
     vm.Fail("Ljava/io/IOException;", std::string(path));
   }
   vm.guest_files.emplace(path, std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{{}, NowMillis()}));
@@ -124,7 +132,7 @@ bool CreateGuestFile(Runtime& vm, std::string_view path) {
 }
 
 bool MakeDirectory(Runtime& vm, std::string_view path, bool parents) {
-  if (path.empty() || vm.guest_files.contains(path)) return false;
+  if (path.empty() || vm.guest_files.contains(path) || IsReadOnlyPath(vm, path)) return false;
   std::vector<std::string_view> missing{path};
   for (auto parent = Parent(path);; parent = Parent(parent)) {
     const auto entry = vm.guest_files.find(parent);
@@ -173,7 +181,7 @@ Value Open(Runtime& vm, Object* name_object, bool readable, bool writable, bool 
   const auto path = GuestPath(name);
   auto entry = vm.guest_files.find(path);
   if (path.empty() || (entry != vm.guest_files.end() && !entry->second) ||
-      (writable && vm.read_only_paths.contains(path))) {
+      (writable && IsReadOnlyPath(vm, path))) {
     vm.Fail(kMissing, EncodeUtf8(name, false));
   }
   if (entry == vm.guest_files.end()) {
@@ -499,9 +507,13 @@ void MountCpuFiles(Runtime& vm) {
 
 }  // namespace
 
-void Vm::MountReadOnlyFile(std::string_view name, std::span<const uint8_t> bytes) {
-  MountReadOnly(*runtime_, name, std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{
+void MountReadOnlyGuestFile(Runtime& vm, std::string_view name, std::span<const uint8_t> bytes) {
+  MountReadOnly(vm, name, std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{
       std::vector<uint8_t>(bytes.begin(), bytes.end()), NowMillis()}));
+}
+
+void Vm::MountReadOnlyFile(std::string_view name, std::span<const uint8_t> bytes) {
+  MountReadOnlyGuestFile(*runtime_, name, bytes);
 }
 
 void Vm::MountReadOnlyFile(std::string_view name, uint64_t size, FileReader reader) {
@@ -551,6 +563,7 @@ std::optional<std::span<const uint8_t>> Runtime::ReadGuestFile(std::string_view 
 
 void InstallFiles(Runtime& vm) {
   vm.guest_files.try_emplace("/tmp", nullptr);
+  MountSystemCaFiles(vm);
   if (vm.options.sandboxed_files) MountCpuFiles(vm);
   auto& cl = vm.linker;
   for (std::string_view operation : {"stat", "lstat"}) {
@@ -685,7 +698,7 @@ void InstallFiles(Runtime& vm) {
   for (const bool write : {false, true}) {
     cl.AddMethod(file, write ? "canWrite" : "canRead", "()Z", 0, [write](Runtime& vm, Object* self, Values) {
       const auto path = GuestPath(self->text);
-      if (vm.guest_files.contains(path)) return Value::Int(!write || !vm.read_only_paths.contains(path));
+      if (vm.guest_files.contains(path)) return Value::Int(!write || !IsReadOnlyPath(vm, path));
       if (vm.options.sandboxed_files || path.empty() ||
           path.starts_with("/data/") || path.starts_with("/storage/")) return Value::Int(0);
       return Value::Int(access(EncodeUtf8(self->text, false).c_str(), write ? W_OK : R_OK) == 0);
@@ -770,7 +783,7 @@ void InstallFiles(Runtime& vm) {
     const auto source = vm.guest_files.find(GuestPath(self->text));
     const auto target = GuestPath(vm.NonNull(args[0].ref()).text);
     if (source == vm.guest_files.end() || !source->second || target.empty() ||
-        vm.read_only_paths.contains(source->first) || vm.read_only_paths.contains(target)) return Value::Int(0);
+        IsReadOnlyPath(vm, source->first) || IsReadOnlyPath(vm, target)) return Value::Int(0);
     if (source->first == target) return Value::Int(1);
     const auto parent = vm.guest_files.find(Parent(target));
     const auto existing = vm.guest_files.find(target);

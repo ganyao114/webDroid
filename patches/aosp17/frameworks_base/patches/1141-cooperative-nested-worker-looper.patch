@@ -5,7 +5,7 @@
              return;
          }
 -        me.dispatchDueMessages(SystemClock.uptimeMillis());
-+        if (me != getMainLooper() && ThreadContext.isWorker()) {
++        if (me != getMainLooper() && ThreadContext.canSuspendWorker()) {
 +            me.loopWorkerMessages();
 +        } else {
 +            me.dispatchDueMessages(SystemClock.uptimeMillis());

@@ -1,0 +1,63 @@
+--- a/libcore/ojluni/src/main/java/java/time/temporal/ChronoField.java
++++ b/libcore/ojluni/src/main/java/java/time/temporal/ChronoField.java
+@@ -57,6 +57,4 @@
+ package java.time.temporal;
+ 
+-import android.icu.text.DateTimePatternGenerator;
+-import android.icu.util.ULocale;
+ import java.time.DayOfWeek;
+ import java.time.Instant;
+@@ -639,22 +637,5 @@
+     public String getDisplayName(Locale locale) {
+         Objects.requireNonNull(locale, "locale");
+-        if (displayNameKey == null) {
+-            return name;
+-        }
+-
+-        // BEGIN Android-changed: use ICU names.
+-        /*
+-        LocaleResources lr = LocaleProviderAdapter.getResourceBundleBased()
+-                                    .getLocaleResources(
+-                                        CalendarDataUtility
+-                                            .findRegionOverride(locale));
+-        ResourceBundle rb = lr.getJavaTimeFormatData();
+-        String key = "field." + displayNameKey;
+-        return rb.containsKey(key) ? rb.getString(key) : name;
+-         */
+-        DateTimePatternGenerator generator = DateTimePatternGenerator
+-                .getInstance(ULocale.forLocale(locale));
+-        String icuName = generator.getAppendItemName(getIcuFieldNumber(this));
+-        return icuName != null && !icuName.isEmpty() ? icuName : name;
++        return name;
+     }
+ 
+@@ -662,29 +643,4 @@
+      * @return the field id according to {@link DateTimePatternGenerator} for the field.
+      */
+-    private static int getIcuFieldNumber(ChronoField field) {
+-        switch (field) {
+-            case SECOND_OF_MINUTE:
+-                return DateTimePatternGenerator.SECOND;
+-            case MINUTE_OF_HOUR:
+-                return DateTimePatternGenerator.MINUTE;
+-            case HOUR_OF_DAY:
+-                return DateTimePatternGenerator.HOUR;
+-            case AMPM_OF_DAY:
+-                return DateTimePatternGenerator.DAYPERIOD;
+-            case DAY_OF_WEEK:
+-                return DateTimePatternGenerator.WEEKDAY;
+-            case DAY_OF_MONTH:
+-                return DateTimePatternGenerator.DAY;
+-            case MONTH_OF_YEAR:
+-                return DateTimePatternGenerator.MONTH;
+-            case YEAR:
+-                return DateTimePatternGenerator.YEAR;
+-            case ERA:
+-                return DateTimePatternGenerator.ERA;
+-            default:
+-                throw new IllegalArgumentException("Unexpected ChronoField " + field.name());
+-        }
+-        // END Android-changed: use ICU names.
+-    }
+ 
+     @Override

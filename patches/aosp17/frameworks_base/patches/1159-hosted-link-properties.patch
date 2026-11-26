@@ -1,0 +1,155 @@
+--- a/packages/modules/Connectivity/framework/src/android/net/ConnectivityManager.java
++++ b/packages/modules/Connectivity/framework/src/android/net/ConnectivityManager.java
+@@ -877,4 +877,36 @@
+     }
+ 
++    /** Returns the current IP configuration for the active network. @hide */
++    @Nullable
++    public LinkProperties getActiveLinkProperties() {
++        return getLinkProperties(getActiveNetwork());
++    }
++
++    /** Returns the IP configuration for a network of the given type. @hide */
++    @Deprecated
++    @Nullable
++    public LinkProperties getLinkProperties(int networkType) {
++        return networkType == TYPE_WIFI ? getActiveLinkProperties() : null;
++    }
++
++    /** Returns the IP configuration for the given network. */
++    @RequiresPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
++    @Nullable
++    public LinkProperties getLinkProperties(@Nullable Network network) {
++        if (!isHostNetwork(network)) return null;
++        final LinkProperties properties = new LinkProperties();
++        populateHostedLinkProperties(properties);
++        return properties;
++    }
++
++    private static native void populateHostedLinkProperties(LinkProperties properties);
++
++    /** Returns the HTTP proxy for the default network, if configured. */
++    @Nullable
++    public ProxyInfo getDefaultProxy() {
++        final LinkProperties properties = getActiveLinkProperties();
++        return properties == null ? null : properties.getHttpProxy();
++    }
++
+     /**
+      * Returns if the currently active data network is metered. A network is
+@@ -1101,4 +1133,6 @@
+                     if (pendingAvailability.get(callback) != token) return;
+                     callback.onCapabilitiesChanged(network, capabilities);
++                    if (pendingAvailability.get(callback) != token) return;
++                    callback.onLinkPropertiesChanged(network, getLinkProperties(network));
+                 }
+             });
+--- a/packages/modules/Connectivity/framework/src/android/net/LinkProperties.java
++++ b/packages/modules/Connectivity/framework/src/android/net/LinkProperties.java
+@@ -17,10 +17,7 @@
+ package android.net;
+ 
+-import static android.net.connectivity.ConnectivityCompatChanges.EXCLUDED_ROUTES;
+-
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.annotation.SystemApi;
+-import android.app.compat.CompatChanges;
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.os.Build;
+@@ -29,5 +26,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.modules.utils.build.SdkLevel;
+ import com.android.net.module.util.CollectionUtils;
+ import com.android.net.module.util.LinkPropertiesUtils;
+@@ -745,13 +741,5 @@
+         // Before T, there's no throw routes because VpnService is not updatable, so no need to
+         // filter them out.
+-        if (CompatChanges.isChangeEnabled(EXCLUDED_ROUTES) || !SdkLevel.isAtLeastT()) {
+-            return Collections.unmodifiableList(mRoutes);
+-        } else {
+-            // Apps that added a throw route themselves (not obtaining LinkProperties from the
+-            // system) will not see it in getRoutes on T+ if they do not have the compat change
+-            // enabled (target SDK < T); but this is expected to be rare and typically only affect
+-            // tests creating LinkProperties themselves (like CTS v12, which is only running on S).
+-            return Collections.unmodifiableList(getUnicastRoutes());
+-        }
++        return Collections.unmodifiableList(mRoutes);
+     }
+ 
+@@ -1453,5 +1441,5 @@
+         // Per 3GPP TS 24.229, B.2.2.1 PDP context activation and P-CSCF discovery
+         // list order is important, so on U+ compare one by one
+-        if (SdkLevel.isAtLeastU()) return target.getPcscfServers().equals(mPcscfs);
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return target.getPcscfServers().equals(mPcscfs);
+         // but for safety old behaviour on pre-U:
+         Collection<InetAddress> targetPcscfs = target.getPcscfServers();
+--- a/packages/modules/Connectivity/framework/src/android/net/InetAddresses.java
++++ b/packages/modules/Connectivity/framework/src/android/net/InetAddresses.java
+@@ -21,5 +21,9 @@
+ import libcore.net.InetAddressUtils;
+ 
++import android.util.Pair;
++
++import java.net.Inet6Address;
+ import java.net.InetAddress;
++import java.net.UnknownHostException;
+ 
+ /**
+@@ -63,3 +67,37 @@
+         return InetAddressUtils.parseNumericAddress(address);
+     }
++
++    // Shared by LinkAddress and IpPrefix.
++    static Pair<InetAddress, Integer> legacyParseIpAndMask(String ipAndMaskString) {
++        InetAddress address = null;
++        int prefixLength = -1;
++        try {
++            String[] pieces = ipAndMaskString.split("/", 2);
++            prefixLength = Integer.parseInt(pieces[1]);
++            if (pieces[0] == null || pieces[0].isEmpty()) {
++                final byte[] bytes = new byte[16];
++                bytes[15] = 1;
++                return new Pair<InetAddress, Integer>(Inet6Address.getByAddress(
++                        "ip6-localhost"/* host */, bytes, 0 /* scope_id */), prefixLength);
++            }
++
++            if (pieces[0].startsWith("[")
++                    && pieces[0].endsWith("]")
++                    && pieces[0].indexOf(':') != -1) {
++                pieces[0] = pieces[0].substring(1, pieces[0].length() - 1);
++            }
++            address = parseNumericAddress(pieces[0]);
++        } catch (NullPointerException e) {            // Null string.
++        } catch (ArrayIndexOutOfBoundsException e) {  // No prefix length.
++        } catch (NumberFormatException e) {           // Non-numeric prefix.
++        } catch (IllegalArgumentException e) {        // Invalid IP address.
++        } catch (UnknownHostException e) {            // IP address length is illegal
++        }
++
++        if (address == null || prefixLength == -1) {
++            throw new IllegalArgumentException("Invalid IP address and mask " + ipAndMaskString);
++        }
++
++        return new Pair<InetAddress, Integer>(address, prefixLength);
++    }
+ }
+--- a/packages/modules/Connectivity/framework/src/android/net/IpPrefix.java
++++ b/packages/modules/Connectivity/framework/src/android/net/IpPrefix.java
+@@ -112,5 +112,5 @@
+         // init() method, but if we did, then we'd have to make the members non-final, or "error:
+         // cannot assign a value to final variable address". So we just duplicate the code here.
+-        Pair<InetAddress, Integer> ipAndMask = NetworkUtils.legacyParseIpAndMask(prefix);
++        Pair<InetAddress, Integer> ipAndMask = InetAddresses.legacyParseIpAndMask(prefix);
+         this.address = ipAndMask.first.getAddress();
+         this.prefixLength = ipAndMask.second;
+--- a/packages/modules/Connectivity/framework/src/android/net/LinkAddress.java
++++ b/packages/modules/Connectivity/framework/src/android/net/LinkAddress.java
+@@ -324,5 +324,5 @@
+         // This may throw an IllegalArgumentException; catching it is the caller's responsibility.
+         // TODO: consider rejecting mapped IPv4 addresses such as "::ffff:192.0.2.5/24".
+-        Pair<InetAddress, Integer> ipAndMask = NetworkUtils.legacyParseIpAndMask(address);
++        Pair<InetAddress, Integer> ipAndMask = InetAddresses.legacyParseIpAndMask(address);
+         init(ipAndMask.first, ipAndMask.second, flags, scope, LIFETIME_UNKNOWN, LIFETIME_UNKNOWN);
+     }
