@@ -3,7 +3,7 @@ import { createSurfaceFlingerCompositor } from '../surfaceflinger/compositor.mjs
 import { attachAndroidInput, BrowserDocumentPicker } from '../surfaceflinger/input_ime.mjs';
 import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { frameTimeNs, withApkFile } from './abi_helpers.mjs';
-import { createBootCache } from './boot_cache.mjs';
+import { createApkDexStats, createBootCache } from './boot_cache.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
 const textCapacity = 16 * 1024;
@@ -99,7 +99,17 @@ export class ForegroundActivityAbi {
       this.#check('install_package_catalog_apk', this.#call('install_package_catalog_apk', filename, pointer, length))));
   }
 
-  boot(name, bytes, activity) {
+  boot(name, bytes, activity, cache) {
+    this.module.waApkDex = { dex: cache?.dex, directory: cache?.dexClasses,
+      stats: cache?.stats ?? createApkDexStats() };
+    try {
+      this.#boot(name, bytes, activity);
+    } finally {
+      cache?.dexClasses?.closeReader();
+    }
+  }
+
+  #boot(name, bytes, activity) {
     if (this.module.FS && this.module._wa_system_app_boot_apk_file) {
       withApkFile(this.module, bytes, path => withString(this.module, name, filename =>
         withString(this.module, path, file => {
@@ -186,7 +196,13 @@ export class ForegroundActivityAbi {
 
   state() {
     const length = this.#check('state_json', this.#call('state_json', this.#scratch, textCapacity));
-    return JSON.parse(this.memory.refresh().utf8(this.#scratch, length));
+    const state = JSON.parse(this.memory.refresh().utf8(this.#scratch, length));
+    const stats = this.module.waApkDex?.stats;
+    if (stats) {
+      state.loadedDexFiles = stats.loadedDexFiles;
+      state.loadedDexBytes = stats.loadedDexBytes;
+    }
+    return state;
   }
 
   dispose() {
@@ -194,6 +210,7 @@ export class ForegroundActivityAbi {
       if (this.#created) this.#call('destroy');
     } finally {
       if (this.#scratch) this.module._free(this.#scratch);
+      delete this.module.waApkDex;
       this.#created = false;
       this.#scratch = 0;
     }
@@ -212,15 +229,7 @@ export function bootForegroundActivity(module, { assets, packages, size, locale,
       // boot_apk adds the active APK to the catalog with its application resources.
       if (name !== launch.apkName) abi.install(name, data);
     }
-    if (cache?.dex) module.waDexCache = cache.dex;
-    try {
-      abi.boot(launch.apkName, source, launch.activity);
-    } finally {
-      if (cache?.dex) {
-        delete module.waDexCache;
-        cache.dex.closeReader();
-      }
-    }
+    abi.boot(launch.apkName, source, launch.activity, cache);
     const state = abi.state();
     if (state.package !== launch.package) throw new Error('Foreground Activity package does not match the launch');
     return { abi, state };

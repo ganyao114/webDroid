@@ -1,0 +1,458 @@
+import { BridgeState, Errno, FrameRing, Net, Signal, frameOverhead, maxConnections, maxDataBytes,
+  netFrame, readEndpoints, readFrame, readTarget, readUint, targetBody, uintBody, wake,
+  windowBytes } from './net_bridge_protocol.mjs';
+
+const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3 });
+const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010;
+const connectTimeout = 35_000;
+const dnsTimeout = 30_000;
+
+class StreamSocket {
+  #chunks = [];
+  #received = 0;
+  #receiveCost = 0;
+  #head = 0;
+  #sendCredit = windowBytes;
+  #state = State.NEW;
+  #error = 0;
+  #failure = 0;
+  #readClosed = false;
+  #writeClosed = false;
+  #eof = false;
+  #pair;
+  #options = new Map([['1:7', windowBytes], ['1:8', windowBytes], ['1:18', 1], ['6:2', 1460]]);
+  #timeouts = [[0, 0], [0, 0]];
+  #linger = [0, 0];
+
+  constructor(bridge, id, family) {
+    this.bridge = bridge;
+    this.id = id;
+    this.family = family;
+    this.local = { host: family === 1 ? '' : family === 10 ? '::' : '0.0.0.0', port: 0 };
+    this.references = 1;
+  }
+
+  pairWith(other) {
+    this.#pair = other;
+    this.peer = other.local;
+    this.#state = State.CONNECTED;
+  }
+
+  connect(family, host, port, nonblocking) {
+    this.bridge.pump();
+    if (this.#state === State.CONNECTED) return -Errno.EISCONN;
+    if (this.#state === State.CONNECTING) return -Errno.EALREADY;
+    if (this.#state === State.FAILED) return -this.#failure;
+    if (this.bridge.closed) return -Errno.ENETDOWN;
+    if (family !== this.family) {
+      if (this.family !== 10 || family !== 2) return -Errno.EAFNOSUPPORT;
+      host = `::ffff:${host}`;
+    }
+    if (this.family === 10 && this.#options.get('41:26') && host.toLowerCase().startsWith('::ffff:'))
+      return -Errno.ENETUNREACH;
+    const target = targetBody(host, port);
+    if (!readTarget(target) || !port) return -Errno.EINVAL;
+    if (!this.bridge.command(Net.TCP_CONNECT, this.id, target)) return -Errno.ENOBUFS;
+    this.#state = State.CONNECTING;
+    if (this.#options.get('6:1')) this.#setRemoteOption(1, 1);
+    if (this.#options.get('1:9')) this.#setRemoteOption(2, 1);
+    if (nonblocking) return -Errno.EINPROGRESS;
+    const timeout = this.#timeout(1);
+    return this.bridge.wait(() => {
+      if (this.#state === State.CONNECTED) return 0;
+      if (this.#state === State.FAILED) return -this.#failure;
+      return undefined;
+    }, timeout || connectTimeout, timeout ? -Errno.EINPROGRESS : -Errno.ETIMEDOUT);
+  }
+
+  event(type, body) {
+    if (type === Net.CONNECTED && this.#state === State.CONNECTING) {
+      const endpoints = readEndpoints(body);
+      if (!endpoints) return this.fail(Errno.EIO);
+      Object.assign(this, endpoints);
+      this.#state = State.CONNECTED;
+    } else if (type === Net.DATA && !this.#readClosed) {
+      if (!body.byteLength || this.#receiveCost + body.byteLength + frameOverhead > windowBytes)
+        return this.fail(Errno.EIO);
+      this.#chunks.push(body);
+      this.#received += body.byteLength;
+      this.#receiveCost += body.byteLength + frameOverhead;
+    } else if (type === Net.WRITTEN && body.byteLength === 4) {
+      this.#sendCredit = Math.min(windowBytes, this.#sendCredit + readUint(body));
+    } else if (type === Net.EOF) {
+      this.#eof = true;
+    } else if (type === Net.ERROR && body.byteLength === 4) {
+      this.fail(readUint(body) || Errno.EIO);
+    }
+  }
+
+  fail(error) {
+    if (this.#state === State.FAILED) return;
+    this.#error = this.#failure = error;
+    this.#state = State.FAILED;
+  }
+
+  #writeSize() {
+    return Math.min(maxDataBytes, this.#sendCredit - frameOverhead,
+      this.#options.get('1:7'), this.#pair ? maxDataBytes : this.bridge.sendSpace());
+  }
+
+  send(source, flags, nonblocking) {
+    if (flags & 1) return -Errno.EOPNOTSUPP; // TCP urgent data.
+    if (!source.length) return 0;
+    const timeout = nonblocking || (flags & 0x40) ? 0 : this.#timeout(1) || Infinity;
+    return this.bridge.wait(() => {
+      if (this.#state === State.CONNECTING) return undefined;
+      if (this.#state === State.FAILED) return -this.#takeError(Errno.EPIPE);
+      if (this.#state !== State.CONNECTED) return -Errno.ENOTCONN;
+      if (this.#writeClosed || this.#pair?.#readClosed) return -Errno.EPIPE;
+      const count = Math.min(source.byteLength, this.#writeSize());
+      if (count <= 0) return undefined;
+      const bytes = source.subarray(0, count);
+      if (this.#pair) this.#pair.event(Net.DATA, bytes.slice());
+      else if (!this.bridge.writeData(this.id, bytes)) return undefined;
+      this.#sendCredit -= count + frameOverhead;
+      return count;
+    }, timeout);
+  }
+
+  receive(target, flags, nonblocking) {
+    if (flags & 1) return -Errno.EOPNOTSUPP;
+    if (!target.length) return 0;
+    const peek = (flags & 2) !== 0;
+    const immediate = nonblocking || (flags & 0x40);
+    const waitAll = !immediate && (flags & 0x100);
+    const wanted = peek ? Math.min(target.length, windowBytes - 2 * frameOverhead) : target.length;
+    let done = 0;
+    const result = this.bridge.wait(() => {
+      if (this.#state === State.NEW) return -Errno.ENOTCONN;
+      const ended = this.#eof || this.#readClosed || this.#state === State.FAILED;
+      const minimum = waitAll && peek ? wanted : Math.min(wanted - done, this.#options.get('1:18'));
+      if (this.#received && (immediate || ended || this.#received >= minimum ||
+          this.#receiveCost + frameOverhead >= windowBytes)) {
+        done += this.#copy(target.subarray(done, wanted), peek);
+        if (!waitAll || peek || done === wanted) return done;
+      }
+      if (this.#state === State.FAILED && !this.#received)
+        return done || -this.#takeError(0);
+      if (ended) return done;
+      return undefined;
+    }, immediate ? 0 : this.#timeout(0) || Infinity);
+    return done || result;
+  }
+
+  #copy(target, peek) {
+    let credit = 0, copied = 0, index = 0, head = this.#head;
+    while (copied < target.byteLength && index < this.#chunks.length) {
+      const chunk = this.#chunks[index];
+      const count = Math.min(target.byteLength - copied, chunk.byteLength - head);
+      target.set(chunk.subarray(head, head + count), copied);
+      copied += count;
+      head += count;
+      if (head === chunk.byteLength) {
+        credit += chunk.byteLength + frameOverhead;
+        ++index;
+        head = 0;
+      }
+    }
+    if (!peek) {
+      if (index) this.#chunks.splice(0, index);
+      this.#head = head;
+      this.#received -= copied;
+      this.#receiveCost -= credit;
+      if (credit && this.#pair) this.#pair.#sendCredit += credit;
+      else if (credit && !this.#eof && this.#state === State.CONNECTED &&
+               !this.bridge.command(Net.TCP_CREDIT, this.id, uintBody(credit))) this.bridge.close();
+    }
+    return copied;
+  }
+
+  poll() {
+    this.bridge.pump();
+    if (this.#state === State.FAILED) return pollIn | pollOut | pollHangup | (this.#error ? pollError : 0);
+    if (this.#state !== State.CONNECTED) return 0;
+    const end = this.#eof || this.#readClosed;
+    return (this.#received >= this.#options.get('1:18') || end ||
+      this.#receiveCost + frameOverhead >= windowBytes ? pollIn : 0) |
+      (this.#writeClosed || this.#writeSize() > 0 ? pollOut : 0) |
+      (end && this.#writeClosed ? pollHangup : 0);
+  }
+
+  bytesAvailable() {
+    this.bridge.pump();
+    return this.#received;
+  }
+
+  shutdown(how) {
+    if (how < 0 || how > 2) return -Errno.EINVAL;
+    this.bridge.pump();
+    if (this.#state !== State.CONNECTED) return -Errno.ENOTCONN;
+    if (!this.#pair && !this.bridge.command(Net.TCP_SHUTDOWN, this.id, Uint8Array.of(how))) return -Errno.ENOBUFS;
+    if (how !== 1) {
+      this.#readClosed = true;
+      this.#chunks = [];
+      this.#received = this.#receiveCost = this.#head = 0;
+    }
+    if (how !== 0) {
+      this.#writeClosed = true;
+      if (this.#pair) this.#pair.#eof = true;
+    }
+    return 0;
+  }
+
+  #takeError(fallback) {
+    const error = this.#error;
+    this.#error = 0;
+    return error || fallback;
+  }
+
+  #timeout(index) {
+    const [seconds, micros] = this.#timeouts[index];
+    return seconds * 1000 + micros / 1000;
+  }
+
+  timeout(index, values) {
+    if (!values) return this.#timeouts[index];
+    if (values[0] < 0 || values[1] < 0 || values[1] >= 1_000_000) return -Errno.EINVAL;
+    this.#timeouts[index] = values;
+    return 0;
+  }
+
+  #setRemoteOption(option, value) {
+    return this.bridge.command(Net.TCP_OPTION, this.id, Uint8Array.of(option, value ? 1 : 0));
+  }
+
+  option(level, option, values) {
+    if (this.family === 1 && level !== 1) return -Errno.ENOPROTOOPT;
+    if (level === 1 && option === 13) {
+      if (!values) return this.#linger;
+      this.#linger = values;
+      return 0;
+    }
+    if (level === 1 && [3, 4, 19, 30].includes(option)) {
+      if (values) return -Errno.ENOPROTOOPT;
+      this.bridge.pump();
+      return [option === 4 ? this.#takeError(0) : option === 30 ? 0 : 1];
+    }
+    const supported = (level === 1 && [2, 7, 8, 9, 15, 18].includes(option)) ||
+      (level === 6 && [1, 2].includes(option)) || (level === 41 && option === 26 && this.family === 10);
+    if (!supported) return -Errno.ENOPROTOOPT;
+    const key = `${level}:${option}`;
+    if (!values) return [this.#options.get(key) ?? 0];
+    const value = values[0];
+    if (value < 0) return -Errno.EINVAL;
+    const remote = level === 6 && option === 1 ? 1 : level === 1 && option === 9 ? 2 : 0;
+    if (remote && this.#state >= State.CONNECTING && !this.#setRemoteOption(remote, value)) return -Errno.ENOBUFS;
+    const bounded = level === 1 && [7, 8, 18].includes(option);
+    this.#options.set(key, bounded ? Math.max(1, Math.min(value, windowBytes - 4 * frameOverhead)) : value);
+    return 0;
+  }
+
+  close() {
+    if (--this.references) return;
+    if (this.#pair) {
+      this.#readClosed = this.#writeClosed = true;
+      this.#chunks = [];
+      this.#pair.#eof = true;
+    } else if (this.#state !== State.NEW && !this.bridge.closed && !this.bridge.command(Net.TCP_CLOSE, this.id)) {
+      this.bridge.close();
+    }
+    this.bridge.sockets.delete(this.id);
+  }
+}
+
+class NetBridge {
+  sockets = new Map();
+  #dns = new Map();
+  #nextId = 0;
+  #controls = [];
+  #flushing = false;
+  #terminated = false;
+
+  constructor(url, worker) {
+    this.worker = worker;
+    const control = new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT);
+    const commands = FrameRing.allocate(), events = FrameRing.allocate();
+    this.signals = new Int32Array(control);
+    this.outgoing = new FrameRing(commands);
+    this.incoming = new FrameRing(events);
+    worker.addEventListener?.('error', () => this.close());
+    try {
+      worker.postMessage({ url, control, commands, events });
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  get closed() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.CLOSED; }
+
+  async ready(timeout = 3000) {
+    const deadline = performance.now() + timeout;
+    for (;;) {
+      const observed = Atomics.load(this.signals, Signal.CLIENT);
+      const state = Atomics.load(this.signals, Signal.STATE);
+      if (state !== BridgeState.STARTING) return state === BridgeState.OPEN;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        this.close();
+        return false;
+      }
+      await Atomics.waitAsync(this.signals, Signal.CLIENT, observed, remaining).value;
+    }
+  }
+
+  #id() {
+    do { this.#nextId = (this.#nextId + 1) >>> 0; }
+    while (!this.#nextId || this.sockets.has(this.#nextId) || this.#dns.has(this.#nextId));
+    return this.#nextId;
+  }
+
+  pump() {
+    let moved = false;
+    for (let bytes; (bytes = this.incoming.read());) {
+      moved = true;
+      const { id, type, body } = readFrame(bytes);
+      const request = this.#dns.get(id);
+      if (request && type === Net.DNS_RESULT) request.body = body;
+      else if (request && type === Net.ERROR && body.length === 4) request.error = readUint(body) || Errno.EIO;
+      else this.sockets.get(id)?.event(type, body);
+    }
+    if (moved) wake(this.signals, Signal.WORKER);
+    this.#publishControls();
+    if (this.closed) {
+      for (const socket of this.sockets.values()) if (socket.family !== 1) socket.fail(Errno.ENETDOWN);
+    }
+  }
+
+  #publishControls() {
+    let sent = 0;
+    while (sent < this.#controls.length && this.outgoing.write(this.#controls[sent])) ++sent;
+    if (sent) {
+      this.#controls.splice(0, sent);
+      wake(this.signals, Signal.WORKER);
+    }
+  }
+
+  async #flushControls() {
+    this.#flushing = true;
+    try {
+      while (this.#controls.length && !this.closed) {
+        const observed = Atomics.load(this.signals, Signal.CLIENT);
+        this.#publishControls();
+        if (this.#controls.length) await Atomics.waitAsync(this.signals, Signal.CLIENT, observed).value;
+      }
+    } finally {
+      this.#flushing = false;
+    }
+  }
+
+  command(type, id, body) {
+    if (this.closed) return false;
+    const frame = netFrame(type, id, body);
+    if (!this.#controls.length && this.outgoing.write(frame)) wake(this.signals, Signal.WORKER);
+    else {
+      if (this.#controls.length >= maxConnections * 4) return false;
+      this.#controls.push(frame);
+      if (!this.#flushing) void this.#flushControls();
+    }
+    return true;
+  }
+
+  sendSpace() {
+    return this.#controls.length ? 0 : this.outgoing.available() - 5;
+  }
+
+  writeData(id, bytes) {
+    if (this.closed || this.#controls.length || !this.outgoing.write(netFrame(Net.TCP_SEND, id, bytes))) return false;
+    wake(this.signals, Signal.WORKER);
+    return true;
+  }
+
+  wait(check, timeout, timeoutResult = -Errno.EAGAIN) {
+    const deadline = timeout === Infinity ? Infinity : performance.now() + timeout;
+    while (true) {
+      const observed = Atomics.load(this.signals, Signal.CLIENT);
+      this.pump();
+      const result = check();
+      if (result !== undefined) return result;
+      if (this.closed) return -Errno.ENETDOWN;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return timeoutResult;
+      Atomics.wait(this.signals, Signal.CLIENT, observed, remaining);
+    }
+  }
+
+  resolve(host, port, family, output) {
+    const target = targetBody(host, port, family);
+    if (!readTarget(target)) return -Errno.ENOENT;
+    const id = this.#id();
+    const request = {};
+    this.#dns.set(id, request);
+    try {
+      if (!this.command(Net.DNS_RESOLVE, id, target)) return this.closed ? -Errno.ENETDOWN : -Errno.EAGAIN;
+      return this.wait(() => {
+        if (request.error) return -request.error;
+        if (!request.body) return undefined;
+        if (request.body.length > output.length) return -Errno.ENOBUFS;
+        output.set(request.body);
+        return request.body.length;
+      }, dnsTimeout);
+    } finally {
+      this.#dns.delete(id);
+    }
+  }
+
+  attach(stream, family, abi) {
+    if (this.closed && family !== 1) return -Errno.ENETDOWN;
+    if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
+    const id = this.#id();
+    const socket = new StreamSocket(this, id, family);
+    this.sockets.set(id, socket);
+    stream.waNetSocket = socket;
+    const nonblocking = file => Boolean(file.flags & abi.nonblocking);
+    const checked = result => {
+      if (result < 0) throw abi.error(-result);
+      return result;
+    };
+    // The normal Emscripten fd table owns this stream. Its poll hook also supplies
+    // Bionic select and epoll, and its read/write hooks cover POSIX file I/O on a socket.
+    stream.stream_ops = {
+      ...stream.stream_ops,
+      poll: () => socket.poll(),
+      dup: () => { ++socket.references; },
+      close: () => socket.close(),
+      read: (file, buffer, offset, length) => checked(socket.receive(buffer.subarray(offset, offset + length), 0,
+        nonblocking(file))),
+      write: (file, buffer, offset, length) => checked(socket.send(buffer.subarray(offset, offset + length), 0,
+        nonblocking(file))),
+      ioctl(file, request, pointer) {
+        const heap = abi.words();
+        if (request === abi.fionread) heap[pointer >>> 2] = socket.bytesAvailable();
+        else if (request === abi.fionbio) {
+          file.flags = (file.flags & ~abi.nonblocking) | (heap[pointer >>> 2] ? abi.nonblocking : 0);
+        } else throw abi.error(Errno.EINVAL);
+        return 0;
+      },
+    };
+    return 0;
+  }
+
+  close() {
+    if (this.#terminated) return;
+    this.#terminated = true;
+    this.#controls.length = 0;
+    Atomics.store(this.signals, Signal.STATE, BridgeState.CLOSED);
+    wake(this.signals, Signal.WORKER);
+    wake(this.signals, Signal.CLIENT);
+    this.worker.terminate();
+  }
+}
+
+export function createNetBridge({ url, worker } = {}) {
+  const endpoint = new URL(url ?? '/ws-net', globalThis.location?.href);
+  if (endpoint.protocol === 'http:') endpoint.protocol = 'ws:';
+  if (endpoint.protocol === 'https:') endpoint.protocol = 'wss:';
+  const transport = worker ?? new Worker(new URL('./net_bridge_worker.mjs', import.meta.url), { type: 'module' });
+  return new NetBridge(endpoint.href, transport);
+}

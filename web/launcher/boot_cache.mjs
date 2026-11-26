@@ -19,6 +19,9 @@ const dexKeyOffset = 16;
 const dexUseOffset = 80;
 const dexEntryBytes = 12;
 const dexWriteBytes = 2 * miB;
+const dexClassDirectory = 'wa-dex-classes-v1';
+const dexClassEntryLimit = 64 * miB;
+const dexClassLimit = 128 * miB;
 
 export async function deriveApkKey(packageName, source) {
   const inMemory = source instanceof Uint8Array;
@@ -269,10 +272,10 @@ function packDexHeader(key, entries, size) {
   return header;
 }
 
-async function listOldDexBundles(directory, current) {
+async function listOldDexBundles(directory, current, pattern = /^[0-9a-f]{64}\.dex$/) {
   const bundles = [];
   for await (const [name, handle] of directory.entries()) {
-    if (name === current || !/^[0-9a-f]{64}\.dex$/.test(name) || handle.kind !== 'file') continue;
+    if (name === current || !pattern.test(name) || handle.kind !== 'file') continue;
     const file = await handle.getFile();
     bundles.push({ name, size: file.size, used: file.lastModified });
   }
@@ -438,9 +441,104 @@ class DexCache {
   }
 }
 
+// The class linker owns the format and validates the ZIP CRCs before using it.
+// A separate file keeps the warm directory read independent of inflated shards.
+class DexClassCache {
+  #access;
+  #pending;
+  #location;
+  #flush;
+  #closed = false;
+  #readerClosed = false;
+
+  constructor(storage, locks, apkKey) {
+    this.locks = locks;
+    this.#location = Promise.all([Promise.resolve().then(() => storage.getDirectory()), apkKey]).catch(() => []);
+    this.ready = this.#load().catch(() => {});
+  }
+
+  async #load() {
+    const [root, key] = await this.#location;
+    if (!root || !key || this.#readerClosed) return;
+    const directory = await root.getDirectoryHandle(dexClassDirectory);
+    const handle = await directory.getFileHandle(`${key}.classes`);
+    const access = await handle.createSyncAccessHandle({ mode: 'read-only' });
+    if (this.#readerClosed) access.close();
+    else this.#access = access;
+  }
+
+  size() { return this.#access?.getSize() ?? 0; }
+
+  read(offset, target) {
+    return this.#access?.read(target, { at: offset }) === target.byteLength;
+  }
+
+  store(parts) {
+    const size = parts.reduce((sum, part) => sum + part.byteLength, 0);
+    if (this.#closed || !this.locks || size > dexClassEntryLimit) return;
+    this.closeReader();
+    // WASM supplies some parts from its stack. Take a copy before returning.
+    this.#pending = { size, parts: parts.map(part => part.slice()) };
+  }
+
+  closeReader() {
+    this.#readerClosed = true;
+    try { this.#access?.close(); }
+    catch { /* Storage is optional. */ }
+    this.#access = undefined;
+  }
+
+  flush() {
+    if (!this.#pending || this.#closed) return this.#flush;
+    const pending = this.#pending;
+    this.#pending = undefined;
+    return this.#flush = this.#save(pending).catch(() => {});
+  }
+
+  async #save({ size, parts }) {
+    const [root, key] = await this.#location;
+    if (!root || !key || this.#closed) return;
+    await this.locks.request(dexClassDirectory, async () => {
+      if (this.#closed) return;
+      const directory = await root.getDirectoryHandle(dexClassDirectory, { create: true });
+      const name = `${key}.classes`;
+      const older = await listOldDexBundles(directory, name, /^[0-9a-f]{64}\.classes$/);
+      let used = size + older.reduce((sum, entry) => sum + entry.size, 0);
+      while (used > dexClassLimit || older.length >= dexBundleLimit) {
+        const entry = older.shift();
+        if (!entry || this.#closed) return;
+        await directory.removeEntry(entry.name);
+        used -= entry.size;
+      }
+      const handle = await directory.getFileHandle(name, { create: true });
+      const output = await handle.createWritable();
+      let committed = false;
+      try {
+        for (const part of parts) await output.write(part);
+        if (this.#closed) return;
+        await output.close();
+        committed = true;
+      } finally {
+        if (!committed) await output.abort().catch(() => {});
+      }
+    });
+  }
+
+  close() {
+    this.#closed = true;
+    this.closeReader();
+    this.#pending = undefined;
+  }
+}
+
+export function createApkDexStats() {
+  return { dexCacheHits: 0, dexCacheMisses: 0, dexClassCacheHits: 0, dexClassCacheMisses: 0,
+    loadedDexFiles: 0, loadedDexBytes: 0 };
+}
+
 export function createBootCache(packageName, source, options = {}) {
   const stats = { jitCacheHits: 0, jitCacheMisses: 0, jitCacheLoaded: 0,
-    dexCacheHits: 0, dexCacheMisses: 0, bootCacheLoadMs: 0 };
+    ...createApkDexStats(), bootCacheLoadMs: 0 };
   let indexedDB, storage, locks;
   try { indexedDB = globalThis.indexedDB; }
   catch { /* IndexedDB is disabled. */ }
@@ -456,12 +554,13 @@ export function createBootCache(packageName, source, options = {}) {
     : null;
   const jit = indexedDB ? new JitCache(indexedDB, key, stats) : undefined;
   const dex = storage?.getDirectory ? new DexCache(storage, locks, key, stats) : undefined;
-  const ready = Promise.all([jit?.ready, dex?.ready]).then(() => {
+  const dexClasses = storage?.getDirectory ? new DexClassCache(storage, locks, key) : undefined;
+  const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
-  const flush = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8)]);
+  const flush = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush()]);
   let scheduled = false, timer;
-  return { jit, dex, stats, ready, flush,
+  return { jit, dex, dexClasses, stats, ready, flush,
     scheduleFlush(module) {
       if (scheduled || (!jit && !dex)) return;
       scheduled = true;
@@ -471,6 +570,7 @@ export function createBootCache(packageName, source, options = {}) {
       clearTimeout(timer);
       jit?.close();
       dex?.close();
+      dexClasses?.close();
     },
   };
 }

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { installNetworkProxy } from './net_proxy.mjs';
 
 export const WORKTREE = fileURLToPath(new URL('../../', import.meta.url));
 export const DEFAULT_BUILD_DIR = resolve(WORKTREE, '../wa-build-w1/wasm');
@@ -101,6 +102,8 @@ export async function startServer({ port = 0, root = WORKTREE, buildDir = DEFAUL
     });
   });
 
+  const closeNetwork = installNetworkProxy(server);
+
   await new Promise((listening, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
@@ -110,7 +113,10 @@ export async function startServer({ port = 0, root = WORKTREE, buildDir = DEFAUL
   });
   return {
     origin: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((done, reject) => server.close(error => error ? reject(error) : done())),
+    close: () => {
+      closeNetwork();
+      return new Promise((done, reject) => server.close(error => error ? reject(error) : done()));
+    },
   };
 }
 
