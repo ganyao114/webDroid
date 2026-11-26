@@ -70,6 +70,7 @@ static inline uint32_t wa_next_generation(uint32_t generation) {
 }
 
 int wa_sf_find_layer(const wa_layer_state_t *layers, uint32_t id);
+void wa_sf_remove_inline_video(wa_sf_t *sf, uint32_t parent_id);
 int wa_utf8_next(const char *text, uint32_t size, uint32_t *offset, uint32_t *codepoint);
 int wa_utf8_valid(const char *text, uint32_t size);
 

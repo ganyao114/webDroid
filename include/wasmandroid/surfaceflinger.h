@@ -41,6 +41,7 @@ enum wa_sf_layer_flags {
     WA_SF_OPAQUE = 1u << 2,
     WA_SF_BLUR_BEHIND = 1u << 3,
     WA_SF_INPUT_MODAL = 1u << 4,
+    WA_SF_INLINE_VIDEO = 1u << 5, /* Drawn by the parent display list. */
 };
 
 enum wa_sf_surface_kind {
@@ -100,7 +101,7 @@ enum wa_canvas_opcode {
     WA_CANVAS_ROTATE, WA_CANVAS_CLIP_RECT, WA_CANVAS_CLIP_ROUND_RECT, WA_CANVAS_DRAW_COLOR,
     WA_CANVAS_DRAW_RECT, WA_CANVAS_DRAW_ROUND_RECT, WA_CANVAS_DRAW_CIRCLE, WA_CANVAS_DRAW_LINE,
     WA_CANVAS_DRAW_LINEAR_GRADIENT, WA_CANVAS_DRAW_SHADOW, WA_CANVAS_DRAW_PATH,
-    WA_CANVAS_DRAW_BITMAP, WA_CANVAS_DRAW_TEXT,
+    WA_CANVAS_DRAW_BITMAP, WA_CANVAS_DRAW_TEXT, WA_CANVAS_DRAW_VIDEO,
 };
 enum wa_paint_style { WA_PAINT_FILL = 0, WA_PAINT_STROKE = 1 };
 enum wa_path_command { WA_PATH_MOVE = 1, WA_PATH_LINE, WA_PATH_QUAD, WA_PATH_CUBIC, WA_PATH_CLOSE };
@@ -141,6 +142,11 @@ typedef struct wa_canvas_bitmap {
     wa_rect_t src, dst;
     float corner_radius, alpha;
 } wa_canvas_bitmap_t;
+typedef struct wa_canvas_video {
+    uint32_t decoder_id, crop_to_fill;
+    wa_rect_t dst;
+    float rotation_deg, alpha;
+} wa_canvas_video_t;
 /* utf8_offset is relative to the start of the opcode record. y is baseline. */
 typedef struct wa_canvas_text {
     uint32_t utf8_offset, utf8_len;
@@ -170,6 +176,7 @@ int32_t wa_canvas_draw_shadow(wa_canvas_t *canvas, const wa_canvas_shadow_t *sha
 int32_t wa_canvas_draw_path(wa_canvas_t *canvas, const wa_path_verb_t *verbs,
                             uint32_t count, uint32_t fill_rule, wa_paint_t paint);
 int32_t wa_canvas_draw_bitmap(wa_canvas_t *canvas, const wa_canvas_bitmap_t *bitmap);
+int32_t wa_canvas_draw_video(wa_canvas_t *canvas, const wa_canvas_video_t *video);
 int32_t wa_canvas_draw_text(wa_canvas_t *canvas, const wa_canvas_text_t *text, const char *utf8);
 
 /* Bitmap pixels are tightly packed straight-alpha RGBA8 after the view header.
@@ -232,12 +239,23 @@ wa_font_metric_t *wa_sf_font_metrics(wa_sf_t *sf);
 wa_text_metrics_t wa_canvas_measure_text(const wa_sf_t *sf, const char *utf8, uint32_t len,
                                          float font_size, uint32_t weight, uint32_t font_face);
 
-enum wa_codec_kind { WA_CODEC_H264 = 1, WA_CODEC_VP9, WA_CODEC_AV1 };
-enum wa_codec_action { WA_CODEC_CONFIGURE = 1, WA_CODEC_ACCESS_UNIT, WA_CODEC_FLUSH, WA_CODEC_CLOSE };
-enum wa_codec_flags { WA_CODEC_KEY_FRAME = 1u << 0, WA_CODEC_AVCC = 1u << 1 };
+enum wa_codec_kind { WA_CODEC_H264 = 1, WA_CODEC_VP9, WA_CODEC_AV1, WA_CODEC_HEVC = 4 };
+enum wa_codec_action {
+    WA_CODEC_CONFIGURE = 1, WA_CODEC_ACCESS_UNIT, WA_CODEC_FLUSH, WA_CODEC_CLOSE,
+    WA_CODEC_RELEASE_OUTPUT,
+};
+enum wa_codec_flags {
+    WA_CODEC_KEY_FRAME = 1u << 0,
+    WA_CODEC_AVCC = 1u << 1,
+    WA_CODEC_HVCC = 1u << 2,
+    WA_CODEC_PARAMETER_SETS = 1u << 3,
+    WA_CODEC_MANAGED_OUTPUT = 1u << 4,
+    WA_CODEC_END_OF_STREAM = 1u << 5,
+    WA_CODEC_RENDER = 1u << 6,
+};
 enum wa_codec_status {
     WA_CODEC_CONFIGURED = 1, WA_CODEC_DECODED, WA_CODEC_UNSUPPORTED,
-    WA_CODEC_ERROR, WA_CODEC_FLUSHED, WA_CODEC_CLOSED,
+    WA_CODEC_ERROR, WA_CODEC_FLUSHED, WA_CODEC_CLOSED, WA_CODEC_EOS,
 };
 typedef struct wa_codec_desc {
     uint32_t codec, width, height, flags;
@@ -264,13 +282,20 @@ typedef struct wa_codec_events {
 } wa_codec_events_t;
 wa_codec_requests_t *wa_sf_codec_requests(wa_sf_t *sf);
 wa_codec_events_t *wa_sf_codec_events(wa_sf_t *sf);
-/* AVCC requires an AVCDecoderConfigurationRecord. Annex B uses in-band SPS/PPS. */
+/* AVCC/HVCC carry decoder configuration records. PARAMETER_SETS carries Annex B
+ * SPS/PPS or VPS/SPS/PPS, to be prepended to key frames by the decoder bridge. */
 int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc,
                            const void *description, uint32_t size);
 int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
                         int64_t timestamp_us, uint32_t duration_us, uint32_t flags);
 int32_t wa_codec_control(wa_sf_t *sf, uint32_t id, uint32_t action);
+/* Managed decoders return a frame token in DECODED.detail. The consumer owns
+ * the frame until this request discards it or sends it to the compositor. */
+int32_t wa_codec_release_output(wa_sf_t *sf, uint32_t id, uint32_t token,
+                                uint32_t render, int64_t delay_us);
 int32_t wa_codec_poll(wa_sf_t *sf, wa_codec_event_t *event);
+/* Publish from an alternate decoder pump. Exactly one event producer per scene. */
+int32_t wa_codec_push_event(wa_sf_t *sf, const wa_codec_event_t *event);
 
 enum wa_webview_action { WA_WEBVIEW_OPEN = 1, WA_WEBVIEW_CLOSE, WA_WEBVIEW_EVAL, WA_WEBVIEW_REPLY };
 /* PAGE_LOADED carries the UTF-8 URL, optionally followed by NUL and the document title. */

@@ -10,22 +10,30 @@ export const INPUT_TEXT_SIZE = 256;
 export const CODEC_AU_SIZE = 512 * 1024;
 export const WEBVIEW_TEXT_SIZE = 2048;
 
-export const Flag = Object.freeze({ VISIBLE: 1, CLIP_BOUNDS: 2, OPAQUE: 4, BLUR_BEHIND: 8, INPUT_MODAL: 16 });
+export const Flag = Object.freeze({
+  VISIBLE: 1, CLIP_BOUNDS: 2, OPAQUE: 4, BLUR_BEHIND: 8, INPUT_MODAL: 16, INLINE_VIDEO: 32,
+});
 export const Surface = Object.freeze({ DISPLAY_LIST: 1, BITMAP: 2, TEXTURE: 3, WEBVIEW: 4, VIDEO: 5 });
 export const Op = Object.freeze({
   SAVE: 1, RESTORE: 2, TRANSLATE: 3, SCALE: 4, ROTATE: 5, CLIP_RECT: 6, CLIP_ROUND: 7,
   COLOR: 8, RECT: 9, ROUND: 10, CIRCLE: 11, LINE: 12, GRADIENT: 13, SHADOW: 14,
-  PATH: 15, BITMAP: 16, TEXT: 17,
+  PATH: 15, BITMAP: 16, TEXT: 17, VIDEO: 18,
 });
 export const Input = Object.freeze({ MOTION: 1, KEY: 2, IME: 3 });
 export const Action = Object.freeze({ DOWN: 0, UP: 1, MOVE: 2, CANCEL: 3, SCROLL: 8 });
 export const Ime = Object.freeze({ COMPOSING: 1, COMMIT: 2, MORE: 1, CONTINUATION: 2 });
-export const CodecAction = Object.freeze({ CONFIGURE: 1, AU: 2, FLUSH: 3, CLOSE: 4 });
-export const CodecStatus = Object.freeze({ CONFIGURED: 1, DECODED: 2, UNSUPPORTED: 3, ERROR: 4, FLUSHED: 5, CLOSED: 6 });
+export const Codec = Object.freeze({ AVC: 1, VP9: 2, AV1: 3, HEVC: 4 });
+export const CodecAction = Object.freeze({ CONFIGURE: 1, AU: 2, FLUSH: 3, CLOSE: 4, RELEASE_OUTPUT: 5 });
+export const CodecFlag = Object.freeze({
+  KEY: 1, AVCC: 2, HVCC: 4, PARAMETER_SETS: 8, MANAGED_OUTPUT: 16, EOS: 32, RENDER: 64,
+});
+export const CodecStatus = Object.freeze({
+  CONFIGURED: 1, DECODED: 2, UNSUPPORTED: 3, ERROR: 4, FLUSHED: 5, CLOSED: 6, EOS: 7,
+});
 export const WebViewAction = Object.freeze({ OPEN: 1, CLOSE: 2, EVAL: 3, REPLY: 4 });
 export const WebViewStatus = Object.freeze({ READY: 1, EVAL_RESULT: 2, INTERFACE: 3, ERROR: 4, PAGE_LOADED: 5 });
 
-export const recordSize = Uint16Array.of(0, 4, 4, 12, 12, 16, 20, 28, 8, 32, 40, 28, 32, 40, 32, 24, 52, 44);
+export const recordSize = Uint16Array.of(0, 4, 4, 12, 12, 16, 20, 28, 8, 32, 40, 28, 32, 40, 32, 24, 52, 44, 36);
 export const verbCoordinates = Uint8Array.of(0, 2, 2, 4, 6, 0);
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });

@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MediaCodec worker test</title>
+<style>
+  body { margin: 0; background: #101010; }
+  #surface { position: relative; width: 480px; height: 480px; }
+</style>
+<div id="surface"></div>
+<script type="module">
+  import { ForegroundWorkerApk } from '/web/launcher/foreground_worker_apk.mjs';
+
+  const errors = globalThis.mediaTestErrors = [];
+  const read = async (name, blob = false) => {
+    const response = await fetch('/build/' + name);
+    if (!response.ok) throw new Error(`Could not fetch ${name} (HTTP ${response.status})`);
+    return blob ? response.blob() : new Uint8Array(await response.arrayBuffer());
+  };
+  try {
+    const [frameworkDex, fallbackDex, resources, apk] = await Promise.all([
+      read('aosp17_upstream_framework.jar'), read('aosp17_framework_core.dex'), read('framework-res-upstream.apk'),
+      read('media-arm64-v8a.apk', true),
+    ]);
+    const suffix = new URL(location.href).searchParams.get('case') ?? '';
+    const app = globalThis.mediaTest = new ForegroundWorkerApk({
+      surface: document.querySelector('#surface'), assets: { frameworkDex, fallbackDex, resources },
+      launch: { package: 'com.wasmandroid.video', activity: 'com.wasmandroid.video.MediaActivity' + suffix,
+        apkName: 'media-arm64-v8a.apk' },
+      locale: 'en-US', backend: 'webgpu',
+      viewport: () => ({ width: 480, height: 480, densityDpi: 160, pixelRatio: 1 }),
+      onError: error => errors.push(error.stack ?? error.message),
+      onFinish: () => {},
+      onReady: () => {},
+    });
+    await app.start(apk);
+  } catch (error) {
+    errors.push(error.stack ?? error.message);
+  }
+</script>

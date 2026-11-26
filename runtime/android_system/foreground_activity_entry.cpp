@@ -3,6 +3,7 @@
 #include "apk_manifest.h"
 #include "../softmmu_opfs/boot_profile.h"
 #include "art_interp.h"
+#include "guest_media.h"
 #include "hybrid_native_runtime.h"
 #include "jni_bridge.h"
 #include "mounted_apk.h"
@@ -301,7 +302,7 @@ struct Session {
         : display{.viewport_w = static_cast<uint32_t>(width),
                   .viewport_h = static_cast<uint32_t>(height),
                   .density_dpi = static_cast<uint32_t>(dpi)},
-          locale(language), scene(wa_sf_create(), wa_sf_destroy) {
+          locale(language), scene(wa_sf_create(), wa_sf_destroy), media(scene.get()) {
         if (!scene) throw std::bad_alloc{};
     }
 
@@ -728,6 +729,7 @@ struct Session {
             {"ro.product.cpu.abilist64", "arm64-v8a"},
             {"ro.product.cpu.abilist32", "armeabi-v7a"}}}};
     wa::ui_jni::UiBridge ui;
+    wa::system::MediaCodecs media;
     std::vector<StoppedActivity> activity_stack;
     std::string package_name, activity_class, activity_descriptor, application_class,
         application_descriptor, launch_activity, launch_descriptor, icon_name;
@@ -1082,6 +1084,7 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
     s.ui.RegisterNatives(s.vm);
     s.natives_registered = true;
     s.ui.BindSurfaceFlinger(s.scene.get(), kActivityLayer);
+    s.media.RegisterJava(s.vm);
     RegisterWebView(s);
     RegisterClock(s, prefix);
     s.ui.SetPackageCallbacks({
@@ -1171,6 +1174,7 @@ int32_t wa_system_app_tick(int64_t nanos) {
         const auto start = Clock::now();
         // Keep drawing (and draining input) when a host clock repeats or moves backwards.
         if (nanos >= 0) s.last_time = std::max(s.last_time, static_cast<uint64_t>(nanos));
+        s.media.Pump();
         wa_webview_event_t event{};
         while (wa_webview_poll(s.scene.get(), &event) == 1) {
             if (event.status != WA_WEBVIEW_PAGE_LOADED || event.text_len > sizeof(event.text)) continue;

@@ -1,0 +1,79 @@
+--- a/frameworks/base/graphics/java/android/graphics/SurfaceTexture.java
++++ b/frameworks/base/graphics/java/android/graphics/SurfaceTexture.java
+@@ -359,6 +359,7 @@
+      */
+     public void release() {
+         mReleased = true;
++        mEmbeddedDecoder = 0;
+         mFrame = null;
+         mWorkingFrame = null;
+         mOnFrameAvailableHandler = null;
+@@ -403,6 +404,38 @@
+     private Bitmap mFrame;
+     private Bitmap mWorkingFrame;
+     private long mTimestamp;
++
++    private int mEmbeddedDecoder;
++    private int mEmbeddedRotation;
++    private boolean mEmbeddedCropToFill;
++
++    private void bindEmbeddedVideo(int decoder, int rotation, boolean cropToFill) {
++        if (mReleased) return;
++        mEmbeddedDecoder = decoder;
++        mEmbeddedRotation = rotation;
++        mEmbeddedCropToFill = cropToFill;
++    }
++
++    private void unbindEmbeddedVideo(int decoder) {
++        if (mEmbeddedDecoder == decoder) mEmbeddedDecoder = 0;
++    }
++
++    private void postEmbeddedVideoFrame(int decoder, long timestampNs) {
++        if (mReleased || mEmbeddedDecoder != decoder) return;
++        mTimestamp = timestampNs;
++        if (mOnFrameAvailableHandler != null) mOnFrameAvailableHandler.sendEmptyMessage(0);
++    }
++
++    /** @hide */
++    public boolean drawEmbeddedVideo(Canvas canvas, int width, int height, Paint paint) {
++        return mEmbeddedDecoder != 0 && width > 0 && height > 0
++                && nativeDrawEmbeddedVideo(canvas.getNativeCanvasWrapper(), mEmbeddedDecoder,
++                        width, height, mEmbeddedRotation, mEmbeddedCropToFill,
++                        paint == null ? 255 : paint.getAlpha());
++    }
++
++    private static native boolean nativeDrawEmbeddedVideo(long canvas, int decoder,
++            int width, int height, int rotation, boolean cropToFill, int alpha);
+ 
+     /** @hide */
+     public Point getEmbeddedSize() {
+--- a/frameworks/base/core/java/android/view/TextureView.java
++++ b/frameworks/base/core/java/android/view/TextureView.java
+@@ -355,10 +355,14 @@
+     public final void draw(Canvas canvas) {
+         super.draw(canvas);
+         Bitmap bitmap = mSurface == null ? null : mSurface.getEmbeddedBitmap();
+-        if (bitmap == null) return;
++        if (mSurface == null) return;
+         int save = canvas.save();
++        canvas.clipRect(0, 0, getWidth(), getHeight());
+         canvas.concat(mMatrix);
+-        canvas.drawBitmap(bitmap, null, new Rect(0, 0, getWidth(), getHeight()), mLayerPaint);
++        if (!mSurface.drawEmbeddedVideo(canvas, getWidth(), getHeight(), mLayerPaint)
++                && bitmap != null) {
++            canvas.drawBitmap(bitmap, null, new Rect(0, 0, getWidth(), getHeight()), mLayerPaint);
++        }
+         canvas.restoreToCount(save);
+     }
+ 
+--- a/frameworks/base/core/java/android/view/SurfaceView.java
++++ b/frameworks/base/core/java/android/view/SurfaceView.java
+@@ -270,6 +270,8 @@
+     @Override
+     public void draw(Canvas canvas) {
+         super.draw(canvas);
++        if (mEmbeddedTexture != null
++                && mEmbeddedTexture.drawEmbeddedVideo(canvas, getWidth(), getHeight(), null)) return;
+         Bitmap bitmap = mSurface.getEmbeddedBitmap();
+         if (bitmap != null) canvas.drawBitmap(bitmap, null, new Rect(0, 0, getWidth(), getHeight()), null);
+     }

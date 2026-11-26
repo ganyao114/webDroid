@@ -62,6 +62,7 @@ export class TextureSources {
     this.raw = new Uint8Array(0);
     this.frame = 0;
     this.bitmapUploads = 0;
+    this.videoUploads = 0;
   }
 
   register(id, source, generation) {
@@ -146,6 +147,7 @@ export class TextureSources {
       this.backend.uploadSource(entry.texture, frame, 0, 0, width, height);
       entry.generation = source.generation;
       entry.source = frame;
+      if (video) ++this.videoUploads;
     }
     return entry;
   }
@@ -182,6 +184,7 @@ export class DisplayListRenderer {
     this.bounds = new Float64Array(4);
     this.matrix = new Float64Array(6);
     this.lineMatrix = new Float64Array(6);
+    this.videoMatrix = new Float64Array(6);
     this.inverse = new Float64Array(6);
     this.domMatrix = new Float64Array(6);
     this.fwd = new Float64Array(6);
@@ -301,6 +304,22 @@ export class DisplayListRenderer {
       entry.height, 0, 0, -1, 0, Kind.IMAGE, 0xffffffff, 0, entry.texture, entry.u, entry.v, entry.du, entry.dv);
   }
 
+  video(mat, clip, alpha, id, x, y, w, h, rotation = 0, crop = false) {
+    const entry = this.textures.source(id, true);
+    if (!entry || !(w > 0 && h > 0)) return;
+    const texture = entry.texture;
+    const angle = rotation * radians;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const width = Math.abs(cos) * texture.width + Math.abs(sin) * texture.height;
+    const height = Math.abs(sin) * texture.width + Math.abs(cos) * texture.height;
+    const scale = (crop ? Math.max : Math.min)(w / width, h / height);
+    const transformed = this.videoMatrix;
+    compose(transformed, mat, cos * scale, sin * scale, -sin * scale, cos * scale, x + w / 2, y + h / 2);
+    if (crop) clip = this.clip(clip, mat, x, y, w, h);
+    this.emit(transformed, clip, alpha, -texture.width / 2, -texture.height / 2, texture.width, texture.height,
+      0, 0, -1, 0, Kind.IMAGE, 0xffffffff, 0, texture);
+  }
+
   replay(m, start, end, state, width, height) {
     const mat = this.matrix;
     mat.set(state.content);
@@ -405,6 +424,12 @@ export class DisplayListRenderer {
             l / tex.width, t / tex.height, (r - l) / tex.width, (b - t) / tex.height);
           break;
         }
+        case Op.VIDEO: {
+          const x = m.f32(q + 8), y = m.f32(q + 12);
+          this.video(mat, clip, a * m.f32(q + 28), m.u32(q), x, y,
+            m.f32(q + 16) - x, m.f32(q + 20) - y, m.f32(q + 24), m.u32(q + 4) !== 0);
+          break;
+        }
         case Op.TEXT: {
           const entry = this.atlas.text(m, q + 40, m.u32(q + 4), m.f32(q + 20), m.u32(q + 24),
             m.u32(q + 32), m.u32(q + 36), this.atlasScale(mat));
@@ -439,6 +464,7 @@ export class DisplayListRenderer {
     let inputModal = false;
     for (let i = 0; i < packet.count; ++i) {
       const p = packet.layer(i);
+      if (m.u32(p + 76) & Flag.INLINE_VIDEO) continue;
       const id = m.u32(p);
       const parent = this.layerIds.get(m.u32(p + 4));
       const state = this.states[i];
@@ -486,9 +512,11 @@ export class DisplayListRenderer {
         if (this.webview.layout(resource, id, i, alpha, w, h, mat, clipPath)) {
           this.planeOrder[++this.plane] = i * 2 + 2;
         }
+      } else if (surface === Surface.VIDEO) {
+        this.video(content, clip, alpha, resource, 0, 0, w, h);
       } else {
         const isBitmap = surface === Surface.BITMAP;
-        const entry = isBitmap ? null : this.textures.source(resource, surface === Surface.VIDEO);
+        const entry = isBitmap ? null : this.textures.source(resource, false);
         const texture = isBitmap ? this.textures.bitmap(resource) : entry?.texture;
         if (!texture) continue;
         const mode = isBitmap || entry?.straightAlpha ? Kind.RGBA : Kind.IMAGE;

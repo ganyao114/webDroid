@@ -1,6 +1,133 @@
-import { CodecAction, CodecStatus, CODEC_AU_SIZE, Ring } from './abi.mjs';
+import { Codec, CodecAction, CodecFlag, CodecStatus, CODEC_AU_SIZE, Ring } from './abi.mjs';
+const defaultCodecs = ['', 'avc1.42001f', 'vp09.00.10.08', 'av01.0.04M.08', 'hvc1.1.6.L93.B0'];
 
-const defaultCodecs = ['', 'avc1.42001f', 'vp09.00.10.08', 'av01.0.04M.08'];
+function annexBUnits(bytes) {
+  const units = [];
+  let start = -1, zeros = 0;
+  for (let i = 0; i < bytes.length; ++i) {
+    if (bytes[i] === 0) {
+      ++zeros;
+      continue;
+    }
+    if (bytes[i] === 1 && zeros >= 2) {
+      if (start === -1 && i !== zeros) return [];
+      if (start >= 0 && i - zeros > start) units.push(bytes.subarray(start, i - zeros));
+      start = i + 1;
+    }
+    zeros = 0;
+  }
+  if (start >= 0 && bytes.length - zeros > start) units.push(bytes.subarray(start, bytes.length - zeros));
+  return units;
+}
+
+function lengthPrefixedUnits(bytes, prefix, kind) {
+  const units = [];
+  for (let i = 0; i < bytes.length;) {
+    if (i + prefix > bytes.length) return [];
+    let length = 0;
+    for (let j = 0; j < prefix; ++j) length = length * 256 + bytes[i++];
+    if (!length || i + length > bytes.length || bytes[i] & 0x80 ||
+        (kind === Codec.HEVC ? length < 2 || !(bytes[i + 1] & 7) : !(bytes[i] & 31))) return [];
+    units.push(bytes.subarray(i, i + length));
+    i += length;
+  }
+  return units;
+}
+
+function writeUnits(units, prefix = 0) {
+  const size = prefix || 4;
+  const data = new Uint8Array(units.reduce((sum, unit) => sum + size + unit.length, 0));
+  let pos = 0;
+  for (const unit of units) {
+    if (prefix && unit.length >= 256 ** prefix) throw new Error('Video NAL exceeds its length field');
+    let length = prefix ? unit.length : 1;
+    for (let i = size - 1; i >= 0; --i) {
+      data[pos + i] = length;
+      length >>>= 8;
+    }
+    data.set(unit, pos + size);
+    pos += size + unit.length;
+  }
+  return data;
+}
+
+function nalType(kind, unit) {
+  return kind === Codec.AVC ? unit[0] & 31 : (unit[0] >>> 1) & 63;
+}
+
+function hex(bytes) {
+  return Array.from(bytes, value => value.toString(16).padStart(2, '0'));
+}
+
+function hevcCodec(profile) {
+  if (!(profile?.length >= 12)) return defaultCodecs[Codec.HEVC];
+  const space = ['', 'A', 'B', 'C'][profile[0] >>> 6];
+  const tier = profile[0] & 32 ? 'H' : 'L';
+  let compatibility = 0;
+  for (let i = 0; i < 32; ++i) {
+    compatibility = (compatibility << 1) | ((profile[4 - (i >>> 3)] >>> (i & 7)) & 1);
+  }
+  let end = 11;
+  while (end > 5 && profile[end - 1] === 0) --end;
+  return ['hvc1', space + (profile[0] & 31), (compatibility >>> 0).toString(16),
+    tier + profile[11], ...hex(profile.subarray(5, end))].join('.');
+}
+
+function hevcProfile(sps) {
+  if (!sps) return undefined;
+  const rbsp = [];
+  let zeros = 0;
+  for (let i = 2; i < sps.length && rbsp.length < 13; ++i) {
+    const byte = sps[i];
+    if (byte === 3 && zeros >= 2) {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(byte);
+    zeros = byte ? 0 : zeros + 1;
+  }
+  return Uint8Array.from(rbsp.slice(1));
+}
+
+function decoderBitstream(kind, flags, bytes) {
+  const record = flags & (CodecFlag.AVCC | CodecFlag.HVCC);
+  const parameterSets = flags & CodecFlag.PARAMETER_SETS ? annexBUnits(bytes) : [];
+  const sps = parameterSets.find(unit => nalType(kind, unit) === (kind === Codec.AVC ? 7 : 33));
+  let codec = defaultCodecs[kind], prefix = 0;
+  if (kind === Codec.AVC) {
+    const header = record ? bytes : sps;
+    if (header?.length >= 4) codec = 'avc1.' + hex(header.subarray(1, 4)).join('');
+    if (record) prefix = ((bytes[4] ?? 3) & 3) + 1;
+  } else if (kind === Codec.HEVC) {
+    codec = hevcCodec(record ? bytes.subarray(1, 13) : hevcProfile(sps));
+    if (record) prefix = ((bytes[21] ?? 3) & 3) + 1;
+  }
+  return { kind, codec, prefix, parameterSets, description: record || kind === Codec.VP9 || kind === Codec.AV1
+    ? bytes : undefined };
+}
+
+function normalizeAccessUnit(stream, bytes, key) {
+  const { kind, prefix, parameterSets } = stream;
+  if (kind !== Codec.AVC && kind !== Codec.HEVC) return { bytes, key };
+  // Parse the configured format first. A valid four-byte NAL length can
+  // share its prefix with a three-byte Annex B start code.
+  const lengthUnits = prefix ? lengthPrefixedUnits(bytes, prefix, kind) : [];
+  const annex = lengthUnits.length ? [] : annexBUnits(bytes);
+  let units = lengthUnits.length ? lengthUnits : annex;
+  if (!units.length) {
+    for (const size of new Set([prefix, 4, 2, 1])) {
+      if (size && (units = lengthPrefixedUnits(bytes, size, kind)).length) break;
+    }
+    if (!units.length) units = [bytes];
+  }
+  const types = units.map(unit => nalType(kind, unit));
+  key ||= kind === Codec.AVC ? types.includes(5) : types.some(type => type >= 16 && type <= 23);
+  if (prefix) return { bytes: lengthUnits.length ? bytes : writeUnits(units, prefix), key };
+  const missing = key ? parameterSets.filter(unit => !types.includes(nalType(kind, unit))) : [];
+  return { bytes: !missing.length && annex.length ? bytes : writeUnits([...missing, ...units]), key };
+}
+
+const outputCapacity = 32;
 
 export class MediaCodecBridge {
   constructor(memory, requests, events, platform = globalThis) {
@@ -9,7 +136,8 @@ export class MediaCodecBridge {
     this.events = new Ring(memory, events, 64, 32);
     this.platform = platform;
     this.decoders = new Map();
-    this.telemetry = { configured: 0, decoded: 0, unsupported: 0, errors: 0 };
+    this.telemetry = { configured: 0, decoded: 0, presented: 0, unsupported: 0, errors: 0 };
+    this.notifications = [];
     this.serial = 0;
     this.closed = false;
     this.pending = false;
@@ -20,6 +148,7 @@ export class MediaCodecBridge {
     try {
       const result = await platform.VideoDecoder.isConfigSupported({
         codec: defaultCodecs[codec] ?? codec, codedWidth: width, codedHeight: height,
+        hardwareAcceleration: 'prefer-hardware',
       });
       return result.supported ? 'supported' : 'unsupported';
     } catch {
@@ -28,18 +157,26 @@ export class MediaCodecBridge {
   }
 
   report(id, status, timestamp = 0, width = 0, height = 0, detail = 0) {
-    const slot = this.events.reserve();
-    if (slot === -1) return;
-    const p = this.events.offset(slot);
-    const { view } = this.memory;
-    view.setUint32(p, id, true);
-    view.setUint32(p + 4, status, true);
-    view.setUint32(p + 8, width, true);
-    view.setUint32(p + 12, height, true);
-    view.setBigInt64(p + 16, BigInt(timestamp), true);
-    view.setUint32(p + 24, detail, true);
-    view.setUint32(p + 28, 0, true);
-    this.events.publish();
+    this.notifications.push({ id, status, timestamp, width, height, detail });
+    this.publishEvents();
+  }
+
+  publishEvents() {
+    while (this.notifications.length) {
+      const slot = this.events.reserve(1, false);
+      if (slot === -1) return;
+      const p = this.events.offset(slot);
+      const { view } = this.memory;
+      const { id, status, timestamp, width, height, detail } = this.notifications.shift();
+      view.setUint32(p, id, true);
+      view.setUint32(p + 4, status, true);
+      view.setUint32(p + 8, width, true);
+      view.setUint32(p + 12, height, true);
+      view.setBigInt64(p + 16, BigInt(timestamp), true);
+      view.setUint32(p + 24, detail, true);
+      view.setUint32(p + 28, 0, true);
+      this.events.publish();
+    }
   }
 
   closeDecoder(id) {
@@ -48,9 +185,39 @@ export class MediaCodecBridge {
     this.decoders.delete(id);
     if (entry.decoder.state !== 'closed') entry.decoder.close();
     entry.frame?.close();
+    for (const frame of entry.outputs.values()) frame.close();
+    for (const { frame } of entry.scheduled) frame.close();
   }
 
-  async configure(id, config) {
+  present(entry, frame) {
+    entry.frame?.close();
+    entry.frame = frame;
+    entry.generation = ++this.serial;
+    ++this.telemetry.presented;
+  }
+
+  releaseOutput(entry, token, render, delayMs) {
+    const frame = entry.outputs.get(token);
+    if (!frame) return;
+    entry.outputs.delete(token);
+    if (!render) {
+      frame.close();
+    } else if (delayMs > 1) {
+      const time = performance.now() + delayMs;
+      entry.scheduled.push({ time, frame });
+      entry.scheduled.sort((a, b) => a.time - b.time);
+    } else {
+      this.present(entry, frame);
+    }
+  }
+
+  fail(id, detail) {
+    this.closeDecoder(id);
+    ++this.telemetry.errors;
+    this.report(id, CodecStatus.ERROR, 0, 0, 0, detail);
+  }
+
+  async configure(id, config, stream, managed) {
     this.closeDecoder(id);
     const { VideoDecoder } = this.platform;
     let support;
@@ -65,7 +232,9 @@ export class MediaCodecBridge {
       this.report(id, CodecStatus.UNSUPPORTED);
       return;
     }
-    const entry = { decoder: null, frame: null, generation: 0 };
+    const entry = {
+      decoder: null, frame: null, generation: 0, token: 0, outputs: new Map(), scheduled: [], stream,
+    };
     try {
       entry.decoder = new VideoDecoder({
         output: frame => {
@@ -73,17 +242,20 @@ export class MediaCodecBridge {
             frame.close();
             return;
           }
-          entry.frame?.close();
-          entry.frame = frame;
-          entry.generation = ++this.serial;
+          if (managed && entry.outputs.size + entry.scheduled.length >= outputCapacity) {
+            frame.close();
+            this.fail(id, 5);
+            return;
+          }
+          const token = managed ? ++entry.token : 0;
+          if (managed) entry.outputs.set(token, frame);
+          else this.present(entry, frame);
           ++this.telemetry.decoded;
-          this.report(id, CodecStatus.DECODED, frame.timestamp, frame.displayWidth, frame.displayHeight);
+          this.report(id, CodecStatus.DECODED, frame.timestamp, frame.displayWidth, frame.displayHeight, token);
         },
         error: () => {
           if (this.decoders.get(id) !== entry) return;
-          this.closeDecoder(id);
-          ++this.telemetry.errors;
-          this.report(id, CodecStatus.ERROR, 0, 0, 0, 1);
+          this.fail(id, 1);
         },
       });
       entry.decoder.configure(support.config);
@@ -97,13 +269,27 @@ export class MediaCodecBridge {
     }
   }
 
+  flush(id, entry, status, timestamp = 0) {
+    this.pending = true;
+    void entry.decoder.flush().then(
+      () => { if (this.decoders.get(id) === entry) this.report(id, status, timestamp); },
+      () => { if (this.decoders.get(id) === entry) this.fail(id, 3); },
+    ).finally(() => { this.pending = false; });
+  }
+
   // Called on vsync. Only configure/flush yield, so an AU cannot overtake its
   // configuration. Hold a full decoder queue in Wasm until it has capacity.
   pump() {
-    if (this.closed || this.pending) return;
+    if (this.closed) return;
+    this.publishEvents();
+    const now = performance.now();
+    for (const entry of this.decoders.values()) {
+      while (entry.scheduled[0]?.time <= now) this.present(entry, entry.scheduled.shift().frame);
+    }
+    if (this.pending || this.notifications.length) return;
     const m = this.memory;
     for (let p; (p = this.requests.peek());) {
-      const action = m.u32(p), id = m.u32(p + 4);
+      const action = m.u32(p), id = m.u32(p + 4), flags = m.u32(p + 12);
       const entry = this.decoders.get(id);
       if (action === CodecAction.AU && entry?.decoder.decodeQueueSize >= 8) return;
       try {
@@ -111,33 +297,42 @@ export class MediaCodecBridge {
           case CodecAction.CONFIGURE: {
             let nameLen = 0;
             while (nameLen < 48 && m.bytes[p + 40 + nameLen]) ++nameLen;
-            const config = {
-              codec: nameLen ? m.utf8(p + 40, nameLen) : defaultCodecs[m.u32(p + 8)],
-              codedWidth: m.u32(p + 16), codedHeight: m.u32(p + 20), optimizeForLatency: true,
-            };
             const len = m.u32(p + 24);
-            if (len) config.description = m.bytes.slice(p + 88, p + 88 + len);
+            if (len > CODEC_AU_SIZE) throw new Error('Video configuration exceeds the ring slot');
+            const stream = decoderBitstream(m.u32(p + 8), flags, m.bytes.slice(p + 88, p + 88 + len));
+            const config = {
+              codec: nameLen ? m.utf8(p + 40, nameLen) : stream.codec,
+              codedWidth: m.u32(p + 16), codedHeight: m.u32(p + 20), optimizeForLatency: true,
+              hardwareAcceleration: 'prefer-hardware',
+            };
+            if (stream.description?.length) config.description = stream.description;
             this.pending = true;
-            void this.configure(id, config).finally(() => { this.pending = false; });
+            void this.configure(id, config, stream, !!(flags & CodecFlag.MANAGED_OUTPUT))
+              .finally(() => { this.pending = false; });
             break;
           }
           case CodecAction.AU: {
             if (!entry) break; // configure has already reported its fallback status
             const size = m.u32(p + 24), duration = m.u32(p + 28);
-            entry.decoder.decode(new this.platform.EncodedVideoChunk({
-              type: m.u32(p + 12) & 1 ? 'key' : 'delta',
-              timestamp: Number(m.i64(p + 32)), ...(duration ? { duration } : {}),
-              data: m.bytes.slice(p + 88, p + 88 + size),
-            }));
+            const timestamp = Number(m.i64(p + 32));
+            if (size > CODEC_AU_SIZE) throw new Error('Video access unit exceeds the ring slot');
+            if (size) {
+              const data = m.bytes.slice(p + 88, p + 88 + size);
+              const key = !!(flags & CodecFlag.KEY);
+              const au = normalizeAccessUnit(entry.stream, data, key);
+              entry.decoder.decode(new this.platform.EncodedVideoChunk({
+                type: au.key ? 'key' : 'delta', timestamp, ...(duration ? { duration } : {}), data: au.bytes,
+              }));
+            }
+            if (flags & CodecFlag.EOS) this.flush(id, entry, CodecStatus.EOS, timestamp);
             break;
           }
           case CodecAction.FLUSH:
-            if (!entry) break;
-            this.pending = true;
-            void entry.decoder.flush().then(
-              () => { if (!this.closed) this.report(id, CodecStatus.FLUSHED); },
-              () => { if (!this.closed) this.report(id, CodecStatus.ERROR, 0, 0, 0, 3); },
-            ).finally(() => { this.pending = false; });
+            if (entry) this.flush(id, entry, CodecStatus.FLUSHED);
+            break;
+          case CodecAction.RELEASE_OUTPUT:
+            if (entry) this.releaseOutput(entry, m.u32(p + 28), flags & CodecFlag.RENDER,
+              Number(m.i64(p + 32)) / 1000);
             break;
           case CodecAction.CLOSE:
             this.closeDecoder(id);
@@ -146,12 +341,11 @@ export class MediaCodecBridge {
         }
       } catch {
         this.pending = false;
-        ++this.telemetry.errors;
-        this.report(id, CodecStatus.ERROR, 0, 0, 0, 4);
+        this.fail(id, 4);
       } finally {
         this.requests.consume();
       }
-      if (this.pending) return;
+      if (this.pending || this.notifications.length) return;
     }
   }
 
@@ -160,6 +354,7 @@ export class MediaCodecBridge {
   dispose() {
     this.closed = true;
     for (const id of this.decoders.keys()) this.closeDecoder(id);
+    this.notifications.length = 0;
   }
 }
 
@@ -185,8 +380,7 @@ export class PcmAudioOutput {
   #closed = false;
   #error;
 
-  constructor(module) {
-    const offset = module._wa_guest_audio_ring?.() >>> 0;
+  constructor(module, offset = module._wa_guest_audio_ring?.() >>> 0) {
     const buffer = module.wasmMemory?.buffer;
     if (offset && typeof SharedArrayBuffer !== 'undefined' && buffer instanceof SharedArrayBuffer) {
       this.buffer = buffer;

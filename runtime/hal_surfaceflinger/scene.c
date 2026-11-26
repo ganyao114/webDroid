@@ -68,6 +68,16 @@ static int valid_layer(const wa_sf_layer_desc_t *d) {
            d->surface_kind <= WA_SF_SURFACE_VIDEO_DECODER;
 }
 
+void wa_sf_remove_inline_video(wa_sf_t *sf, uint32_t parent_id) {
+    for (uint32_t i = 0; i < WA_SF_MAX_LAYERS; ++i) {
+        wa_layer_state_t *layer = &sf->staged[i];
+        if (layer->desc.parent_id == parent_id && (layer->desc.flags & WA_SF_INLINE_VIDEO)) {
+            layer->desc = (wa_sf_layer_desc_t){0};
+            layer->size = 0;
+        }
+    }
+}
+
 int32_t wa_sf_set_layer(wa_sf_t *sf, const wa_sf_layer_desc_t *desc) {
     if (!sf || !desc || !valid_layer(desc))
         return WA_SF_INVALID;
@@ -79,8 +89,10 @@ int32_t wa_sf_set_layer(wa_sf_t *sf, const wa_sf_layer_desc_t *desc) {
         if (slot < 0)
             return WA_SF_FULL;
     }
-    if (sf->staged[slot].desc.surface_kind != desc->surface_kind)
+    if (sf->staged[slot].desc.surface_kind != desc->surface_kind) {
+        wa_sf_remove_inline_video(sf, desc->layer_id);
         sf->staged[slot].size = 0;
+    }
     sf->staged[slot].desc = *desc;
     return WA_SF_OK;
 }
@@ -92,6 +104,7 @@ int32_t wa_sf_remove_layer(wa_sf_t *sf, uint32_t id) {
         return WA_SF_STATE;
     int slot = wa_sf_find_layer(sf->staged, id);
     if (slot >= 0) {
+        wa_sf_remove_inline_video(sf, id);
         sf->staged[slot].desc = (wa_sf_layer_desc_t){0};
         sf->staged[slot].size = 0;
     }

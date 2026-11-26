@@ -136,13 +136,18 @@ static wa_codec_request_t *codec_slot(wa_sf_t *sf) {
 
 int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc,
                            const void *description, uint32_t size) {
-    if (!sf || !id || !desc || desc->codec < WA_CODEC_H264 || desc->codec > WA_CODEC_AV1 ||
+    if (!sf || !id || !desc || desc->codec < WA_CODEC_H264 || desc->codec > WA_CODEC_HEVC ||
         !desc->width || !desc->height || size > WA_CODEC_AU_CAPACITY || (size && !description) ||
-        (desc->flags & ~WA_CODEC_AVCC) ||
-        (desc->codec == WA_CODEC_H264 && !!(desc->flags & WA_CODEC_AVCC) != !!size) ||
-        (desc->codec != WA_CODEC_H264 && (desc->flags & WA_CODEC_AVCC)) ||
         !memchr(desc->codec_string, 0, WA_CODEC_NAME_CAPACITY))
         return WA_SF_INVALID;
+    uint32_t format = desc->flags & ~WA_CODEC_MANAGED_OUTPUT;
+    if (desc->codec == WA_CODEC_H264 || desc->codec == WA_CODEC_HEVC) {
+        uint32_t record = desc->codec == WA_CODEC_H264 ? WA_CODEC_AVCC : WA_CODEC_HVCC;
+        if (!!format != !!size || (format && format != record && format != WA_CODEC_PARAMETER_SETS))
+            return WA_SF_INVALID;
+    } else if (format) {
+        return WA_SF_INVALID;
+    }
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
         return WA_SF_FULL;
@@ -162,7 +167,8 @@ int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc
 
 int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
                         int64_t timestamp_us, uint32_t duration_us, uint32_t flags) {
-    if (!sf || !id || !au || !size || size > WA_CODEC_AU_CAPACITY || (flags & ~WA_CODEC_KEY_FRAME))
+    if (!sf || !id || (size ? !au : !(flags & WA_CODEC_END_OF_STREAM)) ||
+        size > WA_CODEC_AU_CAPACITY || (flags & ~(WA_CODEC_KEY_FRAME | WA_CODEC_END_OF_STREAM)))
         return WA_SF_INVALID;
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
@@ -173,7 +179,8 @@ int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
     slot->byte_size = size;
     slot->duration_us = duration_us;
     slot->timestamp_us = timestamp_us;
-    memcpy(slot->data, au, size);
+    if (size)
+        memcpy(slot->data, au, size);
     ring_publish(&sf->codec_requests.header);
     return WA_SF_OK;
 }
@@ -195,6 +202,34 @@ int32_t wa_codec_poll(wa_sf_t *sf, wa_codec_event_t *event) {
         return WA_SF_INVALID;
     wa_codec_events_t *r = &sf->codec_events;
     return ring_poll(&r->header, r->entries, WA_CODEC_EVENT_CAPACITY, sizeof(*event), event);
+}
+
+int32_t wa_codec_release_output(wa_sf_t *sf, uint32_t id, uint32_t token,
+                                uint32_t render, int64_t delay_us) {
+    if (!sf || !id || !token || delay_us < 0)
+        return WA_SF_INVALID;
+    wa_codec_request_t *slot = codec_slot(sf);
+    if (!slot)
+        return WA_SF_FULL;
+    slot->action = WA_CODEC_RELEASE_OUTPUT;
+    slot->decoder_id = id;
+    slot->duration_us = token;
+    slot->timestamp_us = delay_us;
+    slot->flags = render ? WA_CODEC_RENDER : 0;
+    ring_publish(&sf->codec_requests.header);
+    return WA_SF_OK;
+}
+
+int32_t wa_codec_push_event(wa_sf_t *sf, const wa_codec_event_t *event) {
+    if (!sf || !event || !event->decoder_id)
+        return WA_SF_INVALID;
+    wa_codec_events_t *r = &sf->codec_events;
+    wa_codec_event_t *slot = ring_write(&r->header, r->entries, WA_CODEC_EVENT_CAPACITY, sizeof(*slot));
+    if (!slot)
+        return WA_SF_FULL;
+    *slot = *event;
+    ring_publish(&r->header);
+    return WA_SF_OK;
 }
 
 wa_webview_requests_t *wa_sf_webview_requests(wa_sf_t *sf) {

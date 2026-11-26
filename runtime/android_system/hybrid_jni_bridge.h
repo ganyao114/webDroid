@@ -25,6 +25,8 @@ class HybridJniBridge {
     std::optional<interp::Value> Invoke(interp::Method& method, interp::Object* receiver,
                                         std::span<const interp::Value> args);
     std::unique_ptr<interp::DirectBufferMemory> AllocateMemory(size_t size);
+    JNIEnv* MediaEnvironment();
+    jobject NativeWindowSurface(uint64_t window);
 
   private:
     enum class Slot : uint16_t;

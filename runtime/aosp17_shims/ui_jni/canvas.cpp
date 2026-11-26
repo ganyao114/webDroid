@@ -453,6 +453,8 @@ void RegisterCanvas(interp::Vm& vm) {
              Method<DrawText>(vm, "nativeDrawText", "(Ljava/lang/String;FFFIIII)V"),
              Method<DrawBitmap>(vm, "nativeDrawBitmap", "([IIIJIZFFFFFFFFFIF)V"),
              Method<DrawGradient>(vm, "nativeDrawGradient", "(FFFFFIIF)V"));
+    RegisterIfDeclared(vm, "android/graphics/SurfaceTexture",
+        Method<DrawVideoFrame>(vm, "nativeDrawEmbeddedVideo", "(JIIIIZI)Z"));
     RegisterPaint(vm);
     RegisterTypeface(vm);
     RegisterPaintEffects(vm);

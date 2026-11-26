@@ -165,6 +165,7 @@ class SurfaceFlingerCompositor {
     this.webview?.pump();
     this.codec.pump();
     this.onVsync?.();
+    this.codec.pump();
     const p = this.module._wa_sf_frame_acquire(this.scene);
     if (!p) return false;
     try {
@@ -255,6 +256,7 @@ class SurfaceFlingerCompositor {
       bitmap_uploads: this.renderer.textures.bitmapUploads,
       draw_calls: this.drawCalls, input_dropped: this.input.ring.dropped,
       ...this.codec.telemetry,
+      videoUploads: this.renderer.textures.videoUploads,
     };
   }
 
