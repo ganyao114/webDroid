@@ -1,0 +1,190 @@
+--- a/libcore/ojluni/src/main/java/java/util/Currency.java
++++ b/libcore/ojluni/src/main/java/java/util/Currency.java
+@@ -41,7 +41,6 @@
+ 
+ import sun.util.logging.PlatformLogger;
+ 
+-import libcore.icu.ICU;
+ 
+ // BEGIN Android-changed: Removed docs about superseding runtime currency data.
+ // Doing so via a properties file is not supported on Android.
+@@ -94,7 +93,6 @@
+      *
+      private final transient int numericCode;
+      */
+-    private transient final android.icu.util.Currency icuCurrency;
+     // END Android-changed: Use ICU.
+ 
+ 
+@@ -258,10 +256,16 @@
+         this.numericCode = numericCode;
+     }
+     */
+-    private Currency(android.icu.util.Currency icuCurrency) {
+-        this.icuCurrency = icuCurrency;
+-        this.currencyCode = icuCurrency.getCurrencyCode();
+-    }
++    private Currency(String currencyCode) {
++        this.currencyCode = currencyCode;
++    }
++
++    private static native boolean isHostedCurrencyCode(String code);
++    private static native String hostedCurrencyForCountry(String country);
++    private static native String[] hostedCurrencyCodes();
++    private static native String hostedCurrencyName(String code, String locale, boolean symbol);
++    private static native int hostedCurrencyDigits(String code);
++    private static native int hostedCurrencyNumericCode(String code);
+     // END Android-changed: Use ICU.
+ 
+     /**
+@@ -280,50 +284,10 @@
+         if (instance != null) {
+             return instance;
+         }
+-        android.icu.util.Currency icuInstance =
+-                  android.icu.util.Currency.getInstance(currencyCode);
+-        if (icuInstance == null) {
+-            return null;
+-        }
+-        /*
+-        if (defaultFractionDigits == Integer.MIN_VALUE) {
+-            // Currency code not internally generated, need to verify first
+-            // A currency code must have 3 characters and exist in the main table
+-            // or in the list of other currencies.
+-            boolean found = false;
+-            if (currencyCode.length() != 3) {
+-                throw new IllegalArgumentException();
+-            }
+-            char char1 = currencyCode.charAt(0);
+-            char char2 = currencyCode.charAt(1);
+-            int tableEntry = getMainTableEntry(char1, char2);
+-            if ((tableEntry & COUNTRY_TYPE_MASK) == SIMPLE_CASE_COUNTRY_MASK
+-                    && tableEntry != INVALID_COUNTRY_ENTRY
+-                    && currencyCode.charAt(2) - 'A' == (tableEntry & SIMPLE_CASE_COUNTRY_FINAL_CHAR_MASK)) {
+-                defaultFractionDigits = (tableEntry & SIMPLE_CASE_COUNTRY_DEFAULT_DIGITS_MASK) >> SIMPLE_CASE_COUNTRY_DEFAULT_DIGITS_SHIFT;
+-                numericCode = (tableEntry & NUMERIC_CODE_MASK) >> NUMERIC_CODE_SHIFT;
+-                found = true;
+-            } else { //special case
+-                int[] fractionAndNumericCode = SpecialCaseEntry.findEntry(currencyCode);
+-                if (fractionAndNumericCode != null) {
+-                    defaultFractionDigits = fractionAndNumericCode[0];
+-                    numericCode = fractionAndNumericCode[1];
+-                    found = true;
+-                }
+-            }
+-
+-            if (!found) {
+-                OtherCurrencyEntry ocEntry = OtherCurrencyEntry.findEntry(currencyCode);
+-                if (ocEntry == null) {
+-                    throw new IllegalArgumentException();
+-                }
+-                defaultFractionDigits = ocEntry.fraction;
+-                numericCode = ocEntry.numericCode;
+-            }
+-        }
+-        */
+-
+-        Currency currencyVal = new Currency(icuInstance);
++        if (!isHostedCurrencyCode(currencyCode)) {
++            throw new IllegalArgumentException("Unsupported ISO 4217 currency: " + currencyCode);
++        }
++        Currency currencyVal = new Currency(currencyCode);
+         // END Android-changed: Use ICU.
+         instance = instances.putIfAbsent(currencyCode, currencyVal);
+         return (instance != null ? instance : currencyVal);
+@@ -410,8 +374,6 @@
+         }
+         */
+         String country = locale.getCountry();
+-        android.icu.util.Currency icuInstance =
+-                android.icu.util.Currency.getInstance(locale);
+         // Unknown historical reason to append variant to country code. The API documentation
+         // does not mention the effect of locale variant. The actual effect here is throwing
+         // IllegalArgumentException because the code like FR_EURO is not a valid country code.
+@@ -420,16 +382,9 @@
+                 variant.equals("PREEURO"))) {
+             country = country + "_" + variant;
+         }
+-        if (!ICU.isIsoCountry(country)) {
+-            // Throws IllegalArgumentException as required by the API documentation.
+-            throw new IllegalArgumentException("Unsupported ISO 3166 country: " + locale);
+-        }
+-        String currencyCode = ICU.getCurrencyCode(country);
+-        if (currencyCode == null || icuInstance == null ||
+-                icuInstance.getCurrencyCode().equals("XXX")) { // XXX is not a real currency.
+-            return null;
+-        }
+-        return getInstance(currencyCode);
++        String currencyCode = hostedCurrencyForCountry(country);
++        return currencyCode == null || currencyCode.equals("XXX")
++                ? null : getInstance(currencyCode);
+         // END Android-changed: Use ICU.
+     }
+ 
+@@ -490,15 +445,8 @@
+                 }
+                 */
+                 available = new HashSet<>();
+-                Set<android.icu.util.Currency> icuAvailableCurrencies
+-                        = android.icu.util.Currency.getAvailableCurrencies();
+-                for (android.icu.util.Currency icuCurrency : icuAvailableCurrencies) {
+-                    Currency currency = getInstance(icuCurrency.getCurrencyCode());
+-                    if (currency == null) {
+-                        currency = new Currency(icuCurrency);
+-                        instances.put(currency.currencyCode, currency);
+-                    }
+-                    available.add(currency);
++                for (String code : hostedCurrencyCodes()) {
++                    available.add(getInstance(code));
+                 }
+                 // END Android-changed: Use ICU.
+             }
+@@ -568,7 +516,7 @@
+         if (locale == null) {
+             throw new NullPointerException("locale == null");
+         }
+-        return icuCurrency.getSymbol(locale);
++        return hostedCurrencyName(currencyCode, locale.toLanguageTag(), true);
+         // END Android-changed: Use ICU.
+     }
+ 
+@@ -586,10 +534,10 @@
+     public int getDefaultFractionDigits() {
+         // BEGIN Android-changed: Use ICU.
+         // return defaultFractionDigits;
+-        if (icuCurrency.getCurrencyCode().equals("XXX")) {
++        if (currencyCode.equals("XXX")) {
+             return -1;
+         }
+-        return icuCurrency.getDefaultFractionDigits();
++        return hostedCurrencyDigits(currencyCode);
+         // END Android-changed: Use ICU.
+     }
+ 
+@@ -602,7 +550,7 @@
+     public int getNumericCode() {
+         // Android-changed: Use ICU.
+         // return numericCode;
+-        return icuCurrency.getNumericCode();
++        return hostedCurrencyNumericCode(currencyCode);
+     }
+ 
+     /**
+@@ -678,7 +626,7 @@
+         // use currency code as symbol of last resort
+         return currencyCode;
+         */
+-        return icuCurrency.getDisplayName(Objects.requireNonNull(locale));
++        return hostedCurrencyName(currencyCode, Objects.requireNonNull(locale).toLanguageTag(), false);
+     }
+ 
+     /**
+@@ -690,7 +638,7 @@
+     public String toString() {
+         // Android-changed: Use ICU.
+         // return currencyCode;
+-        return icuCurrency.toString();
++        return currencyCode;
+     }
+ 
+     /**

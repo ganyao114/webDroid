@@ -44,8 +44,8 @@ inline std::string State() {
 
 class Foreground {
   public:
-    Foreground(const char* framework, const char* fallback, const char* resources) {
-        Check(wa_system_app_create(480, 800, 160, "en-US"), "Create foreground process");
+    Foreground(const char* framework, const char* fallback, const char* resources, const char* locale = "en-US") {
+        Check(wa_system_app_create(480, 800, 160, locale), "Create foreground process");
         try {
             Load(framework, wa_system_app_load_framework_dex);
             Load(fallback, wa_system_app_load_framework_fallback_dex);

@@ -84,6 +84,12 @@ void PublishEnvironment(wa_dbt& dbt, const std::map<std::string, uint64_t, std::
     state.environ_array = std::exchange(array.address, 0);
 }
 
+uint64_t EnvironmentValueAddress(const wa_dbt& dbt, std::string_view key) {
+    const auto& entries = dbt.bionic->environment;
+    const auto found = entries.find(key);
+    return found == entries.end() ? 0 : found->second + key.size() + 1;
+}
+
 enum class Environment { Get, Set, Unset };
 template <Environment op> void Env(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
@@ -94,38 +100,25 @@ template <Environment op> void Env(wa_host_call_ctx_t& ctx) {
             Fail(ctx, EINVAL);
         return;
     }
-    auto& entries = dbt.bionic->environment;
-    const auto existing = entries.find(key);
-    const auto old = existing == entries.end() ? 0 : existing->second;
     if constexpr (op == Environment::Get) {
-        if (old)
-            ctx.ret0 = old + key.size() + 1;
+        ctx.ret0 = EnvironmentValueAddress(dbt, key);
+    } else if constexpr (op == Environment::Set) {
+        const auto value = mem.String(ctx.args[1]);
+        SetGuestEnvironment(dbt, key, value, ctx.args[2] != 0);
     } else {
-        auto updated = entries;
-        uint64_t added = 0;
-        if constexpr (op == Environment::Set) {
-            if (old && !ctx.args[2])
-                return;
-            added = CopyString(dbt, key + "=" + mem.String(ctx.args[1]));
-            updated[key] = added;
-        } else {
-            if (!old)
-                return;
-            updated.erase(key);
-        }
-        try {
-            PublishEnvironment(dbt, updated);
-        } catch (...) {
-            FreeGuest(dbt, added);
-            throw;
-        }
-        entries.swap(updated);
-        FreeGuest(dbt, old);
+        SetGuestEnvironment(dbt, key, std::nullopt, false);
     }
 }
 
 void Sysconf(wa_host_call_ctx_t& ctx) {
-    switch (ctx.args[0]) {
+    const auto name = static_cast<int32_t>(ctx.args[0]);
+    // AArch64 Bionic derives L1 line sizes from CTR_EL0 and leaves the other
+    // cache selectors unspecified. The DBT reports 64-byte guest cache lines.
+    if (ctx.arch == WA_ARCH_ARM64 && name >= 0x008f && name <= 0x009d) {
+        ctx.ret0 = name == 0x0091 || name == 0x0094 ? 64 : 0;
+        return;
+    }
+    switch (name) {
     case 0x0006:
         ctx.ret0 = 100;
         break; // _SC_CLK_TCK
@@ -435,25 +428,46 @@ void GetGroup(wa_host_call_ctx_t& ctx) {
     mem.WriteWord(result, record);
 }
 
-void ResourceLimits(wa_host_call_ctx_t& ctx) {
+template<bool Set> void ResourceLimits(wa_host_call_ctx_t& ctx) {
     constexpr int resources[]{RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE,
                              RLIMIT_RSS, RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS};
-    if (ctx.args[0] >= std::size(resources)) return Fail(ctx, EINVAL);
-    struct rlimit limit{};
-    if (ctx.args[0] == 3) {
-        limit = {ctx.dbt->running->stack_size, 32 * 1024 * 1024};
-    } else if (ctx.args[0] == 9) {
-        limit = {UINT32_MAX, UINT32_MAX};
-    } else if (getrlimit(resources[ctx.args[0]], &limit) < 0) {
-        return PosixResult(ctx, -1);
+    constexpr unsigned kStack = 3, kCore = 4, kAddressSpace = 9;
+    const auto resource = ctx.args[0];
+    if (resource >= std::size(resources)) return Fail(ctx, EINVAL);
+    auto& core = ctx.dbt->bionic->core_limits;
+    if constexpr (Set) {
+        if (resource != kCore) return Fail(ctx, EOPNOTSUPP);
     }
     const GuestMemory mem(ctx);
     const uint64_t maximum = mem.width() == 8 ? UINT64_MAX : UINT32_MAX;
     const auto translate = [maximum](rlim_t value) {
         return value == RLIM_INFINITY ? maximum : std::min<uint64_t>(value, maximum);
     };
-    mem.WriteWord(ctx.args[1], translate(limit.rlim_cur));
-    mem.WriteWord(ctx.args[1] + mem.width(), translate(limit.rlim_max));
+    std::array<uint64_t, 2> limits;
+    if (resource == kCore && core) {
+        limits = *core;
+    } else {
+        struct rlimit limit{};
+        if (resource == kStack) {
+            limit = {ctx.dbt->running->stack_size, 32 * 1024 * 1024};
+        } else if (resource == kAddressSpace) {
+            limit = {UINT32_MAX, UINT32_MAX};
+        } else if (getrlimit(resources[resource], &limit) < 0) {
+            return PosixResult(ctx, -1);
+        }
+        limits = {translate(limit.rlim_cur), translate(limit.rlim_max)};
+    }
+    const auto address = ctx.args[1];
+    if constexpr (Set) {
+        const auto soft = mem.ReadWord(address), hard = mem.ReadWord(address + mem.width());
+        if (soft > hard) return Fail(ctx, EINVAL);
+        if (hard > limits[1]) return Fail(ctx, EPERM);
+        // Guest crash configuration belongs to this virtual process.
+        core = std::array{soft, hard};
+    } else {
+        mem.WriteWord(address, limits[0]);
+        mem.WriteWord(address + mem.width(), limits[1]);
+    }
 }
 
 void SystemInfo(wa_host_call_ctx_t& ctx) {
@@ -854,6 +868,12 @@ void Usage(wa_host_call_ctx_t& ctx) {
 }
 
 enum class SignalSet { Empty, Fill, Add, Del, Contains };
+constexpr unsigned kMaxGuestSignal = 64;
+
+void CurrentSignalRtMax(wa_host_call_ctx_t& ctx) {
+    ctx.ret0 = kMaxGuestSignal;
+}
+
 template <SignalSet op> void Sigset(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     if constexpr (op == SignalSet::Empty || op == SignalSet::Fill) {
@@ -901,7 +921,7 @@ template <bool Pthread> void Sigmask(wa_host_call_ctx_t& ctx) {
 template <bool Simple> void Sigaction(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto signo = ctx.args[0];
-    if (!signo || signo > 64 || signo == 9 || signo == 19)
+    if (!signo || signo > kMaxGuestSignal || signo == 9 || signo == 19)
         return Fail(ctx, EINVAL);
     auto& signal = ctx.dbt->bionic->signals[signo]; // handler, mask, flags
     auto replacement = signal;
@@ -1075,6 +1095,7 @@ void Syscall(wa_host_call_ctx_t& ctx) {
         return Tid(ctx);
     if (number == (arm ? 20 : 172))
         return Pid(ctx);
+    if (HandleTimerFdSyscall(ctx, number)) return;
     if (number != (arm ? 240 : 98))
         return Fail(ctx, ENOSYS);
     const GuestMemory mem(ctx);
@@ -1128,6 +1149,36 @@ void Syscall(wa_host_call_ctx_t& ctx) {
 }
 
 } // namespace
+
+std::optional<std::string> GetGuestEnvironment(wa_dbt& dbt, std::string_view name) {
+    std::lock_guard lock(dbt.mutex);
+    const auto address = EnvironmentValueAddress(dbt, name);
+    if (!address) return std::nullopt;
+    return GuestMemory(dbt.mmu, dbt.arch).String(address);
+}
+
+void SetGuestEnvironment(wa_dbt& dbt, std::string_view name,
+                         std::optional<std::string_view> value, bool overwrite) {
+    std::lock_guard lock(dbt.mutex);
+    auto& entries = dbt.bionic->environment;
+    const auto existing = entries.find(name);
+    if (existing != entries.end() ? (value && !overwrite) : !value) return;
+    const auto old = existing == entries.end() ? 0 : existing->second;
+    auto updated = entries;
+    std::optional<GuestBuffer> added;
+    if (value) {
+        const auto pair = std::string(name) + "=" + std::string(*value);
+        added.emplace(dbt, pair.size() + 1);
+        GuestMemory(dbt.mmu, dbt.arch).Write(added->address, pair.c_str(), pair.size() + 1);
+        updated.insert_or_assign(std::string(name), added->address);
+    } else {
+        updated.erase(updated.find(name));
+    }
+    PublishEnvironment(dbt, updated);
+    entries.swap(updated);
+    if (added) added->address = 0;
+    FreeGuest(dbt, old);
+}
 
 void WriteGuestTm(wa_dbt& dbt, uint64_t address, const struct tm& value) {
     const GuestMemory mem(dbt.mmu, dbt.arch);
@@ -1183,13 +1234,8 @@ void RegisterPosix(wa_dbt& dbt) {
         CheckGuest(RegisterData(dbt, "libc.so", name, address));
     mem.Write<int32_t>(globals + 6 * mem.width(), 1);
     mem.Write<int32_t>(globals + 7 * mem.width(), 1);
-    for (const auto* key : {"ANDROID_ROOT", "ANDROID_DATA", "PATH", "TMPDIR"}) {
-        const auto value = std::string_view(key) == "ANDROID_ROOT"   ? "/system"
-                           : std::string_view(key) == "ANDROID_DATA" ? "/data"
-                           : std::string_view(key) == "PATH"         ? "/system/bin:/system/xbin"
-                                                                     : "/tmp";
-        state.environment.emplace(key, CopyString(dbt, std::string(key) + "=" + value));
-    }
+    for (const auto& [name, value] : kAndroidEnvironment)
+        state.environment.emplace(name, CopyString(dbt, std::string(name) + "=" + std::string(value)));
     PublishEnvironment(dbt, state.environment);
     wa_host_call_ctx_t context{.dbt = &dbt, .mmu = dbt.mmu, .arch = dbt.arch};
     SetTimezone(context);
@@ -1236,7 +1282,8 @@ void RegisterPosix(wa_dbt& dbt) {
         {"setgid", Dispatch<SetUid>},
         {"setgroups", Dispatch<SetGroups>},
         {"getgrgid_r", Dispatch<GetGroup>},
-        {"getrlimit", Dispatch<ResourceLimits>},
+        {"getrlimit", Dispatch<ResourceLimits<false>>},
+        {"setrlimit", Dispatch<ResourceLimits<true>>},
         {"sysinfo", Dispatch<SystemInfo>},
         {"nice", Dispatch<Nice>},
         {"getpriority", Dispatch<ProcessPriority<false>>},
@@ -1287,6 +1334,7 @@ void RegisterPosix(wa_dbt& dbt) {
         {"getpwnam", Dispatch<Passwd<false>>},
         {"getpwuid_r", Dispatch<Passwd<true>>},
         {"getrusage", Dispatch<Usage>},
+        {"__libc_current_sigrtmax", Dispatch<CurrentSignalRtMax>},
         {"sigemptyset", Dispatch<Sigset<SignalSet::Empty>>},
         {"sigfillset", Dispatch<Sigset<SignalSet::Fill>>},
         {"sigaddset", Dispatch<Sigset<SignalSet::Add>>},

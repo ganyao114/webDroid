@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -238,7 +239,7 @@ static jboolean poll_timer(JNIEnv* env, jclass unused) {
         return JNI_FALSE;
     ALooper_wake(looper);
     if (ALooper_pollOnce(0, NULL, NULL, NULL) != ALOOPER_POLL_WAKE) return JNI_FALSE;
-    const int timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    const int timer = syscall(SYS_timerfd_create, CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     if (timer < 0) return JNI_FALSE;
     const struct itimerspec time = {.it_value = {.tv_nsec = 2000000}};
     int ready = -1, events = 0;

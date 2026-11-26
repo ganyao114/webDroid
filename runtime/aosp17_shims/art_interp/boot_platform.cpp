@@ -1,29 +1,72 @@
 #include "boot.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <limits>
 #include <numbers>
+#include <netdb.h>
+#include <poll.h>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <android-base/properties.h>
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
 #endif
 
 #include "interpreter/safe_math.h"
 #include "software_raster.h"
 
 namespace wa::interp {
+
+PlatformMemoryStats GetPlatformMemoryStats() {
+#if defined(__EMSCRIPTEN__)
+  const auto total = static_cast<int64_t>(emscripten_get_heap_size());
+  const auto used = reinterpret_cast<uintptr_t>(sbrk(0));
+  const auto free = total - std::min<uint64_t>(used, total);
+  return {total, static_cast<int64_t>(free), static_cast<int64_t>(free)};
+#elif defined(__APPLE__)
+  const auto page_size = std::max(0L, sysconf(_SC_PAGESIZE));
+  const auto total = static_cast<int64_t>(std::max(0L, sysconf(_SC_PHYS_PAGES))) * page_size;
+  vm_statistics64_data_t info{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const auto host = mach_host_self();
+  const auto status = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&info), &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (status != KERN_SUCCESS) return {.total = total};
+  // Mach includes speculative pages in free_count.
+  const auto free = static_cast<int64_t>(info.free_count - std::min(info.free_count, info.speculative_count)) * page_size;
+  const auto available = (static_cast<int64_t>(info.free_count) + info.inactive_count) * page_size;
+  return {total, std::min(free, total), std::min(available, total)};
+#elif defined(__linux__)
+  struct sysinfo info{};
+  if (sysinfo(&info) != 0) return {};
+  const auto total = static_cast<int64_t>(info.totalram) * info.mem_unit;
+  const auto free = static_cast<int64_t>(info.freeram) * info.mem_unit;
+  const auto available = free + static_cast<int64_t>(info.bufferram) * info.mem_unit;
+  return {total, std::min(free, total), std::min(available, total)};
+#else
+  return {};
+#endif
+}
+
 namespace {
 
 Value ArrayCopy(Runtime& vm, Object*, Values args) {
@@ -105,6 +148,18 @@ void InstallMath(ClassLinker& cl, std::string_view descriptor) {
       [](Runtime&, Object*, Values a) { return Value::Float(std::fabs(a[0].f())); });
   cl.AddMethod(math, "abs", "(D)D", art::kAccStatic,
       [](Runtime&, Object*, Values a) { return Value::Double(std::fabs(a[0].d())); });
+  const auto ulp = [](auto value) {
+    using Float = decltype(value);
+    using Limits = std::numeric_limits<Float>;
+    value = std::fabs(value);
+    if (!std::isfinite(value)) return value;
+    if (value < Limits::min()) return Limits::denorm_min();
+    return std::ldexp(Float{1}, std::ilogb(value) - (Limits::digits - 1));
+  };
+  cl.AddMethod(math, "ulp", "(F)F", art::kAccStatic,
+      [ulp](Runtime&, Object*, Values a) { return Value::Float(ulp(a[0].f())); });
+  cl.AddMethod(math, "ulp", "(D)D", art::kAccStatic,
+      [ulp](Runtime&, Object*, Values a) { return Value::Double(ulp(a[0].d())); });
   for (bool max : {false, true}) {
     const auto name = max ? "max" : "min";
     cl.AddMethod(math, name, "(II)I", art::kAccStatic, [max](Runtime&, Object*, Values a) {
@@ -208,12 +263,366 @@ Value LoadNativeForClass(Runtime& vm, Object* cls, Object* name) {
   return LoadNativeName(vm, loader, name);
 }
 
+struct SocketAddress {
+  sockaddr_storage storage{};
+  socklen_t length = 0;
+
+  sockaddr* Address() { return reinterpret_cast<sockaddr*>(&storage); }
+  const sockaddr* Address() const { return reinterpret_cast<const sockaddr*>(&storage); }
+};
+
+SocketAddress MakeSocketAddress(Runtime& vm, Object* bytes, int port, uint32_t scope) {
+  auto& array = vm.NonNull(bytes);
+  const auto count = vm.ArrayLength(array);
+  SocketAddress result;
+  const auto copy = [&](void* address) {
+    auto* output = static_cast<uint8_t*>(address);
+    for (size_t i = 0; i < count; ++i) output[i] = vm.ArrayElement(array, i).i();
+  };
+  if (count == sizeof(in_addr)) {
+    sockaddr_in ip{};
+    ip.sin_family = AF_INET;
+    ip.sin_port = htons(port);
+#ifdef __APPLE__
+    ip.sin_len = sizeof(ip);
+#endif
+    copy(&ip.sin_addr);
+    result.length = sizeof(ip);
+    std::memcpy(&result.storage, &ip, sizeof(ip));
+  } else if (count == sizeof(in6_addr)) {
+    sockaddr_in6 ip{};
+    ip.sin6_family = AF_INET6;
+    ip.sin6_port = htons(port);
+    ip.sin6_scope_id = scope;
+#ifdef __APPLE__
+    ip.sin6_len = sizeof(ip);
+#endif
+    copy(&ip.sin6_addr);
+    result.length = sizeof(ip);
+    std::memcpy(&result.storage, &ip, sizeof(ip));
+  } else {
+    vm.Fail("Ljava/net/UnknownHostException;", "Invalid IP address length");
+  }
+  return result;
+}
+
+SocketAddress ReadSocketAddress(Runtime& vm, Object* address, int port) {
+  RootScope roots(vm, {}, address);
+  auto* bytes = roots.Hold(CallVirtual(vm, address, "getAddress", "()[B").ref());
+  const auto scope = address->type->descriptor == "Ljava/net/Inet6Address;"
+      ? CallVirtual(vm, address, "getScopeId", "()I").i() : 0;
+  return MakeSocketAddress(vm, bytes, port, scope);
+}
+
+Value NewInetAddress(Runtime& vm, const sockaddr& address, Object* hostname) {
+  const bool ipv6 = address.sa_family == AF_INET6;
+  const size_t length = ipv6 ? sizeof(in6_addr) : sizeof(in_addr);
+  const auto* ip6 = reinterpret_cast<const sockaddr_in6*>(&address);
+  const auto* ip4 = reinterpret_cast<const sockaddr_in*>(&address);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(ipv6
+      ? static_cast<const void*>(&ip6->sin6_addr) : static_cast<const void*>(&ip4->sin_addr));
+  RootScope roots(vm, {}, hostname);
+  auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[B"), length));
+  for (size_t i = 0; i < length; ++i) vm.StoreArrayElement(*array, i, Value::Int(bytes[i]));
+  auto& type = vm.linker.Resolve("Ljava/net/InetAddress;");
+  auto& method = vm.linker.FindMethod(type, "getByAddress", "(Ljava/lang/String;[BI)Ljava/net/InetAddress;", true);
+  const int scope = ipv6 && ip6->sin6_scope_id ? static_cast<int>(ip6->sin6_scope_id) : -1;
+  const Value args[]{Value::Ref(hostname), Value::Ref(array), Value::Int(scope)};
+  return vm.Invoke(method, nullptr, args);
+}
+
+Value LookupInetAddress(Runtime& vm, Object* hostname, bool numeric, int32_t network) {
+  constexpr auto unknown = "Ljava/net/UnknownHostException;";
+  if (network != 0) vm.Fail(unknown, "The specified Android network is unavailable");
+  if (numeric && !hostname) return {};
+  const auto host = EncodeUtf8(vm.NonNull(hostname).text);
+  if (host.empty() || host.contains('\0')) {
+    if (numeric) return {};
+    vm.Fail(unknown, "Invalid host name");
+  }
+  if (numeric && !host.contains(':')) {
+    sockaddr_in ipv4{};
+    ipv4.sin_family = AF_INET;
+    if (inet_pton(AF_INET, host.c_str(), &ipv4.sin_addr) != 1) return {};
+    return NewInetAddress(vm, reinterpret_cast<const sockaddr&>(ipv4), nullptr);
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = numeric ? AI_NUMERICHOST : AI_ADDRCONFIG;
+  addrinfo* raw = nullptr;
+  const auto status = getaddrinfo(host.c_str(), nullptr, &hints, &raw);
+  const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> list(raw, freeaddrinfo);
+  if (status) {
+    if (numeric) return {};
+    if (status == EAI_SYSTEM && (errno == EACCES || errno == EPERM))
+      vm.Fail("Ljava/lang/SecurityException;", "Hostname lookup permission denied");
+    vm.Fail(unknown, host + ": " + gai_strerror(status));
+  }
+  std::vector<const sockaddr*> addresses;
+  for (auto* entry = list.get(); entry; entry = entry->ai_next) {
+    if (!entry->ai_addr) continue;
+    const auto family = entry->ai_family;
+    if ((family == AF_INET && entry->ai_addrlen >= sizeof(sockaddr_in)) ||
+        (family == AF_INET6 && entry->ai_addrlen >= sizeof(sockaddr_in6))) {
+      addresses.push_back(entry->ai_addr);
+    }
+  }
+  if (addresses.empty()) {
+    if (numeric) return {};
+    vm.Fail(unknown, host);
+  }
+  if (numeric) return NewInetAddress(vm, *addresses.front(), nullptr);
+  RootScope roots(vm, {}, hostname);
+  auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/net/InetAddress;"), addresses.size()));
+  for (size_t i = 0; i < addresses.size(); ++i) vm.StoreArrayElement(
+      *array, i, NewInetAddress(vm, *addresses[i], hostname));
+  return Value::Ref(array);
+}
+
+bool ProbeInetAddress(Runtime& vm, Values args, bool icmp) {
+  const auto destination = ReadSocketAddress(vm, args[0].ref(), icmp ? 0 : 7);
+  const auto family = destination.Address()->sa_family;
+  const bool ipv6 = family == AF_INET6;
+  const auto ttl = args[3].i();
+  const auto timeout = args[2].i();
+  struct Socket {
+    int fd;
+    ~Socket() { if (fd >= 0) close(fd); }
+  } socket{::socket(family, icmp ? SOCK_DGRAM : SOCK_STREAM,
+                    icmp ? (ipv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP) : 0)};
+  if (socket.fd < 0) return false;
+  if (ttl > 0 && setsockopt(socket.fd, ipv6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                            ipv6 ? IPV6_UNICAST_HOPS : IP_TTL, &ttl, sizeof(ttl)) < 0) return false;
+  if (args[1].ref()) {
+    const auto source = ReadSocketAddress(vm, args[1].ref(), 0);
+    if (bind(socket.fd, source.Address(), source.length) < 0) return false;
+  }
+  if (!icmp) {
+    if (fcntl(socket.fd, F_SETFL, O_NONBLOCK) < 0) return false;
+    if (connect(socket.fd, destination.Address(), destination.length) == 0) return true;
+    if (errno == ECONNREFUSED) return true;
+    if (errno != EINPROGRESS && errno != EWOULDBLOCK) return false;
+    pollfd ready{socket.fd, POLLOUT, 0};
+    if (poll(&ready, 1, timeout) <= 0) return false;
+    int error = 0;
+    socklen_t length = sizeof(error);
+    return getsockopt(socket.fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 &&
+        (error == 0 || error == ECONNREFUSED);
+  }
+
+  // ICMP datagram sockets let the host kernel manage the echo identifier.
+  std::array<uint8_t, 8> packet{static_cast<uint8_t>(ipv6 ? 128 : 8), 0, 0, 0, 0, 0, 0, 1};
+  if (!ipv6) {
+    const auto checksum = static_cast<uint16_t>(~((packet[0] << 8) + packet[7]));
+    packet[2] = checksum >> 8;
+    packet[3] = checksum;
+  }
+  if (sendto(socket.fd, packet.data(), packet.size(), 0, destination.Address(), destination.length)
+      != static_cast<ssize_t>(packet.size())) return false;
+  pollfd ready{socket.fd, POLLIN, 0};
+  if (poll(&ready, 1, timeout) <= 0) return false;
+  std::array<uint8_t, 128> response{};
+  const auto received = recv(socket.fd, response.data(), response.size(), MSG_DONTWAIT);
+  const auto offset = !ipv6 && response[0] >> 4 == 4 ? (response[0] & 15) * 4 : 0;
+  return received >= offset + 8 && response[offset] == (ipv6 ? 129 : 0) &&
+      response[offset + 1] == 0 && response[offset + 6] == 0 && response[offset + 7] == 1;
+}
+
+void InstallInetAddresses(ClassLinker& cl) {
+  constexpr auto implementation = "Ljava/net/Inet6AddressImpl;";
+  cl.AddBootNative(implementation, "lookupHostedAddresses", "(Ljava/lang/String;I)[Ljava/net/InetAddress;",
+      [](Runtime& vm, Object*, Values args) { return LookupInetAddress(vm, args[0].ref(), false, args[1].i()); });
+  cl.AddBootNative("Llibcore/net/InetAddressUtils;", "parseNumericAddressNoThrow",
+      "(Ljava/lang/String;)Ljava/net/InetAddress;",
+      [](Runtime& vm, Object*, Values args) { return LookupInetAddress(vm, args[0].ref(), true, 0); });
+  cl.AddBootNative("Ljava/net/InetAddress;", "getHostedHostName", "()Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values) {
+        std::array<char, 256> host{};
+        if (gethostname(host.data(), host.size() - 1)) vm.Fail("Ljava/net/UnknownHostException;");
+        return StringValue(vm, host.data());
+      });
+  cl.AddBootNative(implementation, "getHostByAddr0", "([B)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto address = MakeSocketAddress(vm, args[0].ref(), 0, 0);
+        std::array<char, NI_MAXHOST> host{};
+        const auto status = getnameinfo(address.Address(), address.length, host.data(), host.size(),
+                                        nullptr, 0, NI_NAMEREQD);
+        if (status) vm.Fail("Ljava/net/UnknownHostException;", gai_strerror(status));
+        return StringValue(vm, host.data());
+      });
+  cl.AddBootNative("Ljava/net/Inet6Address;", "formatHostedAddress", "([B)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto socket = MakeSocketAddress(vm, args[0].ref(), 0, 0);
+        const auto& address = reinterpret_cast<const sockaddr_in6&>(socket.storage).sin6_addr;
+        std::array<char, INET6_ADDRSTRLEN> host{};
+        if (!inet_ntop(AF_INET6, &address, host.data(), host.size())) vm.Fail("Ljava/lang/IllegalStateException;");
+        return StringValue(vm, host.data());
+      });
+  for (const bool icmp : {false, true}) {
+    cl.AddBootNative(implementation, icmp ? "icmpHostedAddress" : "probeHostedAddress",
+        "(Ljava/net/InetAddress;Ljava/net/InetAddress;II)Z",
+        [icmp](Runtime& vm, Object*, Values args) { return Value::Int(ProbeInetAddress(vm, args, icmp)); });
+  }
+}
+
+template<typename Function>
+Function HostIcuApi(Runtime& vm, const char* name) {
+#if defined(__APPLE__)
+  static void* const icu = dlopen("/usr/lib/libicucore.A.dylib", RTLD_LOCAL | RTLD_LAZY);
+  if (icu) {
+    if (auto* symbol = dlsym(icu, name)) return reinterpret_cast<Function>(symbol);
+  }
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  static void* const icu = dlopen("libicuuc.so", RTLD_LOCAL | RTLD_LAZY);
+  if (icu) {
+    if (auto* symbol = dlsym(icu, name)) return reinterpret_cast<Function>(symbol);
+    // Linux ICU prefixes exported entry points with the library's major ABI suffix.
+    static const auto suffix = [] {
+      for (int version = 40; version <= 120; ++version) {
+        const auto suffix = "_" + std::to_string(version);
+        if (dlsym(icu, ("u_getVersion" + suffix).c_str())) return suffix;
+      }
+      return std::string{};
+    }();
+    if (!suffix.empty()) {
+      if (auto* symbol = dlsym(icu, (name + suffix).c_str())) return reinterpret_cast<Function>(symbol);
+    }
+  }
+#endif
+  vm.Fail("Ljava/lang/UnsupportedOperationException;", std::string("Host ICU is unavailable for ") + name);
+}
+
+void InstallIdn(ClassLinker& cl) {
+  auto& type = cl.Define("Ljava/net/IDN;", kObject, art::kAccFinal);
+  cl.AddField(type, "ALLOW_UNASSIGNED", "I", true, Value::Int(1)).flags |= art::kAccFinal;
+  cl.AddField(type, "USE_STD3_ASCII_RULES", "I", true, Value::Int(2)).flags |= art::kAccFinal;
+  for (bool ascii : {true, false}) {
+    const Builtin convert = [ascii](Runtime& vm, Object*, Values args) {
+      const auto& input = vm.NonNull(args[0].ref()).text;
+      if (ascii && input == u".") return args[0];
+      if (input.size() > INT32_MAX) vm.Fail("Ljava/lang/OutOfMemoryError;");
+      using Convert = int32_t (*)(const char16_t*, int32_t, char16_t*, int32_t, int32_t, void*, int*);
+      const auto operation = HostIcuApi<Convert>(vm, ascii ? "uidna_IDNToASCII" : "uidna_IDNToUnicode");
+      const int32_t flags = args.size() == 2 ? args[1].i() : 0;
+      std::array<char16_t, 256> buffer;
+      int error = 0;
+      int32_t length = operation(input.data(), input.size(), buffer.data(), buffer.size(), flags, nullptr, &error);
+      std::u16string result;
+      if (length > static_cast<int32_t>(buffer.size())) {
+        result.resize(length);
+        error = 0;
+        length = operation(input.data(), input.size(), result.data(), result.size(), flags, nullptr, &error);
+      } else if (error <= 0 && length >= 0) {
+        result.assign(buffer.data(), length);
+      }
+      if (error > 0 || length < 0 || static_cast<size_t>(length) > result.size()) {
+        if (!ascii) return args[0];
+        vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid international domain name");
+      }
+      result.resize(length);
+      if (!ascii) {
+        for (char16_t& ch : result) {
+          if (ch == u'\u3002' || ch == u'\uff0e' || ch == u'\uff61') ch = u'.';
+        }
+      }
+      return StringValue(vm, std::move(result));
+    };
+    const auto name = ascii ? "toASCII" : "toUnicode";
+    cl.AddMethod(type, name, "(Ljava/lang/String;)Ljava/lang/String;", art::kAccStatic, convert);
+    cl.AddMethod(type, name, "(Ljava/lang/String;I)Ljava/lang/String;", art::kAccStatic, convert);
+  }
+}
+
+void InstallCurrency(ClassLinker& cl) {
+  constexpr auto type = "Ljava/util/Currency;";
+  cl.AddBootNative(type, "isHostedCurrencyCode", "(Ljava/lang/String;)Z",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& code = vm.NonNull(args[0].ref()).text;
+        if (code.size() != 3 || !std::ranges::all_of(code, [](char16_t c) { return c >= u'A' && c <= u'Z'; }))
+          return Value::Int(false);
+        const auto available = HostIcuApi<int8_t(*)(const char16_t*, double, double, int*)>(
+            vm, "ucurr_isAvailable");
+        int error = 0;
+        constexpr auto maximum = std::numeric_limits<double>::max();
+        return Value::Int(available(code.c_str(), -maximum, maximum, &error) && error <= 0);
+      });
+  cl.AddBootNative(type, "hostedCurrencyForCountry", "(Ljava/lang/String;)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto country = EncodeUtf8(vm.NonNull(args[0].ref()).text);
+        const auto countries = HostIcuApi<const char* const*(*)()>(vm, "uloc_getISOCountries")();
+        const char* const* entry = countries;
+        while (*entry && *entry != country) ++entry;
+        if (!*entry) vm.Fail("Ljava/lang/IllegalArgumentException;", "Unsupported ISO 3166 country: " + country);
+        const auto currency = HostIcuApi<int(*)(const char*, char16_t*, int, int*)>(vm, "ucurr_forLocale");
+        std::array<char16_t, 4> code{};
+        int error = 0;
+        const auto length = currency(("_" + country).c_str(), code.data(), code.size(), &error);
+        if (error > 0 || length != 3) return Value{};
+        return Value::Ref(vm.NewString(std::u16string(code.data(), length)));
+      });
+  cl.AddBootNative(type, "hostedCurrencyCodes", "()[Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values) {
+        const auto open = HostIcuApi<void*(*)(uint32_t, int*)>(vm, "ucurr_openISOCurrencies");
+        const auto close = HostIcuApi<void(*)(void*)>(vm, "uenum_close");
+        const auto next = HostIcuApi<const char*(*)(void*, int*, int*)>(vm, "uenum_next");
+        int error = 0;
+        const std::unique_ptr<void, decltype(close)> currencies(open(INT32_MAX, &error), close);
+        if (!currencies || error > 0) vm.Fail("Ljava/lang/IllegalStateException;", "Cannot enumerate host currencies");
+        std::vector<std::string> codes;
+        int length = 0;
+        while (const auto* code = next(currencies.get(), &length, &error)) codes.emplace_back(code, length);
+        if (error > 0) vm.Fail("Ljava/lang/IllegalStateException;", "Cannot enumerate host currencies");
+        RootScope roots(vm);
+        auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), codes.size()));
+        for (size_t i = 0; i < codes.size(); ++i) vm.StoreArrayElement(*array, i, StringValue(vm, codes[i]));
+        return Value::Ref(array);
+      });
+  cl.AddBootNative(type, "hostedCurrencyName", "(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& code = vm.NonNull(args[0].ref()).text;
+        const auto language_tag = EncodeUtf8(vm.NonNull(args[1].ref()).text);
+        const auto locale_id = HostIcuApi<int(*)(const char*, char*, int, int*, int*)>(vm, "uloc_forLanguageTag");
+        std::vector<char> locale(language_tag.size() + 32);
+        int error = 0;
+        const auto length = locale_id(language_tag.c_str(), locale.data(), locale.size(), nullptr, &error);
+        if (length >= static_cast<int>(locale.size())) {
+          locale.resize(static_cast<size_t>(length) + 1);
+          error = 0;
+          locale_id(language_tag.c_str(), locale.data(), locale.size(), nullptr, &error);
+        }
+        if (error > 0) return args[0];
+        const auto name = HostIcuApi<const char16_t*(*)(const char16_t*, const char*, int, int8_t*, int*, int*)>(
+            vm, "ucurr_getName");
+        int8_t is_choice = 0;
+        int name_size = 0;
+        const auto* value = name(code.c_str(), locale.data(), args[2].i() ? 0 : 1, &is_choice, &name_size, &error);
+        if (!value || error > 0) return args[0];
+        return Value::Ref(vm.NewString(std::u16string(value, name_size)));
+      });
+  cl.AddBootNative(type, "hostedCurrencyDigits", "(Ljava/lang/String;)I",
+      [](Runtime& vm, Object*, Values args) {
+        const auto digits = HostIcuApi<int(*)(const char16_t*, int*)>(vm, "ucurr_getDefaultFractionDigits");
+        int error = 0;
+        const auto result = digits(vm.NonNull(args[0].ref()).text.c_str(), &error);
+        if (error > 0) vm.Fail("Ljava/lang/IllegalStateException;", "Cannot read currency fraction digits");
+        return Value::Int(result);
+      });
+  cl.AddBootNative(type, "hostedCurrencyNumericCode", "(Ljava/lang/String;)I",
+      [](Runtime& vm, Object*, Values args) {
+        const auto code = HostIcuApi<int(*)(const char16_t*)>(vm, "ucurr_getNumericCode");
+        return Value::Int(code(vm.NonNull(args[0].ref()).text.c_str()));
+      });
+}
+
 void InstallSystem(Runtime& vm) {
   auto& cl = vm.linker;
   Class& sys = cl.Define("Ljava/lang/System;", kObject, art::kAccFinal);
   constexpr auto kPrintStream = "Ljava/io/PrintStream;";
+  constexpr auto kProperties = "Ljava/util/Properties;";
   auto& out = cl.AddField(sys, "out", kPrintStream, true);
   auto& err = cl.AddField(sys, "err", kPrintStream, true);
+  auto& properties = cl.AddField(sys, "props", kProperties, true);
   cl.AddMethod(sys, "<clinit>", "()V", art::kAccStatic,
       [&out, &err](Runtime& vm, Object*, Values) {
         constexpr auto kDescriptor = "Ljava/io/FileDescriptor;";
@@ -250,6 +659,9 @@ void InstallSystem(Runtime& vm) {
   cl.AddMethod(sys, "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", art::kAccStatic, ArrayCopy);
   cl.AddMethod(sys, "identityHashCode", "(Ljava/lang/Object;)I", art::kAccStatic,
       [](Runtime&, Object*, Values a) { return Value::Int(a[0].ref() ? IdentityHash(a[0].ref()) : 0); });
+  // Android libcore's System does not install Java security managers.
+  cl.AddMethod(sys, "getSecurityManager", "()Ljava/lang/SecurityManager;", art::kAccStatic,
+      [](Runtime&, Object*, Values) { return Value{}; });
   cl.AddMethod(sys, "currentTimeMillis", "()J", art::kAccStatic, [](Runtime&, Object*, Values) {
     return Value::Long(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -262,21 +674,46 @@ void InstallSystem(Runtime& vm) {
     if (!vm.gc_paused) vm.heap.Collect(vm);
     return Value{};
   });
+  static constexpr std::pair<std::string_view, std::string_view> defaults[]{
+    {"java.vm.version", "2.1.0"}, {"java.version", "0"},
+    {"line.separator", "\n"}, {"file.separator", "/"}, {"path.separator", ":"},
+  };
   const auto default_property = [](std::string_view key) -> std::optional<std::string_view> {
-    // The class linker indexes secondary DEX files before Application.attach.
-    if (key == "java.vm.version") return "2.1.0";
-    if (key == "line.separator") return "\n";
-    if (key == "file.separator") return "/";
-    if (key == "path.separator") return ":";
+    for (const auto& [name, value] : defaults) {
+      if (name == key) return value;
+    }
     return std::nullopt;
   };
+  cl.AddMethod(sys, "getProperties", "()Ljava/util/Properties;", art::kAccStatic,
+      [&properties](Runtime& vm, Object*, Values) {
+        if (properties.value.ref()) return properties.value;
+        auto& type = vm.linker.Resolve(kProperties);
+        auto& ctor = vm.linker.FindMethod(type, "<init>", "()V", false);
+        RootScope roots(vm);
+        auto* table = roots.Hold(vm.NewObject(type, ctor, {}));
+        const auto set = [&](std::string_view key, std::string_view value) {
+          RootScope pair(vm);
+          const Value args[]{pair.Hold(StringValue(vm, key)), pair.Hold(StringValue(vm, value))};
+          CallVirtual(vm, table, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", args);
+        };
+        for (const auto& [name, value] : defaults) set(name, value);
+        set("java.io.tmpdir", "/tmp");
+        const auto configured = vm.system_properties;
+        for (const auto& [name, value] : configured) set(name, value);
+        return properties.value = Value::Ref(table);
+      });
   const auto property_key = [](Runtime& vm, Value key) {
     const auto name = EncodeUtf8(vm.NonNull(key.ref()).text, false);
     if (name.empty()) vm.Fail("Ljava/lang/IllegalArgumentException;", "Empty property name");
     return name;
   };
-  const Builtin property = [default_property, property_key](Runtime& vm, Object*, Values a) {
+  const Builtin property = [&properties, default_property, property_key](Runtime& vm, Object*, Values a) {
     const auto key = property_key(vm, a[0]);
+    if (properties.value.ref()) {
+      const Value result = CallVirtual(vm, properties.value.ref(), "getProperty",
+          "(Ljava/lang/String;)Ljava/lang/String;", a.first(1));
+      return result.ref() || a.size() == 1 ? result : a[1];
+    }
     const auto entry = vm.system_properties.find(key);
     if (entry != vm.system_properties.end()) return StringValue(vm, entry->second);
     if (const auto value = default_property(key)) return StringValue(vm, *value);
@@ -287,20 +724,23 @@ void InstallSystem(Runtime& vm) {
   cl.AddMethod(sys, "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                art::kAccStatic, property);
   cl.AddMethod(sys, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", art::kAccStatic,
-      [default_property, property_key](Runtime& vm, Object*, Values a) {
+      [&properties, default_property, property_key](Runtime& vm, Object*, Values a) {
         const auto key = property_key(vm, a[0]);
         auto value = EncodeUtf8(vm.NonNull(a[1].ref()).text, false);
         if (default_property(key)) return Value{};
         auto [entry, inserted] = vm.system_properties.try_emplace(key, std::move(value));
-        if (inserted) return Value{};
-        std::swap(entry->second, value);
-        return StringValue(vm, value);
+        if (!inserted) std::swap(entry->second, value);
+        if (properties.value.ref()) {
+          return CallVirtual(vm, properties.value.ref(), "setProperty",
+              "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", a);
+        }
+        return inserted ? Value{} : StringValue(vm, value);
       });
   cl.AddMethod(sys, "getenv", "(Ljava/lang/String;)Ljava/lang/String;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         const auto key = EncodeUtf8(vm.NonNull(a[0].ref()).text, false);
-        const auto entry = vm.options.environment.find(key);
-        return entry == vm.options.environment.end() ? Value{} : StringValue(vm, entry->second);
+        const auto value = vm.GetEnvironment(key);
+        return value ? StringValue(vm, *value) : Value{};
       });
   cl.AddMethod(sys, "lineSeparator", "()Ljava/lang/String;", art::kAccStatic,
       [](Runtime& vm, Object*, Values) {
@@ -317,6 +757,18 @@ void InstallSystem(Runtime& vm) {
   });
   cl.AddMethod(runtime, "getRuntime", "()Ljava/lang/Runtime;", art::kAccStatic,
       [&singleton](Runtime&, Object*, Values) { return singleton.value; });
+  cl.AddMethod(runtime, "exec", "(Ljava/lang/String;)Ljava/lang/Process;", 0,
+      [](Runtime& vm, Object*, Values args) {
+        auto& process = vm.linker.Resolve("Ljava/lang/EmbeddedProcess;");
+        auto& start = vm.linker.FindMethod(process, "start", "(Ljava/lang/String;)Ljava/lang/Process;", true);
+        return vm.Invoke(start, nullptr, args);
+      });
+  cl.AddBootNative("Ljava/lang/EmbeddedProcess;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto key = EncodeUtf8(vm.NonNull(args[0].ref()).text, false);
+        const auto found = vm.system_properties.find(key);
+        return StringValue(vm, found == vm.system_properties.end() ? "" : found->second);
+      });
   cl.AddMethod(runtime, "load", "(Ljava/lang/String;)V", 0, load_path);
   cl.AddMethod(runtime, "load", "(Ljava/lang/String;Ljava/lang/ClassLoader;)V", 0, load_path);
   cl.AddMethod(runtime, "load0", "(Ljava/lang/Class;Ljava/lang/String;)V", 0,
@@ -366,6 +818,11 @@ void InstallSystem(Runtime& vm) {
   };
   cl.AddBootNative("Landroid/os/Debug;", "getNativeHeapSize", "()J",
       [native_heap](Runtime& vm, Object*, Values) { return Value::Long(native_heap(vm).reserved); });
+  cl.AddBootNative("Landroid/os/Debug;", "threadCpuTimeNanos", "()J", [](Runtime&, Object*, Values) {
+    timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) return Value::Long(-1);
+    return Value::Long(std::chrono::nanoseconds(std::chrono::seconds(time.tv_sec)).count() + time.tv_nsec);
+  });
   cl.AddBootNative("Landroid/os/Debug;", "getNativeHeapAllocatedSize", "()J",
       [native_heap](Runtime& vm, Object*, Values) { return Value::Long(native_heap(vm).allocated); });
   cl.AddBootNative("Landroid/os/Debug;", "getNativeHeapFreeSize", "()J",
@@ -473,6 +930,12 @@ void InstallSystem(Runtime& vm) {
       [](Runtime& vm, Object*, Values a) {
         return Value::Int(FindEncoding(vm.NonNull(a[0].ref()).text).has_value());
       });
+  cl.AddMethod(charset, "newEncoder", "()Ljava/nio/charset/CharsetEncoder;", art::kAccPublic,
+      [](Runtime& vm, Object* self, Values) {
+        auto& type = vm.linker.Resolve("Ljava/nio/charset/EmbeddedCharsetEncoder;");
+        auto& constructor = vm.linker.FindMethod(type, "<init>", "(Ljava/nio/charset/Charset;)V", false);
+        return Value::Ref(vm.NewObject(type, constructor, std::array{Value::Ref(self)}));
+      });
 
   Class& reflect_array = cl.Define("Ljava/lang/reflect/Array;", kObject, art::kAccFinal);
   cl.AddMethod(reflect_array, "getLength", "(Ljava/lang/Object;)I", art::kAccStatic,
@@ -519,9 +982,12 @@ const Field& InstallThread(Runtime& vm) {
   auto& thread = cl.Define(kThread, kObject, 0, {"Ljava/lang/Runnable;"});
   auto& main = cl.AddField(thread, "mainThread", kThread, true);
   auto& current = cl.AddField(thread, "currentThread", kThread, true);
+  vm.current_thread_field = &current;
   auto& next_id = cl.AddField(thread, "nextThreadId", "J", true, Value::Long(2));
   auto& name = cl.AddField(thread, "name", kString, false);
   auto& id = cl.AddField(thread, "tid", "J", false);
+  auto& native_peer = cl.AddField(thread, "nativePeer", "J", false);
+  native_peer.flags = art::kAccPrivate | art::kAccVolatile;
   auto& priority = cl.AddField(thread, "priority", "I", false);
   cl.AddField(thread, "niceness", "I", false);
   auto& daemon = cl.AddField(thread, "daemon", "Z", false);
@@ -536,11 +1002,12 @@ const Field& InstallThread(Runtime& vm) {
   auto& loader = cl.AddField(thread, "contextClassLoader", "Ljava/lang/ClassLoader;", false);
   auto& group = cl.AddField(thread, "group", kGroup, false);
   cl.AddMethod(thread, "<clinit>", "()V", art::kAccStatic,
-      [&thread, &main, &current, &name, &id, &priority, &started](Runtime& vm, Object*, Values) {
+      [&thread, &main, &current, &name, &id, &native_peer, &priority, &started](Runtime& vm, Object*, Values) {
     auto* object = vm.heap.Allocate(vm, thread);
     current.value = main.value = Value::Ref(object);
     object->fields[name.slot] = StringValue(vm, "main");
     object->fields[id.slot] = Value::Long(1);
+    object->fields[native_peer.slot] = object->fields[id.slot];
     object->fields[priority.slot] = Value::Int(5);
     object->fields[started.slot] = Value::Int(1);
     return Value{};
@@ -575,6 +1042,8 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(thread, "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;JZ)V", 0, group_ctor);
   cl.AddMethod(thread, "currentThread", "()Ljava/lang/Thread;", art::kAccStatic,
       [&current](Runtime&, Object*, Values) { return current.value; });
+  cl.AddMethod(thread, "holdsLock", "(Ljava/lang/Object;)Z", art::kAccStatic | art::kAccPublic,
+      [](Runtime& vm, Object*, Values args) { return Value::Int(vm.HoldsMonitor(vm.NonNull(args[0].ref()))); });
   auto& context = cl.Define("Lorg/wasmandroid/ui/ThreadContext;", kObject, art::kAccFinal);
   cl.AddMethod(context, "setIoBlocker", "(Ljava/lang/Runnable;)V", art::kAccStatic,
       [&thread, &current, &io_blocker](Runtime& vm, Object*, Values a) {
@@ -599,6 +1068,8 @@ const Field& InstallThread(Runtime& vm) {
       });
   cl.AddMethod(context, "suspendMainLooper", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) -> Value { vm.SuspendMainLooper(); });
+  cl.AddMethod(context, "isWorker", "()Z", art::kAccStatic,
+      [](Runtime& vm, Object*, Values) { return Value::Int(vm.active_worker != nullptr); });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) { vm.RunReadyThreads(); return Value{}; });
   cl.AddMethod(context, "yieldWorker", "()V", art::kAccStatic,
@@ -663,9 +1134,9 @@ const Field& InstallThread(Runtime& vm) {
         } else if (time < 0) {
           return Value{};
         }
-        if (vm.active_worker) vm.SuspendWorker(delay_ns, false);
-        // A foreground caller can be waiting for a task on a guest worker.
-        // Dispatch it here so the host thread can make progress before the next frame.
+        vm.TrySuspendWorker(delay_ns, false, nullptr);
+        // Keep a native or locked caller on the stack and let other guest
+        // workers run, as when the foreground thread waits for a guest task.
         using Clock = std::chrono::steady_clock;
         const auto wakeup = vm.NextThreadWakeup();
         if (!wakeup && !delay_ns) {
@@ -681,7 +1152,7 @@ const Field& InstallThread(Runtime& vm) {
         const auto until = wakeup ? std::min(*wakeup, deadline) : deadline;
         if (until > now) std::this_thread::sleep_until(until);
         if (wakeup && *wakeup <= deadline) {
-          vm.RunReadyThreads();
+          vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot]);
           active.fields[park_permit.slot] = {};
         }
         return Value{};
@@ -749,15 +1220,17 @@ const Field& InstallThread(Runtime& vm) {
         return Value{};
       });
   cl.AddMethod(thread, "start", "()V", art::kAccPublic | art::kAccSynchronized,
-      [&started](Runtime& vm, Object* self, Values) {
+      [&started, &id, &native_peer](Runtime& vm, Object* self, Values) {
         if (self->fields[started.slot].i()) vm.Fail("Ljava/lang/IllegalThreadStateException;");
         vm.StartThread(self);
         self->fields[started.slot] = Value::Int(1);
+        // The cooperative thread ID is the opaque peer token for a live worker.
+        self->fields[native_peer.slot] = self->fields[id.slot];
         return Value{};
       });
   cl.AddMethod(thread, "isAlive", "()Z", art::kAccPublic | art::kAccFinal,
-      [&main, &current](Runtime& vm, Object* self, Values) {
-        return Value::Int(self == main.value.ref() || self == current.value.ref() || vm.HasThread(self));
+      [&current, &native_peer](Runtime&, Object* self, Values) {
+        return Value::Int(self == current.value.ref() || self->fields[native_peer.slot].j() != 0);
       });
   cl.AddMethod(thread, "getStackTrace", "()[Ljava/lang/StackTraceElement;", art::kAccPublic,
       [&main, &current](Runtime& vm, Object* self, Values) {
@@ -778,7 +1251,19 @@ const Field& InstallThread(Runtime& vm) {
         return StackTraceArray(vm, frames);
       });
   cl.AddMethod(thread, "run", "()V", 0, [&target](Runtime& vm, Object* self, Values) {
-    if (auto* runnable = self->fields[target.slot].ref()) CallVirtual(vm, runnable, "run", "()V");
+    auto* runnable = self->fields[target.slot].ref();
+    if (!runnable) return Value{};
+    auto& type = *runnable->type;
+    auto& run = vm.linker.VirtualMethod(type, vm.linker.FindMethod(type, "run", "()V", false));
+    // A DEX runnable can resume directly under the caller of this forwarding method.
+    const bool forwards_to_dex = run.code && !run.compiled;
+    struct RestoreDepth {
+      size_t& depth;
+      bool forwarded;
+      ~RestoreDepth() { depth += forwarded; }
+    } restore{vm.call_depth, forwards_to_dex};
+    vm.call_depth -= forwards_to_dex;
+    vm.Invoke(run, runnable, {});
     return Value{};
   });
   cl.AddMethod(thread, "getContextClassLoader", "()Ljava/lang/ClassLoader;", 0,
@@ -876,6 +1361,27 @@ void InstallRandom(ClassLinker& cl) {
     }
     return Value::Int(result);
   });
+  cl.AddMethod(random, "nextInt", "(II)I", 0, [](Runtime& vm, Object* self, Values a) {
+    const auto origin = a[0].i();
+    const auto bound = a[1].i();
+    if (origin >= bound) vm.Fail("Ljava/lang/IllegalArgumentException;", "Bound must exceed origin");
+    const auto next = [&] { return CallVirtual(vm, self, "nextInt", "()I").i(); };
+    const auto width = static_cast<uint32_t>(bound) - static_cast<uint32_t>(origin);
+    auto sample = next();
+    if ((width & (width - 1)) == 0)
+      return Value::Int(origin + static_cast<int32_t>(static_cast<uint32_t>(sample) & (width - 1)));
+    if (width <= INT32_MAX) {
+      for (;;) {
+        const auto positive = static_cast<uint32_t>(sample) >> 1;
+        const auto result = positive % width;
+        if (uint64_t(positive - result) + width - 1 <= INT32_MAX)
+          return Value::Int(origin + static_cast<int32_t>(result));
+        sample = next();
+      }
+    }
+    while (sample < origin || sample >= bound) sample = next();
+    return Value::Int(sample);
+  });
   cl.AddMethod(random, "nextFloat", "()F", 0,
       [bits](Runtime& vm, Object* self, Values) { return Value::Float(bits(vm, self, 24) / 16777216.f); });
   cl.AddMethod(random, "nextDouble", "()D", 0, [bits](Runtime& vm, Object* self, Values) {
@@ -888,6 +1394,29 @@ void InstallRandom(ClassLinker& cl) {
     const int64_t low = bits(vm, self, 32);
     return Value::Long(static_cast<int64_t>((high << 32) + low));
   });
+  const auto bounded_long = [](Runtime& vm, Object* self, int64_t origin, int64_t bound) {
+    if (origin >= bound) vm.Fail("Ljava/lang/IllegalArgumentException;", "Bound must exceed origin");
+    const auto next = [&] { return CallVirtual(vm, self, "nextLong", "()J").j(); };
+    const auto width = static_cast<uint64_t>(bound) - static_cast<uint64_t>(origin);
+    auto sample = next();
+    if ((width & (width - 1)) == 0)
+      return Value::Long(origin + static_cast<int64_t>(static_cast<uint64_t>(sample) & (width - 1)));
+    if (width <= INT64_MAX) {
+      for (;;) {
+        const auto positive = static_cast<uint64_t>(sample) >> 1;
+        const auto result = positive % width;
+        if (positive - result <= INT64_MAX - (width - 1))
+          return Value::Long(origin + static_cast<int64_t>(result));
+        sample = next();
+      }
+    }
+    while (sample < origin || sample >= bound) sample = next();
+    return Value::Long(sample);
+  };
+  cl.AddMethod(random, "nextLong", "(J)J", 0,
+      [bounded_long](Runtime& vm, Object* self, Values args) { return bounded_long(vm, self, 0, args[0].j()); });
+  cl.AddMethod(random, "nextLong", "(JJ)J", 0,
+      [bounded_long](Runtime& vm, Object* self, Values args) { return bounded_long(vm, self, args[0].j(), args[1].j()); });
   auto& secure = cl.Define("Ljava/security/SecureRandom;", random.descriptor);
   cl.AddMethod(secure, "<init>", "()V", 0, [](Runtime&, Object*, Values) { return Value{}; });
   const auto fill_entropy = [](Runtime& vm, void* data, size_t size) {
@@ -1088,6 +1617,10 @@ void InstallManagedUnsafe(ClassLinker& cl) {
     auto& type = vm.linker.Resolve(owner);
     return vm.linker.FindField(type, "THE_ONE", owner, true).value;
   });
+  bind("allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", [](Runtime& vm, Object*, Values args) {
+    auto& type = *vm.NonNull(args[0].ref()).represented_class;
+    return Value::Ref(vm.AllocateUninitialized(type));
+  });
   bind("objectFieldOffset", "(Ljava/lang/reflect/Field;)J", [](Runtime& vm, Object*, Values args) {
     const auto* field = vm.NonNull(args[0].ref()).reflected_field;
     if (!field || field->is_static) vm.Fail("Ljava/lang/IllegalArgumentException;", "Expected an instance field");
@@ -1228,6 +1761,34 @@ std::u16string AndroidStackTrace(Runtime& vm, Object* error) {
 
 void InstallAndroid(Runtime& vm) {
   auto& cl = vm.linker;
+  auto& instrumentation = cl.Define("Landroid/app/Instrumentation;", kObject);
+  cl.AddMethod(instrumentation, "<init>", "()V", art::kAccPublic,
+      [](Runtime&, Object*, Values) { return Value{}; });
+  cl.AddMethod(instrumentation, "onException", "(Ljava/lang/Object;Ljava/lang/Throwable;)Z", art::kAccPublic,
+      [](Runtime&, Object*, Values) { return Value::Int(false); });
+  cl.AddMethod(instrumentation, "callApplicationOnCreate", "(Landroid/app/Application;)V", art::kAccPublic,
+      [](Runtime& vm, Object*, Values args) { return CallVirtual(vm, args[0].ref(), "onCreate", "()V"); });
+  cl.AddBootNative("Landroid/app/ActivityManager;", "readEmbeddedMemoryInfo",
+      "(Landroid/app/ActivityManager$MemoryInfo;)V", [](Runtime& vm, Object*, Values args) {
+        auto& info = vm.NonNull(args[0].ref());
+        auto& type = vm.linker.Resolve("Landroid/app/ActivityManager$MemoryInfo;");
+        const auto memory = GetPlatformMemoryStats();
+        // The embedded runtime reserves headroom for allocations while the app is active.
+        const auto threshold = std::min<int64_t>(64 * 1024 * 1024, memory.total / 16);
+        const auto set = [&](std::string_view field, int64_t value) {
+          info.fields[vm.linker.FindField(type, field, "J", false).slot] = Value::Long(value);
+        };
+        set("advertisedMem", memory.total);
+        set("totalMem", memory.total);
+        set("availMem", memory.available);
+        set("freeMem", memory.free);
+        set("threshold", threshold);
+        for (const auto field : {"hiddenAppThreshold", "secondaryServerThreshold",
+                                 "visibleAppThreshold", "foregroundAppThreshold"}) set(field, 0);
+        info.fields[vm.linker.FindField(type, "lowMemory", "Z", false).slot] =
+            Value::Int(memory.available < threshold);
+        return Value{};
+      });
   const auto print = [](Runtime& vm, Values a, int priority) {
     const auto tag = EncodeUtf8(JavaText(vm, a[0].ref()), false);
     const auto msg = EncodeUtf8(JavaText(vm, a[1].ref()), false);
@@ -1290,6 +1851,9 @@ void InstallAndroid(Runtime& vm) {
 
 void InstallPlatform(Runtime& vm) {
   InstallSystem(vm);
+  InstallInetAddresses(vm.linker);
+  InstallIdn(vm.linker);
+  InstallCurrency(vm.linker);
   InstallVmRuntime(vm);
   const auto& current = InstallThread(vm);
   InstallRandom(vm.linker);

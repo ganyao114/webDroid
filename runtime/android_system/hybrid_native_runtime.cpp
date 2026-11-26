@@ -150,6 +150,9 @@ class HybridNativeRuntime {
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlclose", DlDispatch<&HybridNativeRuntime::DlClose>, this));
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlerror", DlDispatch<&HybridNativeRuntime::DlError>, this));
         if (jni) {
+            for (const auto& [name, value] : jni->Vm().environment) {
+                if (GetEnvironment(name) != value) SetEnvironment(name, value, true);
+            }
             dbt_->bionic->find_guest_file = [&vm = jni->Vm()](std::string_view path)
                 -> std::optional<dbt::GuestMountedFile> {
                 const auto entry = vm.guest_files.find(path);
@@ -171,6 +174,12 @@ class HybridNativeRuntime {
                 return found == vm.system_properties.end() ? std::nullopt
                                                            : std::optional<std::string_view>(found->second);
             };
+            dbt_->bionic->list_system_properties = [&vm = jni->Vm()] {
+                std::vector<std::string> names;
+                names.reserve(vm.system_properties.size());
+                for (const auto& [name, value] : vm.system_properties) names.push_back(name);
+                return names;
+            };
             jni_ = std::make_unique<HybridJniBridge>(*jni, *dbt_, mmu_.get(), arch);
             media_.BindWindows(*jni_);
         }
@@ -178,6 +187,19 @@ class HybridNativeRuntime {
 
     wa_guest_arch_t Arch() const { return arch_; }
     HybridJniBridge& Jni() { return *jni_; }
+
+    std::optional<std::string> GetEnvironment(std::string_view name) const {
+        return dbt::GetGuestEnvironment(*dbt_, name);
+    }
+
+    void SetEnvironment(std::string_view name, std::string_view value, bool overwrite) {
+        try {
+            dbt::SetGuestEnvironment(*dbt_, name, value, overwrite);
+        } catch (const GuestFault& fault) {
+            if (fault.status == WA_ERR_NOMEM) throw std::bad_alloc();
+            throw std::runtime_error(Error("Update guest environment", fault.status));
+        }
+    }
 
     interp::GuestNativeStats Stats() const {
         wa_dbt_stats_t stats{};
@@ -586,7 +608,10 @@ class HybridNativeRuntime {
 class ApkNativeLibraries final : public interp::GuestNativeLibraries {
   public:
     ApkNativeLibraries(JNIEnv* env, std::shared_ptr<const ApkArchive> apk)
-        : jni_(interp::JniBridge::From(env)), apk_(std::move(apk)) {}
+        : jni_(interp::JniBridge::From(env)), apk_(std::move(apk)) {
+        for (const auto& [name, value] : dbt::kAndroidEnvironment)
+            jni_.Vm().environment.try_emplace(std::string(name), value);
+    }
 
     std::string FindLibrary(std::string_view name) override {
         if (name.empty() || name.find_first_of("/\\") != name.npos || name.find('\0') != name.npos)
@@ -641,6 +666,16 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
         } catch (const GuestFault&) {
             return {};
         }
+    }
+
+    bool HasProcessEnvironment() const override { return runtime_ != nullptr; }
+
+    std::optional<std::string> GetEnvironment(std::string_view name) const override {
+        return runtime_->GetEnvironment(name);
+    }
+
+    void SetEnvironment(std::string_view name, std::string_view value, bool overwrite) override {
+        runtime_->SetEnvironment(name, value, overwrite);
     }
 
     interp::GuestNativeStats Stats() const override {

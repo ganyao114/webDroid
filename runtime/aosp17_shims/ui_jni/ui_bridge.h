@@ -36,6 +36,8 @@ struct PackageActivity {
     std::string apk_path;
     uint32_t icon_resource = 0;
     bool enabled = true;
+    std::string application_process;
+    std::string activity_process;
 };
 
 struct PackageCallbacks {

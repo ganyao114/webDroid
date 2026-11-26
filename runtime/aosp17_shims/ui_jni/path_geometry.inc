@@ -356,6 +356,46 @@ auto FlattenPath(const PathGeometry& path) {
     return interp::software_raster::Flatten(PathValues(path), path.verbs.size());
 }
 
+jobjectArray MeasureContours(JNIEnv* env, jclass, jlong id, jboolean force_closed) {
+    return CallSafely(env, [&]() -> jobjectArray {
+        const auto* path = Path(env, id);
+        if (!path) return nullptr;
+        std::vector<std::vector<float>> measured;
+        for (const auto& contour : FlattenPath(*path)) {
+            if (contour.points.size() < 2) continue;
+            const bool closed = contour.closed || force_closed;
+            auto previous = contour.points.front();
+            std::vector<float> samples{closed ? 1.f : 0.f, 0, float(previous.x), float(previous.y)};
+            double distance = 0;
+            const auto append = [&](auto point) {
+                distance += std::hypot(point.x - previous.x, point.y - previous.y);
+                previous = point;
+                const float length = static_cast<float>(distance);
+                if (std::isfinite(length) && length > samples[samples.size() - 3]) {
+                    samples.insert(samples.end(), {length, float(point.x), float(point.y)});
+                }
+            };
+            for (size_t i = 1; i < contour.points.size(); ++i) append(contour.points[i]);
+            if (closed) append(contour.points.front());
+            if (samples.size() > 4) measured.push_back(std::move(samples));
+        }
+        const auto array_type = env->FindClass("[F");
+        if (!array_type) return nullptr;
+        const auto result = env->NewObjectArray(static_cast<jsize>(measured.size()), array_type, nullptr);
+        if (!result) return nullptr;
+        for (size_t i = 0; i < measured.size(); ++i) {
+            const auto size = static_cast<jsize>(measured[i].size());
+            const auto samples = env->NewFloatArray(size);
+            if (!samples) return nullptr;
+            env->SetFloatArrayRegion(samples, 0, size, measured[i].data());
+            env->SetObjectArrayElement(result, static_cast<jsize>(i), samples);
+            env->DeleteLocalRef(samples);
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        return result;
+    });
+}
+
 jfloatArray ApproximatePath(JNIEnv* env, jclass, jlong id, jfloat) {
     return CallSafely(env, [&]() -> jfloatArray {
         const auto* path = Path(env, id);

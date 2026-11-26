@@ -1,0 +1,19 @@
+--- a/frameworks/base/core/java/android/app/ActivityManager.java
++++ b/frameworks/base/core/java/android/app/ActivityManager.java
+@@ -3290,12 +3290,10 @@
+      * manage its memory.
+      */
+     public void getMemoryInfo(MemoryInfo outInfo) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
+-    }
+-
+-    private void getMemoryInfoInternal(MemoryInfo outInfo) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
+-    }
++        readEmbeddedMemoryInfo(outInfo);
++    }
++
++    private static native void readEmbeddedMemoryInfo(MemoryInfo outInfo);
+ 
+ 
+ 

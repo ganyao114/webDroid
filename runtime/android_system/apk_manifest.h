@@ -30,6 +30,8 @@ struct ApkComponent {
     bool enabled = true;
     bool exported = false;
     std::vector<ApkIntentFilter> filters;
+    std::string target_activity;
+    std::string process;
 };
 
 struct LauncherPackage {

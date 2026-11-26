@@ -1,0 +1,265 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLongArray.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLongArray.java
+@@ -35,7 +35,6 @@
+ 
+ package java.util.concurrent.atomic;
+ 
+-import java.lang.invoke.MethodHandles;
+ import java.lang.invoke.VarHandle;
+ import java.util.function.LongBinaryOperator;
+ import java.util.function.LongUnaryOperator;
+@@ -49,8 +48,7 @@
+  */
+ public class AtomicLongArray implements java.io.Serializable {
+     private static final long serialVersionUID = -2308431214976778248L;
+-    private static final VarHandle AA
+-        = MethodHandles.arrayElementVarHandle(long[].class);
++    // Guest Java threads execute on a single cooperative interpreter thread.
+     /** @serial */
+     private final long[] array;
+ 
+@@ -92,8 +90,8 @@
+      * @param i the index
+      * @return the current value
+      */
+-    public final long get(int i) {
+-        return (long)AA.getVolatile(array, i);
++    public final synchronized long get(int i) {
++        return array[i];
+     }
+ 
+     /**
+@@ -103,8 +101,8 @@
+      * @param i the index
+      * @param newValue the new value
+      */
+-    public final void set(int i, long newValue) {
+-        AA.setVolatile(array, i, newValue);
++    public final synchronized void set(int i, long newValue) {
++        array[i] = newValue;
+     }
+ 
+     /**
+@@ -116,7 +114,7 @@
+      * @since 1.6
+      */
+     public final void lazySet(int i, long newValue) {
+-        AA.setRelease(array, i, newValue);
++        set(i, newValue);
+     }
+ 
+     /**
+@@ -128,8 +126,10 @@
+      * @param newValue the new value
+      * @return the previous value
+      */
+-    public final long getAndSet(int i, long newValue) {
+-        return (long)AA.getAndSet(array, i, newValue);
++    public final synchronized long getAndSet(int i, long newValue) {
++        long previous = array[i];
++        array[i] = newValue;
++        return previous;
+     }
+ 
+     /**
+@@ -143,8 +143,10 @@
+      * @return {@code true} if successful. False return indicates that
+      * the actual value was not equal to the expected value.
+      */
+-    public final boolean compareAndSet(int i, long expectedValue, long newValue) {
+-        return AA.compareAndSet(array, i, expectedValue, newValue);
++    public final synchronized boolean compareAndSet(int i, long expectedValue, long newValue) {
++        if (array[i] != expectedValue) return false;
++        array[i] = newValue;
++        return true;
+     }
+ 
+     /**
+@@ -166,7 +168,7 @@
+      */
+     @Deprecated(since="9")
+     public final boolean weakCompareAndSet(int i, long expectedValue, long newValue) {
+-        return AA.weakCompareAndSetPlain(array, i, expectedValue, newValue);
++        return compareAndSet(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -181,7 +183,7 @@
+      * @since 9
+      */
+     public final boolean weakCompareAndSetPlain(int i, long expectedValue, long newValue) {
+-        return AA.weakCompareAndSetPlain(array, i, expectedValue, newValue);
++        return compareAndSet(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -194,7 +196,7 @@
+      * @return the previous value
+      */
+     public final long getAndIncrement(int i) {
+-        return (long)AA.getAndAdd(array, i, 1L);
++        return getAndAdd(i, 1L);
+     }
+ 
+     /**
+@@ -207,7 +209,7 @@
+      * @return the previous value
+      */
+     public final long getAndDecrement(int i) {
+-        return (long)AA.getAndAdd(array, i, -1L);
++        return getAndAdd(i, -1L);
+     }
+ 
+     /**
+@@ -218,8 +220,10 @@
+      * @param delta the value to add
+      * @return the previous value
+      */
+-    public final long getAndAdd(int i, long delta) {
+-        return (long)AA.getAndAdd(array, i, delta);
++    public final synchronized long getAndAdd(int i, long delta) {
++        long previous = array[i];
++        array[i] = previous + delta;
++        return previous;
+     }
+ 
+     /**
+@@ -232,7 +236,7 @@
+      * @return the updated value
+      */
+     public final long incrementAndGet(int i) {
+-        return (long)AA.getAndAdd(array, i, 1L) + 1L;
++        return getAndAdd(i, 1L) + 1L;
+     }
+ 
+     /**
+@@ -245,7 +249,7 @@
+      * @return the updated value
+      */
+     public final long decrementAndGet(int i) {
+-        return (long)AA.getAndAdd(array, i, -1L) - 1L;
++        return getAndAdd(i, -1L) - 1L;
+     }
+ 
+     /**
+@@ -257,7 +261,7 @@
+      * @return the updated value
+      */
+     public long addAndGet(int i, long delta) {
+-        return (long)AA.getAndAdd(array, i, delta) + delta;
++        return getAndAdd(i, delta) + delta;
+     }
+ 
+     /**
+@@ -396,7 +400,7 @@
+      * @since 9
+      */
+     public final long getPlain(int i) {
+-        return (long)AA.get(array, i);
++        return array[i];
+     }
+ 
+     /**
+@@ -409,7 +413,7 @@
+      * @since 9
+      */
+     public final void setPlain(int i, long newValue) {
+-        AA.set(array, i, newValue);
++        array[i] = newValue;
+     }
+ 
+     /**
+@@ -421,7 +425,7 @@
+      * @since 9
+      */
+     public final long getOpaque(int i) {
+-        return (long)AA.getOpaque(array, i);
++        return get(i);
+     }
+ 
+     /**
+@@ -433,7 +437,7 @@
+      * @since 9
+      */
+     public final void setOpaque(int i, long newValue) {
+-        AA.setOpaque(array, i, newValue);
++        set(i, newValue);
+     }
+ 
+     /**
+@@ -445,7 +449,7 @@
+      * @since 9
+      */
+     public final long getAcquire(int i) {
+-        return (long)AA.getAcquire(array, i);
++        return get(i);
+     }
+ 
+     /**
+@@ -457,7 +461,7 @@
+      * @since 9
+      */
+     public final void setRelease(int i, long newValue) {
+-        AA.setRelease(array, i, newValue);
++        set(i, newValue);
+     }
+ 
+     /**
+@@ -474,8 +478,10 @@
+      * expected value if successful
+      * @since 9
+      */
+-    public final long compareAndExchange(int i, long expectedValue, long newValue) {
+-        return (long)AA.compareAndExchange(array, i, expectedValue, newValue);
++    public final synchronized long compareAndExchange(int i, long expectedValue, long newValue) {
++        long previous = array[i];
++        if (previous == expectedValue) array[i] = newValue;
++        return previous;
+     }
+ 
+     /**
+@@ -493,7 +499,7 @@
+      * @since 9
+      */
+     public final long compareAndExchangeAcquire(int i, long expectedValue, long newValue) {
+-        return (long)AA.compareAndExchangeAcquire(array, i, expectedValue, newValue);
++        return compareAndExchange(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -511,7 +517,7 @@
+      * @since 9
+      */
+     public final long compareAndExchangeRelease(int i, long expectedValue, long newValue) {
+-        return (long)AA.compareAndExchangeRelease(array, i, expectedValue, newValue);
++        return compareAndExchange(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -527,7 +533,7 @@
+      * @since 9
+      */
+     public final boolean weakCompareAndSetVolatile(int i, long expectedValue, long newValue) {
+-        return AA.weakCompareAndSet(array, i, expectedValue, newValue);
++        return compareAndSet(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -543,7 +549,7 @@
+      * @since 9
+      */
+     public final boolean weakCompareAndSetAcquire(int i, long expectedValue, long newValue) {
+-        return AA.weakCompareAndSetAcquire(array, i, expectedValue, newValue);
++        return compareAndSet(i, expectedValue, newValue);
+     }
+ 
+     /**
+@@ -559,7 +565,7 @@
+      * @since 9
+      */
+     public final boolean weakCompareAndSetRelease(int i, long expectedValue, long newValue) {
+-        return AA.weakCompareAndSetRelease(array, i, expectedValue, newValue);
++        return compareAndSet(i, expectedValue, newValue);
+     }
+ 
+ }

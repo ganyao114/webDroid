@@ -89,20 +89,81 @@ std::optional<std::string_view> Property(const wa_dbt& dbt, std::string_view nam
     return std::nullopt;
 }
 
+constexpr size_t kMaxPropertyName = 31, kMaxPropertyValue = 91;
+
+void WritePropertyString(const GuestMemory& mem, uint64_t address, std::string_view value) {
+    mem.Write(address, value.data(), value.size());
+    mem.Write<uint8_t>(address + value.size(), 0);
+}
+
 void PropertyGet(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto name = mem.String(ctx.args[0]);
-    constexpr size_t kMaxValueLength = 91;
-    const auto value = Property(*ctx.dbt, name).value_or("").substr(0, kMaxValueLength);
-    mem.Write(ctx.args[1], value.data(), value.size());
-    mem.Write<uint8_t>(ctx.args[1] + value.size(), 0);
+    const auto value = Property(*ctx.dbt, name).value_or("").substr(0, kMaxPropertyValue);
+    WritePropertyString(mem, ctx.args[1], value);
     ctx.ret0 = value.size();
+}
+
+uint64_t PropertyHandle(wa_dbt& dbt, std::string_view name) {
+    if (!Property(dbt, name)) return 0;
+    // The prop_info identity is stable for the lifetime of this guest process.
+    const auto handle = InternString(dbt, name);
+    dbt.bionic->property_handles.try_emplace(handle, GuestProperty{.name = std::string(name)});
+    return handle;
 }
 
 void PropertyFind(wa_host_call_ctx_t& ctx) {
     const auto name = GuestMemory(ctx).String(ctx.args[0]);
-    // A prop_info is opaque to callers. The interned name gives it a stable guest identity.
-    if (Property(*ctx.dbt, name)) ctx.ret0 = InternString(*ctx.dbt, name);
+    ctx.ret0 = PropertyHandle(*ctx.dbt, name);
+}
+
+void PropertyForeach(wa_host_call_ctx_t& ctx) {
+    auto& dbt = *ctx.dbt;
+    if (!ctx.args[0]) return Fail(ctx, EINVAL);
+    std::set<std::string> names{"ro.build.version.sdk"};
+    if (const auto& list = dbt.bionic->list_system_properties) {
+        const auto extra = list();
+        names.insert(extra.begin(), extra.end());
+    }
+    for (const auto& name : names) {
+        const auto handle = PropertyHandle(dbt, name);
+        if (!handle) continue;
+        const uint64_t args[]{handle, ctx.args[1]};
+        uint64_t ignored;
+        CheckGuest(wa_dbt_call(&dbt, ctx.args[0], args, 2, &ignored));
+    }
+}
+
+void PropertyRead(wa_host_call_ctx_t& ctx) {
+    const auto& dbt = *ctx.dbt;
+    const auto entry = dbt.bionic->property_handles.find(ctx.args[0]);
+    if (entry == dbt.bionic->property_handles.end()) return Fail(ctx, EINVAL);
+    const std::string_view name = entry->second.name;
+    const auto value = Property(dbt, name).value_or("").substr(0, kMaxPropertyValue);
+    const GuestMemory mem(ctx);
+    if (ctx.args[1]) WritePropertyString(mem, ctx.args[1], name.substr(0, kMaxPropertyName));
+    WritePropertyString(mem, ctx.args[2], value);
+    ctx.ret0 = value.size();
+}
+
+void PropertyReadCallback(wa_host_call_ctx_t& ctx) {
+    auto& dbt = *ctx.dbt;
+    const auto entry = dbt.bionic->property_handles.find(ctx.args[0]);
+    if (entry == dbt.bionic->property_handles.end() || !ctx.args[1]) throw GuestFault{WA_ERR_FAULT};
+    auto& property = entry->second;
+    const auto value = Property(dbt, property.name).value_or("");
+    if (property.value != value) {
+        property.value = value;
+        property.serial += 2;
+    }
+    const GuestMemory mem(ctx);
+    GuestBuffer name(dbt, property.name.size() + 1);
+    GuestBuffer snapshot(dbt, property.value.size() + 1);
+    mem.Write(name.address, property.name.c_str(), property.name.size() + 1);
+    mem.Write(snapshot.address, property.value.c_str(), property.value.size() + 1);
+    const uint64_t args[]{ctx.args[2], name.address, snapshot.address, property.serial};
+    uint64_t ignored;
+    CheckGuest(wa_dbt_call(&dbt, ctx.args[1], args, 4, &ignored));
 }
 
 } // namespace
@@ -159,6 +220,9 @@ void RegisterSupplementalBuiltins(wa_dbt& dbt) {
         {"android_set_abort_message", Dispatch<AbortMessage>},
         {"__system_property_get", Dispatch<PropertyGet>},
         {"__system_property_find", Dispatch<PropertyFind>},
+        {"__system_property_foreach", Dispatch<PropertyForeach>},
+        {"__system_property_read", Dispatch<PropertyRead>},
+        {"__system_property_read_callback", Dispatch<PropertyReadCallback>},
         {"__aeabi_atexit", Dispatch<EabiAtExit>},
         {"__register_atfork", Dispatch<RegisterAtFork>},
         {"__cxa_guard_acquire", Dispatch<Guard<0>>},

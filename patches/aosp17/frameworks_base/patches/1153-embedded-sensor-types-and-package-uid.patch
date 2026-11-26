@@ -1,0 +1,74 @@
+--- a/frameworks/base/core/java/android/hardware/Sensor.java
++++ b/frameworks/base/core/java/android/hardware/Sensor.java
+@@ -17,7 +17,6 @@
+ 
+ package android.hardware;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.SuppressLint;
+ import android.annotation.SystemApi;
+ import android.annotation.TestApi;
+@@ -25,8 +24,6 @@
+ import android.hardware.input.InputSensorInfo;
+ import android.os.Build;
+ import android.ravenwood.annotation.RavenwoodKeepWholeClass;
+-
+-import com.android.tradeinmode.flags.Flags;
+ 
+ import java.util.UUID;
+ 
+@@ -828,7 +825,6 @@
+      * {@code SensorManager.getDefaultSensor} if the application doesn't have this permission.
+      * @hide This sensor is only expected to be used by platform services
+      */
+-    @FlaggedApi(Flags.FLAG_TRADE_IN_MODE_2025Q4)
+     public static final int TYPE_MOISTURE_INTRUSION = 43;
+ 
+     /**
+@@ -837,7 +833,6 @@
+      * @see #TYPE_MOISTURE_INTRUSION
+      * @hide This sensor is only expected to be used by platform services
+      */
+-    @FlaggedApi(Flags.FLAG_TRADE_IN_MODE_2025Q4)
+     public static final String STRING_TYPE_MOISTURE_INTRUSION = "android.sensor.moisture_intrusion";
+     /**
+      * A constant describing all sensor types.
+@@ -994,7 +989,6 @@
+      * @see SensorDirectChannel#RATE_FAST
+      * @see SensorDirectChannel#RATE_VERY_FAST
+      */
+-    @SensorDirectChannel.RateLevel
+     public int getHighestDirectReportRateLevel() {
+         int rateLevel = ((mFlags & DIRECT_REPORT_MASK) >> DIRECT_REPORT_SHIFT);
+         return rateLevel <= SensorDirectChannel.RATE_VERY_FAST
+@@ -1009,7 +1003,7 @@
+      * @see SensorDirectChannel#TYPE_MEMORY_FILE
+      * @see SensorDirectChannel#TYPE_HARDWARE_BUFFER
+      */
+-    public boolean isDirectChannelTypeSupported(@SensorDirectChannel.MemoryType int sharedMemType) {
++    public boolean isDirectChannelTypeSupported(int sharedMemType) {
+         switch (sharedMemType) {
+             case SensorDirectChannel.TYPE_MEMORY_FILE:
+                 return (mFlags & (1 << DIRECT_CHANNEL_SHIFT)) > 0;
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -7463,7 +7463,8 @@
+      * id, or null if there are no known packages with the given id.
+      */
+     public @Nullable String[] getPackagesForUid(int uid) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        String name = getNameForUid(uid);
++        return name == null ? null : new String[] {name};
+     }
+ 
+     /**
+@@ -7478,7 +7479,8 @@
+      * uid is not currently assigned.
+      */
+     public @Nullable String getNameForUid(int uid) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        if (context == null || uid != context.getApplicationInfo().uid) return null;
++        return context.getPackageName();
+     }
+ 
+     /**

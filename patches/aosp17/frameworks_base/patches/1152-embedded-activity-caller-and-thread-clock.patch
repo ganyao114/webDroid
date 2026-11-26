@@ -1,0 +1,40 @@
+--- a/frameworks/base/core/java/android/app/Activity.java
++++ b/frameworks/base/core/java/android/app/Activity.java
+@@ -6333,7 +6333,7 @@
+      */
+     @Nullable
+     public String getCallingPackage() {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return mEmbeddedCallingActivity == null ? null : mEmbeddedCallingActivity.getPackageName();
+     }
+ 
+     /**
+@@ -6352,7 +6352,7 @@
+      */
+     @Nullable
+     public ComponentName getCallingActivity() {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return mEmbeddedCallingActivity;
+     }
+ 
+     /**
+@@ -8533,6 +8533,7 @@
+         }
+     }
+     private boolean mEmbeddedHasParent;
++    private ComponentName mEmbeddedCallingActivity;
+     private int mEmbeddedTaskId = -1;
+     private boolean mEmbeddedFinishPending;
+     private final ArrayList<EmbeddedLaunch> mEmbeddedLaunches = new ArrayList<>();
+--- a/frameworks/base/core/java/android/os/Debug.java
++++ b/frameworks/base/core/java/android/os/Debug.java
+@@ -41,6 +41,9 @@
+      * @return The size of the native heap in bytes.
+      */
+     public static native long getNativeHeapSize();
++
++    /** Returns CPU nanoseconds for the runtime thread, or -1 if unsupported. */
++    public static native long threadCpuTimeNanos();
+ 
+     /**
+      * Returns the amount of allocated memory in the native heap.

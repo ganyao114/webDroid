@@ -292,6 +292,36 @@ bool HasMethodAnnotation(const Method& method, std::string_view descriptor) {
   return RuntimeAnnotationData(*method.owner, MethodAnnotations(method), descriptor) != nullptr;
 }
 
+const uint8_t* MemberSystemAnnotation(const Class& owner, const art::dex::AnnotationSetItem* set,
+                                      std::string_view descriptor) {
+  if (!set) return nullptr;
+  const auto& dex = *owner.dex;
+  for (uint32_t i = 0; i < set->size_; ++i) {
+    const auto* item = dex.GetAnnotationItem(set, i);
+    if (item->visibility_ != static_cast<uint8_t>(art::DexFile::DexVisibility::kSystem)) continue;
+    const uint8_t* data = item->annotation_;
+    const auto type = art::dex::TypeIndex(art::DecodeUnsignedLeb128(&data));
+    if (dex.GetTypeDescriptorView(type) == descriptor) return data;
+  }
+  return nullptr;
+}
+
+const uint8_t* MethodSystemAnnotation(const Method& method, std::string_view descriptor) {
+  return MemberSystemAnnotation(*method.owner, MethodAnnotations(method), descriptor);
+}
+
+const art::dex::AnnotationSetRefList* ParameterAnnotations(const Method& method) {
+  if (!method.owner->dex) return nullptr;
+  const auto& dex = *method.owner->dex;
+  const auto* directory = dex.GetAnnotationsDirectory(dex.GetClassDef(method.owner->definition));
+  if (!directory) return nullptr;
+  const auto* annotations = dex.GetParameterAnnotations(directory);
+  for (uint32_t i = 0; i < directory->parameters_size_; ++i) {
+    if (annotations[i].method_idx_ == method.index) return dex.GetParameterAnnotationSetRefList(&annotations[i]);
+  }
+  return nullptr;
+}
+
 Class& ClassForName(Runtime& vm, Object* object, bool initialize) {
   const std::string name = EncodeUtf8(vm.NonNull(object).text);
   std::string descriptor = name.starts_with('[') ? name : "L" + name + ";";
@@ -493,6 +523,29 @@ Value DeclaredRuntimeAnnotations(Runtime& vm, const Class& owner, const art::dex
   return Value::Ref(result);
 }
 
+Value ReadParameterAnnotations(Runtime& vm, Object* self, Values) {
+  const auto& method = *self->reflected_method;
+  const auto* parameters = ParameterAnnotations(method);
+  RootScope roots(vm);
+  auto& array = vm.linker.Resolve("[[Ljava/lang/annotation/Annotation;");
+  auto* result = roots.Hold(vm.NewArray(array, method.shorty.size() - 1));
+  for (size_t i = 0; i < result->elements.size(); ++i) {
+    const auto* set = parameters && i < parameters->size_ ?
+        method.owner->dex->DataPointer<art::dex::AnnotationSetItem>(parameters->list_[i].annotations_off_) : nullptr;
+    result->elements[i] = DeclaredRuntimeAnnotations(vm, *method.owner, set);
+  }
+  return Value::Ref(result);
+}
+
+Value ReadMethodExceptions(Runtime& vm, Object* self, Values) {
+  const auto& method = *self->reflected_method;
+  auto& array = vm.linker.Resolve("[Ljava/lang/Class;");
+  const auto* data = MethodSystemAnnotation(method, "Ldalvik/annotation/Throws;");
+  if (data) data = FindAnnotationValue(vm, *method.owner->dex, data, "value");
+  return data ? ReadAnnotationValue(vm, *method.owner->dex, data, array, 0)
+              : Value::Ref(vm.NewArray(array, 0));
+}
+
 Value ReflectionDefaultValue(Runtime& vm, const Method& method) {
   auto* data = ClassSystemAnnotation(*method.owner, "Ldalvik/annotation/AnnotationDefault;");
   if (!data) return {};
@@ -683,6 +736,38 @@ Method* FindReflectedMethod(Class& type, std::string_view name, std::string_view
   return nullptr;
 }
 
+Value PublicMethods(Runtime& vm, Class& type) {
+  std::map<std::string_view, Method*> methods;
+  const auto add = [&](Class& declaring, bool include_static) {
+    for (auto& [key, method] : declaring.methods) {
+      if (method.name.starts_with('<') || !IsPublic(method) || (!include_static && method.IsStatic()))
+        continue;
+      auto [entry, inserted] = methods.try_emplace(key, &method);
+      if (!inserted && declaring.IsInterface() && entry->second->owner->IsInterface() &&
+          vm.linker.IsAssignable(*entry->second->owner, declaring)) {
+        entry->second = &method;
+      }
+    }
+  };
+  const auto parent = [](Class& type) { return type.IsInterface() ? nullptr : type.super; };
+  for (auto* current = &type; current; current = parent(*current)) add(*current, true);
+  std::unordered_set<const Class*> visited;
+  const auto add_interfaces = [&](auto&& visit, Class& declaring) -> void {
+    for (auto* iface : declaring.interfaces) {
+      if (!visited.insert(iface).second) continue;
+      add(*iface, false);
+      visit(visit, *iface);
+    }
+  };
+  for (auto* current = &type; current; current = parent(*current)) add_interfaces(add_interfaces, *current);
+
+  RootScope roots(vm);
+  auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Method;"), methods.size()));
+  size_t index = 0;
+  for (const auto& [key, method] : methods) result->elements[index++] = Value::Ref(vm.NewReflectedMethod(*method));
+  return Value::Ref(result);
+}
+
 Value ReflectedParameterTypes(Runtime& vm, Object* self, Values) {
   const std::string_view signature = self->reflected_method->signature;
   auto parameters = signature.substr(1, signature.find(')') - 1);
@@ -842,15 +927,12 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
   bind("isUnmodifiable0", "()Z", [](Runtime& vm, Object* self, Values) {
     return Value::Int(IsReflectivelyUnmodifiable(vm, *self->reflected_field));
   });
-  bind("hasGenericSignature", "()Z", [](Runtime&, Object* self, Values) {
+  bind("getSignatureAnnotation", "()[Ljava/lang/String;", [](Runtime& vm, Object* self, Values) {
     const auto& field = *self->reflected_field;
-    const auto* set = FieldAnnotations(field);
-    for (uint32_t i = 0; set && i < set->size_; ++i) {
-      const uint8_t* data = field.owner->dex->GetAnnotationItem(set, i)->annotation_;
-      const auto type = art::dex::TypeIndex(art::DecodeUnsignedLeb128(&data));
-      if (field.owner->dex->GetTypeDescriptorView(type) == "Ldalvik/annotation/Signature;") return Value::Int(1);
-    }
-    return Value::Int(0);
+    const auto* data = MemberSystemAnnotation(*field.owner, FieldAnnotations(field), "Ldalvik/annotation/Signature;");
+    if (data) data = FindAnnotationValue(vm, *field.owner->dex, data, "value");
+    return data ? ReadAnnotationValue(vm, *field.owner->dex, data, vm.linker.Resolve("[Ljava/lang/String;"), 0)
+                : Value{};
   });
   bind("isAnnotationPresentNative", "(Ljava/lang/Class;)Z",
       [](Runtime& vm, Object* self, Values a) {
@@ -1021,31 +1103,56 @@ void InstallReflection(Runtime& vm, Class& cls) {
     const Class& type = *self->represented_class;
     return Value::Ref(type.super && !type.IsInterface() ? vm.ClassObject(*type.super) : nullptr);
   });
+  const auto parse_class_signature = [system_loader](Runtime& vm, Object* self, RootScope& roots) -> Object* {
+    const auto& type = *self->represented_class;
+    const auto* annotation = ClassSystemAnnotation(type, "Ldalvik/annotation/Signature;");
+    if (annotation) annotation = FindAnnotationValue(vm, *type.dex, annotation, "value");
+    if (!annotation) return nullptr;
+    const auto parts = roots.Hold(ReadAnnotationValue(vm, *type.dex, annotation,
+        vm.linker.Resolve("[Ljava/lang/String;"), 0));
+    std::u16string signature;
+    for (const Value part : parts.ref()->elements) signature += vm.NonNull(part.ref()).text;
+    const auto text = roots.Hold(vm.NewString(std::move(signature)));
+    const auto loader = roots.Hold(system_loader(vm, nullptr, {}));
+    auto& parser = vm.linker.Resolve("Llibcore/reflect/GenericSignatureParser;");
+    auto& constructor = vm.linker.FindMethod(parser, "<init>", "(Ljava/lang/ClassLoader;)V", false);
+    auto* parsed = roots.Hold(vm.NewObject(parser, constructor, std::array{loader}));
+    CallVirtual(vm, parsed, "parseForClass", "(Ljava/lang/reflect/GenericDeclaration;Ljava/lang/String;)V",
+                std::array{Value::Ref(self), Value::Ref(text)});
+    return parsed;
+  };
+  cl.AddMethod(cls, "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", 0,
+      [parse_class_signature](Runtime& vm, Object* self, Values) {
+        constexpr auto signature = "[Ljava/lang/reflect/TypeVariable;";
+        RootScope roots(vm);
+        auto* parsed = parse_class_signature(vm, self, roots);
+        if (!parsed) return Value::Ref(vm.NewArray(vm.linker.Resolve(signature), 0));
+        return parsed->fields[vm.linker.FindField(*parsed->type, "formalTypeParameters", signature, false).slot];
+      });
   cl.AddMethod(cls, "getGenericSuperclass", "()Ljava/lang/reflect/Type;", 0,
-      [system_loader](Runtime& vm, Object* self, Values) {
+      [parse_class_signature](Runtime& vm, Object* self, Values) {
         const auto& type = *self->represented_class;
         if (!type.super || type.IsInterface()) return Value{};
-        const auto* annotation = ClassSystemAnnotation(type, "Ldalvik/annotation/Signature;");
-        if (annotation) annotation = FindAnnotationValue(vm, *type.dex, annotation, "value");
-        if (!annotation) return Value::Ref(vm.ClassObject(*type.super));
-
         RootScope roots(vm);
-        const auto parts = roots.Hold(ReadAnnotationValue(vm, *type.dex, annotation,
-            vm.linker.Resolve("[Ljava/lang/String;"), 0));
-        std::u16string signature;
-        for (const Value part : parts.ref()->elements) signature += vm.NonNull(part.ref()).text;
-        const auto text = roots.Hold(vm.NewString(std::move(signature)));
-        const auto loader = roots.Hold(system_loader(vm, nullptr, {}));
-        auto& parser = vm.linker.Resolve("Llibcore/reflect/GenericSignatureParser;");
-        auto& constructor = vm.linker.FindMethod(parser, "<init>", "(Ljava/lang/ClassLoader;)V", false);
-        auto* parsed = roots.Hold(vm.NewObject(parser, constructor, std::array{loader}));
+        auto* parsed = parse_class_signature(vm, self, roots);
+        if (!parsed) return Value::Ref(vm.ClassObject(*type.super));
         constexpr auto kType = "Ljava/lang/reflect/Type;";
-        CallVirtual(vm, parsed, "parseForClass", "(Ljava/lang/reflect/GenericDeclaration;Ljava/lang/String;)V",
-                    std::array{Value::Ref(self), Value::Ref(text)});
-        const auto superclass = parsed->fields[vm.linker.FindField(parser, "superclassType", kType, false).slot];
+        const auto superclass = parsed->fields[vm.linker.FindField(*parsed->type, "superclassType", kType, false).slot];
         auto& types = vm.linker.Resolve("Llibcore/reflect/Types;");
         return vm.Invoke(vm.linker.FindMethod(types, "getType", "(Ljava/lang/reflect/Type;)Ljava/lang/reflect/Type;",
                                              true), nullptr, std::array{superclass});
+      });
+  cl.AddMethod(cls, "getGenericInterfaces", "()[Ljava/lang/reflect/Type;", 0,
+      [parse_class_signature](Runtime& vm, Object* self, Values) {
+        RootScope roots(vm);
+        auto* parsed = parse_class_signature(vm, self, roots);
+        if (!parsed) return CallVirtual(vm, self, "getInterfaces", "()[Ljava/lang/Class;");
+        const auto list = parsed->fields[vm.linker.FindField(*parsed->type,
+            "interfaceTypes", "Llibcore/reflect/ListOfTypes;", false).slot];
+        auto& types = vm.linker.Resolve("Llibcore/reflect/Types;");
+        auto& get = vm.linker.FindMethod(types, "getTypeArray",
+            "(Llibcore/reflect/ListOfTypes;Z)[Ljava/lang/reflect/Type;", true);
+        return vm.Invoke(get, nullptr, std::array{list, Value::Int(false)});
       });
   cl.AddMethod(cls, "isAnnotationPresent", "(Ljava/lang/Class;)Z", 0,
       [](Runtime& vm, Object* self, Values a) {
@@ -1123,6 +1230,10 @@ void InstallReflection(Runtime& vm, Class& cls) {
   });
   cl.AddMethod(accessible, "isAccessible", "()Z", 0,
       [](Runtime&, Object* self, Values) { return self->payload; });
+  cl.AddMethod(accessible, "getAnnotations", "()[Ljava/lang/annotation/Annotation;", 0,
+      [](Runtime& vm, Object* self, Values) {
+        return CallVirtual(vm, self, "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;");
+      });
   InstallFieldReflection(cl, cls);
   constexpr auto kExecutable = "Ljava/lang/reflect/Executable;";
   const auto executable_native = [&](std::string_view name, std::string_view signature, Builtin builtin) {
@@ -1130,6 +1241,18 @@ void InstallReflection(Runtime& vm, Class& cls) {
   };
   const Builtin parameter_count = [](Runtime&, Object* self, Values) {
     return Value::Int(self->reflected_method->shorty.size() - 1);
+  };
+  const Builtin executable_modifiers = [](Runtime&, Object* self, Values) {
+    return Value::Int(self->reflected_method->flags & art::kAccJavaFlagsMask);
+  };
+  const Builtin executable_type_parameters = [](Runtime& vm, Object* self, Values) {
+    constexpr auto signature = "[Ljava/lang/reflect/TypeVariable;";
+    if (!MethodSystemAnnotation(*self->reflected_method, "Ldalvik/annotation/Signature;"))
+      return Value::Ref(vm.NewArray(vm.linker.Resolve(signature), 0));
+    RootScope roots(vm);
+    auto* info = roots.Hold(CallVirtual(vm, self, "getMethodOrConstructorGenericInfoInternal",
+        "()Ljava/lang/reflect/Executable$GenericInfo;").ref());
+    return info->fields[vm.linker.FindField(*info->type, "formalTypeParameters", signature, false).slot];
   };
   executable_native("getParameterCountInternal", "()I", parameter_count);
   executable_native("getParameterTypesInternal", "()[Ljava/lang/Class;", [](Runtime& vm, Object* self, Values args) {
@@ -1165,22 +1288,13 @@ void InstallReflection(Runtime& vm, Class& cls) {
         const auto& method = *self->reflected_method;
         return DeclaredRuntimeAnnotations(vm, *method.owner, MethodAnnotations(method));
       });
-  executable_native("getParameterAnnotationsNative", "()[[Ljava/lang/annotation/Annotation;", Void);
+  executable_native("getParameterAnnotationsNative", "()[[Ljava/lang/annotation/Annotation;", ReadParameterAnnotations);
   executable_native("getSignatureAnnotation", "()[Ljava/lang/String;", [](Runtime& vm, Object* self, Values) {
     const auto& method = *self->reflected_method;
-    const auto* set = MethodAnnotations(method);
-    if (!set) return Value{};
-    const auto& dex = *method.owner->dex;
-    for (uint32_t i = 0; i < set->size_; ++i) {
-      const auto* item = dex.GetAnnotationItem(set, i);
-      if (item->visibility_ != static_cast<uint8_t>(art::DexFile::DexVisibility::kSystem)) continue;
-      const uint8_t* data = item->annotation_;
-      if (dex.GetTypeDescriptorView(art::dex::TypeIndex(art::DecodeUnsignedLeb128(&data))) != "Ldalvik/annotation/Signature;")
-        continue;
-      data = FindAnnotationValue(vm, dex, data, "value");
-      if (data) return ReadAnnotationValue(vm, dex, data, vm.linker.Resolve("[Ljava/lang/String;"), 0);
-    }
-    return Value{};
+    const auto* data = MethodSystemAnnotation(method, "Ldalvik/annotation/Signature;");
+    if (data) data = FindAnnotationValue(vm, *method.owner->dex, data, "value");
+    return data ? ReadAnnotationValue(vm, *method.owner->dex, data, vm.linker.Resolve("[Ljava/lang/String;"), 0)
+                : Value{};
   });
   auto& constructor = cl.Define("Ljava/lang/reflect/Constructor;", kExecutable, art::kAccFinal);
   constructor.fallback_boot_superclass = "Ljava/lang/reflect/AccessibleObject;";
@@ -1211,7 +1325,11 @@ void InstallReflection(Runtime& vm, Class& cls) {
         });
   }
   cl.AddMethod(constructor, "getParameterTypes", "()[Ljava/lang/Class;", 0, ReflectedParameterTypes);
+  cl.AddMethod(constructor, "getExceptionTypes", "()[Ljava/lang/Class;", 0, ReadMethodExceptions);
+  cl.AddMethod(constructor, "getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;", 0, ReadParameterAnnotations);
   cl.AddMethod(constructor, "getParameterCount", "()I", 0, parameter_count);
+  cl.AddMethod(constructor, "getModifiers", "()I", 0, executable_modifiers);
+  cl.AddMethod(constructor, "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", 0, executable_type_parameters);
   cl.AddMethod(constructor, "newInstance", "([Ljava/lang/Object;)Ljava/lang/Object;", 0,
       [](Runtime& vm, Object* self, Values a) {
         Method& method = *self->reflected_method;
@@ -1237,7 +1355,10 @@ void InstallReflection(Runtime& vm, Class& cls) {
   auto& method_type = cl.Define("Ljava/lang/reflect/Method;", kExecutable, art::kAccFinal);
   method_type.fallback_boot_superclass = "Ljava/lang/reflect/AccessibleObject;";
   cl.AddMethod(method_type, "getParameterTypes", "()[Ljava/lang/Class;", 0, ReflectedParameterTypes);
+  cl.AddMethod(method_type, "getExceptionTypes", "()[Ljava/lang/Class;", 0, ReadMethodExceptions);
+  cl.AddMethod(method_type, "getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;", 0, ReadParameterAnnotations);
   cl.AddMethod(method_type, "getParameterCount", "()I", 0, parameter_count);
+  cl.AddMethod(method_type, "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", 0, executable_type_parameters);
   cl.AddMethod(method_type, "getDeclaringClass", "()Ljava/lang/Class;", 0, [](Runtime& vm, Object* self, Values) {
     return Value::Ref(vm.ClassObject(*self->reflected_method->owner));
   });
@@ -1246,8 +1367,27 @@ void InstallReflection(Runtime& vm, Class& cls) {
   cl.AddMethod(method_type, "getReturnType", "()Ljava/lang/Class;", 0, [](Runtime& vm, Object* self, Values) {
     return Value::Ref(vm.ClassObject(ReturnType(vm, *self->reflected_method)));
   });
+  cl.AddMethod(method_type, "getGenericReturnType", "()Ljava/lang/reflect/Type;", 0,
+      [](Runtime& vm, Object* self, Values) {
+        const auto& method = *self->reflected_method;
+        if (!MethodSystemAnnotation(method, "Ldalvik/annotation/Signature;"))
+          return Value::Ref(vm.ClassObject(ReturnType(vm, method)));
+        RootScope roots(vm);
+        auto* info = roots.Hold(CallVirtual(vm, self, "getMethodOrConstructorGenericInfoInternal",
+            "()Ljava/lang/reflect/Executable$GenericInfo;").ref());
+        constexpr auto kType = "Ljava/lang/reflect/Type;";
+        const auto value = info->fields[vm.linker.FindField(*info->type, "genericReturnType", kType, false).slot];
+        auto& types = vm.linker.Resolve("Llibcore/reflect/Types;");
+        return vm.Invoke(vm.linker.FindMethod(types, "getType", "(Ljava/lang/reflect/Type;)Ljava/lang/reflect/Type;",
+                                             true), nullptr, std::array{value});
+      });
   cl.AddMethod(method_type, "getDefaultValue", "()Ljava/lang/Object;", 0,
       [](Runtime& vm, Object* self, Values) { return ReflectionDefaultValue(vm, *self->reflected_method); });
+  cl.AddMethod(method_type, "isDefault", "()Z", 0, [](Runtime&, Object* self, Values) {
+    const auto& method = *self->reflected_method;
+    return Value::Int(method.owner->IsInterface() && IsPublic(method) &&
+                      !(method.flags & (art::kAccStatic | art::kAccAbstract)));
+  });
   cl.AddMethod(method_type, "equals", "(Ljava/lang/Object;)Z", 0,
       [](Runtime&, Object* self, Values args) {
         auto* other = args[0].ref();
@@ -1272,6 +1412,8 @@ void InstallReflection(Runtime& vm, Class& cls) {
         }
         return Value::Ref(result);
       });
+  cl.AddMethod(cls, "getMethods", "()[Ljava/lang/reflect/Method;", 0,
+      [](Runtime& vm, Object* self, Values) { return PublicMethods(vm, *self->represented_class); });
   cl.AddBootNative("Ljava/lang/reflect/Proxy;", "getProxyClass0",
       "(Ljava/lang/ClassLoader;[Ljava/lang/Class;)Ljava/lang/Class;", ProxyClass);
   cl.AddBootNative("Ljava/lang/reflect/Proxy;", "isEmbeddedProxyClass", "(Ljava/lang/Class;)Z",
@@ -1280,9 +1422,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         return Value::Int(!type.dex && (type.flags & art::kAccClassIsProxy));
       });
   cl.AddMethod(method_type, "isAnnotationPresent", "(Ljava/lang/Class;)Z", 0, is_annotation_present);
-  cl.AddMethod(method_type, "getModifiers", "()I", 0, [](Runtime&, Object* self, Values) {
-    return Value::Int(self->reflected_method->flags & art::kAccJavaFlagsMask);
-  });
+  cl.AddMethod(method_type, "getModifiers", "()I", 0, executable_modifiers);
   for (const bool declared : {false, true}) {
     cl.AddMethod(cls, declared ? "getDeclaredMethod" : "getMethod",
         "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;", 0,
@@ -1326,7 +1466,7 @@ void InstallObject(Runtime& vm) {
   auto& cl = vm.linker;
   auto& object = cl.Define(kObject, {});
   cl.AddMethod(object, "<init>", "()V", 0, Void);
-  cl.AddMethod(object, "finalize", "()V", 0, Void);
+  cl.AddMethod(object, "finalize", "()V", art::kAccProtected, Void);
   cl.AddMethod(object, "getClass", "()Ljava/lang/Class;", 0,
       [](Runtime& vm, Object* self, Values) { return Value::Ref(vm.ClassObject(*self->type)); });
   cl.AddMethod(object, "equals", "(Ljava/lang/Object;)Z", 0,
@@ -1336,7 +1476,7 @@ void InstallObject(Runtime& vm) {
   for (const bool all : {false, true}) {
     cl.AddMethod(object, all ? "notifyAll" : "notify", "()V", art::kAccFinal,
         [all](Runtime& vm, Object* self, Values) {
-          if (!self->monitor_depth) vm.Fail("Ljava/lang/IllegalMonitorStateException;");
+          if (!vm.HoldsMonitor(*self)) vm.Fail("Ljava/lang/IllegalMonitorStateException;");
           vm.NotifyWaiters(*self, all);
           return Value{};
         });
@@ -1346,7 +1486,7 @@ void InstallObject(Runtime& vm) {
       const int64_t millis = args.empty() ? 0 : args[0].j();
       const int32_t nanos = args.size() == 2 ? args[1].i() : 0;
       if (millis < 0 || nanos < 0 || nanos > 999'999) vm.Fail("Ljava/lang/IllegalArgumentException;");
-      if (!self->monitor_depth) vm.Fail("Ljava/lang/IllegalMonitorStateException;");
+      if (!vm.HoldsMonitor(*self)) vm.Fail("Ljava/lang/IllegalMonitorStateException;");
       auto& thread = vm.linker.Resolve("Ljava/lang/Thread;");
       if (vm.Invoke(vm.linker.FindMethod(thread, "interrupted", "()Z", true), nullptr, {}).i()) {
         vm.Fail("Ljava/lang/InterruptedException;");
@@ -1364,7 +1504,7 @@ void InstallObject(Runtime& vm) {
       [](Runtime& vm, Object* self, Values) {
         return StringValue(vm, ClassName(*self->type) + "@" + Hex(static_cast<uint32_t>(IdentityHash(self))));
       });
-  cl.AddMethod(object, "clone", "()Ljava/lang/Object;", 0,
+  cl.AddMethod(object, "clone", "()Ljava/lang/Object;", art::kAccProtected,
       [](Runtime& vm, Object* self, Values) {
         if (!vm.linker.IsAssignable(vm.linker.Resolve("Ljava/lang/Cloneable;"), *self->type)) {
           vm.Fail("Ljava/lang/CloneNotSupportedException;", self->type->descriptor);
@@ -1468,6 +1608,8 @@ void InstallThrowable(Runtime& vm) {
   define(throwable, kObject);
   cl.AddMethod(base, "getMessage", "()Ljava/lang/String;", 0,
       [](Runtime& vm, Object* self, Values) { return self->text.empty() ? Value{} : StringValue(vm, self->text); });
+  cl.AddMethod(base, "getLocalizedMessage", "()Ljava/lang/String;", 0,
+      [](Runtime& vm, Object* self, Values) { return CallVirtual(vm, self, "getMessage", "()Ljava/lang/String;"); });
   cl.AddMethod(base, "getCause", "()Ljava/lang/Throwable;", 0,
       [](Runtime&, Object* self, Values) { return self->payload; });
   cl.AddMethod(base, "initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", 0,
@@ -1579,6 +1721,7 @@ void InstallThrowable(Runtime& vm) {
   define("Ljava/nio/charset/UnsupportedCharsetException;", bad_argument);
   constexpr auto format_exception = "Ljava/util/IllegalFormatException;";
   define(format_exception, bad_argument);
+  define("Ljava/util/FormatterClosedException;", "Ljava/lang/IllegalStateException;");
   for (auto type : {"Ljava/util/UnknownFormatConversionException;", "Ljava/util/MissingFormatArgumentException;",
       "Ljava/util/IllegalFormatConversionException;", "Ljava/util/IllegalFormatCodePointException;"}) {
     define(type, format_exception);
@@ -3621,6 +3764,8 @@ void InstallNumbers(Runtime& vm) {
       });
   cl.AddMethod(integer, "toHexString", "(I)Ljava/lang/String;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) { return StringValue(vm, Hex(static_cast<uint32_t>(a[0].i()))); });
+  cl.AddMethod(lng, "toHexString", "(J)Ljava/lang/String;", art::kAccStatic,
+      [](Runtime& vm, Object*, Values a) { return StringValue(vm, Hex(a[0].bits())); });
   cl.AddMethod(integer, "toBinaryString", "(I)Ljava/lang/String;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         char buffer[32];
@@ -3668,6 +3813,10 @@ void InstallNumbers(Runtime& vm) {
           return Value::Int((a[0].i() & 0xfc00) == (high ? 0xd800 : 0xdc00));
         });
   }
+  cl.AddMethod(character, "toCodePoint", "(CC)I", art::kAccStatic,
+      [](Runtime&, Object*, Values a) {
+        return Value::Int(0x10000 + (a[0].i() - 0xd800) * 0x400 + a[1].i() - 0xdc00);
+      });
   cl.AddMethod(character, "codePointAt", "(Ljava/lang/CharSequence;I)I", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         auto* source = &vm.NonNull(a[0].ref());

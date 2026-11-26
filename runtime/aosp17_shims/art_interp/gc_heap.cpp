@@ -65,6 +65,8 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   for (const auto& worker : runtime.workers) {
     mark(worker.thread);
     mark(worker.monitor);
+    mark(worker.acquire);
+    mark(worker.uncaught);
     for (const auto& frame : worker.frames) {
       for (const auto slot : frame.slots) mark(slot.ref());
       for (const auto monitor : frame.monitors) mark(monitor.ref());

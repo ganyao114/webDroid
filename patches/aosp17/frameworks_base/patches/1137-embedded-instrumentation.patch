@@ -1,0 +1,36 @@
+--- a/frameworks/base/core/java/android/app/ActivityThread.java
++++ b/frameworks/base/core/java/android/app/ActivityThread.java
+@@ -35,6 +35,7 @@
+     private final Handler mH = new Handler(mLooper);
+     AppBindData mBoundApplication;
+     Application mInitialApplication;
++    Instrumentation mInstrumentation = new Instrumentation();
+     private static volatile ActivityThread sCurrentActivityThread;
+     boolean mSystemThread = false;
+ 
+@@ -141,6 +142,11 @@
+     }
+ 
+     @UnsupportedAppUsage
++    public Instrumentation getInstrumentation() {
++        return mInstrumentation;
++    }
++
++    @UnsupportedAppUsage
+     public Handler getHandler() {
+         return mH;
+     }
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -12110,7 +12110,10 @@
+                         application.getClassLoader(), provider.name);
+                 instance.attachInfo(application, provider);
+                 installedProviders.add(instance);
+-            } catch (ReflectiveOperationException error) {
++            } catch (ReflectiveOperationException | RuntimeException error) {
++                android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
++                if (thread != null && thread.getInstrumentation().onException(null, error)) continue;
++                if (error instanceof RuntimeException) throw (RuntimeException) error;
+                 throw new IllegalStateException("Cannot instantiate provider " + provider.name, error);
+             }
+         }

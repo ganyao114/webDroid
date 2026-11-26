@@ -1,0 +1,20 @@
+--- a/libcore/luni/src/main/java/android/system/Os.java
++++ b/libcore/luni/src/main/java/android/system/Os.java
+@@ -94,4 +94,6 @@
+      * See <a href="http://man7.org/linux/man-pages/man3/strerror.3.html">strerror(2)</a>.
+      */
+     public static native String strerror(int errno);
++
++    public static native long sysconf(int name);
+ }
+--- a/libcore/luni/src/main/java/android/system/OsConstants.java
++++ b/libcore/luni/src/main/java/android/system/OsConstants.java
+@@ -764,6 +764,8 @@
+     @SystemApi(client = MODULE_LIBRARIES)
+     public static final int SPLICE_F_MORE;
+     public static final int STDERR_FILENO;
++    public static final int _SC_CLK_TCK = 0x0006;
++
+     public static final int STDIN_FILENO;
+     public static final int STDOUT_FILENO;
+     public static final int ST_MANDLOCK;

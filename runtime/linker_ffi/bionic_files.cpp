@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <exception>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -69,8 +70,9 @@ int OpenMountedFile(const GuestMountedFile& file, int flags) {
     }
     // Give Bionic's descriptor operations a private, seekable snapshot of data
     // from the VM filesystem. File-backed APK entries use the ELF reader.
-    char path[] = "/tmp/wa-native-file-XXXXXX";
-    const int backing = mkstemp(path);
+    const auto* temp = std::getenv("TMPDIR");
+    auto path = std::string(temp && *temp ? temp : "/tmp") + "/wa-native-file-XXXXXX";
+    const int backing = mkstemp(path.data());
     if (backing < 0) return -1;
     struct CloseBacking {
         int fd;
@@ -81,7 +83,7 @@ int OpenMountedFile(const GuestMountedFile& file, int flags) {
             unlink(path);
             errno = error;
         }
-    } cleanup{backing, path};
+    } cleanup{backing, path.c_str()};
     std::array<uint8_t, 16 * 1024> bytes;
     for (uint64_t offset = 0; offset < file.size;) {
         const auto limit = std::min<uint64_t>(bytes.size(), file.size - offset);
@@ -101,7 +103,7 @@ int OpenMountedFile(const GuestMountedFile& file, int flags) {
         }
         offset += count;
     }
-    return open(path, flags);
+    return open(path.c_str(), flags);
 }
 
 namespace {
@@ -159,19 +161,20 @@ int GuestOpenFlags(int host) {
     return result;
 }
 
-enum class Open { Plain, Checked, At, AtChecked };
+enum class Open { Plain, Checked, At, AtChecked, Create };
 template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
     constexpr bool at = op == Open::At || op == Open::AtChecked;
     constexpr bool checked = op == Open::Checked || op == Open::AtChecked;
+    constexpr bool create = op == Open::Create;
     const auto fd = at ? AtFd(ctx, ctx.args[0]) : AT_FDCWD;
-    const auto flags = static_cast<int>(ctx.args[at ? 2 : 1]);
+    const auto flags = create ? 0 : static_cast<int>(ctx.args[at ? 2 : 1]);
     if (checked && (flags & (00000100 | 020000000)))
         throw GuestFault{WA_ERR_FAULT};
     if (flags & 020000000)
         return Fail(ctx, ENOTSUP);
     const auto path = Path(ctx, ctx.args[at ? 1 : 0], fd);
-    const auto mode = checked ? 0 : static_cast<mode_t>(ctx.args[at ? 3 : 2]);
-    const auto host_flags = OpenFlags(flags);
+    const auto mode = checked ? 0 : static_cast<mode_t>(ctx.args[create ? 1 : at ? 3 : 2]);
+    const auto host_flags = create ? O_WRONLY | O_CREAT | O_TRUNC : OpenFlags(flags);
     const auto mounted = FindMountedFile(*ctx.dbt, path);
     const auto result = mounted ? OpenMountedFile(*mounted, host_flags) :
         openat(fd, path.c_str(), host_flags, mode);
@@ -903,6 +906,8 @@ template<bool Legacy> void Tempnam(wa_host_call_ctx_t& ctx) {
 
 enum class Directory { Open, FdOpen, Read, Reentrant, Close, Rewind, Descriptor };
 
+constexpr size_t kDirectoryNameOffset = 19;
+
 void WriteDirectoryEntry(const GuestMemory& mem, uint64_t address, const struct dirent& item) {
     const auto length = std::strlen(item.d_name);
     if (length > 255) throw GuestFault{WA_ERR_OVERFLOW};
@@ -914,7 +919,14 @@ void WriteDirectoryEntry(const GuestMemory& mem, uint64_t address, const struct 
 #endif
     mem.Write<uint16_t>(address + 16, AlignUp(20 + length, 8));
     mem.Write<uint8_t>(address + 18, item.d_type);
-    mem.Write(address + 19, item.d_name, length + 1);
+    mem.Write(address + kDirectoryNameOffset, item.d_name, length + 1);
+}
+
+void AlphaSort(wa_host_call_ctx_t& ctx) {
+    const GuestMemory mem(ctx);
+    const auto left = mem.String(mem.ReadWord(ctx.args[0]) + kDirectoryNameOffset, 256);
+    const auto right = mem.String(mem.ReadWord(ctx.args[1]) + kDirectoryNameOffset, 256);
+    ctx.ret0 = left.compare(right);
 }
 
 template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
@@ -995,12 +1007,22 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
     }
 }
 
-void ScanDirectory(wa_host_call_ctx_t& ctx) {
+template <bool At> void ScanDirectory(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
-    const auto path = Path(ctx, ctx.args[0]);
-    const std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
-    if (!dir) return PosixResult(ctx, -1);
+    const auto fd = At ? AtFd(ctx, ctx.args[0]) : AT_FDCWD;
+    const auto path = Path(ctx, ctx.args[At], fd);
+    const auto opened = openat(fd, path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (opened < 0) return PosixResult(ctx, -1);
+    const std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(opened), closedir);
+    if (!dir) {
+        const auto error = errno;
+        close(opened);
+        return Fail(ctx, error);
+    }
+    const auto output = ctx.args[1 + At];
+    const auto filter = ctx.args[2 + At];
+    const auto compare = ctx.args[3 + At];
     std::vector<std::unique_ptr<GuestBuffer>> entries;
     for (;;) {
         errno = 0;
@@ -1011,28 +1033,28 @@ void ScanDirectory(wa_host_call_ctx_t& ctx) {
         }
         auto entry = std::make_unique<GuestBuffer>(dbt, 280);
         WriteDirectoryEntry(mem, entry->address, *item);
-        if (ctx.args[2]) {
+        if (filter) {
             uint64_t selected;
-            CheckGuest(wa_dbt_call(&dbt, ctx.args[2], &entry->address, 1, &selected));
+            CheckGuest(wa_dbt_call(&dbt, filter, &entry->address, 1, &selected));
             if (!static_cast<int32_t>(selected)) continue;
         }
         entries.push_back(std::move(entry));
     }
-    if (ctx.args[3]) {
+    if (compare) {
         GuestBuffer slots(dbt, 2 * mem.width());
         const uint64_t args[]{slots.address, slots.address + mem.width()};
         std::ranges::stable_sort(entries, [&](const auto& left, const auto& right) {
             mem.WriteWord(args[0], left->address);
             mem.WriteWord(args[1], right->address);
             uint64_t order;
-            CheckGuest(wa_dbt_call(&dbt, ctx.args[3], args, 2, &order));
+            CheckGuest(wa_dbt_call(&dbt, compare, args, 2, &order));
             return static_cast<int32_t>(order) < 0;
         });
     }
     GuestBuffer list(dbt, std::max<size_t>(1, entries.size()) * mem.width());
     for (size_t i = 0; i < entries.size(); ++i)
         mem.WriteWord(list.address + i * mem.width(), entries[i]->address);
-    mem.WriteWord(ctx.args[1], list.address);
+    mem.WriteWord(output, list.address);
     list.address = 0;
     for (auto& entry : entries) entry->address = 0;
     ctx.ret0 = entries.size();
@@ -1221,18 +1243,29 @@ void Ioctl(wa_host_call_ctx_t& ctx) {
 }
 
 template <bool Flags> void Pipe(wa_host_call_ctx_t& ctx) {
+    constexpr uint64_t kCloseOnExec = 02000000, kNonblocking = 00004000;
     const auto guest_flags = Flags ? ctx.args[1] : 0;
-    if (guest_flags & ~(UINT64_C(02000000) | 00004000))
+    if (guest_flags & ~(kCloseOnExec | kNonblocking))
         return Fail(ctx, EINVAL);
     int fds[2];
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    const auto host_flags = ((guest_flags & kCloseOnExec) ? O_CLOEXEC : 0) |
+                            ((guest_flags & kNonblocking) ? O_NONBLOCK : 0);
+    if (pipe2(fds, host_flags))
+        return PosixResult(ctx, -1);
+#else
     if (pipe(fds))
         return PosixResult(ctx, -1);
     for (int fd : fds) {
-        if (guest_flags & 02000000)
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-        if (guest_flags & 00004000)
-            fcntl(fd, F_SETFL, O_NONBLOCK);
+        if (((guest_flags & kCloseOnExec) && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) ||
+            ((guest_flags & kNonblocking) && fcntl(fd, F_SETFL, O_NONBLOCK) < 0)) {
+            const auto error = errno;
+            close(fds[0]);
+            close(fds[1]);
+            return Fail(ctx, error);
+        }
     }
+#endif
     StorePipe(ctx, fds[0], fds[1], ctx.args[0]);
 }
 
@@ -1527,6 +1560,38 @@ void Fdatasync(wa_host_call_ctx_t& ctx) {
 #endif
 }
 
+int AllocateFileRange(int fd, int64_t offset, int64_t length) {
+#if defined(__APPLE__)
+    struct stat info{};
+    if (fstat(fd, &info)) return errno;
+    const auto end = offset + length;
+    if (end > info.st_size) {
+        fstore_t request{F_ALLOCATEALL, F_PEOFPOSMODE, 0, end - info.st_size, 0};
+        if (fcntl(fd, F_PREALLOCATE, &request) || ftruncate(fd, end)) return errno;
+    }
+    return 0;
+#else
+    return posix_fallocate(fd, offset, length);
+#endif
+}
+
+template <bool Wide> void Fallocate(wa_host_call_ctx_t& ctx) {
+    CallReader args(ctx);
+    const auto fd = HostFd(*ctx.dbt, args.Next());
+    const auto mode = static_cast<int>(args.Next());
+    const GuestMemory mem(ctx);
+    const auto offset = Wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
+    const auto length = Wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
+    if (fd < 0) return Fail(ctx, EBADF);
+    if (offset < 0 || length <= 0 || length > INT64_MAX - offset) return Fail(ctx, EINVAL);
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    PosixResult(ctx, fallocate(fd, mode, offset, length));
+#else
+    if (mode != 0) return Fail(ctx, EOPNOTSUPP);
+    if (const auto error = AllocateFileRange(fd, offset, length)) Fail(ctx, error);
+#endif
+}
+
 template <bool Allocate, bool Wide = false> void PosixAllocation(wa_host_call_ctx_t& ctx) {
     CallReader args(ctx);
     const auto fd = HostFd(*ctx.dbt, args.Next());
@@ -1539,32 +1604,19 @@ template <bool Allocate, bool Wide = false> void PosixAllocation(wa_host_call_ct
         ctx.ret0 = GuestErrno(EINVAL);
         return;
     }
-#if defined(__APPLE__)
     if constexpr (Allocate) {
-        struct stat info{};
-        if (fstat(fd, &info)) {
-            ctx.ret0 = GuestErrno(errno);
-            return;
-        }
-        const auto end = offset + length;
-        if (end > info.st_size) {
-            fstore_t request{F_ALLOCATEALL, F_PEOFPOSMODE, 0, end - info.st_size, 0};
-            if (fcntl(fd, F_PREALLOCATE, &request) || ftruncate(fd, end))
-                ctx.ret0 = GuestErrno(errno);
-        }
+        ctx.ret0 = GuestErrno(AllocateFileRange(fd, offset, length));
     } else {
+#if defined(__APPLE__)
         const auto advice = args.Next();
         if (advice > 5)
             ctx.ret0 = GuestErrno(EINVAL);
         else if (fcntl(fd, F_GETFD) < 0)
             ctx.ret0 = GuestErrno(errno);
-    }
 #else
-    if constexpr (Allocate)
-        ctx.ret0 = GuestErrno(posix_fallocate(fd, offset, length));
-    else
         ctx.ret0 = GuestErrno(posix_fadvise(fd, offset, length, args.Next()));
 #endif
+    }
 }
 
 template <bool Wide> void Sendfile(wa_host_call_ctx_t& ctx) {
@@ -1802,6 +1854,27 @@ void RefreshTimers(wa_dbt& dbt) {
         if (entry.event) RefreshTimer(*entry.event);
 }
 
+bool HandleTimerFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
+    constexpr struct {
+        uint32_t arm64, arm32;
+        size_t argc;
+        void (*operation)(wa_host_call_ctx_t&);
+    } calls[] = {
+        {85, 350, 2, Eventfd<true>},
+        {86, 353, 4, TimerTime<true>},
+        {87, 354, 2, TimerTime<false>},
+    };
+    for (const auto& call : calls) {
+        if (number != (ctx.arch == WA_ARCH_ARM32 ? call.arm32 : call.arm64)) continue;
+        CallReader arguments(ctx);
+        arguments.Next(); // syscall number
+        for (size_t i = 0; i < call.argc; ++i) ctx.args[i] = arguments.Next();
+        call.operation(ctx);
+        return true;
+    }
+    return false;
+}
+
 std::string GuestPath(const wa_host_call_ctx_t& ctx, uint64_t address) {
     return Path(ctx, address);
 }
@@ -1816,6 +1889,8 @@ void RegisterFiles(wa_dbt& dbt) {
     const Builtin c[] = {
         {"open", Dispatch<OpenFile<Open::Plain>>},
         {"open64", Dispatch<OpenFile<Open::Plain>>},
+        {"creat", Dispatch<OpenFile<Open::Create>>},
+        {"creat64", Dispatch<OpenFile<Open::Create>>},
         {"__open_2", Dispatch<OpenFile<Open::Checked>>},
         {"openat", Dispatch<OpenFile<Open::At>>},
         {"openat64", Dispatch<OpenFile<Open::At>>},
@@ -1904,7 +1979,12 @@ void RegisterFiles(wa_dbt& dbt) {
         DIR(opendir, Open),
         DIR(fdopendir, FdOpen),
         DIR(readdir, Read),
-        {"scandir", Dispatch<ScanDirectory>},
+        {"scandir", Dispatch<ScanDirectory<false>>},
+        {"scandir64", Dispatch<ScanDirectory<false>>},
+        {"scandirat", Dispatch<ScanDirectory<true>>},
+        {"scandirat64", Dispatch<ScanDirectory<true>>},
+        {"alphasort", Dispatch<AlphaSort>},
+        {"alphasort64", Dispatch<AlphaSort>},
         DIR(readdir64, Read),
         DIR(readdir_r, Reentrant),
         DIR(closedir, Close),
@@ -1932,6 +2012,8 @@ void RegisterFiles(wa_dbt& dbt) {
         {"ttyname_r", Dispatch<TtyName>},
         {"fdatasync", Dispatch<Fdatasync>},
         {"posix_fallocate", Dispatch<PosixAllocation<true>>},
+        {"fallocate", Dispatch<Fallocate<false>>},
+        {"fallocate64", Dispatch<Fallocate<true>>},
         {"posix_fadvise", Dispatch<PosixAllocation<false>>},
         {"posix_fadvise64", Dispatch<PosixAllocation<false, true>>},
         {"posix_fallocate64", Dispatch<PosixAllocation<true, true>>},

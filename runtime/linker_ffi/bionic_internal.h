@@ -153,6 +153,23 @@ struct GuestMountedFile {
     std::function<int64_t(void*, size_t, uint64_t)> read;
 };
 
+struct GuestProperty {
+    std::string name;
+    std::string value;
+    uint32_t serial = 0;
+};
+
+inline constexpr std::pair<std::string_view, std::string_view> kAndroidEnvironment[] = {
+    {"ANDROID_ROOT", "/system"},
+    {"ANDROID_DATA", "/data"},
+    {"PATH", "/system/bin:/system/xbin"},
+    {"TMPDIR", "/tmp"},
+};
+
+std::optional<std::string> GetGuestEnvironment(wa_dbt& dbt, std::string_view name);
+void SetGuestEnvironment(wa_dbt& dbt, std::string_view name,
+                         std::optional<std::string_view> value, bool overwrite);
+
 struct SharedFilePage;
 struct GuestFileTree;
 struct PosixRegex;
@@ -187,6 +204,9 @@ struct BionicState {
     std::map<std::string, uint64_t, std::less<>> environment;
     std::function<std::optional<GuestMountedFile>(std::string_view)> find_guest_file;
     std::function<std::optional<std::string_view>(std::string_view)> read_system_property;
+    std::function<std::vector<std::string>()> list_system_properties;
+    std::map<uint64_t, GuestProperty> property_handles;
+    std::optional<std::array<uint64_t, 2>> core_limits;
     std::map<int, std::array<uint64_t, 3>> signals;
     std::set<uint64_t> locales;
     uint64_t stdio = 0, environ = 0, environ_array = 0, localeconv = 0, setlocale = 0;
@@ -270,6 +290,7 @@ void RegisterNativeLooper(wa_dbt& dbt);
 void DropThreadLooper(wa_dbt& dbt);
 void DropDescriptorFromLoopers(wa_dbt& dbt, int descriptor);
 void RefreshTimers(wa_dbt& dbt);
+bool HandleTimerFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number);
 void RegisterGuestJumps(wa_dbt& dbt);
 
 int GuestErrno(int host_error);

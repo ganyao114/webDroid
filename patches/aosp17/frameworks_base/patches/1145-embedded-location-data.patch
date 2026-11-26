@@ -1,0 +1,47 @@
+--- a/frameworks/base/core/java/android/location/Location.java
++++ b/frameworks/base/core/java/android/location/Location.java
+@@ -29,13 +29,11 @@
+ import android.os.Parcelable;
+ import android.os.SystemClock;
+ import android.util.Printer;
+-import android.util.TimeUtils;
+ 
+ import com.android.internal.util.Preconditions;
+ 
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+-import java.text.DecimalFormat;
+ import java.util.Locale;
+ import java.util.Objects;
+ import java.util.StringTokenizer;
+@@ -960,8 +958,7 @@
+         if (hasAccuracy()) {
+             s.append(" hAcc=").append(mHorizontalAccuracyMeters);
+         }
+-        s.append(" et=");
+-        TimeUtils.formatDuration(getElapsedRealtimeMillis(), s);
++        s.append(" et=").append(getElapsedRealtimeMillis()).append("ms");
+         if (hasAltitude()) {
+             s.append(" alt=").append(mAltitudeMeters);
+             if (hasVerticalAccuracy()) {
+@@ -1127,7 +1124,6 @@
+             coordinate = -coordinate;
+         }
+ 
+-        DecimalFormat df = new DecimalFormat("###.#####");
+         if (outputType == FORMAT_MINUTES || outputType == FORMAT_SECONDS) {
+             int degrees = (int) Math.floor(coordinate);
+             sb.append(degrees);
+@@ -1142,7 +1138,11 @@
+                 coordinate *= 60.0;
+             }
+         }
+-        sb.append(df.format(coordinate));
++        String fraction = String.format(Locale.ROOT, "%.5f", coordinate);
++        int end = fraction.length();
++        while (fraction.charAt(end - 1) == '0') end--;
++        if (fraction.charAt(end - 1) == '.') end--;
++        sb.append(fraction, 0, end);
+         return sb.toString();
+     }
+ 

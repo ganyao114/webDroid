@@ -1,0 +1,457 @@
+--- a/libcore/luni/src/main/java/libcore/util/BasicLruCache.java
++++ b/libcore/luni/src/main/java/libcore/util/BasicLruCache.java
+@@ -99,7 +99,7 @@
+ 
+     private void trimToSize(int maxSize) {
+         while (map.size() > maxSize) {
+-            Map.Entry<K, V> toEvict = map.eldest();
++            Map.Entry<K, V> toEvict = map.entrySet().iterator().next();
+ 
+             K key = toEvict.getKey();
+             V value = toEvict.getValue();
+--- a/libcore/ojluni/src/main/java/java/net/InetAddress.java
++++ b/libcore/ojluni/src/main/java/java/net/InetAddress.java
+@@ -34,9 +34,6 @@
+ import java.io.ObjectOutputStream;
+ import java.io.ObjectOutputStream.PutField;
+ import libcore.net.InetAddressUtils;
+-import sun.net.util.IPAddressUtil;
+-import sun.net.spi.nameservice.*;
+-import libcore.io.Libcore;
+ 
+ /**
+  * This class represents an Internet Protocol (IP) address.
+@@ -272,21 +269,6 @@
+     /* The implementation is always dual stack IPv6/IPv4 on android */
+     static final InetAddressImpl impl = new Inet6AddressImpl();
+ 
+-    /* Used to store the name service provider */
+-    // Android-changed: Android has only one name service.
+-    // Android doesn't allow user to provide custom name services.
+-    // private static List<NameService> nameServices = null;
+-    private static final NameService nameService = new NameService() {
+-        public InetAddress[] lookupAllHostAddr(String host, int netId)
+-                throws UnknownHostException {
+-            return impl.lookupAllHostAddr(host, netId);
+-        }
+-        public String getHostByAddr(byte[] addr)
+-                throws UnknownHostException {
+-            return impl.getHostByAddr(addr);
+-        }
+-    };
+-
+     /* Used to store the best available hostname */
+     private transient String canonicalHostName = null;
+ 
+@@ -653,13 +635,13 @@
+         try {
+             // first lookup the hostname
+             // Android-changed: Android has only one name service.
+-            host = nameService.getHostByAddr(addr.getAddress());
++            host = impl.getHostByAddr(addr.getAddress());
+ 
+                 /* now get all the IP addresses for this hostname,
+                  * and make sure one of them matches the original IP
+                  * address. We do this to try and prevent spoofing.
+                  */
+-            InetAddress[] arr = nameService.lookupAllHostAddr(host, NETID_UNSET);
++            InetAddress[] arr = impl.lookupAllHostAddr(host, NETID_UNSET);
+             boolean ok = false;
+ 
+             if (arr != null) {
+@@ -1059,10 +1041,12 @@
+             if (addr.length == Inet4Address.INADDRSZ) {
+                 return new Inet4Address(host, addr);
+             } else if (addr.length == Inet6Address.INADDRSZ) {
+-                byte[] newAddr
+-                    = IPAddressUtil.convertFromIPv4MappedAddress(addr);
+-                if (newAddr != null) {
+-                    return new Inet4Address(host, newAddr);
++                boolean mapped = addr[10] == (byte) 0xff && addr[11] == (byte) 0xff;
++                for (int i = 0; mapped && i < 10; ++i) {
++                    mapped = addr[i] == 0;
++                }
++                if (mapped) {
++                    return new Inet4Address(host, new byte[] { addr[12], addr[13], addr[14], addr[15] });
+                 } else {
+                     return new Inet6Address(host, addr, scopeId);
+                 }
+@@ -1281,7 +1265,7 @@
+                          * allocating space when the lookup fails.
+                          *
+ 
+-                        addresses = nameService.lookupAllHostAddr(host);
++                        addresses = impl.lookupAllHostAddr(host);
+                         success = true;
+                         break;
+                     } catch (UnknownHostException uhe) {
+@@ -1484,7 +1468,7 @@
+             return impl.loopbackAddress();
+         }
+         */
+-        String local = Libcore.os.uname().nodename;
++        String local = getHostedHostName();
+         return impl.lookupAllHostAddr(local, NETID_UNSET)[0];
+         // END Android-changed: Resolves a hostname using Libcore.os.
+     }
+@@ -1601,6 +1585,8 @@
+         s.flush();
+     }
+ 
++    private static native String getHostedHostName() throws UnknownHostException;
++
+     static final int NETID_UNSET = 0;
+ 
+     // BEGIN Android-added: Add methods required by frameworks/base.
+--- a/libcore/ojluni/src/main/java/java/net/Inet6Address.java
++++ b/libcore/ojluni/src/main/java/java/net/Inet6Address.java
+@@ -33,7 +33,6 @@
+ import java.io.ObjectStreamField;
+ import java.util.Enumeration;
+ import java.util.Arrays;
+-import libcore.io.Libcore;
+ import static android.system.OsConstants.*;
+ 
+ /**
+@@ -393,7 +392,7 @@
+         }
+     }
+ 
+-    private final transient Inet6AddressHolder holder6;
++    private transient Inet6AddressHolder holder6;
+ 
+     private static final long serialVersionUID = 6880410070516793377L;
+ 
+@@ -606,20 +605,6 @@
+          new ObjectStreamField("scope_ifname_set", boolean.class),
+          new ObjectStreamField("ifname", String.class)
+     };
+-
+-    private static final long FIELDS_OFFSET;
+-    private static final jdk.internal.misc.Unsafe UNSAFE;
+-
+-    static {
+-        try {
+-            jdk.internal.misc.Unsafe unsafe = jdk.internal.misc.Unsafe.getUnsafe();
+-            FIELDS_OFFSET = unsafe.objectFieldOffset(
+-                    Inet6Address.class.getDeclaredField("holder6"));
+-            UNSAFE = unsafe;
+-        } catch (ReflectiveOperationException e) {
+-            throw new Error(e);
+-        }
+-    }
+ 
+     /**
+      * restore the state of this object from stream
+@@ -682,7 +667,7 @@
+             ipaddress, scope_id, scope_id_set, scope_ifname, scope_ifname_set
+         );
+ 
+-        UNSAFE.putObject(this, FIELDS_OFFSET, h);
++        holder6 = h;
+     }
+ 
+     /**
+@@ -904,7 +889,10 @@
+     public String getHostAddress() {
+         // Android-changed: getnameinfo returns smarter representations than getHostAddress().
+         // return holder6.getHostAddress();
+-        return Libcore.os.getnameinfo(this, NI_NUMERICHOST); // Can't throw.
++        String address = formatHostedAddress(holder6.ipaddress);
++        if (holder6.scope_ifname_set) return address + "%" + holder6.scope_ifname.getName();
++        if (holder6.scope_id_set) return address + "%" + holder6.scope_id;
++        return address;
+     }
+ 
+     /**
+@@ -986,4 +974,5 @@
+     private static native void init();
+     */
+     // END Android-removed: Android doesn't need to call native init.
++    private static native String formatHostedAddress(byte[] address);
+ }
+--- a/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
++++ b/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
+@@ -24,44 +24,10 @@
+  * questions.
+  */
+ package java.net;
+-import android.system.ErrnoException;
+-import android.system.GaiException;
+-import android.system.StructAddrinfo;
+-import android.system.IcmpHeaders;
+-
+ import dalvik.system.BlockGuard;
+-
+-import libcore.io.IoBridge;
+-import libcore.io.Libcore;
+-
+-import java.io.FileDescriptor;
+ import java.io.IOException;
+ import libcore.net.InetAddressUtils;
+ 
+-import static android.system.OsConstants.AF_INET;
+-import static android.system.OsConstants.AF_INET6;
+-import static android.system.OsConstants.AF_UNSPEC;
+-import static android.system.OsConstants.AI_ADDRCONFIG;
+-import static android.system.OsConstants.EACCES;
+-import static android.system.OsConstants.ECONNREFUSED;
+-import static android.system.OsConstants.EPERM;
+-import static android.system.OsConstants.NI_NAMEREQD;
+-import static android.system.OsConstants.ICMP6_ECHO_REPLY;
+-import static android.system.OsConstants.ICMP_ECHOREPLY;
+-import static android.system.OsConstants.IPPROTO_ICMP;
+-import static android.system.OsConstants.IPPROTO_ICMPV6;
+-import static android.system.OsConstants.SOCK_DGRAM;
+-import static android.system.OsConstants.SOCK_STREAM;
+-
+-// Android-note: Android-specific behavior and Linux-based implementation
+-// http://b/36933260 Implement root-less ICMP for isReachable()
+-// http://b/28609551 Rewrite getHostByAddr0 using POSIX library Libcore.os.
+-// http://b/25861497 Add BlockGuard checks.
+-// http://b/26700324 Fix odd dependency chains of the static InetAddress.
+-// anyLocalAddress() Let anyLocalAddress() always return an IPv6 address.
+-// Let loopbackAddresses() return both Inet4 and Inet6 loopbacks.
+-// Rewrote hostname lookup methods on top of Libcore.os. Merge implementation from InetAddress
+-//   and remove native methods in this class
+ /*
+  * Package private implementation of InetAddressImpl for dual
+  * IPv4/IPv6 stack. {@code #anyLocalAddress()} will always return an IPv6 address.
+@@ -125,37 +91,18 @@
+             }
+         }
+         try {
+-            StructAddrinfo hints = new StructAddrinfo();
+-            hints.ai_flags = AI_ADDRCONFIG;
+-            hints.ai_family = AF_UNSPEC;
+-            // If we don't specify a socket type, every address will appear twice, once
+-            // for SOCK_STREAM and one for SOCK_DGRAM. Since we do not return the family
+-            // anyway, just pick one.
+-            hints.ai_socktype = SOCK_STREAM;
+-            InetAddress[] addresses = Libcore.os.android_getaddrinfo(host, hints, netId);
+-            // TODO: should getaddrinfo set the hostname of the InetAddresses it returns?
+-            for (InetAddress address : addresses) {
+-                address.holder().hostName = host;
+-                address.holder().originalHostName = host;
+-            }
++            InetAddress[] addresses = lookupHostedAddresses(host, netId);
+             addressCache.put(host, netId, addresses);
+             return addresses;
+-        } catch (GaiException gaiException) {
+-            // If the failure appears to have been a lack of INTERNET permission, throw a clear
+-            // SecurityException to aid in debugging this common mistake.
+-            // http://code.google.com/p/android/issues/detail?id=15722
+-            if (gaiException.getCause() instanceof ErrnoException) {
+-                int errno = ((ErrnoException) gaiException.getCause()).errno;
+-                if (errno == EACCES || errno == EPERM) {
+-                    throw new SecurityException("Permission denied (missing INTERNET permission?)", gaiException);
+-                }
+-            }
+-            // Otherwise, throw an UnknownHostException.
+-            String detailMessage = "Unable to resolve host \"" + host + "\": " + Libcore.os.gai_strerror(gaiException.error);
+-            addressCache.putUnknownHost(host, netId, detailMessage);
+-            throw gaiException.rethrowAsUnknownHostException(detailMessage);
+-        }
+-    }
++        } catch (UnknownHostException error) {
++            addressCache.putUnknownHost(host, netId, error.getMessage());
++            throw error;
++        }
++    }
++
++    private static native InetAddress[] lookupHostedAddresses(String host, int netId)
++            throws UnknownHostException;
++
+ 
+     @Override
+     public String getHostByAddr(byte[] addr) throws UnknownHostException {
+@@ -198,107 +145,22 @@
+             }
+         }
+ 
+-        // Android-changed: http://b/36933260 Implement root-less ICMP for isReachable().
+-        /*
+-        if (addr instanceof Inet6Address)
+-            scope = ((Inet6Address) addr).getScopeId();
+-        return isReachable0(addr.getAddress(), scope, timeout, ifaddr, ttl, netif_scope);
+-        */
+-        // Try ICMP first
+-        if (icmpEcho(addr, timeout, sourceAddr, ttl)) {
+-            return true;
+-        }
+-
+-        // No good, let's fall back to TCP
+-        return tcpEcho(addr, timeout, sourceAddr, ttl);
+-    }
+-
+-    // BEGIN Android-added: http://b/36933260 Implement root-less ICMP for isReachable().
+-    private boolean tcpEcho(InetAddress addr, int timeout, InetAddress sourceAddr, int ttl)
++        BlockGuard.getThreadPolicy().onNetwork();
++        return icmpHostedAddress(addr, sourceAddr, timeout, ttl)
++                || probeHostedAddress(addr, sourceAddr, timeout, ttl);
++    }
++
++    private static native boolean probeHostedAddress(InetAddress addr, InetAddress source,
++            int timeout, int ttl) throws IOException;
++
++    protected boolean icmpEcho(InetAddress addr, int timeout, InetAddress source, int ttl)
+             throws IOException {
+-        FileDescriptor fd = null;
+-        try {
+-            fd = IoBridge.socket(AF_INET6, SOCK_STREAM, 0);
+-            if (ttl > 0) {
+-                IoBridge.setSocketOption(fd, IoBridge.JAVA_IP_TTL, ttl);
+-            }
+-            if (sourceAddr != null) {
+-                IoBridge.bind(fd, sourceAddr, 0);
+-            }
+-            IoBridge.connect(fd, addr, 7 /* Echo-protocol port */, timeout);
+-            return true;
+-        } catch (IOException e) {
+-            // Connection refused by remote (ECONNREFUSED) implies reachable. Otherwise silently
+-            // ignore the exception and return false.
+-            Throwable cause = e.getCause();
+-            return cause instanceof ErrnoException
+-                    && ((ErrnoException) cause).errno == ECONNREFUSED;
+-        } finally {
+-            IoBridge.closeAndSignalBlockedThreads(fd);
+-        }
+-    }
+-
+-    protected boolean icmpEcho(InetAddress addr, int timeout, InetAddress sourceAddr, int ttl)
+-            throws IOException {
+-
+-        FileDescriptor fd = null;
+-        try {
+-            boolean isIPv4 = addr instanceof Inet4Address;
+-            int domain = isIPv4 ? AF_INET : AF_INET6;
+-            int icmpProto = isIPv4 ? IPPROTO_ICMP : IPPROTO_ICMPV6;
+-            fd = IoBridge.socket(domain, SOCK_DGRAM, icmpProto);
+-
+-            if (ttl > 0) {
+-                IoBridge.setSocketOption(fd, IoBridge.JAVA_IP_TTL, ttl);
+-            }
+-            if (sourceAddr != null) {
+-                IoBridge.bind(fd, sourceAddr, 0);
+-            }
+-
+-            byte[] packet;
+-
+-            // ICMP is unreliable, try sending requests every second until timeout.
+-            for (int to = timeout, seq = 1; to > 0; ++seq) {
+-                int sockTo = to >= 1000 ? 1000 : to;
+-
+-                IoBridge.setSocketOption(fd, SocketOptions.SO_TIMEOUT, sockTo);
+-
+-                packet = IcmpHeaders.createIcmpEchoHdr(isIPv4, seq);
+-                IoBridge.sendto(fd, packet, 0, packet.length, 0, addr, 0);
+-                final int icmpId = IoBridge.getLocalInetSocketAddress(fd).getPort();
+-
+-                byte[] received = new byte[packet.length];
+-                DatagramPacket receivedPacket = new DatagramPacket(received, packet.length);
+-                int size = IoBridge
+-                        .recvfrom(true, fd, received, 0, received.length, 0, receivedPacket, false);
+-                if (size == packet.length) {
+-                    byte expectedType = isIPv4 ? (byte) ICMP_ECHOREPLY
+-                            : (byte) ICMP6_ECHO_REPLY;
+-                    if (receivedPacket.getAddress().equals(addr)
+-                            && received[0] == expectedType
+-                            && received[4] == (byte) (icmpId >> 8)
+-                            && received[5] == (byte) icmpId) {
+-                        int receivedSequence = ((received[6] & 0xff) << 8) + (received[7] & 0xff);
+-                        if (receivedSequence <= seq) {
+-                            return true;
+-                        }
+-                    }
+-                }
+-                to -= sockTo;
+-            }
+-        } catch (IOException e) {
+-            // Silently ignore and fall back.
+-        } finally {
+-            if (fd != null) {
+-                try {
+-                    Libcore.os.close(fd);
+-                } catch (ErrnoException e) { }
+-            }
+-        }
+-
+-        return false;
+-    }
+-    // END Android-added: http://b/36933260 Implement root-less ICMP for isReachable().
++        BlockGuard.getThreadPolicy().onNetwork();
++        return icmpHostedAddress(addr, source, timeout, ttl);
++    }
++
++    private static native boolean icmpHostedAddress(InetAddress addr, InetAddress source,
++            int timeout, int ttl) throws IOException;
+ 
+     // BEGIN Android-changed: Let anyLocalAddress() always return an IPv6 address.
+     @Override
+@@ -336,17 +198,5 @@
+     }
+     // END Android-changed: Let loopbackAddresses() return both Inet4 and Inet6 loopbacks.
+ 
+-    // BEGIN Android-changed: b/28609551 Rewrite getHostByAddr0 using POSIX library Libcore.os.
+-    private String getHostByAddr0(byte[] addr) throws UnknownHostException {
+-        // Android-changed: Rewritten on the top of Libcore.os
+-        InetAddress hostaddr = InetAddress.getByAddress(addr);
+-        try {
+-            return Libcore.os.getnameinfo(hostaddr, NI_NAMEREQD);
+-        } catch (GaiException e) {
+-            UnknownHostException uhe = new UnknownHostException(hostaddr.toString());
+-            uhe.initCause(e);
+-            throw uhe;
+-        }
+-    }
+-    // END Android-changed: b/28609551 Rewrite getHostByAddr0 using POSIX library Libcore.os.
++    private static native String getHostByAddr0(byte[] addr) throws UnknownHostException;
+ }
+--- a/libcore/luni/src/main/java/libcore/net/InetAddressUtils.java
++++ b/libcore/luni/src/main/java/libcore/net/InetAddressUtils.java
+@@ -19,15 +19,8 @@
+ 
+ import android.annotation.SystemApi;
+ 
+-import android.system.GaiException;
+-import android.system.StructAddrinfo;
+-import java.net.Inet4Address;
+-import java.net.Inet6Address;
+ import java.net.InetAddress;
+-import libcore.io.Libcore;
+ 
+-import static android.system.OsConstants.AF_INET;
+-import static android.system.OsConstants.AI_NUMERICHOST;
+ 
+ /**
+  * Android specific utility methods for {@link InetAddress} instances.
+@@ -36,8 +29,6 @@
+  */
+ @SystemApi(client = MODULE_LIBRARIES)
+ public class InetAddressUtils {
+-
+-    private static final int NETID_UNSET = 0;
+ 
+     private InetAddressUtils() {
+     }
+@@ -89,19 +80,7 @@
+     /**
+      * @hide
+      */
+-    public static InetAddress parseNumericAddressNoThrow(String address) {
+-        StructAddrinfo hints = new StructAddrinfo();
+-        hints.ai_flags = AI_NUMERICHOST;
+-        InetAddress[] addresses = null;
+-        try {
+-            addresses = Libcore.os.android_getaddrinfo(address, hints, NETID_UNSET);
+-        } catch (GaiException ignored) {
+-        }
+-        if (addresses == null) {
+-            return null;
+-        }
+-        return addresses[0];
+-    }
++    public static native InetAddress parseNumericAddressNoThrow(String address);
+ 
+     /**
+      * Like {@link #parseNumericAddressNoThrow(String)}}, but strips optional []

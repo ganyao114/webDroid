@@ -1,0 +1,114 @@
+--- a/frameworks/base/core/java/android/os/RemoteCallbackList.java
++++ b/frameworks/base/core/java/android/os/RemoteCallbackList.java
+@@ -17,13 +17,12 @@
+ package android.os;
+ 
+ import android.annotation.CallbackExecutor;
+-import android.annotation.FlaggedApi;
+ import android.annotation.IntDef;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.util.ArrayMap;
+-import android.util.Slog;
++import android.util.Log;
+ 
+ import java.io.PrintWriter;
+ import java.lang.annotation.Retention;
+@@ -89,7 +88,6 @@
+      * SDK 35. Starting with SDK 36, clients should set a policy to govern callback invocations when
+      * recipients are frozen.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public static final int FROZEN_CALLEE_POLICY_UNSET = 0;
+ 
+     /**
+@@ -101,7 +99,6 @@
+      *
+      * Queued callbacks are invoked in the order they were originally broadcasted.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public static final int FROZEN_CALLEE_POLICY_ENQUEUE_ALL = 1;
+ 
+     /**
+@@ -111,7 +108,6 @@
+      * This can be used when only the most recent state matters, for instance when clients are
+      * listening to screen brightness changes.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public static final int FROZEN_CALLEE_POLICY_ENQUEUE_MOST_RECENT = 2;
+ 
+     /**
+@@ -124,7 +120,6 @@
+      * another way of getting the latest state once it's unfrozen. Therefore there is no need to
+      * save callbacks that happened while the recipient was frozen.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public static final int FROZEN_CALLEE_POLICY_DROP = 3;
+ 
+     @UnsupportedAppUsage
+@@ -235,7 +230,6 @@
+      *
+      * @param <E> The remote callback interface type.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public static final class Builder<E extends IInterface> {
+         private @FrozenCalleePolicy int mFrozenCalleePolicy;
+         private int mMaxQueueSize = DEFAULT_MAX_QUEUE_SIZE;
+@@ -305,7 +299,6 @@
+          *
+          * @param <E> The remote callback interface type.
+          */
+-        @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+         public interface InterfaceDiedCallback<E extends IInterface> {
+             /**
+              * Invoked when a callback interface has died.
+@@ -347,7 +340,6 @@
+      *
+      * @return The frozen callee policy.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public @FrozenCalleePolicy int getFrozenCalleePolicy() {
+         return mFrozenCalleePolicy;
+     }
+@@ -357,7 +349,6 @@
+      *
+      * @return The max queue size.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public int getMaxQueueSize() {
+         return mMaxQueueSize;
+     }
+@@ -367,7 +358,6 @@
+      *
+      * @return The executor.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public @Nullable Executor getExecutor() {
+         return mExecutor;
+     }
+@@ -667,7 +657,6 @@
+      * #getBroadcastItem and then @finishBroadcast, except that this method supports
+      * frozen callee policies.
+      */
+-    @FlaggedApi(Flags.FLAG_BINDER_FROZEN_STATE_CHANGE_CALLBACK)
+     public void broadcast(@NonNull Consumer<E> callback) {
+         int itemCount = beginBroadcastInternal();
+         try {
+@@ -798,10 +787,14 @@
+                 mRecentCallers = new StringBuilder();
+             }
+             if (mRecentCallers != null && mRecentCallers.length() < MAX_CHARS) {
+-                mRecentCallers.append(Debug.getCallers(5));
++                StackTraceElement[] trace = Thread.currentThread().getStackTrace();
++                for (int i = 1; i < Math.min(trace.length, 6); i++) {
++                    if (i > 1) mRecentCallers.append(' ');
++                    mRecentCallers.append(trace[i]);
++                }
+                 mRecentCallers.append('\n');
+                 if (mRecentCallers.length() >= MAX_CHARS) {
+-                    Slog.wtf(TAG, "More than "
++                    Log.wtf(TAG, "More than "
+                             + TOO_MANY + " remote callbacks registered. Recent callers:\n"
+                             + mRecentCallers.toString());
+                     mRecentCallers = null;

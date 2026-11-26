@@ -1,0 +1,33 @@
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -12144,16 +12144,20 @@
+         return categories == null ? new String[0] : categories.toArray(new String[0]);
+     }
+     private static final class Entry {
+-        final String pkg, activity, label, apk;
++        final String pkg, activity, label, apk, applicationProcess, activityProcess;
+         final int icon;
+         final boolean enabled;
+-        private Entry(String pkg, String activity, String label, String apk, int icon, boolean enabled) {
++        private Entry(String pkg, String activity, String label, String apk, int icon, boolean enabled,
++                      String applicationProcess, String activityProcess) {
+             this.pkg = pkg; this.activity = activity; this.label = label; this.apk = apk;
+             this.icon = icon; this.enabled = enabled;
++            this.applicationProcess = applicationProcess == null ? pkg : applicationProcess;
++            this.activityProcess = activityProcess == null ? this.applicationProcess : activityProcess;
+         }
+         ApplicationInfo applicationInfo() {
+             ApplicationInfo info = new ApplicationInfo();
+             info.packageName = pkg;
++            info.processName = applicationProcess;
+             info.sourceDir = info.publicSourceDir = apk;
+             info.nonLocalizedLabel = label;
+             info.icon = icon;
+@@ -12165,6 +12169,7 @@
+             ActivityInfo info = new ActivityInfo();
+             info.applicationInfo = applicationInfo();
+             info.packageName = pkg; info.name = activity; info.enabled = enabled; info.exported = true;
++            info.processName = activityProcess;
+             result.activityInfo = info;
+             return result;
+         }

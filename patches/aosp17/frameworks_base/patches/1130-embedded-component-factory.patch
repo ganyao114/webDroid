@@ -1,0 +1,44 @@
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -12073,6 +12073,12 @@
+     private final HashMap<String, Integer> componentStates = new HashMap<>();
+     private List<ProviderInfo> embeddedProviders = java.util.Collections.emptyList();
+     private final java.util.ArrayList<ContentProvider> installedProviders = new java.util.ArrayList<>();
++    private android.app.AppComponentFactory embeddedAppComponentFactory = android.app.AppComponentFactory.DEFAULT;
++
++    /** @hide */
++    public void setEmbeddedAppComponentFactory(android.app.AppComponentFactory factory) {
++        embeddedAppComponentFactory = factory;
++    }
+ 
+     /** @hide */
+     public ContentProvider acquireEmbeddedProvider(String authority) {
+@@ -12100,8 +12106,8 @@
+         for (ProviderInfo provider : embeddedProviders) {
+             if (!provider.enabled || !info.processName.equals(provider.processName)) continue;
+             try {
+-                ContentProvider instance = ContentProvider.class.cast(
+-                        Class.forName(provider.name).getDeclaredConstructor().newInstance());
++                ContentProvider instance = embeddedAppComponentFactory.instantiateProvider(
++                        application.getClassLoader(), provider.name);
+                 instance.attachInfo(application, provider);
+                 installedProviders.add(instance);
+             } catch (ReflectiveOperationException error) {
+--- a/frameworks/base/core/java/android/app/AppComponentFactory.java
++++ b/frameworks/base/core/java/android/app/AppComponentFactory.java
+@@ -15,7 +15,6 @@
+  */
+ package android.app;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.app.backup.BackupAgent;
+@@ -169,7 +168,6 @@
+      * @param cl        The default classloader to use for instantiation.
+      * @param className The class to be instantiated.
+      */
+-    @FlaggedApi(Flags.FLAG_CUSTOM_BACKUPAGENT_CREATION)
+     public @NonNull BackupAgent instantiateBackupAgent(@NonNull ClassLoader cl,
+             @NonNull String className)
+             throws InstantiationException, IllegalAccessException, ClassNotFoundException {

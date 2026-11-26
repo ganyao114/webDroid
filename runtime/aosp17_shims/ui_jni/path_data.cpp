@@ -530,6 +530,9 @@ void RegisterPath(interp::Vm& vm) {
              Method<InterpolatePath>(vm, "nInterpolate", "(JJFJ)Z"),
              Method<PathInterpolatable>(vm, "nIsInterpolatable", "(JJ)Z"),
              Method<PathFromData>(vm, "nCreateFromPathData", "(Ljava/lang/String;)J"));
+    if (vm.HasClass("Landroid/graphics/PathMeasure;")) {
+        Register(vm, "android/graphics/PathMeasure", Method<MeasureContours>(vm, "sampleContours", "(JZ)[[F"));
+    }
     RegisterIfDeclared(vm, name, Method<ParsePathData>(vm, "nativeParsePathData", "(Ljava/lang/String;)[F"));
 }
 

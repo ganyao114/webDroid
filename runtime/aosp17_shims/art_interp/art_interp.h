@@ -76,6 +76,14 @@ struct GuestNativeHeapStats {
   uint64_t allocated = 0;
 };
 
+struct PlatformMemoryStats {
+  int64_t total = 0;
+  int64_t free = 0;
+  int64_t available = 0;
+};
+
+PlatformMemoryStats GetPlatformMemoryStats();
+
 // The embedder supplies the APK namespace. ART continues to use its existing
 // JNI adapters for platform natives.
 class GuestNativeLibraries {
@@ -85,6 +93,9 @@ class GuestNativeLibraries {
   virtual std::string Load(std::string_view path) = 0;
   virtual std::optional<Value> Invoke(Method& method, Object* receiver, std::span<const Value> args) = 0;
   virtual std::unique_ptr<DirectBufferMemory> AllocateMemory(size_t size) = 0;
+  virtual bool HasProcessEnvironment() const = 0;
+  virtual std::optional<std::string> GetEnvironment(std::string_view name) const = 0;
+  virtual void SetEnvironment(std::string_view name, std::string_view value, bool overwrite) = 0;
   virtual GuestNativeStats Stats() const = 0;
   virtual GuestNativeHeapStats HeapStats() const = 0;
   virtual std::vector<GuestNativeImage> Images() const = 0;

@@ -1,0 +1,38 @@
+--- a/frameworks/base/media/java/android/media/AudioManager.java
++++ b/frameworks/base/media/java/android/media/AudioManager.java
+@@ -61,6 +61,9 @@
+ 
+     // Initial volume indices from AudioSystem for the embedded device.
+     private static final int[] DEFAULT_STREAM_VOLUME = {4, 7, 5, 5, 6, 5, 7, 7, 5, 5, 5, 5};
++    // Default stream limits from AOSP AudioService.
++    private static final int[] MAX_STREAM_VOLUME = {5, 7, 7, 15, 7, 7, 15, 7, 15, 15, 15, 15};
++    private static final int[] MIN_STREAM_VOLUME = {1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+ 
+     /**
+      * Suggests using the default stream type. This may not be used in all
+@@ -84,10 +87,24 @@
+      * @return The current volume index for the stream.
+      */
+     public int getStreamVolume(int streamType) {
++        return DEFAULT_STREAM_VOLUME[checkedStreamType(streamType)];
++    }
++
++    /** Returns the maximum volume index for the given stream. */
++    public int getStreamMaxVolume(int streamType) {
++        return MAX_STREAM_VOLUME[checkedStreamType(streamType)];
++    }
++
++    /** Returns the minimum volume index for the given stream. */
++    public int getStreamMinVolume(int streamType) {
++        return MIN_STREAM_VOLUME[checkedStreamType(streamType)];
++    }
++
++    private static int checkedStreamType(int streamType) {
+         if (streamType < 0 || streamType >= DEFAULT_STREAM_VOLUME.length) {
+             throw new IllegalArgumentException("Invalid stream type " + streamType);
+         }
+-        return DEFAULT_STREAM_VOLUME[streamType];
++        return streamType;
+     }
+ 
+     public static final int MODE_INVALID = -2;

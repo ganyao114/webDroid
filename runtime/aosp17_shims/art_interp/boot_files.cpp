@@ -42,6 +42,7 @@ int64_t NowMillis() {
 constexpr int32_t kNoEntry = 2;
 constexpr int32_t kIoError = 5;
 constexpr int32_t kBadDescriptor = 9;
+constexpr int32_t kOutOfMemory = 12;
 constexpr int32_t kBadAddress = 14;
 constexpr int32_t kNotDirectory = 20;
 constexpr int32_t kInvalidArgument = 22;
@@ -560,6 +561,30 @@ void InstallFiles(Runtime& vm) {
   }
   cl.AddBootNative("Landroid/system/Os;", "strerror", "(I)Ljava/lang/String;",
       [](Runtime& vm, Object*, Values args) { return DescribeGuestErrno(vm, args[0].i()); });
+  cl.AddBootNative("Landroid/system/Os;", "sysconf", "(I)J",
+      [](Runtime&, Object*, Values args) {
+        // Linux exposes 100 clock ticks per second through procfs and Bionic.
+        return Value::Long(args[0].i() == 0x0006 ? 100 : -1);
+      });
+  cl.AddBootNative("Landroid/system/Os;", "getenv", "(Ljava/lang/String;)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto name = EncodeUtf8(vm.NonNull(args[0].ref()).text, false);
+        const auto value = vm.GetEnvironment(name);
+        return value ? StringValue(vm, *value) : Value{};
+      });
+  cl.AddBootNative("Landroid/system/Os;", "setenv", "(Ljava/lang/String;Ljava/lang/String;Z)V",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& name = vm.NonNull(args[0].ref()).text;
+        const auto& value = vm.NonNull(args[1].ref()).text;
+        if (name.empty() || name.contains(u'=') || name.contains(u'\0') || value.contains(u'\0'))
+          ThrowErrno(vm, "setenv", kInvalidArgument);
+        try {
+          vm.SetEnvironment(EncodeUtf8(name, false), EncodeUtf8(value, false), args[2].i() != 0);
+        } catch (const std::bad_alloc&) {
+          ThrowErrno(vm, "setenv", kOutOfMemory);
+        }
+        return Value{};
+      });
   cl.AddBootNative("Landroid/net/LocalSocketImpl;", "newSocketDescriptor", "()Ljava/io/FileDescriptor;",
       [](Runtime& vm, Object*, Values) { return Value::Ref(NewGuestDescriptor(vm)); });
   auto& file = cl.Define("Ljava/io/File;", kObject, 0, {"Ljava/io/Serializable;"});

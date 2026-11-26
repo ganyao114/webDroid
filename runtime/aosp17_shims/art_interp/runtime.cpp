@@ -2,6 +2,7 @@
 #include "jni_bridge.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -22,6 +23,7 @@ struct WorkerSuspended {
   std::optional<std::chrono::steady_clock::time_point> due;
   bool interruptible;
   Object* monitor;
+  Object* acquire;
 };
 
 std::vector<uint8_t> ReadDexFile(const std::string& path) {
@@ -63,8 +65,8 @@ std::string EncodeUtf8(std::u16string_view text, bool modified) {
 }
 
 Runtime::Runtime(Options opts)
-    : system_properties(std::move(opts.system_properties)), options(std::move(opts)),
-      linker(*this), jni(std::make_unique<JniBridge>(*this)) {
+    : system_properties(std::move(opts.system_properties)), environment(std::move(opts.environment)),
+      options(std::move(opts)), linker(*this), jni(std::make_unique<JniBridge>(*this)) {
   InstallBootClasses();
 }
 
@@ -83,6 +85,23 @@ GuestNativeLibraries* Runtime::NativeLibraries() {
   return guest_native.get();
 }
 
+std::optional<std::string> Runtime::GetEnvironment(std::string_view name) {
+  if (auto* native = NativeLibraries(); native && native->HasProcessEnvironment())
+    return native->GetEnvironment(name);
+  const auto found = environment.find(std::string(name));
+  return found == environment.end() ? std::nullopt : std::optional{found->second};
+}
+
+void Runtime::SetEnvironment(std::string_view name, std::string_view value, bool overwrite) {
+  if (auto* native = NativeLibraries(); native && native->HasProcessEnvironment()) {
+    native->SetEnvironment(name, value, overwrite);
+  } else if (overwrite) {
+    environment.insert_or_assign(std::string(name), value);
+  } else {
+    environment.try_emplace(std::string(name), value);
+  }
+}
+
 Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Value> args) {
   const bool initializing = method.IsStatic() && method.owner->init_state != InitState::Initialized;
   const bool synchronized = (method.flags & (art::kAccSynchronized | art::kAccDeclaredSynchronized)) != 0;
@@ -91,12 +110,13 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   Object* monitor = nullptr;
   if (synchronized) {
     monitor = pinned.Hold(method.IsStatic() ? ClassObject(*method.owner) : receiver);
-    ++monitor->monitor_depth;
+    EnterMonitor(*monitor, 1);
   }
   struct MonitorGuard {
+    Runtime& runtime;
     Object* monitor;
-    ~MonitorGuard() { if (monitor) --monitor->monitor_depth; }
-  } monitor_guard{monitor};
+    ~MonitorGuard() { if (monitor) runtime.ExitMonitor(*monitor); }
+  } monitor_guard{*this, monitor};
 
   ++method.stats.invocations;
   if (method.stats.invocations == options.hotness_threshold && options.install_wasm) Promote(method);
@@ -122,16 +142,14 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
 }
 
 std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFrames(
-    const LoopDispatch& dispatch, const Object* released_monitor) {
+    const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames) {
   std::vector<SuspendedFrame> frames;
-  size_t depth = call_depth;
+  if (native_frames > call_depth) return std::nullopt;
+  size_t depth = call_depth - native_frames + 1;
   for (auto* frame = active_trace; frame != dispatch.boundary; frame = frame->caller) {
     constexpr auto monitor = art::kAccSynchronized | art::kAccDeclaredSynchronized;
     if (!frame || frame->depth != --depth || (frame->method->flags & monitor) ||
-        frame->method->name == "<clinit>" ||
-        std::ranges::any_of(frame->frame_roots.values, [released_monitor](Value held) {
-          return held.ref() != released_monitor;
-        })) {
+        frame->method->name == "<clinit>" || (!allow_monitors && !frame->frame_roots.values.empty())) {
       return std::nullopt;
     }
     const auto slots = frame->frame_roots.borrowed;
@@ -144,7 +162,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
 
 [[noreturn]] void Runtime::SuspendMainLooper() {
   if (!loop_dispatch) Fail("Ljava/lang/IllegalStateException;", "Main Looper dispatch is unavailable");
-  auto frames = CaptureSuspendedFrames(*loop_dispatch);
+  auto frames = CaptureSuspendedFrames(*loop_dispatch, false, 1);
   if (!frames) Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
   throw LoopSuspended{std::move(*frames)};
 }
@@ -178,10 +196,39 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
   }
   const auto worker = std::ranges::find(workers, thread, &Worker::thread);
   if (worker == workers.end() || worker->running || worker->finished || worker->frames.empty() ||
+      (worker->acquire && !worker->interruptible) ||
       (worker->interruptible && !interrupt)) return false;
   worker->due = std::chrono::steady_clock::time_point::min();
   worker->interrupted = worker->interruptible && interrupt;
   return true;
+}
+
+bool Runtime::HoldsMonitor(const Object& monitor) const {
+  return monitor.monitor_depth && monitor.monitor_owner == current_thread_field->value.ref();
+}
+
+void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames) {
+  using Clock = std::chrono::steady_clock;
+  if (!current_thread_field->value.ref()) linker.Initialize(*current_thread_field->owner);
+  while (monitor.monitor_depth && !HoldsMonitor(monitor)) {
+    if (native_frames) TrySuspendWorker(0, false, nullptr, &monitor, *native_frames);
+    const auto next = NextThreadWakeup();
+    if (!next) Fail("Ljava/lang/IllegalStateException;", "No guest thread can release this monitor");
+    if (*next > Clock::now()) std::this_thread::sleep_until(*next);
+    RunReadyThreads(nullptr, nullptr, &monitor);
+  }
+  monitor.monitor_owner = current_thread_field->value.ref();
+  ++monitor.monitor_depth;
+}
+
+void Runtime::ExitMonitor(Object& monitor) {
+  if (HoldsMonitor(monitor) && --monitor.monitor_depth == 0) monitor.monitor_owner = nullptr;
+}
+
+void Runtime::UnwindFrameMonitor(Object& monitor) {
+  if (!active_worker || !active_worker->unwinding_for_suspend || active_worker->releasing == &monitor) {
+    ExitMonitor(monitor);
+  }
 }
 
 void Runtime::NotifyWaiters(Object& monitor, bool all) {
@@ -201,14 +248,16 @@ void Runtime::NotifyWaiters(Object& monitor, bool all) {
 std::optional<std::chrono::steady_clock::time_point> Runtime::NextThreadWakeup() const {
   std::optional<std::chrono::steady_clock::time_point> next;
   for (const auto& worker : workers) {
-    if (!worker.running && !worker.finished && worker.due && (!next || *worker.due < *next)) next = worker.due;
+    if (worker.running || worker.finished || !worker.due || (worker.acquire && worker.acquire->monitor_depth)) continue;
+    if (!next || *worker.due < *next) next = worker.due;
   }
   return next;
 }
 
-void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
+void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
+                               Object* acquire, size_t native_frames) {
   if (!worker_dispatch) return;
-  auto frames = CaptureSuspendedFrames(*worker_dispatch, monitor);
+  auto frames = CaptureSuspendedFrames(*worker_dispatch, true, native_frames);
   if (!frames) return;
   using Clock = std::chrono::steady_clock;
   std::optional<Clock::time_point> due;
@@ -217,7 +266,10 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
     const auto delay = std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(*delay_ns));
     due = now + std::min(delay, Clock::time_point::max() - now);
   }
-  throw WorkerSuspended{std::move(*frames), due, interruptible, monitor};
+  frames->back().repeat_instruction = acquire != nullptr;
+  active_worker->unwinding_for_suspend = true;
+  active_worker->releasing = monitor;
+  throw WorkerSuspended{std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor};
 }
 
 [[noreturn]] void Runtime::SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
@@ -238,11 +290,15 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
     Runtime& runtime;
     MonitorWait& wait;
     uint32_t depth;
+    Object* owner;
     ~Restore() {
-      wait.monitor.monitor_depth = depth;
+      if (!wait.monitor.monitor_depth) {
+        wait.monitor.monitor_owner = owner;
+        wait.monitor.monitor_depth = depth;
+      }
       runtime.monitor_wait = wait.previous;
     }
-  } restore{*this, wait, std::exchange(monitor.monitor_depth, 0)};
+  } restore{*this, wait, std::exchange(monitor.monitor_depth, 0), std::exchange(monitor.monitor_owner, nullptr)};
   monitor_wait = &wait;
   const auto start = Clock::now();
   const auto deadline = timeout ? start + std::min(Clock::time_point::max() - start,
@@ -255,12 +311,17 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
     if (until > Clock::now()) std::this_thread::sleep_until(until);
     if (until < deadline) RunReadyThreads();
   }
+  monitor_wait = wait.previous;
+  EnterMonitor(monitor, std::nullopt);
+  monitor.monitor_depth = restore.depth;
 }
 
-void Runtime::RunReadyThreads() {
+void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_flag,
+                              const Object* awaited_monitor) {
   if (workers.empty()) return;
   auto& thread = linker.Resolve("Ljava/lang/Thread;");
   auto& current = linker.FindField(thread, "currentThread", thread.descriptor, true);
+  const auto& native_peer = linker.FindField(thread, "nativePeer", "J", false);
   auto& default_run = linker.FindMethod(thread, "run", "()V", false);
   using Clock = std::chrono::steady_clock;
   const auto now = Clock::now();
@@ -275,50 +336,83 @@ void Runtime::RunReadyThreads() {
   // Threads started by a callback become eligible on the next scheduler turn.
   size_t remaining = workers.size();
   for (auto worker = workers.begin(); remaining; ++worker, --remaining) {
-    if (monitor_wait && monitor_wait->ready) break;
-    if (worker->running || worker->finished || !worker->due || *worker->due > now) continue;
+    // A nested scheduler turn belongs to its own caller. An outer waiter
+    // that has been notified cannot stop this worker's dependencies.
+    if (monitor_wait && monitor_wait->ready && monitor_wait->thread == current.value.ref()) break;
+    if ((park_permit && park_permit->i()) || (interrupt_flag && interrupt_flag->i())) break;
+    if (awaited_monitor && !awaited_monitor->monitor_depth) break;
+    if (worker->running || worker->finished || !worker->due || *worker->due > now ||
+        (worker->acquire && worker->acquire->monitor_depth)) continue;
     RootScope roots(*this, {}, current.value.ref());
+    auto* previous_exception = roots.Hold(std::exchange(exception, nullptr));
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));
     struct Reset {
       Runtime& vm;
       Field& current;
+      const Field& native_peer;
       Value previous;
+      Object* previous_exception;
       Worker* outer_worker;
       const LoopDispatch* outer_dispatch;
       ~Reset() {
+        if (vm.active_worker->finished) vm.active_worker->thread->fields[native_peer.slot] = Value::Long(0);
         vm.active_worker->running = false;
         current.value = previous;
+        vm.exception = previous_exception;
         vm.active_worker = outer_worker;
         vm.worker_dispatch = outer_dispatch;
       }
-    } reset{*this, current, previous, std::exchange(active_worker, &*worker),
+    } reset{*this, current, native_peer, previous, previous_exception, std::exchange(active_worker, &*worker),
             std::exchange(worker_dispatch, &dispatch)};
     worker->running = true;
     worker->monitor = nullptr;
     try {
-      if (!worker->frames.empty()) {
-        if (std::exchange(worker->interrupted, false)) {
-          const auto& flag = linker.FindField(thread, "interrupted", "Z", false);
-          worker->thread->fields[flag.slot] = {};
-          exception = MakeException("Ljava/lang/InterruptedException;", {});
-        }
-        ResumeSuspendedLoop(worker->frames);
-      } else {
-        auto* runnable = worker->thread;
-        auto& run = linker.VirtualMethod(*runnable->type, default_run);
-        if (&run == &default_run) {
-          const auto& target = linker.FindField(thread, "target", "Ljava/lang/Runnable;", false);
-          if (auto* task = runnable->fields[target.slot].ref()) CallVirtual(*this, task, "run", "()V");
+      try {
+        if (!worker->frames.empty()) {
+          if (std::exchange(worker->interrupted, false)) {
+            const auto& flag = linker.FindField(thread, "interrupted", "Z", false);
+            worker->thread->fields[flag.slot] = {};
+            exception = MakeException("Ljava/lang/InterruptedException;", {});
+          }
+          ResumeSuspendedLoop(worker->frames);
         } else {
-          Invoke(run, runnable, {});
+          auto* runnable = worker->thread;
+          auto& run = linker.VirtualMethod(*runnable->type, default_run);
+          if (&run == &default_run) {
+            const auto& target = linker.FindField(thread, "target", "Ljava/lang/Runnable;", false);
+            if (auto* task = runnable->fields[target.slot].ref()) CallVirtual(*this, task, "run", "()V");
+          } else {
+            Invoke(run, runnable, {});
+          }
         }
+      } catch (const ManagedException&) {
+        if (!worker->uncaught) {
+          worker->uncaught = std::exchange(exception, nullptr);
+          try {
+            auto* handler = roots.Hold(CallVirtual(*this, worker->thread, "getUncaughtExceptionHandler",
+                "()Ljava/lang/Thread$UncaughtExceptionHandler;").ref());
+            if (handler) {
+              const Value args[]{Value::Ref(worker->thread), Value::Ref(worker->uncaught)};
+              CallVirtual(*this, handler, "uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", args);
+              worker->finished = true;
+              continue;
+            }
+          } catch (const ManagedException&) {
+            // An uncaught-exception handler cannot throw into another guest thread.
+          }
+        }
+        exception = worker->uncaught;
+        std::fprintf(stderr, "Uncaught guest worker exception: %s\n", ExceptionSummary().c_str());
       }
       worker->finished = true;
     } catch (WorkerSuspended& suspended) {
+      worker->unwinding_for_suspend = false;
+      worker->releasing = nullptr;
       worker->frames = std::move(suspended.frames);
       worker->due = suspended.due;
       worker->interruptible = suspended.interruptible;
       worker->monitor = suspended.monitor;
+      worker->acquire = suspended.acquire;
     } catch (...) {
       worker->finished = true;
       throw;
@@ -358,6 +452,17 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
     suspended_loops.push_back(std::move(suspended.frames));
     return Value::Int(1);
   }
+}
+
+Object* Runtime::AllocateUninitialized(Class& type) {
+  const std::string_view name = type.descriptor;
+  const bool mirror = name == "Ljava/lang/Class;" || name == "Ljava/lang/reflect/Constructor;" ||
+      name == "Ljava/lang/reflect/Field;" || name == "Ljava/lang/reflect/Method;";
+  if (mirror || type.IsArray() || type.IsPrimitive() || (type.flags & (art::kAccInterface | art::kAccAbstract))) {
+    Fail("Ljava/lang/InstantiationException;", type.descriptor);
+  }
+  linker.Initialize(type);
+  return heap.Allocate(*this, type);
 }
 
 Object* Runtime::NewObject(Class& cls, Method& constructor, std::span<const Value> args) {
@@ -666,6 +771,15 @@ void Vm::SetGuestNativeSource(GuestNativeFactory factory, std::shared_ptr<const 
 
 void Vm::SetSystemProperty(std::string_view name, std::string_view value) {
   runtime_->system_properties.insert_or_assign(std::string(name), std::string(value));
+  constexpr auto system = "Ljava/lang/System;";
+  if (runtime_->linker.FindLinkedClass(system)) {
+    auto& type = runtime_->linker.Resolve(system);
+    if (auto* table = runtime_->linker.FindField(type, "props", "Ljava/util/Properties;", true).value.ref()) {
+      RootScope roots(*runtime_);
+      const Value args[]{roots.Hold(StringValue(*runtime_, name)), roots.Hold(StringValue(*runtime_, value))};
+      CallVirtual(table, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", args);
+    }
+  }
 }
 
 void Vm::SetAndroidTargetSdkVersion(uint32_t version) { runtime_->target_sdk_version = version; }
