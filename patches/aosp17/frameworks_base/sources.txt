@@ -221,6 +221,8 @@ frameworks/base/core/java/android/view/HandlerActionQueue.java
 frameworks/base/core/java/android/view/RoundScrollbarRenderer.java
 frameworks/base/core/java/android/view/TouchDelegate.java
 frameworks/base/core/java/android/view/View.java
+frameworks/base/core/java/android/view/autofill/AutofillValue.java
+frameworks/base/core/java/android/view/autofill/Helper.java
 frameworks/base/core/java/android/view/PointerIcon.java
 frameworks/base/core/java/android/view/ViewGroup.java
 frameworks/base/core/java/android/view/ViewRootImpl.java
@@ -791,6 +793,7 @@ libcore/ojluni/src/main/java/java/util/zip/CRC32.java
 libcore/ojluni/src/main/java/java/util/zip/Deflater.java
 libcore/ojluni/src/main/java/java/util/zip/DeflaterOutputStream.java
 libcore/ojluni/src/main/java/java/util/zip/DataFormatException.java
+libcore/ojluni/src/main/java/java/util/zip/GZIPInputStream.java
 libcore/ojluni/src/main/java/java/util/zip/GZIPOutputStream.java
 libcore/ojluni/src/main/java/java/util/zip/Inflater.java
 libcore/ojluni/src/main/java/java/util/zip/InflaterInputStream.java
@@ -816,6 +819,7 @@ libcore/ojluni/src/main/java/java/lang/annotation/IncompleteAnnotationException.
 libcore/luni/src/main/java/libcore/reflect/AnnotationFactory.java
 libcore/luni/src/main/java/libcore/reflect/AnnotationMember.java
 libcore/ojluni/src/main/java/java/util/WeakHashMap.java
+libcore/ojluni/src/main/java/java/util/IdentityHashMap.java
 libcore/ojluni/src/main/java/java/lang/ThreadGroup.java
 libcore/ojluni/src/main/java/java/lang/StackTraceElement.java
 libcore/ojluni/src/main/java/java/lang/ref/PhantomReference.java
@@ -880,6 +884,7 @@ libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicMarkableReference
 libcore/ojluni/src/main/java/java/util/Date.java
 libcore/ojluni/src/main/java/java/io/ByteArrayInputStream.java
 libcore/ojluni/src/main/java/java/io/PushbackInputStream.java
+libcore/ojluni/src/main/java/java/io/SequenceInputStream.java
 libcore/ojluni/src/main/java/java/io/BufferedInputStream.java
 libcore/ojluni/src/main/java/java/io/BufferedOutputStream.java
 libcore/ojluni/src/main/java/java/io/ObjectStreamField.java
@@ -1231,7 +1236,10 @@ libcore/ojluni/src/main/java/java/time/temporal/ValueRange.java
 libcore/ojluni/src/main/java/java/util/EventListener.java
 libcore/ojluni/src/main/java/java/util/EventObject.java
 libcore/ojluni/src/main/java/java/security/AlgorithmConstraints.java
+libcore/ojluni/src/main/java/java/security/AlgorithmParameters.java
+libcore/ojluni/src/main/java/java/security/AlgorithmParametersSpi.java
 libcore/ojluni/src/main/java/java/security/CryptoPrimitive.java
+libcore/ojluni/src/main/java/java/security/Guard.java
 libcore/ojluni/src/main/java/java/security/InvalidAlgorithmParameterException.java
 libcore/ojluni/src/main/java/java/security/InvalidKeyException.java
 libcore/ojluni/src/main/java/java/security/Key.java
@@ -1240,6 +1248,8 @@ libcore/ojluni/src/main/java/java/security/KeyManagementException.java
 libcore/ojluni/src/main/java/java/security/KeyStore.java
 libcore/ojluni/src/main/java/java/security/KeyStoreException.java
 libcore/ojluni/src/main/java/java/security/KeyStoreSpi.java
+libcore/ojluni/src/main/java/java/security/Permission.java
+libcore/ojluni/src/main/java/java/security/PermissionCollection.java
 libcore/ojluni/src/main/java/java/security/Principal.java
 libcore/ojluni/src/main/java/java/security/PrivateKey.java
 libcore/ojluni/src/main/java/java/security/Provider.java
@@ -1249,6 +1259,7 @@ libcore/ojluni/src/main/java/java/security/SignatureException.java
 libcore/ojluni/src/main/java/java/security/UnrecoverableEntryException.java
 libcore/ojluni/src/main/java/java/security/UnrecoverableKeyException.java
 libcore/ojluni/src/main/java/java/security/spec/KeySpec.java
+libcore/ojluni/src/main/java/java/security/spec/InvalidParameterSpecException.java
 libcore/ojluni/src/main/java/java/security/cert/CRL.java
 libcore/ojluni/src/main/java/java/security/cert/CRLException.java
 libcore/ojluni/src/main/java/java/security/cert/CertPath.java
@@ -1310,10 +1321,31 @@ libcore/ojluni/src/main/java/sun/net/util/IPAddressUtil.java
 libcore/ojluni/src/main/java/java/util/Timer.java
 libcore/ojluni/src/main/java/java/util/TimerTask.java
 
+libcore/ojluni/src/main/java/javax/crypto/AEADBadTagException.java
+libcore/ojluni/src/main/java/javax/crypto/BadPaddingException.java
+libcore/ojluni/src/main/java/javax/crypto/Cipher.java
+libcore/ojluni/src/main/java/javax/crypto/CipherSpi.java
+libcore/ojluni/src/main/java/javax/crypto/CryptoAllPermission.java
+libcore/ojluni/src/main/java/javax/crypto/CryptoPermission.java
+libcore/ojluni/src/main/java/javax/crypto/CryptoPermissions.java
+libcore/ojluni/src/main/java/javax/crypto/CryptoPolicyParser.java
+libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanism.java
+libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanismException.java
+libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanismSpi.java
+libcore/ojluni/src/main/java/javax/crypto/IllegalBlockSizeException.java
+libcore/ojluni/src/main/java/javax/crypto/JarVerifier.java
+libcore/ojluni/src/main/java/javax/crypto/JceSecurity.java
+libcore/ojluni/src/main/java/javax/crypto/NoSuchPaddingException.java
+libcore/ojluni/src/main/java/javax/crypto/NullCipher.java
+libcore/ojluni/src/main/java/javax/crypto/NullCipherSpi.java
 libcore/ojluni/src/main/java/javax/crypto/SecretKey.java
+libcore/ojluni/src/main/java/javax/crypto/ShortBufferException.java
 libcore/ojluni/src/main/java/java/security/spec/AlgorithmParameterSpec.java
 libcore/ojluni/src/main/java/javax/crypto/spec/GCMParameterSpec.java
 libcore/ojluni/src/main/java/javax/crypto/spec/IvParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/PBEParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/RC2ParameterSpec.java
+libcore/ojluni/src/main/java/javax/crypto/spec/RC5ParameterSpec.java
 libcore/ojluni/src/main/java/javax/crypto/spec/SecretKeySpec.java
 libcore/ojluni/src/main/java/javax/security/auth/Destroyable.java
 libcore/ojluni/src/main/java/javax/security/auth/DestroyFailedException.java
@@ -1814,3 +1846,4 @@ patches/1173-hosted-sqlite-cursor-factories.patch
 patches/1174-hosted-wifi-signal-level.patch
 patches/1175-managed-subscriptions-annotations.patch
 patches/1176-hosted-audio-device-ports.patch
+patches/1177-embedded-toast-overlay-window.patch

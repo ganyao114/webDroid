@@ -35,6 +35,7 @@ public class MediaActivity extends Activity {
     private static final int DECODE_AHEAD = 4;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private ByteBuffer[] legacy;
+    private ByteBuffer[] legacyOutput;
     private MediaCodec javaCodec;
     private long ndkCodec;
     private AudioTrack audio;
@@ -181,7 +182,10 @@ public class MediaActivity extends Activity {
                         && caps.isFormatSupported(format), "Surface capabilities");
                 javaCodec.configure(format, surface, null, 0);
                 javaCodec.start();
-                if (hevc()) legacy = javaCodec.getInputBuffers();
+                if (hevc()) {
+                    legacy = javaCodec.getInputBuffers();
+                    legacyOutput = javaCodec.getOutputBuffers();
+                }
             }
         } catch (IOException e) {
             throw new IllegalStateException(e);
@@ -237,6 +241,9 @@ public class MediaActivity extends Activity {
         boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
         check(info.offset == 0 && (eos ? info.size == 0 : info.size > 0), "Java output buffer info");
         check(javaCodec.getOutputBuffer(index) == null, "Surface output stays on GPU");
+        if (legacyOutput != null) {
+            check(index < legacyOutput.length && legacyOutput[index] == null, "Legacy Surface output slot");
+        }
         javaCodec.releaseOutputBuffer(index, render && !eos);
         return eos ? -3 : info.presentationTimeUs;
     }

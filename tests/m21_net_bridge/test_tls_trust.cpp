@@ -31,6 +31,54 @@ void Require(bool condition, std::string_view message) {
     if (!condition) throw std::runtime_error(std::string(message));
 }
 
+void VerifyAesGcm(Vm& vm) {
+    ScopedHandleScope roots(vm);
+    auto& runtime = wa::interp::JniBridge::From(vm.JniEnv()).Vm();
+    const auto bytes = [&](std::span<const uint8_t> input) {
+        auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[B"), input.size()));
+        for (size_t i = 0; i < input.size(); ++i) array->elements[i] = Value::Int(static_cast<int8_t>(input[i]));
+        return Value::Ref(array);
+    };
+    constexpr std::array<uint8_t, 16> zero{};
+    constexpr std::array<uint8_t, 32> expected{
+        0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2, 0xfe, 0x78,
+        0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf};
+    auto* key = roots.Hold(vm.NewObject("Ljavax/crypto/spec/SecretKeySpec;", "([BLjava/lang/String;)V",
+        std::array{bytes(zero), Value::Ref(roots.Hold(vm.NewString("AES")))}));
+    auto* params = roots.Hold(vm.NewObject("Ljavax/crypto/spec/GCMParameterSpec;", "(I[B)V",
+        std::array{Value::Int(128), bytes(std::span(zero).first(12))}));
+    auto* cipher = roots.Hold(vm.CallStatic("Ljavax/crypto/Cipher;", "getInstance",
+        "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+        std::array{Value::Ref(roots.Hold(vm.NewString("AES/GCM/NoPadding")))}).ref());
+    const auto init = [&](int mode) {
+        vm.CallVirtual(cipher, "init", "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+                       std::array{Value::Int(mode), Value::Ref(key), Value::Ref(params)});
+    };
+    const auto equal = [&](const Object& result, std::span<const uint8_t> expected_bytes) {
+        if (runtime.ArrayLength(result) != expected_bytes.size()) return false;
+        for (size_t i = 0; i < expected_bytes.size(); ++i)
+            if (static_cast<uint8_t>(runtime.ArrayElement(result, i).i()) != expected_bytes[i]) return false;
+        return true;
+    };
+    init(1);
+    auto encrypted = roots.Hold(vm.CallVirtual(cipher, "doFinal", "([B)[B", std::array{bytes(zero)}));
+    Require(equal(*encrypted.ref(), expected), "Match AES-GCM ciphertext and authentication tag");
+    init(2);
+    auto decrypted = roots.Hold(vm.CallVirtual(cipher, "doFinal", "([B)[B", std::array{encrypted}));
+    Require(equal(*decrypted.ref(), zero), "Decrypt the AES-GCM vector");
+    auto corrupted = expected;
+    corrupted.back() ^= 1;
+    try {
+        vm.CallVirtual(cipher, "doFinal", "([B)[B", std::array{bytes(corrupted)});
+    } catch (const wa::interp::ManagedException&) {
+        const auto error = vm.ExceptionSummary();
+        vm.ClearException();
+        Require(error.starts_with("Ljavax/crypto/AEADBadTagException;"), error);
+        return;
+    }
+    throw std::runtime_error("Accepted an invalid AES-GCM authentication tag");
+}
+
 void VerifyTlsSocket(Vm& vm, Object* manager, int peer_port) {
 #ifndef __EMSCRIPTEN__
     struct SocketFd {
@@ -212,6 +260,7 @@ int main(int argc, char** argv) {
         peer_port = std::stoi(argv[1]);
         Require(peer_port > 0 && peer_port <= 65535, "Valid TLS fixture port");
 #endif
+        VerifyAesGcm(vm);
         Verify(vm, peer_port);
         std::cout << "AndroidCAStore loaded 145 roots, rejected wrong-host and untrusted chains, and exchanged TLS 1.3 data\n";
         return 0;

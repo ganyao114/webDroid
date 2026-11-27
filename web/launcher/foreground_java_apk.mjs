@@ -136,6 +136,8 @@ export class ForegroundActivityAbi {
     return true;
   }
 
+  pumpWorkers() { return this.#check('pump_workers', this.#call('pump_workers')); }
+
   sendBack() { return this.#check('send_back', this.#call('send_back')) === 1; }
   get scene() { return this.#call('sf_ctx'); }
 

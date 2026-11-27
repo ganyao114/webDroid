@@ -410,8 +410,10 @@ struct Runtime {
   void NotifyWaiters(Object& monitor, bool all);
   void WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
-                       const Object* awaited_monitor = nullptr);
-  std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads();
+                       const Object* awaited_monitor = nullptr,
+                       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
+  std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
+      std::chrono::milliseconds budget = std::chrono::milliseconds(5));
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
                                   Object* monitor = nullptr);
@@ -518,6 +520,7 @@ struct Runtime {
                                                                    bool allow_monitors, size_t native_frames);
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1);
+  void CheckForegroundBudget();
   struct MonitorWait {
     Object& monitor;
     Object* thread;
@@ -542,6 +545,9 @@ struct Runtime {
   std::list<Worker> workers;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;
+  std::optional<std::chrono::steady_clock::time_point> foreground_message_deadline;
+  std::chrono::steady_clock::time_point worker_deadline = std::chrono::steady_clock::time_point::max();
+  unsigned worker_checkpoints = 0;
   const Field* current_thread_field = nullptr;
   bool gc_paused = false;
   bool inline_caches = true;

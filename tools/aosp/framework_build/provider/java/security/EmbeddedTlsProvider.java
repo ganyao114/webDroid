@@ -60,6 +60,12 @@ public final class EmbeddedTlsProvider extends Provider {
         });
         putStore(SYSTEM_STORE, true);
         putStore(MEMORY_STORE, false);
+        putService(new Service(this, "Cipher", "AES/GCM/NoPadding", EmbeddedAesGcm.class.getName(), null, null) {
+            @Override public Object newInstance(Object parameter) throws NoSuchAlgorithmException {
+                requireNoParameter(parameter);
+                return new EmbeddedAesGcm();
+            }
+        });
     }
 
     private void putStore(String type, boolean system) {

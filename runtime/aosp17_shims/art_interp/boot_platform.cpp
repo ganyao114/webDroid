@@ -1340,6 +1340,7 @@ const Field& InstallThread(Runtime& vm) {
   auto& exception_handler = cl.AddField(thread, "uncaughtExceptionHandler", kHandler, false);
   auto& default_handler = cl.AddField(thread, "defaultUncaughtExceptionHandler", kHandler, true);
   auto& loader = cl.AddField(thread, "contextClassLoader", "Ljava/lang/ClassLoader;", false);
+  auto& thread_locals = cl.AddField(thread, "threadLocals", "Ljava/lang/ThreadLocal$ThreadLocalMap;", false);
   auto& group = cl.AddField(thread, "group", kGroup, false);
   cl.AddMethod(thread, "<clinit>", "()V", art::kAccStatic,
       [&thread, &main, &current, &name, &id, &native_peer, &priority, &started](Runtime& vm, Object*, Values) {
@@ -1414,7 +1415,11 @@ const Field& InstallThread(Runtime& vm) {
     return Value::Int(vm.worker_dispatch && vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1).has_value());
   });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
-      [](Runtime& vm, Object*, Values) { vm.RunReadyThreads(); return Value{}; });
+      [](Runtime& vm, Object*, Values) {
+        // A hosted foreground session dispatches workers outside the UI transaction.
+        if (!vm.foreground_message_deadline) vm.RunReadyThreads();
+        return Value{};
+      });
   cl.AddMethod(context, "yieldWorker", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) -> Value { vm.SuspendWorker(0, false); });
   cl.AddMethod(context, "postAtTime", "(Ljava/lang/Runnable;J)Z", art::kAccStatic,
@@ -1438,8 +1443,8 @@ const Field& InstallThread(Runtime& vm) {
         return Value{};
       });
   cl.AddMethod(context, "clearThreadLocals", "(Ljava/lang/Thread;)V", art::kAccStatic,
-      [](Runtime& vm, Object*, Values args) {
-        vm.NonNull(args[0].ref()).elements.clear();
+      [&thread_locals](Runtime& vm, Object*, Values args) {
+        vm.NonNull(args[0].ref()).fields[thread_locals.slot] = {};
         return Value{};
       });
   cl.AddMethod(context, "setParkBlocker", "(Ljava/lang/Thread;Ljava/lang/Object;)V", art::kAccStatic,
@@ -1803,8 +1808,11 @@ void InstallRandom(ClassLinker& cl) {
 
 void InstallThreadLocal(ClassLinker& cl, const Field& current) {
   constexpr auto kLocal = "Ljava/lang/ThreadLocal;";
+  constexpr auto kMap = "Ljava/lang/ThreadLocal$ThreadLocalMap;";
   constexpr auto kSupplied = "Ljava/lang/ThreadLocal$SuppliedThreadLocal;";
   auto& local = cl.Define(kLocal, kObject);
+  auto& map = cl.Define(kMap, kObject, art::kAccFinal);
+  const auto& locals = cl.FindField(*current.owner, "threadLocals", kMap, false);
   auto& entry = cl.Define("Ljava/lang/ThreadLocal$ThreadLocalMap$Entry;", kObject, art::kAccFinal);
   auto& supplied = cl.Define(kSupplied, kLocal, art::kAccFinal);
   auto& supplier = cl.AddField(supplied, "supplier", "Ljava/util/function/Supplier;", false);
@@ -1822,19 +1830,24 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
         wrapper->fields[supplier.slot] = a[0];
         return Value::Ref(wrapper);
       });
-  const auto slots = [&current](Runtime& vm) -> std::vector<Value>& {
+  const auto slots = [&current, &map, &locals](Runtime& vm, bool create) -> std::vector<Value>* {
     vm.linker.Initialize(*current.owner);
-    auto& items = current.value.ref()->elements;
+    auto& field = current.value.ref()->fields[locals.slot];
+    if (!field.ref()) {
+      if (!create) return nullptr;
+      field = Value::Ref(vm.heap.Allocate(vm, map));
+    }
+    auto& items = field.ref()->elements;
     std::erase_if(items, [](Value slot) { return slot.ref()->weak_referent == nullptr; });
-    return items;
+    return &items;
   };
   const auto match = [](const Object* key) { return [key](Value slot) { return slot.ref()->weak_referent == key; }; };
   const auto assign = [&entry, slots, match](Runtime& vm, Object* key, Value value) {
-    auto& items = slots(vm);
+    RootScope roots(vm);
+    roots.Hold(value);
+    auto& items = *slots(vm, true);
     auto found = std::ranges::find_if(items, match(key));
     if (found == items.end()) {
-      RootScope roots(vm);
-      roots.Hold(value);
       auto* item = vm.heap.Allocate(vm, vm.linker.Resolve(entry.descriptor));
       item->weak_referent = key;
       item->payload = value;
@@ -1845,9 +1858,10 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
     return value;
   };
   cl.AddMethod(local, "get", "()Ljava/lang/Object;", 0, [slots, match, assign](Runtime& vm, Object* self, Values) {
-    const auto& items = slots(vm);
-    auto found = std::ranges::find_if(items, match(self));
-    if (found != items.end()) return found->ref()->payload;
+    if (const auto* items = slots(vm, false)) {
+      const auto found = std::ranges::find_if(*items, match(self));
+      if (found != items->end()) return found->ref()->payload;
+    }
     return assign(vm, self, CallVirtual(vm, self, "initialValue", "()Ljava/lang/Object;"));
   });
   cl.AddMethod(local, "set", "(Ljava/lang/Object;)V", 0, [assign](Runtime& vm, Object* self, Values a) {
@@ -1855,7 +1869,7 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
     return Value{};
   });
   cl.AddMethod(local, "remove", "()V", 0, [slots, match](Runtime& vm, Object* self, Values) {
-    std::erase_if(slots(vm), match(self));
+    if (auto* items = slots(vm, false)) std::erase_if(*items, match(self));
     return Value{};
   });
 }

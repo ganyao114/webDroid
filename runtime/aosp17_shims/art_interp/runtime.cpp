@@ -173,7 +173,10 @@ Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames) {
     return {}; // The suspended park or sleep completed.
   }
   CallDepth depth(call_depth);
-  return Interpret(*frames.front().method, nullptr, {}, frames);
+  auto& method = *frames.front().method;
+  const Value result = Interpret(method, nullptr, {}, frames);
+  ++method.stats.returned;
+  return result;
 }
 
 void Runtime::StartThread(Object* thread) {
@@ -277,6 +280,17 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
   throw WorkerSuspended{std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor};
 }
 
+void Runtime::CheckForegroundBudget() {
+  using Clock = std::chrono::steady_clock;
+  if (Clock::now() < worker_deadline) return;
+  // A budget yield must leave native calls, class initialization, and locked regions intact.
+  if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0)) {
+    frames->back().repeat_instruction = true;
+    active_worker->unwinding_for_suspend = true;
+    throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
+  }
+}
+
 [[noreturn]] void Runtime::SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
   TrySuspendWorker(delay_ns, interruptible, monitor);
   Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
@@ -325,25 +339,31 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
 }
 
 void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_flag,
-                              const Object* awaited_monitor) {
+                              const Object* awaited_monitor, std::chrono::steady_clock::time_point deadline) {
   if (workers.empty()) return;
   auto& thread = linker.Resolve("Ljava/lang/Thread;");
   auto& current = linker.FindField(thread, "currentThread", thread.descriptor, true);
   const auto& native_peer = linker.FindField(thread, "nativePeer", "J", false);
   auto& default_run = linker.FindMethod(thread, "run", "()V", false);
   using Clock = std::chrono::steady_clock;
+  const bool bounded = deadline != Clock::time_point::max();
   const auto now = Clock::now();
   const LoopDispatch dispatch{active_trace, call_depth};
   struct SweepFinished {
     Runtime& vm;
     bool outermost;
+    std::list<Worker>::iterator next;
     ~SweepFinished() {
-      if (outermost) std::erase_if(vm.workers, [](const Worker& worker) { return worker.finished; });
+      if (outermost) {
+        vm.workers.splice(vm.workers.end(), vm.workers, vm.workers.begin(), next);
+        std::erase_if(vm.workers, [](const Worker& worker) { return worker.finished; });
+      }
     }
-  } sweep{*this, !active_worker};
+  } sweep{*this, !active_worker, workers.begin()};
   // Threads started by a callback become eligible on the next scheduler turn.
   size_t remaining = workers.size();
   for (auto worker = workers.begin(); remaining; ++worker, --remaining) {
+    if (bounded && Clock::now() >= deadline) break;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
     if (monitor_wait && monitor_wait->ready && monitor_wait->thread == current.value.ref()) break;
@@ -351,6 +371,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     if (awaited_monitor && !awaited_monitor->monitor_depth) break;
     if (worker->running || worker->finished || !worker->due || *worker->due > now ||
         (worker->acquire && worker->acquire->monitor_depth)) continue;
+    if (bounded) sweep.next = std::next(worker);
     RootScope roots(*this, {}, current.value.ref());
     auto* previous_exception = roots.Hold(std::exchange(exception, nullptr));
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));
@@ -362,6 +383,8 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       Object* previous_exception;
       Worker* outer_worker;
       const LoopDispatch* outer_dispatch;
+      Clock::time_point outer_deadline;
+      unsigned outer_checkpoints;
       ~Reset() {
         if (vm.active_worker->finished) vm.active_worker->thread->fields[native_peer.slot] = Value::Long(0);
         vm.active_worker->running = false;
@@ -369,9 +392,12 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
         vm.exception = previous_exception;
         vm.active_worker = outer_worker;
         vm.worker_dispatch = outer_dispatch;
+        vm.worker_deadline = outer_deadline;
+        vm.worker_checkpoints = outer_checkpoints;
       }
     } reset{*this, current, native_peer, previous, previous_exception, std::exchange(active_worker, &*worker),
-            std::exchange(worker_dispatch, &dispatch)};
+            std::exchange(worker_dispatch, &dispatch), std::exchange(worker_deadline, deadline),
+            std::exchange(worker_checkpoints, 0)};
     worker->running = true;
     worker->monitor = nullptr;
     try {
@@ -428,11 +454,21 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   }
 }
 
-std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads() {
-  return guest_native ? guest_native->RunReadyThreads() : std::nullopt;
+std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads(
+    std::chrono::milliseconds budget) {
+  return guest_native ? guest_native->RunReadyThreads(budget) : std::nullopt;
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
+  if (foreground_message_deadline) {
+    using Clock = std::chrono::steady_clock;
+    const auto current = Clock::now();
+    if (*foreground_message_deadline == Clock::time_point::min()) {
+      foreground_message_deadline = current + std::chrono::milliseconds(8);
+    } else if (current >= *foreground_message_deadline) {
+      return Value::Int(0);
+    }
+  }
   if (loop_dispatch) Fail("Ljava/lang/IllegalStateException;", "Main Looper dispatch is already active");
   const LoopDispatch dispatch{active_trace, call_depth};
   loop_dispatch = &dispatch;
@@ -869,6 +905,19 @@ void Vm::RunShutdownHooks() {
 void Vm::RunReadyThreads() {
   runtime_->RunReadyNativeThreads();
   runtime_->RunReadyThreads();
+}
+void Vm::BeginForegroundWork() {
+  runtime_->foreground_message_deadline = std::chrono::steady_clock::time_point::min();
+}
+void Vm::EndForegroundWork() {
+  runtime_->foreground_message_deadline.reset();
+}
+std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
+  return runtime_->RunReadyNativeThreads(budget);
+}
+std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
+  runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);
+  return runtime_->NextThreadWakeup();
 }
 void Vm::SetHostAddressLookup(HostAddressLookup lookup) { runtime_->host_address_lookup = lookup; }
 void Vm::SetHostStreamSockets(const HostStreamSockets& sockets) { runtime_->host_stream_sockets = sockets; }

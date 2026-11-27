@@ -563,18 +563,7 @@ struct Session {
         ScopedHandleScope roots(vm);
         auto* activity = roots.Hold(Activity());
         finishing = !activity || vm.CallVirtual(activity, "isFinishing", "()Z").i() != 0;
-        ime_focused = false;
-        if (finishing) return;
-        auto* focus = roots.Hold(vm.CallVirtual(activity, "getCurrentFocus",
-                                                "()Landroid/view/View;").ref());
-        if (!focus) return;
-        auto* type = roots.Hold(vm.CallVirtual(focus, "getClass", "()Ljava/lang/Class;").ref());
-        auto* name = roots.Hold(vm.NewString("android.widget.EditText"));
-        const std::array class_args{Value::Ref(name)};
-        auto* edit_text = roots.Hold(vm.CallStatic("Ljava/lang/Class;", "forName",
-            "(Ljava/lang/String;)Ljava/lang/Class;", class_args).ref());
-        const std::array type_args{Value::Ref(type)};
-        ime_focused = vm.CallVirtual(edit_text, "isAssignableFrom", "(Ljava/lang/Class;)Z", type_args).i();
+        ime_focused = !finishing && vm.CallStatic(kUiRuntime, "hasTextInputFocus", "()Z").i();
     }
 
     void CountCommands() {
@@ -604,26 +593,30 @@ struct Session {
 
     int32_t Draw(uint64_t nanos) {
         vm.CollectIfNeeded();
-        bool activity_changed = false;
+        if (booted && !frame_pending && !worker_pump) vm.PumpNativeWorkers(std::chrono::milliseconds(5));
+        struct ForegroundWork {
+            Vm* vm;
+            ~ForegroundWork() { if (vm) vm->EndForegroundWork(); }
+        } work{booted ? &vm : nullptr};
+        if (booted) vm.BeginForegroundWork();
         if (!frame_pending) {
             {
                 const BootProfile::Scope phase(BootProfile::ActivityTransition);
-                activity_changed = ApplyActivityRequests();
+                ApplyActivityRequests();
             }
-            vm.RunReadyThreads();
+            if (!booted) vm.RunReadyThreads();
+            else if (!worker_pump) vm.PumpManagedWorkers(std::chrono::milliseconds(4));
         }
         vm.SetGcPaused(true);
         int32_t status;
-        size_t events = 0;
         try {
             if (!frame_pending) {
-                events = ui.DispatchInputEvents(vm, scene.get());
-                input_events += events;
+                input_events += ui.DispatchInputEvents(vm, scene.get());
             }
             auto tick = display;
             tick.frame_time_ns = nanos;
             tick.frame_number = frames + 1;
-            status = ui.DoFrame(vm, tick);
+            status = ui.DoFrame(vm, tick, !booted);
         } catch (...) {
             vm.SetGcPaused(false);
             throw;
@@ -632,10 +625,8 @@ struct Session {
         frame_pending = status == WA_SF_BUSY;
         if (status != WA_SF_OK && !frame_pending) return SurfaceStatus(status);
         if (!frame_pending) CountCommands();
-        // Input is consumed before publishing the frame. Preserve its focus and finish state
-        // when the compositor temporarily holds the frame slot we need.
-        if (events || activity_changed || !booted) ObserveActivity();
-        else finishing = finishing || Activity() == nullptr;
+        // Posted focus changes can complete on a later tick than the originating input.
+        ObserveActivity();
         return SurfaceStatus(status);
     }
 
@@ -758,6 +749,7 @@ struct Session {
     std::array<double, 120> frame_ms{};
     bool framework_loaded = false, fallback_loaded = false, boot_attempted = false, booted = false;
     bool natives_registered = false;
+    bool worker_pump = false;
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
 
@@ -1208,6 +1200,23 @@ int32_t wa_system_app_tick(int64_t nanos) {
             ++s.frames;
         }
         return status;
+    });
+}
+
+int32_t wa_system_app_pump_workers(void) {
+    return Running("Pump foreground guest threads", [](Session& s) -> int32_t {
+        using namespace std::chrono;
+        s.worker_pump = true;
+        s.vm.CollectIfNeeded();
+        s.media.Pump();
+        const auto native = s.vm.PumpNativeWorkers(milliseconds(3));
+        const auto managed = s.vm.PumpManagedWorkers(milliseconds(2));
+        const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
+                                     managed.value_or(Clock::time_point::max()));
+        if (wakeup == Clock::time_point::max()) return INT32_MAX;
+        const auto now = Clock::now();
+        if (wakeup <= now) return 0;
+        return std::min<int64_t>(ceil<milliseconds>(wakeup - now).count(), INT32_MAX);
     });
 }
 

@@ -45,6 +45,7 @@ class MediaCodecs {
         InvalidOperation = -10005, Unsupported = -10002, CodecError = -10000;
     inline static constexpr int32_t TryAgain = -1, FormatChanged = -2;
     inline static constexpr int32_t SurfaceColorFormat = 0x7f000789;
+    inline static constexpr uint32_t OutputBufferCount = 12;
     inline static constexpr uint32_t KeyFrame = 1, CodecConfig = 2, EndOfStream = 4;
 
     struct BufferInfo {

@@ -431,7 +431,7 @@ void RegisterAudioTrack(interp::Vm& vm, State& state) {
     state.audio_tracks = std::make_shared<AudioTracks>(AudioTracks{.handle = handle});
 }
 
-void PumpAudio(State& state) {
+void PumpAudio(State& state, bool pump_native_workers) {
     bool playing = false;
     if (state.audio_tracks) {
         for (auto& [id, track] : state.audio_tracks->tracks) {
@@ -439,7 +439,7 @@ void PumpAudio(State& state) {
             playing |= track.playing;
         }
     }
-    audio::PumpWorkers(playing);
+    if (pump_native_workers) audio::PumpWorkers(playing);
 }
 
 } // namespace

@@ -352,7 +352,7 @@
 +            mHandler.removeMessages(HIDE);
 +            if (mView != mNextView) {
 +                handleHide();
-+                final WindowManager window = mContext.getSystemService(WindowManager.class);
++                final WindowManager window = android.app.ActivityThread.getEmbeddedOverlayWindow(mContext);
 +                if (window == null || mNextView.getParent() != null) {
 +                    return;
                  }

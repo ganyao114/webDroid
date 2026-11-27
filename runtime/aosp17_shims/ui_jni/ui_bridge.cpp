@@ -781,7 +781,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm) {
     return status == WA_SF_OK ? DoFrame(vm, tick) : status;
 }
 
-int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick) {
+int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool pump_native_workers) {
     auto& state = detail::Verify(*state_, vm);
     if (!state.sf || state.canvas)
         return WA_SF_STATE;
@@ -797,7 +797,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick) {
     }
     state.last_frame_ns = tick.frame_time_ns;
     state.ObserveHostTime(tick.frame_time_ns);
-    detail::PumpAudio(state);
+    detail::PumpAudio(state, pump_native_workers);
     state.CollectImages();
 
     int32_t status = state.Begin(tick);

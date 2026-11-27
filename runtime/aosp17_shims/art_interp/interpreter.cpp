@@ -612,6 +612,14 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
   const uint16_t* insns = code.Insns();
   const uint32_t size = code.InsnsSizeInCodeUnits();
   const uint8_t* widths = cache.instruction_widths.data();
+  const bool bounded_worker = worker_deadline != std::chrono::steady_clock::time_point::max();
+  const auto checkpoint = [&] {
+    if (bounded_worker && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();
+  };
+  const auto branch_target = [&](int32_t offset) {
+    if (offset <= 0) checkpoint();
+    return pc + offset;
+  };
   const auto move_result_at = [insns, size](uint32_t next) {
     if (next >= size) return false;
     const uint8_t opcode = static_cast<uint8_t>(insns[next]);
@@ -627,6 +635,7 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
           if (move_result_at(pc)) f.Result() = result;
         }
       }
+      checkpoint();
       for (;;) {
         if (pc >= size || widths[pc] == 0) Fail("Ljava/lang/VerifyError;", "Invalid DEX instruction address");
         const uint16_t* address = insns + pc;
@@ -719,14 +728,14 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
                       PayloadAt(*this, code, pc + insn.VRegB_31t(), I::kArrayDataSignature));
             break;
           case I::THROW: Throw(f.Reg(insn.VRegA_11x()).ref());
-          case I::GOTO: next = pc + insn.VRegA_10t(); break;
-          case I::GOTO_16: next = pc + insn.VRegA_20t(); break;
-          case I::GOTO_32: next = pc + insn.VRegA_30t(); break;
+          case I::GOTO: next = branch_target(insn.VRegA_10t()); break;
+          case I::GOTO_16: next = branch_target(insn.VRegA_20t()); break;
+          case I::GOTO_32: next = branch_target(insn.VRegA_30t()); break;
           case I::PACKED_SWITCH:
           case I::SPARSE_SWITCH: {
             const auto payload = op == I::PACKED_SWITCH ? I::kPackedSwitchSignature : I::kSparseSwitchSignature;
-            next = pc + SwitchOffset(PayloadAt(*this, code, pc + insn.VRegB_31t(), payload),
-                                     static_cast<I::Code>(op), f.Reg(insn.VRegA_31t()).i());
+            next = branch_target(SwitchOffset(PayloadAt(*this, code, pc + insn.VRegB_31t(), payload),
+                                              static_cast<I::Code>(op), f.Reg(insn.VRegA_31t()).i()));
             break;
           }
 
@@ -740,10 +749,12 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
             break;
           }
           case I::IF_EQ ... I::IF_LE:
-            if (Branch(static_cast<I::Code>(op), f.Reg(insn.VRegA_22t()), f.Reg(insn.VRegB_22t()))) next = pc + insn.VRegC_22t();
+            if (Branch(static_cast<I::Code>(op), f.Reg(insn.VRegA_22t()), f.Reg(insn.VRegB_22t()))) {
+              next = branch_target(insn.VRegC_22t());
+            }
             break;
           case I::IF_EQZ ... I::IF_LEZ:
-            if (Branch(static_cast<I::Code>(op), f.Reg(insn.VRegA_21t()), {})) next = pc + insn.VRegB_21t();
+            if (Branch(static_cast<I::Code>(op), f.Reg(insn.VRegA_21t()), {})) next = branch_target(insn.VRegB_21t());
             break;
 
           case I::AGET ... I::APUT_SHORT: {

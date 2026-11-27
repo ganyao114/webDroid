@@ -179,7 +179,8 @@ jobjectArray GetBuffers(JNIEnv* env, jobject owner, jboolean input) {
             return nullptr;
         }
         const auto type = env->FindClass("java/nio/ByteBuffer");
-        return env->NewObjectArray(input ? 1 : 0, type, input ? InputBuffer(env, owner) : nullptr);
+        return env->NewObjectArray(input ? 1 : MediaCodecs::OutputBufferCount, type,
+                                   input ? InputBuffer(env, owner) : nullptr);
     });
 }
 

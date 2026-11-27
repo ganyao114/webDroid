@@ -86,6 +86,7 @@ public final class UiRuntime {
         private final WindowManager windows;
         private final UserManager users = new UserManager();
         private final DevicePolicyManager devicePolicies = new DevicePolicyManager();
+        private final android.view.autofill.AutofillManager autofill = new android.view.autofill.AutofillManager();
         private final AppWidgetManager widgets = new AppWidgetManager();
         private final ArrayList<Resources> configuredResources = new ArrayList<>();
         private static final class ReceiverRegistration {
@@ -497,6 +498,7 @@ public final class UiRuntime {
         }
         @Override public String getSystemServiceName(Class<?> type) {
             if (type == DevicePolicyManager.class) return DEVICE_POLICY_SERVICE;
+            if (type == android.view.autofill.AutofillManager.class) return AUTOFILL_SERVICE;
             if (type == android.accounts.AccountManager.class) return ACCOUNT_SERVICE;
             if (type == android.bluetooth.BluetoothManager.class) return BLUETOOTH_SERVICE;
             if (type == android.net.wifi.WifiManager.class) return WIFI_SERVICE;
@@ -531,6 +533,7 @@ public final class UiRuntime {
             }
             if (USER_SERVICE.equals(name)) return users;
             if (DEVICE_POLICY_SERVICE.equals(name)) return devicePolicies;
+            if (AUTOFILL_SERVICE.equals(name)) return autofill;
             if (APPWIDGET_SERVICE.equals(name)) return widgets;
             if (CONNECTIVITY_SERVICE.equals(name)) {
                 if (connectivity == null) connectivity = new android.net.ConnectivityManager(this);
@@ -858,6 +861,9 @@ public final class UiRuntime {
     }
 
     public static Activity getActivity() { return current; }
+    public static boolean hasTextInputFocus() {
+        return current != null && current.getCurrentFocus() instanceof android.widget.EditText;
+    }
     public static void sendHome() {
         if (current != null) current.onNewIntent(Intent.makeMainActivity(current.getComponentName())
                 .addCategory(Intent.CATEGORY_HOME));

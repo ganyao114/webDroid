@@ -326,6 +326,21 @@ bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionM
     const auto pc = state.pc;
     uint64_t next = pc + 4;
     switch (family) {
+    case Arm64Family::AddSubWithCarry: {
+        const auto lhs = narrow(read(rn), wide);
+        const auto operand = narrow(read(rm), wide);
+        const auto rhs = word & (1u << 30) ? narrow(~operand, wide) : operand;
+        const auto sum = narrow(lhs + rhs, wide);
+        const bool carry_in = Flags::GetCF(state.packed_flags);
+        const auto value = narrow(sum + carry_in, wide);
+        if (word & (1u << 29)) {
+            const auto sign = uint64_t{1} << (width - 1);
+            const bool overflow = ((lhs ^ value) & (rhs ^ value) & sign) != 0;
+            SetArm64Flags(state, value, sign, sum < lhs || value < sum, overflow);
+        }
+        if (rd != 31) state.gprs[rd] = value;
+        break;
+    }
     case Arm64Family::AddSubImmediate:
     case Arm64Family::AddSubShifted: {
         const bool immediate = family == Arm64Family::AddSubImmediate;
@@ -386,6 +401,25 @@ bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionM
         const auto miss = alternative ? (increment ? -rhs : ~rhs) : rhs + increment;
         if (rd != 31) state.gprs[rd] = narrow(
             Arm64Condition(state.packed_flags, (word >> 12) & 15) ? read(rn) : miss, wide);
+        break;
+    }
+    case Arm64Family::DataProcessing3Source: {
+        const auto ra = (word >> 10) & 31;
+        uint64_t value;
+        switch (word & 0x7fe08000u) {
+        case 0x1b000000: value = read(ra) + read(rn) * read(rm); break; // MADD
+        case 0x1b008000: value = read(ra) - read(rn) * read(rm); break; // MSUB
+        case 0x1b400000: // SMULH
+            if (!wide || ra != 31) return false;
+            value = uint64_t((__int128(int64_t(read(rn))) * int64_t(read(rm))) >> 64);
+            break;
+        case 0x1bc00000: // UMULH
+            if (!wide || ra != 31) return false;
+            value = uint64_t((__uint128_t(read(rn)) * read(rm)) >> 64);
+            break;
+        default: return false;
+        }
+        if (rd != 31) state.gprs[rd] = narrow(value, wide);
         break;
     }
     case Arm64Family::UnconditionalBranch:
@@ -452,6 +486,62 @@ bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionM
             state.gprs[rd] = op == 3 ? uint32_t(data) : data;
         }
         if (!op) state.reservation_valid = 0;
+        if (pre || post) state.gprs[rn] = base + offset;
+        step.code_changed = access.code_changed;
+        break;
+    }
+    case Arm64Family::LoadStorePairOffset:
+    case Arm64Family::LoadStorePairNonTemporal:
+    case Arm64Family::LoadStorePairPreIndex:
+    case Arm64Family::LoadStorePairPostIndex: {
+        const bool load = word & (1u << 22), vector = word & (1u << 26);
+        const unsigned opc = word >> 30, second = (word >> 10) & 31;
+        const bool pre = family == Arm64Family::LoadStorePairPreIndex;
+        const bool post = family == Arm64Family::LoadStorePairPostIndex;
+        if (opc == 3 || (!vector && opc == 1 && !load) || (load && rd == second) ||
+            (!vector && (pre || post) && rn != 31 && (rn == rd || rn == second))) return false;
+        const size_t element = vector ? size_t{4} << opc : opc == 2 ? 8 : 4;
+        const auto base = state.gprs[rn];
+        const auto offset = SignExtend(word >> 15, 7) * element;
+        const auto address = post ? base : base + offset;
+        // Retain the interpreter's element-by-element fault behavior across pages.
+        if ((address & (WA_PAGE_SIZE - 1)) > WA_PAGE_SIZE - 2 * element) return false;
+        std::array<uint8_t, 32> data{};
+        const auto bytes = std::span(data).first(element * 2);
+        if (!load) {
+            if (vector) {
+                std::memcpy(data.data(), state.q[rd], element);
+                std::memcpy(data.data() + element, state.q[second], element);
+            } else {
+                const uint64_t first = read(rd), last = read(second);
+                std::memcpy(data.data(), &first, element);
+                std::memcpy(data.data() + element, &last, element);
+            }
+        }
+        const auto access = load ? ExecutionMemory::Read(&memory, address, bytes, false) :
+            ExecutionMemory::Write(&memory, address, bytes, false);
+        if (access.status != AccessStatus::Completed) {
+            state.reservation_valid = 0;
+            step.kind = StepKind::Fault;
+            step.fault_address = access.fault_address;
+            return true;
+        }
+        if (!load) state.reservation_valid = 0;
+        else if (vector) {
+            std::memset(state.q[rd], 0, sizeof(state.q[rd]));
+            std::memset(state.q[second], 0, sizeof(state.q[second]));
+            std::memcpy(state.q[rd], data.data(), element);
+            std::memcpy(state.q[second], data.data() + element, element);
+        } else {
+            const auto assign = [&](unsigned reg, size_t index) {
+                if (reg == 31) return;
+                uint64_t value = 0;
+                std::memcpy(&value, data.data() + index, element);
+                state.gprs[reg] = opc == 1 ? SignExtend(value, 32) : value;
+            };
+            assign(rd, 0);
+            assign(second, element);
+        }
         if (pre || post) state.gprs[rn] = base + offset;
         step.code_changed = access.code_changed;
         break;

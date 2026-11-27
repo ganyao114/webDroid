@@ -1,5 +1,6 @@
 import { distinctColors, setScissor } from './backend_common.mjs';
-import { CLIP_WIDTH, CLIPS_PER_ROW, INSTANCE_BYTES, INSTANCE_FLOATS, webgpuBlur, webgpuDraw } from './shaders.mjs';
+import { CLIP_WIDTH, CLIPS_PER_ROW, INSTANCE_BYTES, INSTANCE_FLOATS, webgpuBlur, webgpuDraw,
+  webgpuVideoDraw } from './shaders.mjs';
 
 export async function createWebGPUBackend(canvas, gpu = globalThis.navigator?.gpu) {
   if (!gpu) throw new Error('WebGPU is unavailable');
@@ -48,23 +49,28 @@ class WebGPUBackend {
       { binding: 0, visibility: fragment, texture: { sampleType: 'float' } },
       { binding: 1, visibility: fragment, sampler: { type: 'filtering' } },
     ] });
+    this.videoLayout = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: fragment, externalTexture: {} },
+      { binding: 1, visibility: fragment, sampler: { type: 'filtering' } },
+    ] });
     this.blurLayout = d.createBindGroupLayout({ entries: [
       { binding: 0, visibility: fragment, texture: { sampleType: 'float' } },
       { binding: 1, visibility: fragment, sampler: { type: 'filtering' } },
       { binding: 2, visibility: fragment, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 8 } },
     ] });
     const draw = d.createShaderModule({ label: 'SurfaceFlinger SDF', code: webgpuDraw });
+    const video = d.createShaderModule({ label: 'SurfaceFlinger video', code: webgpuVideoDraw });
     const blur = d.createShaderModule({ label: 'SurfaceFlinger blur', code: webgpuBlur });
-    for (const module of [draw, blur]) {
+    for (const module of [draw, video, blur]) {
       const { messages } = await module.getCompilationInfo();
       const errors = messages.filter(message => message.type === 'error');
       if (errors.length) throw new Error(errors.map(error => `${error.lineNum}: ${error.message}`).join('\n'));
     }
     const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
-    this.pipeline = await d.createRenderPipelineAsync({
-      layout: d.createPipelineLayout({ bindGroupLayouts: [viewLayout, this.imageLayout] }),
+    const drawPipeline = (module, layout) => d.createRenderPipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [viewLayout, layout] }),
       vertex: {
-        module: draw, entryPoint: 'vs',
+        module, entryPoint: 'vs',
         buffers: [{
           arrayStride: INSTANCE_BYTES, stepMode: 'instance',
           attributes: Array.from({ length: 8 }, (_, shaderLocation) =>
@@ -72,11 +78,14 @@ class WebGPUBackend {
         }],
       },
       fragment: {
-        module: draw, entryPoint: 'fs',
+        module, entryPoint: 'fs',
         targets: [{ format: this.format, blend: { color: blend, alpha: blend } }],
       },
       primitive: { topology: 'triangle-strip' },
     });
+    [this.pipeline, this.videoPipeline] = await Promise.all([
+      drawPipeline(draw, this.imageLayout), drawPipeline(video, this.videoLayout),
+    ]);
     this.blurPipeline = await d.createRenderPipelineAsync({
       layout: d.createPipelineLayout({ bindGroupLayouts: [this.blurLayout] }),
       vertex: { module: blur, entryPoint: 'vs' },
@@ -133,7 +142,16 @@ class WebGPUBackend {
     return texture.imageBinding;
   }
 
-  destroyTexture(texture) { texture.handle.destroy(); }
+  videoTexture(width, height) { return { width, height, video: null }; }
+
+  videoBinding(frame) {
+    return this.device.createBindGroup({ layout: this.videoLayout, entries: [
+      { binding: 0, resource: this.device.importExternalTexture({ source: frame }) },
+      { binding: 1, resource: this.sampler },
+    ] });
+  }
+
+  destroyTexture(texture) { texture.handle?.destroy(); }
 
   uploadBytes(texture, bytes) {
     this.device.queue.writeTexture(
@@ -243,9 +261,10 @@ class WebGPUBackend {
     }
     const encoder = this.device.createCommandEncoder();
     const descriptor = { colorAttachments: [{ view: this.scene.view, loadOp: 'clear', storeOp: 'store' }] };
+    let pipeline;
     const begin = () => {
       const pass = encoder.beginRenderPass(descriptor);
-      pass.setPipeline(this.pipeline);
+      pass.setPipeline(pipeline = this.pipeline);
       pass.setBindGroup(0, this.viewBinding);
       pass.setVertexBuffer(0, this.instances);
       descriptor.colorAttachments[0].loadOp = 'load';
@@ -283,7 +302,10 @@ class WebGPUBackend {
       if (!setScissor(this.scissor, batch, w, h, width, height)) continue;
       const s = this.scissor;
       pass.setScissorRect(s[0], s[1], s[2], s[3]);
-      pass.setBindGroup(1, this.imageBinding(batch.blur ? this.blurB : batch.texture ?? this.white));
+      const texture = batch.blur ? this.blurB : batch.texture ?? this.white;
+      const needed = texture.video ? this.videoPipeline : this.pipeline;
+      if (pipeline !== needed) pass.setPipeline(pipeline = needed);
+      pass.setBindGroup(1, texture.video ? this.videoBinding(texture.video) : this.imageBinding(texture));
       pass.draw(4, batch.count, 0, batch.start);
       ++draws;
     }

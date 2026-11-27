@@ -2,10 +2,17 @@ import { BridgeState, Errno, FrameRing, Net, Signal, frameOverhead, maxConnectio
   netFrame, readEndpoints, readFrame, readTarget, readUint, targetBody, uintBody, wake,
   windowBytes } from './net_bridge_protocol.mjs';
 
-const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3 });
+const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, LISTENING: 4 });
 const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010;
 const connectTimeout = 35_000;
 const dnsTimeout = 30_000;
+
+function loopbackAddress(host) {
+  const address = host.replace(/^::ffff:/, '');
+  if (address.startsWith('127.') || address === '::1') return address;
+  if (address === '0.0.0.0') return '127.0.0.1';
+  if (address === '::') return '::1';
+}
 
 class StreamSocket {
   #chunks = [];
@@ -20,6 +27,9 @@ class StreamSocket {
   #writeClosed = false;
   #eof = false;
   #pair;
+  #remote = false;
+  #pending = [];
+  #backlog = 0;
   #options = new Map([['1:7', windowBytes], ['1:8', windowBytes], ['1:18', 1], ['6:2', 1460]]);
   #timeouts = [[0, 0], [0, 0]];
   #linger = [0, 0];
@@ -38,22 +48,65 @@ class StreamSocket {
     this.#state = State.CONNECTED;
   }
 
+  bind(family, host, port) {
+    if (this.#state !== State.NEW || this.local.port) return -Errno.EINVAL;
+    if (this.family !== family) return -Errno.EAFNOSUPPORT;
+    if (!loopbackAddress(host)) return -Errno.EADDRNOTAVAIL;
+    return this.bridge.bind(this, host, port);
+  }
+
+  listen(backlog) {
+    if (this.family === 1 || (this.#state !== State.NEW && this.#state !== State.LISTENING)) return -Errno.EINVAL;
+    if (!this.local.port) {
+      const status = this.bind(this.family, this.local.host, 0);
+      if (status < 0) return status;
+    }
+    this.#backlog = Math.max(1, Math.min(backlog, maxConnections));
+    this.#state = State.LISTENING;
+    return 0;
+  }
+
+  accepts(host, port) {
+    if (this.#state !== State.LISTENING || this.local.port !== port) return false;
+    const ipv6 = host.includes(':');
+    if (this.local.host === '0.0.0.0') return !ipv6;
+    if (this.local.host === '::') return ipv6 || !this.#options.get('41:26');
+    return loopbackAddress(this.local.host) === host;
+  }
+
+  enqueue(peer) {
+    if (this.#pending.length >= this.#backlog) return false;
+    this.#pending.push(peer);
+    return true;
+  }
+
+  accept() {
+    if (this.#state !== State.LISTENING) return -Errno.EINVAL;
+    return this.#pending.shift() ?? -Errno.EAGAIN;
+  }
+
+  get remote() { return this.#remote; }
+
   connect(family, host, port, nonblocking) {
     this.bridge.pump();
     if (this.#state === State.CONNECTED) return -Errno.EISCONN;
     if (this.#state === State.CONNECTING) return -Errno.EALREADY;
     if (this.#state === State.FAILED) return -this.#failure;
-    if (this.bridge.closed) return -Errno.ENETDOWN;
+    if (this.#state !== State.NEW) return -Errno.EINVAL;
     if (family !== this.family) {
       if (this.family !== 10 || family !== 2) return -Errno.EAFNOSUPPORT;
       host = `::ffff:${host}`;
     }
     if (this.family === 10 && this.#options.get('41:26') && host.toLowerCase().startsWith('::ffff:'))
       return -Errno.ENETUNREACH;
+    const local = this.bridge.connectLocal(this, host, port);
+    if (local !== undefined) return local;
+    if (this.bridge.closed) return -Errno.ENETDOWN;
     const target = targetBody(host, port);
     if (!readTarget(target) || !port) return -Errno.EINVAL;
     if (!this.bridge.command(Net.TCP_CONNECT, this.id, target)) return -Errno.ENOBUFS;
     this.#state = State.CONNECTING;
+    this.#remote = true;
     if (this.#options.get('6:1')) this.#setRemoteOption(1, 1);
     if (this.#options.get('1:9')) this.#setRemoteOption(2, 1);
     if (nonblocking) return -Errno.EINPROGRESS;
@@ -97,10 +150,10 @@ class StreamSocket {
       this.#options.get('1:7'), this.#pair ? maxDataBytes : this.bridge.sendSpace());
   }
 
-  send(source, flags, nonblocking) {
+  send(source, flags, nonblocking, cooperative = false) {
     if (flags & 1) return -Errno.EOPNOTSUPP; // TCP urgent data.
     if (!source.length) return 0;
-    const timeout = nonblocking || (flags & 0x40) ? 0 : this.#timeout(1) || Infinity;
+    const timeout = cooperative || nonblocking || (flags & 0x40) ? 0 : this.#timeout(1) || Infinity;
     return this.bridge.wait(() => {
       if (this.#state === State.CONNECTING) return undefined;
       if (this.#state === State.FAILED) return -this.#takeError(Errno.EPIPE);
@@ -116,28 +169,29 @@ class StreamSocket {
     }, timeout);
   }
 
-  receive(target, flags, nonblocking) {
+  receive(target, flags, nonblocking, cooperative = false) {
     if (flags & 1) return -Errno.EOPNOTSUPP;
     if (!target.length) return 0;
     const peek = (flags & 2) !== 0;
     const immediate = nonblocking || (flags & 0x40);
     const waitAll = !immediate && (flags & 0x100);
-    const wanted = peek ? Math.min(target.length, windowBytes - 2 * frameOverhead) : target.length;
+    const wanted = peek || (waitAll && cooperative) ? Math.min(target.length, windowBytes - 2 * frameOverhead)
+      : target.length;
     let done = 0;
     const result = this.bridge.wait(() => {
       if (this.#state === State.NEW) return -Errno.ENOTCONN;
       const ended = this.#eof || this.#readClosed || this.#state === State.FAILED;
-      const minimum = waitAll && peek ? wanted : Math.min(wanted - done, this.#options.get('1:18'));
+      const minimum = waitAll && (peek || cooperative) ? wanted : Math.min(wanted - done, this.#options.get('1:18'));
       if (this.#received && (immediate || ended || this.#received >= minimum ||
           this.#receiveCost + frameOverhead >= windowBytes)) {
         done += this.#copy(target.subarray(done, wanted), peek);
-        if (!waitAll || peek || done === wanted) return done;
+        if (!waitAll || peek || cooperative || done === wanted) return done;
       }
       if (this.#state === State.FAILED && !this.#received)
         return done || -this.#takeError(0);
       if (ended) return done;
       return undefined;
-    }, immediate ? 0 : this.#timeout(0) || Infinity);
+    }, immediate || cooperative ? 0 : this.#timeout(0) || Infinity);
     return done || result;
   }
 
@@ -169,6 +223,7 @@ class StreamSocket {
 
   poll() {
     this.bridge.pump();
+    if (this.#state === State.LISTENING) return this.#pending.length ? pollIn : 0;
     if (this.#state === State.FAILED) return pollIn | pollOut | pollHangup | (this.#error ? pollError : 0);
     if (this.#state !== State.CONNECTED) return 0;
     const end = this.#eof || this.#readClosed;
@@ -232,7 +287,7 @@ class StreamSocket {
     if (level === 1 && [3, 4, 19, 30].includes(option)) {
       if (values) return -Errno.ENOPROTOOPT;
       this.bridge.pump();
-      return [option === 4 ? this.#takeError(0) : option === 30 ? 0 : 1];
+      return [option === 4 ? this.#takeError(0) : option === 30 ? Number(this.#state === State.LISTENING) : 1];
     }
     const supported = (level === 1 && [2, 7, 8, 9, 15, 18].includes(option)) ||
       (level === 6 && [1, 2].includes(option)) || (level === 41 && option === 26 && this.family === 10);
@@ -242,7 +297,7 @@ class StreamSocket {
     const value = values[0];
     if (value < 0) return -Errno.EINVAL;
     const remote = level === 6 && option === 1 ? 1 : level === 1 && option === 9 ? 2 : 0;
-    if (remote && this.#state >= State.CONNECTING && !this.#setRemoteOption(remote, value)) return -Errno.ENOBUFS;
+    if (remote && this.#remote && !this.#setRemoteOption(remote, value)) return -Errno.ENOBUFS;
     const bounded = level === 1 && [7, 8, 18].includes(option);
     this.#options.set(key, bounded ? Math.max(1, Math.min(value, windowBytes - 4 * frameOverhead)) : value);
     return 0;
@@ -250,14 +305,16 @@ class StreamSocket {
 
   close() {
     if (--this.references) return;
+    for (const pending of this.#pending) pending.close();
+    this.#pending.length = 0;
     if (this.#pair) {
       this.#readClosed = this.#writeClosed = true;
       this.#chunks = [];
       this.#pair.#eof = true;
-    } else if (this.#state !== State.NEW && !this.bridge.closed && !this.bridge.command(Net.TCP_CLOSE, this.id)) {
+    } else if (this.#remote && !this.bridge.closed && !this.bridge.command(Net.TCP_CLOSE, this.id)) {
       this.bridge.close();
     }
-    this.bridge.sockets.delete(this.id);
+    this.bridge.release(this);
   }
 }
 
@@ -268,6 +325,8 @@ class NetBridge {
   #controls = [];
   #flushing = false;
   #terminated = false;
+  #bindings = new Map();
+  #ephemeral = 49152;
 
   constructor(url, worker) {
     this.worker = worker;
@@ -322,8 +381,57 @@ class NetBridge {
     if (moved) wake(this.signals, Signal.WORKER);
     this.#publishControls();
     if (this.closed) {
-      for (const socket of this.sockets.values()) if (socket.family !== 1) socket.fail(Errno.ENETDOWN);
+      for (const socket of this.sockets.values()) if (socket.remote) socket.fail(Errno.ENETDOWN);
     }
+  }
+
+  bind(socket, host, port) {
+    const available = candidate => !this.#bindings.has(candidate);
+    if (!port) {
+      for (let attempts = 0; attempts < 16384; ++attempts) {
+        const candidate = this.#ephemeral;
+        this.#ephemeral = candidate === 65535 ? 49152 : candidate + 1;
+        if (available(candidate)) { port = candidate; break; }
+      }
+      if (!port) return -Errno.EADDRNOTAVAIL;
+    }
+    if (!available(port)) return -Errno.EADDRINUSE;
+    socket.local = { host, port };
+    this.#bindings.set(port, socket);
+    return 0;
+  }
+
+  connectLocal(client, host, port) {
+    const address = loopbackAddress(host);
+    if (!address) return undefined;
+    const listener = this.#bindings.get(port);
+    if (!listener) return undefined;
+    if (!listener.accepts(address, port)) return -Errno.ECONNREFUSED;
+    if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
+    const peer = new StreamSocket(this, this.#id(), listener.family);
+    const endpoint = (family, address, port) => ({
+      host: family === 10 && !address.includes(':') ? `::ffff:${address}` : address, port,
+    });
+    const local = loopbackAddress(client.local.host);
+    const wildcard = client.local.host === '::' || client.local.host === '0.0.0.0';
+    const source = wildcard ? (address.includes(':') ? '::1' : '127.0.0.1') : local;
+    if (!client.local.port) {
+      const status = this.bind(client, endpoint(client.family, source, 0).host, 0);
+      if (status < 0) return status;
+    } else client.local = endpoint(client.family, source, client.local.port);
+    peer.local = endpoint(peer.family, address, port);
+    if (!listener.enqueue(peer)) return -Errno.ECONNREFUSED;
+    this.sockets.set(peer.id, peer);
+    client.pairWith(peer);
+    peer.pairWith(client);
+    client.peer = endpoint(client.family, address, port);
+    peer.peer = endpoint(peer.family, source, client.local.port);
+    return 0;
+  }
+
+  release(socket) {
+    if (this.#bindings.get(socket.local.port) === socket) this.#bindings.delete(socket.local.port);
+    this.sockets.delete(socket.id);
   }
 
   #publishControls() {
@@ -404,12 +512,16 @@ class NetBridge {
     }
   }
 
-  attach(stream, family, abi) {
-    if (this.closed && family !== 1) return -Errno.ENETDOWN;
-    if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
-    const id = this.#id();
-    const socket = new StreamSocket(this, id, family);
-    this.sockets.set(id, socket);
+  attach(stream, family, abi, listener) {
+    let socket;
+    if (listener) {
+      socket = listener.accept();
+      if (typeof socket === 'number') return socket;
+    } else {
+      if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
+      socket = new StreamSocket(this, this.#id(), family);
+      this.sockets.set(socket.id, socket);
+    }
     stream.waNetSocket = socket;
     const nonblocking = file => Boolean(file.flags & abi.nonblocking);
     const checked = result => {
@@ -424,9 +536,9 @@ class NetBridge {
       dup: () => { ++socket.references; },
       close: () => socket.close(),
       read: (file, buffer, offset, length) => checked(socket.receive(buffer.subarray(offset, offset + length), 0,
-        nonblocking(file))),
+        nonblocking(file), true)),
       write: (file, buffer, offset, length) => checked(socket.send(buffer.subarray(offset, offset + length), 0,
-        nonblocking(file))),
+        nonblocking(file), true)),
       ioctl(file, request, pointer) {
         const heap = abi.words();
         if (request === abi.fionread) heap[pointer >>> 2] = socket.bytesAvailable();

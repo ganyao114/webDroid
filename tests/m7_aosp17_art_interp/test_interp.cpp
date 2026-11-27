@@ -354,6 +354,12 @@ void Run(Vm& vm, char** argv) {
   vm.Collect();
   CheckTier1(vm);
   CheckRuntime(vm);
+  const auto upper = [&](const char* signature, int code_point) {
+    return vm.CallStatic("Ljava/lang/Character;", "isUpperCase", signature,
+                         std::array{Value::Int(code_point)}).i();
+  };
+  Expect(upper("(C)Z", 0x2160) && !upper("(C)Z", 0x2170) && upper("(I)Z", 0x1d400),
+         "Character.isUpperCase handles cased numerals and supplementary code points");
   CheckAssetManager(vm, argv[3]);
   GcStats first;
   GcStats last;

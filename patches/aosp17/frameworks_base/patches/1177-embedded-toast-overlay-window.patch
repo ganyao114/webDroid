@@ -1,0 +1,19 @@
+--- a/frameworks/base/core/java/android/app/ActivityThread.java
++++ b/frameworks/base/core/java/android/app/ActivityThread.java
+@@ -62,6 +62,16 @@
+         thread.mEmbeddedTaskBase = base;
+         thread.mEmbeddedTaskTop = top;
+         thread.mEmbeddedTaskActivities = count;
++    }
++
++    /** @hide */
++    public static android.view.WindowManager getEmbeddedOverlayWindow(android.content.Context caller) {
++        ActivityThread thread = currentActivityThread();
++        Activity top = thread == null ? null : thread.mEmbeddedTaskTop;
++        if (top == null || top.isFinishing() || !caller.getPackageName().equals(top.getPackageName())) {
++            return null;
++        }
++        return top.getWindowManager();
+     }
+ 
+     static java.util.List<ActivityManager.RunningTaskInfo> getEmbeddedRunningTasks(

@@ -27,6 +27,11 @@ int FinishHostedStreamSocket(int fd);
 int SetHostedStreamSocketOption(int fd, int level, int option, int value);
 int ShutdownHostedStreamSocket(int fd, int how);
 int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
+#ifdef __EMSCRIPTEN__
+bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
+#else
+inline bool RetryBrowserSocketIo(wa_dbt&, int, int64_t, bool, unsigned = 0) { return false; }
+#endif
 
 using Clock = std::chrono::steady_clock;
 using Deadline = Clock::time_point;

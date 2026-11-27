@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <climits>
 #include <vector>
 
 #include <openssl/bio.h>
 #include <openssl/bytestring.h>
+#include <openssl/cipher.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/mem.h>
@@ -48,6 +50,55 @@ Value MakeBytes(Runtime& vm, std::span<const uint8_t> bytes) {
   auto* array = vm.NewArray(vm.linker.Resolve("[B"), bytes.size());
   for (size_t i = 0; i < bytes.size(); ++i) array->elements[i] = Value::Int(static_cast<int8_t>(bytes[i]));
   return Value::Ref(array);
+}
+
+Value AesGcm(Runtime& vm, Object*, Values args) {
+  const auto key = ReadBytes(vm, args[0].ref());
+  const auto iv = ReadBytes(vm, args[1].ref());
+  const auto aad = ReadBytes(vm, args[2].ref());
+  const auto input = ReadBytes(vm, args[3].ref());
+  const int tag = args[4].i();
+  const bool encrypt = args[5].i();
+  constexpr auto bad_tag = "Ljavax/crypto/AEADBadTagException;";
+  const auto* cipher = key.size() == 16 ? EVP_aes_128_gcm() :
+                       key.size() == 24 ? EVP_aes_192_gcm() :
+                       key.size() == 32 ? EVP_aes_256_gcm() : nullptr;
+  if (!cipher || iv.empty() || iv.size() > INT_MAX || aad.size() > INT_MAX ||
+      input.size() > INT_MAX - 16 || tag < 12 || tag > 16) {
+    vm.Fail(kProviderException, "Invalid AES-GCM input");
+  }
+  if (!encrypt && input.size() < size_t(tag)) vm.Fail(bad_tag, "Missing AES-GCM authentication tag");
+  const auto count = encrypt ? input.size() : input.size() - tag;
+  bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  int written = 0;
+  if (!ctx || !EVP_CipherInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr, encrypt) ||
+      !EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, iv.size(), nullptr) ||
+      !EVP_CipherInit_ex(ctx.get(), nullptr, nullptr, key.data(), iv.data(), encrypt) ||
+      (!aad.empty() && !EVP_CipherUpdate(ctx.get(), nullptr, &written, aad.data(), aad.size()))) {
+    vm.Fail(kProviderException, "Could not initialize AES-GCM");
+  }
+  if (!encrypt) {
+    std::array<uint8_t, 16> expected{};
+    std::copy_n(input.data() + count, tag, expected.data());
+    if (!EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, tag, expected.data()))
+      vm.Fail(kProviderException, "Could not set the AES-GCM authentication tag");
+  }
+  std::vector<uint8_t> output(count + 16);
+  written = 0;
+  if (count && !EVP_CipherUpdate(ctx.get(), output.data(), &written, input.data(), count))
+    vm.Fail(kProviderException, "AES-GCM could not process input");
+  int final_size = 0;
+  if (!EVP_CipherFinal_ex(ctx.get(), output.data() + written, &final_size)) {
+    if (!encrypt) vm.Fail(bad_tag, "AES-GCM authentication failed");
+    vm.Fail(kProviderException, "AES-GCM encryption failed");
+  }
+  size_t size = written + final_size;
+  if (encrypt) {
+    if (!EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, tag, output.data() + size))
+      vm.Fail(kProviderException, "Could not read the AES-GCM authentication tag");
+    size += tag;
+  }
+  return MakeBytes(vm, std::span(output).first(size));
 }
 
 constexpr auto kSslException = "Ljavax/net/ssl/SSLException;";
@@ -686,6 +737,7 @@ void InstallCertificates(Runtime& vm) {
   constexpr auto cert = "Ljava/security/EmbeddedX509Certificate;";
   linker.AddBootNative(provider, "decodeCertificates", "([BZ)[[B", DecodeCertificates);
   linker.AddBootNative(provider, "verifyChain", "([[B[[BZLjava/lang/String;)[[B", VerifyChain);
+  linker.AddBootNative("Ljava/security/EmbeddedAesGcm;", "crypt", "([B[B[B[BIZ)[B", AesGcm);
   linker.AddBootNative("Ljavax/net/ssl/HttpsURLConnection;", "verifyCertificateName", "([BLjava/lang/String;)Z",
                        VerifyHttpsHostname);
   linker.AddBootNative(cert, "readBytes", "([BI)[B", ReadCertificateBytes);

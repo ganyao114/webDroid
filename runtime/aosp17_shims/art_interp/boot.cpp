@@ -1291,6 +1291,19 @@ void InstallReflection(Runtime& vm, Class& cls) {
         return DeclaredRuntimeAnnotations(vm, *method.owner, MethodAnnotations(method));
       });
   executable_native("getParameterAnnotationsNative", "()[[Ljava/lang/annotation/Annotation;", ReadParameterAnnotations);
+  cl.AddBootNative("Ljava/lang/reflect/Parameter;", "getAnnotationNative",
+      "(Ljava/lang/reflect/Executable;ILjava/lang/Class;)Ljava/lang/annotation/Annotation;",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& method = *vm.NonNull(args[0].ref()).reflected_method;
+        auto& annotation = *vm.NonNull(args[2].ref()).represented_class;
+        const auto* parameters = ParameterAnnotations(method);
+        const auto index = static_cast<uint32_t>(args[1].i());
+        if (!parameters || index >= parameters->size_) return Value{};
+        const auto& dex = *method.owner->dex;
+        const auto* set = dex.DataPointer<art::dex::AnnotationSetItem>(parameters->list_[index].annotations_off_);
+        const auto* data = RuntimeAnnotationData(*method.owner, set, annotation.descriptor);
+        return data ? MaterializeAnnotation(vm, dex, data, annotation, 0) : Value{};
+      });
   executable_native("getSignatureAnnotation", "()[Ljava/lang/String;", [](Runtime& vm, Object* self, Values) {
     const auto& method = *self->reflected_method;
     const auto* data = MethodSystemAnnotation(method, "Ldalvik/annotation/Signature;");
@@ -3916,6 +3929,13 @@ void InstallNumbers(Runtime& vm) {
         [](Runtime&, Object*, Values a) { return Value::Int(DecimalDigit(a[0].i()) >= 0); });
     cl.AddMethod(character, "isLetter", sig, art::kAccStatic,
         [](Runtime&, Object*, Values a) { return Value::Int(IsLetter(a[0].i())); });
+    cl.AddMethod(character, "isUpperCase", sig, art::kAccStatic, [](Runtime&, Object*, Values a) {
+      const auto cp = static_cast<uint32_t>(a[0].i());
+      const auto* range = std::ranges::lower_bound(unicode::kUppercase, cp, {},
+                                                   &unicode::SteppedCodePointRange::last);
+      return Value::Int(range != std::end(unicode::kUppercase) && range->first <= cp &&
+                        (cp - range->first) % range->step == 0);
+    });
     cl.AddMethod(character, "isLetterOrDigit", sig, art::kAccStatic, [](Runtime&, Object*, Values a) {
       const auto code_point = static_cast<uint32_t>(a[0].i());
       return Value::Int(IsLetter(code_point) || DecimalDigit(code_point) >= 0);

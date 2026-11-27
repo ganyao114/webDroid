@@ -8,9 +8,28 @@ import { bootForegroundActivity } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
-let abi, compositor, access, bootCache, netBridge, viewport, startedAt;
+let abi, compositor, access, bootCache, netBridge, viewport, startedAt, workerTimer;
+
+function stopWorkerPump() {
+  clearTimeout(workerTimer);
+  workerTimer = undefined;
+}
+
+function scheduleWorkerPump(delay = 0) {
+  if (workerTimer !== undefined || delay === 0x7fffffff) return;
+  workerTimer = setTimeout(() => {
+    workerTimer = undefined;
+    try {
+      scheduleWorkerPump(abi.pumpWorkers());
+    } catch (error) {
+      compositor.stop();
+      self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+    }
+  }, delay);
+}
 
 function dispose() {
+  stopWorkerPump();
   bootCache?.close();
   bootCache = undefined;
   try {
@@ -76,7 +95,10 @@ serveWorker({
         },
         createOverlayCanvas: () => new OffscreenCanvas(1, 1),
         onCanvasChanged: next => { replacedCanvas = next; },
-        onError: error => self.postMessage({ type: 'error', message: error?.stack ?? String(error) }),
+        onError: error => {
+          stopWorkerPump();
+          self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+        },
         onVsync() {
           const { width, height, dpi: densityDpi } = compositor;
           if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
@@ -85,6 +107,9 @@ serveWorker({
           }
           layout = [];
           published = abi.tick(Math.max(0, performance.now() - startedAt));
+          // Input and frame callbacks can start or wake guest threads.
+          stopWorkerPump();
+          scheduleWorkerPump();
         },
         onPresented(packet, planeOrder, output, usedOutputs) {
           if (!published) return;
@@ -119,10 +144,11 @@ serveWorker({
   start({ timeOrigin }) {
     startedAt = timeOrigin - performance.timeOrigin;
     compositor.start();
+    scheduleWorkerPump();
   },
   resize({ size }) { viewport = size; },
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
   pixels() { return compositor.pixels(); },
-  hold() { compositor.stop(); },
+  hold() { compositor.stop(); stopWorkerPump(); },
   shutdown() { dispose(); },
 });

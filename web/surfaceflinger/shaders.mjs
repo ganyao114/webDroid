@@ -6,11 +6,12 @@ export const CLIP_WIDTH = 256;
 export const CLIP_FLOATS = 16;
 export const CLIPS_PER_ROW = CLIP_WIDTH / 4;
 
-export const webgpuDraw = /* wgsl */ `
+function webgpuDrawShader(textureType, sampleImage) {
+  return /* wgsl */ `
 struct View { size: vec2f, pixel: vec2f }
 @group(0) @binding(0) var<uniform> viewInfo: View;
 @group(0) @binding(1) var clips: texture_2d<f32>;
-@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(0) var image: ${textureType};
 @group(1) @binding(1) var imageSampler: sampler;
 
 struct Vertex {
@@ -107,13 +108,17 @@ fn clipCoverage(world: vec2f, first: i32) -> f32 {
   if (kind >= 3) {
     var uv = v.uv.xy + clamp((v.local - v.rect.xy) / v.rect.zw, vec2f(0.0), vec2f(1.0)) * v.uv.zw;
     if (kind == 5) { uv = v.world / viewInfo.size; }
-    var texel = textureSampleLevel(image, imageSampler, uv, 0.0);
+    var texel = ${sampleImage};
     if (kind == 4) { texel = vec4f(texel.rgb * texel.a, texel.a); }
     return texel * (a * v.color0.a);
   }
   return v.color0 * a;
 }
 `;
+}
+
+export const webgpuDraw = webgpuDrawShader('texture_2d<f32>', 'textureSampleLevel(image, imageSampler, uv, 0.0)');
+export const webgpuVideoDraw = webgpuDrawShader('texture_external', 'textureSampleBaseClampToEdge(image, imageSampler, uv)');
 
 export const webgpuBlur = /* wgsl */ `
 @group(0) @binding(0) var source: texture_2d<f32>;

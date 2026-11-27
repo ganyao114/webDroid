@@ -277,10 +277,10 @@ template <Io op, bool Checked = false> void Transfer(wa_host_call_ctx_t& ctx) {
             result = pread(fd, bytes.data(), size, offset);
         else
             result = pwrite(fd, bytes.data(), size, offset);
-    } else if constexpr (read) {
-        result = ::read(fd, bytes.data(), size);
     } else {
-        result = ::write(fd, bytes.data(), size);
+        do {
+            result = read ? ::read(fd, bytes.data(), size) : ::write(fd, bytes.data(), size);
+        } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !read));
     }
     PosixResult(ctx, result);
     if constexpr (read)
@@ -309,7 +309,10 @@ template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) {
             mem.Read(addresses[i], vectors[i].iov_base, size);
     }
     const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
-    const auto result = Read ? readv(fd, vectors.data(), count) : writev(fd, vectors.data(), count);
+    ssize_t result;
+    do {
+        result = Read ? readv(fd, vectors.data(), count) : writev(fd, vectors.data(), count);
+    } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !Read));
     PosixResult(ctx, result);
     if constexpr (Read) {
         auto remaining = std::max<ssize_t>(0, result);

@@ -221,11 +221,11 @@ class HybridNativeRuntime {
         return stats;
     }
 
-    std::optional<dbt::Deadline> RunReadyThreads() {
+    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget) {
         std::lock_guard lock(dbt_->mutex);
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
-        const auto deadline = dbt::Clock::now() + std::chrono::milliseconds(5);
+        const auto deadline = dbt::Clock::now() + budget;
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
         for (unsigned slice = 0; slice < 64; ++slice) {
@@ -714,8 +714,8 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
         return runtime_ ? runtime_->ProcessMaps() : std::string{};
     }
 
-    std::optional<dbt::Deadline> RunReadyThreads() override {
-        return runtime_ ? runtime_->RunReadyThreads() : std::nullopt;
+    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget) override {
+        return runtime_ ? runtime_->RunReadyThreads(budget) : std::nullopt;
     }
 
     void Shutdown() noexcept override {

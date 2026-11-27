@@ -111,7 +111,8 @@ class GuestNativeLibraries {
   virtual GuestNativeHeapStats HeapStats() const = 0;
   virtual std::vector<GuestNativeImage> Images() const = 0;
   virtual std::string ProcessMaps() const = 0;
-  virtual std::optional<std::chrono::steady_clock::time_point> RunReadyThreads() = 0;
+  virtual std::optional<std::chrono::steady_clock::time_point> RunReadyThreads(
+      std::chrono::milliseconds budget) = 0;
   virtual void Shutdown() noexcept = 0;
 };
 
@@ -225,6 +226,10 @@ class Vm {
   void ClearException();
   void RunShutdownHooks();
   void RunReadyThreads();
+  void BeginForegroundWork();
+  void EndForegroundWork();
+  std::optional<std::chrono::steady_clock::time_point> PumpNativeWorkers(std::chrono::milliseconds budget);
+  std::optional<std::chrono::steady_clock::time_point> PumpManagedWorkers(std::chrono::milliseconds budget);
 
   GcStats Collect();
   void CollectIfNeeded();

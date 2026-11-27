@@ -95,14 +95,15 @@ export class TextureSources {
     }
   }
 
-  entry(key, width, height) {
+  entry(key, width, height, video = false) {
     if (!(width > 0 && height > 0) || width > this.backend.maxTextureSize || height > this.backend.maxTextureSize) {
       return null;
     }
     let entry = this.cached.get(key);
     if (!entry || width !== entry.texture.width || height !== entry.texture.height) {
       if (entry) this.backend.destroyTexture(entry.texture);
-      entry = { texture: this.backend.texture(width, height), generation: undefined, frame: this.frame };
+      const texture = video ? this.backend.videoTexture(width, height) : this.backend.texture(width, height);
+      entry = { texture, generation: undefined, frame: this.frame };
       this.cached.set(key, entry);
     }
     entry.frame = this.frame;
@@ -141,10 +142,12 @@ export class TextureSources {
     if (!frame) return null;
     const width = frame.displayWidth ?? frame.videoWidth ?? frame.width;
     const height = frame.displayHeight ?? frame.videoHeight ?? frame.height;
-    const entry = this.entry(key, width, height);
+    const directVideo = video && Boolean(this.backend.videoTexture);
+    const entry = this.entry(key, width, height, directVideo);
     if (!entry) return null;
     if (entry.generation !== source.generation || entry.source !== frame) {
-      this.backend.uploadSource(entry.texture, frame, 0, 0, width, height);
+      if (directVideo) entry.texture.video = frame;
+      else this.backend.uploadSource(entry.texture, frame, 0, 0, width, height);
       entry.generation = source.generation;
       entry.source = frame;
       if (video) ++this.videoUploads;

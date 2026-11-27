@@ -6,6 +6,7 @@
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +23,10 @@ static int poll_for(int fd, short events) {
     return poll(&poll_fd, 1, 3000) == 1 ? poll_fd.revents : 0;
 }
 
+static void* wake_reader(void* fd) {
+    return write(*(int*)fd, "w", 1) == 1 ? NULL : fd;
+}
+
 int wa_guest_http(int port, int unused_port) {
     const net_handle_t hosted_network = (UINT64_C(100) << 32) | UINT64_C(0xcafed00d);
     // Cronet uses a local socketpair to wake its poll loop.
@@ -31,6 +36,34 @@ int wa_guest_http(int port, int unused_port) {
     CHECK(write(wakeup[0], "w", 1) == 1 && (poll_for(wakeup[1], POLLIN) & POLLIN));
     CHECK(read(wakeup[1], &token, 1) == 1 && token == 'w');
     CHECK(close(wakeup[0]) == 0 && read(wakeup[1], &token, 1) == 0 && close(wakeup[1]) == 0);
+
+    pthread_t writer;
+    void* result;
+    const struct timeval receive_timeout = { .tv_usec = 100000 };
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, wakeup) == 0);
+    CHECK(setsockopt(wakeup[1], SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout)) == 0);
+    CHECK(pthread_create(&writer, NULL, wake_reader, &wakeup[0]) == 0);
+    CHECK(read(wakeup[1], &token, 1) == 1 && token == 'w');
+    CHECK(pthread_join(writer, &result) == 0 && result == NULL);
+    CHECK(close(wakeup[0]) == 0 && close(wakeup[1]) == 0);
+
+    // A media cache can serve TCP connections to other threads in the guest.
+    const int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t local_size = sizeof(local);
+    CHECK(listener >= 0 && bind(listener, (struct sockaddr*)&local, local_size) == 0);
+    CHECK(getsockname(listener, (struct sockaddr*)&local, &local_size) == 0 && local.sin_port != 0);
+    CHECK(listen(listener, 2) == 0);
+    CHECK(accept(listener, NULL, NULL) == -1 && errno == EAGAIN);
+    const int client = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(client >= 0 && connect(client, (struct sockaddr*)&local, local_size) == 0);
+    CHECK(poll_for(listener, POLLIN) & POLLIN);
+    const int accepted = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    CHECK(accepted >= 0 && (fcntl(accepted, F_GETFL) & O_NONBLOCK));
+    CHECK(write(client, "c", 1) == 1 && read(accepted, &token, 1) == 1 && token == 'c');
+    CHECK(write(accepted, "s", 1) == 1 && read(client, &token, 1) == 1 && token == 's');
+    CHECK(shutdown(client, SHUT_WR) == 0 && read(accepted, &token, 1) == 0);
+    CHECK(close(client) == 0 && close(accepted) == 0 && close(listener) == 0);
 
     char service[8];
     snprintf(service, sizeof(service), "%d", port);

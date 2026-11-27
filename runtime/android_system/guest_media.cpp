@@ -13,7 +13,6 @@ namespace wa::system {
 namespace {
 
 constexpr size_t kInputQueueLimit = WA_CODEC_REQUEST_CAPACITY;
-constexpr size_t kOutputQueueLimit = 12;
 thread_local std::map<JNIEnv*, MediaCodecs*> codec_sessions;
 
 constexpr VideoCodecInfo kVideoDecoders[] = {
@@ -294,7 +293,7 @@ int32_t MediaCodecs::DequeueInput(Decoder& codec) {
     if (codec.state != Decoder::State::Started) return InvalidOperation;
     if (codec.error) return codec.error;
     if (codec.input_owned || codec.eos || requests_.size() >= kInputQueueLimit ||
-        codec.outputs.size() + codec.dequeued.size() >= kOutputQueueLimit) return TryAgain;
+        codec.outputs.size() + codec.dequeued.size() >= OutputBufferCount) return TryAgain;
     codec.input_owned = true;
     return 0;
 }
@@ -335,7 +334,7 @@ int32_t MediaCodecs::DequeueOutput(Decoder& codec, BufferInfo& info) {
     Pump();
     if (codec.state != Decoder::State::Started) return InvalidOperation;
     if (codec.error) return codec.error;
-    if (codec.outputs.empty()) return TryAgain;
+    if (codec.outputs.empty() || codec.dequeued.size() == OutputBufferCount) return TryAgain;
     const auto& event = codec.outputs.front();
     const bool eos = event.status == WA_CODEC_EOS;
     const auto width = eos ? codec.output.width : static_cast<int32_t>(event.width);
@@ -346,7 +345,10 @@ int32_t MediaCodecs::DequeueOutput(Decoder& codec, BufferInfo& info) {
         codec.output.height = height;
         return FormatChanged;
     }
-    const uint32_t index = codec.next_buffer++ & INT32_MAX;
+    // The deprecated Java output array must remain indexable for every dequeued buffer.
+    uint32_t index = codec.next_buffer;
+    while (codec.dequeued.contains(index)) index = (index + 1) % OutputBufferCount;
+    codec.next_buffer = (index + 1) % OutputBufferCount;
     codec.dequeued.emplace(index, event);
     info = {.size = eos ? 0 : 1, .timestamp = event.timestamp_us, .flags = eos ? EndOfStream : 0};
     codec.outputs.pop_front();
