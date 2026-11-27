@@ -1,0 +1,15 @@
+--- a/frameworks/base/core/java/android/os/Looper.java
++++ b/frameworks/base/core/java/android/os/Looper.java
+@@ -396,9 +396,12 @@
+         Looper main = getMainLooper();
+         if (main != null) {
+             main.dispatchDueMessages(now);
++            checkEmbeddedMainDispatch();
+         }
+     }
+ 
++    private static native void checkEmbeddedMainDispatch();
++
+     private static boolean showSlowLog(long threshold, long measureStart, long measureEnd,
+             String what, Message msg) {
+         final long actualTime = measureEnd - measureStart;

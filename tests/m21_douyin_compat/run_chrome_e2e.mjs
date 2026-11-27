@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,7 +18,7 @@ const { values } = parseArgs({ options: {
 const width = 480;
 const height = 800;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
-const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试']);
+const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 
@@ -49,7 +50,7 @@ async function run() {
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
   const report = { errors: [], guestWorkerExceptions: {}, screenshots: [],
     nativePlayback: { tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 } };
-  let server, browser, send, last, pageReady = false;
+  let server, browser, send, last, stopDecoderTrace, pageReady = false;
   const captureError = message => {
     const error = String(message);
     if (!report.errors.includes(error)) report.errors.push(error);
@@ -111,8 +112,21 @@ async function run() {
     await send('Target.setAutoAttach', autoAttach);
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+    const decoderTrace = report.decoderTrace = { videoToolbox: 0, ffmpeg: 0 };
+    cdp.on('Tracing.dataCollected', ({ value }) => {
+      for (const { name } of value) {
+        if (name === 'VideoToolboxVideoDecoder') ++decoderTrace.videoToolbox;
+        if (name === 'FFmpegVideoDecoder') ++decoderTrace.ffmpeg;
+      }
+    });
+    await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
+    stopDecoderTrace = async () => {
+      stopDecoderTrace = undefined;
+      await Promise.all([cdp.send('Tracing.end'),
+        once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10_000) })]);
+    };
 
-    report.cold = await boot();
+    report.cold = await boot('cold');
     const landing = await waitFor('privacy consent or the recommendation tab', snapshot => {
       const { labels } = snapshot;
       if (hasPrivacyDialog(labels)) {
@@ -181,23 +195,27 @@ async function run() {
     }
     report.screenshots.push(await save(2, second.screenshot));
     if (!first) throw new Error(report.video1Failure.error);
+    assert(report.privacyConsentTapped, 'Cold boot did not display and accept the privacy dialog');
+    await stopDecoderTrace();
+    assert(decoderTrace.videoToolbox > 0 && decoderTrace.ffmpeg === 0,
+      'Chrome did not use VideoToolbox hardware decoding for the live feed');
 
     await evaluate('douyinTest.app.close()');
-    report.warm = await boot();
-    assert(report.warm.dexClassCacheHits > 0, 'Warm boot missed the OPFS DEX class index');
-    assert(report.warm.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
+    report.warm = await boot('warm');
     assert.deepEqual(report.errors, []);
     await evaluate('douyinTest.app.close()');
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));
   } catch (error) {
     const failure = { error: error.message, lastPhase: last?.phase,
       lastLabels: last?.labels.map(label => label.text), lastMetrics: last?.stats && metrics(last.stats) };
+    await stopDecoderTrace?.().catch(traceError => { report.decoderTraceError = traceError.message; });
     if (report.cold && !report.warm && report.errors.length === 0) {
       try {
         await evaluate('douyinTest.app.close()');
-        report.warm = await boot();
+        report.warm = await boot('warm');
       } catch (warmError) {
         report.warmBootError = warmError.message;
+        report.warmBootPhase = last?.phase;
       }
     }
     console.error(JSON.stringify({ ...report, ...failure, ok: false }, null, 2));
@@ -219,7 +237,7 @@ async function run() {
   async function waitFor(description, predicate, onPending) {
     const deadline = performance.now() + timeout;
     while (performance.now() < deadline) {
-      last = await evaluate(`({ time: performance.now(), ready: globalThis.douyinTest?.firstFrameMs,
+      last = await evaluate(`({ time: performance.now(), url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
         phase: globalThis.douyinTest?.phase,
         isolated: crossOriginIsolated, stats: globalThis.douyinTest?.app?.stats(),
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
@@ -234,12 +252,14 @@ async function run() {
     throw new Error(`Timed out waiting for ${description}`);
   }
 
-  async function boot() {
+  async function boot(kind) {
     const url = new URL(douyinPage, server.origin);
+    url.searchParams.set('boot', kind);
     const { errorText } = await send('Page.navigate', { url: url.href });
     assert(!errorText, errorText);
     pageReady = true;
-    const state = await waitFor('first frame from the official APK', snapshot => snapshot.ready && snapshot.stats && snapshot);
+    const state = await waitFor(`${kind} first frame from the official APK`, snapshot =>
+      snapshot.url === url.href && snapshot.ready && snapshot.stats && snapshot);
     const { stats } = state;
     assert.equal(state.isolated, true);
     assert.equal(stats.backend, 'webgpu');
@@ -249,6 +269,10 @@ async function run() {
     assert.equal(stats.nativeAbi, 'arm64-v8a');
     assert.equal(stats.dexFiles, 54);
     assert.equal(stats.dexClasses, 570034);
+    if (kind === 'warm') {
+      assert(stats.dexClassCacheHits > 0, 'Warm boot missed the OPFS DEX class index');
+      assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
+    }
     return { firstFrameMs: state.ready, ...metrics(stats) };
   }
 
@@ -292,6 +316,7 @@ async function run() {
       }
       assert.equal(stats.audio_error, undefined);
       assert.equal(stats.errors, 0);
+      assert.equal(stats.unsupported, 0);
       assert.equal(stats.input_dropped, 0);
       if (stats.audio_state !== 'running' || stats.audio_frames === 0) return;
       assert.equal(stats.audio_sample_rate, 48_000);
@@ -313,9 +338,7 @@ async function run() {
       const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
         bitmapUploads, audioFrames, sampleRate: stats.audio_sample_rate,
         rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
-      const videoFrames = decoded > 0 && videoUploads > 0;
-      const softwareFrames = bitmapUploads > 0 && motion >= 3;
-      if (audioFrames > 0 && fps >= 50 && (videoFrames || softwareFrames)) {
+      if (decoded > 0 && videoUploads > 0 && audioFrames > 0 && fps >= 50 && motion > 5) {
         delete report.lastPlaybackInterval;
         return { ...image, author, metrics: interval };
       }

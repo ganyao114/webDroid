@@ -365,6 +365,7 @@ struct Runtime {
     uint32_t dex_pc;
     std::vector<Value> slots;
     std::vector<Value> monitors;
+    Object* method_monitor = nullptr;
     bool repeat_instruction = false;
   };
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
@@ -409,6 +410,7 @@ struct Runtime {
   void UnwindFrameMonitor(Object& monitor);
   void NotifyWaiters(Object& monitor, bool all);
   void WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
+  static constexpr auto kManagedWaitSlice = std::chrono::milliseconds(2);
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
                        const Object* awaited_monitor = nullptr,
                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
@@ -510,6 +512,12 @@ struct Runtime {
     size_t depth;
   };
   ActiveTraceFrame* active_trace = nullptr;
+  struct MethodMonitor {
+    Object* object;
+    size_t depth;
+    const MethodMonitor* caller;
+  };
+  const MethodMonitor* method_monitor = nullptr;
   struct LoopDispatch {
     ActiveTraceFrame* boundary;
     size_t depth;
@@ -517,7 +525,9 @@ struct Runtime {
   const LoopDispatch* loop_dispatch = nullptr;
   std::vector<std::vector<SuspendedFrame>> suspended_loops;
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
-                                                                   bool allow_monitors, size_t native_frames);
+      bool allow_monitors, size_t native_frames);
+  void TrySuspendMainDispatch(Object& monitor, std::chrono::steady_clock::time_point deadline,
+                              bool waiting, size_t native_frames);
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1);
   void CheckForegroundBudget();
@@ -528,6 +538,16 @@ struct Runtime {
     bool ready = false;
   };
   MonitorWait* monitor_wait = nullptr;
+  struct SuspendedMainDispatch {
+    std::vector<SuspendedFrame> frames;
+    Object* monitor;
+    Object* thread;
+    std::chrono::steady_clock::time_point deadline;
+    uint32_t depth;
+    bool ready = false;
+  };
+  std::optional<SuspendedMainDispatch> suspended_main_dispatch;
+  bool unwinding_main_wait = false;
   struct Worker {
     Object* thread;
     std::vector<SuspendedFrame> frames;

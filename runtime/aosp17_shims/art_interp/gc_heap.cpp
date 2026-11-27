@@ -62,6 +62,15 @@ GcStats GcHeap::Collect(Runtime& runtime) {
       for (Value value : frame.slots) mark(value.ref());
     }
   }
+  if (const auto& wait = runtime.suspended_main_dispatch) {
+    mark(wait->thread);
+    mark(wait->monitor);
+    for (const auto& frame : wait->frames) {
+      for (Value value : frame.slots) mark(value.ref());
+      for (Value monitor : frame.monitors) mark(monitor.ref());
+      mark(frame.method_monitor);
+    }
+  }
   for (const auto& worker : runtime.workers) {
     mark(worker.thread);
     mark(worker.monitor);
@@ -70,6 +79,7 @@ GcStats GcHeap::Collect(Runtime& runtime) {
     for (const auto& frame : worker.frames) {
       for (const auto slot : frame.slots) mark(slot.ref());
       for (const auto monitor : frame.monitors) mark(monitor.ref());
+      mark(frame.method_monitor);
     }
   }
   for (Object* string : runtime.dex_literals) mark(string);

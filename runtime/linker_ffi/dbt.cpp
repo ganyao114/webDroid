@@ -1509,45 +1509,63 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt) {
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
     if (caller_wait && caller_wait->ready) return false;
     auto& state = *dbt.bionic;
-    auto next = state.threads.upper_bound(state.last_scheduled);
-    for (size_t count = state.threads.size(); count; --count, ++next) {
-        if (next == state.threads.end()) next = state.threads.begin();
-        auto& thread = next->second;
-        if (!Runnable(thread)) continue;
-        state.last_scheduled = thread.id;
-        int32_t status;
-        {
-            ActiveThread active(dbt, thread);
-            // A pthread can run across arbitrarily many scheduler slices.
-            // Budget this slice and any synchronous guest callbacks it invokes.
-            thread.steps_left = kCallBudget;
-            try {
-                status = RunSlice(dbt, thread, *thread.cpu, true, caller_wait);
-            } catch (const GuestFault& fault) {
-                status = fault.status;
-            } catch (const std::bad_alloc&) {
-                status = WA_ERR_NOMEM;
-            }
-            if (status == kThreadParked || status == kThreadYielded) return true;
-            thread.resumable = false;
-            thread.wait = {};
-            thread.cond_wait = {};
-            thread.status = status == kThreadExited ? WA_OK : status;
-            if (status == WA_OK) {
-                wa_guest_call_result_t result{};
-                ReadResult(dbt.arch, *thread.cpu, result);
-                thread.result = result.gpr[0];
-            }
-            RunThreadDestructors(dbt);
-            if (dbt.on_thread_exit) dbt.on_thread_exit(dbt.thread_exit_context, thread.id);
-            thread.exited = true;
-            Wake(dbt, WaitKind::Join, thread.id);
-            ReleaseThread(dbt, thread);
+    const auto select = [&](uint64_t after, bool signaled) {
+        auto next = state.threads.upper_bound(after);
+        for (size_t count = state.threads.size(); count; --count, ++next) {
+            if (next == state.threads.end()) next = state.threads.begin();
+            const auto& thread = next->second;
+            if (Runnable(thread) && (!signaled || (thread.wait.ready && !thread.wait.error))) return next;
         }
-        if (thread.detached) state.threads.erase(next);
-        return true;
+        return state.threads.end();
+    };
+    // Keep a round-robin turn between expedited wakeups so CPU-bound threads
+    // and waiters that reached their deadlines continue to make progress.
+    auto next = state.threads.end();
+    if (state.prefer_signaled && state.signaled_pending) {
+        next = select(state.last_signaled, true);
+        if (next == state.threads.end()) state.signaled_pending = false;
     }
-    return false;
+    if (next != state.threads.end()) {
+        state.last_signaled = next->first;
+        state.prefer_signaled = false;
+    } else {
+        next = select(state.last_scheduled, false);
+        if (next == state.threads.end()) return false;
+        state.last_scheduled = next->first;
+        state.prefer_signaled = true;
+    }
+    auto& thread = next->second;
+    {
+        ActiveThread active(dbt, thread);
+        // A pthread can run across arbitrarily many scheduler slices.
+        // Budget this slice and any synchronous guest callbacks it invokes.
+        thread.steps_left = kCallBudget;
+        int32_t status;
+        try {
+            status = RunSlice(dbt, thread, *thread.cpu, true, caller_wait);
+        } catch (const GuestFault& fault) {
+            status = fault.status;
+        } catch (const std::bad_alloc&) {
+            status = WA_ERR_NOMEM;
+        }
+        if (status == kThreadParked || status == kThreadYielded) return true;
+        thread.resumable = false;
+        thread.wait = {};
+        thread.cond_wait = {};
+        thread.status = status == kThreadExited ? WA_OK : status;
+        if (status == WA_OK) {
+            wa_guest_call_result_t result{};
+            ReadResult(dbt.arch, *thread.cpu, result);
+            thread.result = result.gpr[0];
+        }
+        RunThreadDestructors(dbt);
+        if (dbt.on_thread_exit) dbt.on_thread_exit(dbt.thread_exit_context, thread.id);
+        thread.exited = true;
+        Wake(dbt, WaitKind::Join, thread.id);
+        ReleaseThread(dbt, thread);
+    }
+    if (thread.detached) state.threads.erase(next);
+    return true;
 }
 
 int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {

@@ -2219,6 +2219,12 @@ void InstallAndroid(Runtime& vm) {
 }  // namespace
 
 void InstallPlatform(Runtime& vm) {
+  vm.linker.AddBootNative("Landroid/os/Looper;", "checkEmbeddedMainDispatch", "()V",
+      [](Runtime& runtime, Object*, Values) -> Value {
+        if (runtime.foreground_message_deadline && runtime.suspended_main_dispatch && !runtime.active_worker)
+          throw ForegroundDispatchPaused{};
+        return {};
+      });
 #if defined(__APPLE__) || defined(__linux__)
   vm.linker.AddBootNative("Landroid/net/ConnectivityManager;", "populateHostedLinkProperties",
       "(Landroid/net/LinkProperties;)V", PopulateHostedLinkProperties);

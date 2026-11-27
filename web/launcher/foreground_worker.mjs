@@ -20,7 +20,10 @@ function scheduleWorkerPump(delay = 0) {
   workerTimer = setTimeout(() => {
     workerTimer = undefined;
     try {
-      scheduleWorkerPump(abi.pumpWorkers());
+      compositor.codec.pump();
+      const delay = abi.pumpWorkers();
+      compositor.codec.pump();
+      scheduleWorkerPump(delay);
     } catch (error) {
       compositor.stop();
       self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
@@ -78,6 +81,7 @@ serveWorker({
       const source = measureApkReads(apkSize, read);
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
+      await cache.flush(module);
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;
       const scene = abi.scene;
       viewport = size;
@@ -150,5 +154,13 @@ serveWorker({
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
   pixels() { return compositor.pixels(); },
   hold() { compositor.stop(); stopWorkerPump(); },
-  shutdown() { dispose(); },
+  async shutdown() {
+    compositor?.stop();
+    stopWorkerPump();
+    try {
+      if (abi) await bootCache?.flush(abi.module);
+    } finally {
+      dispose();
+    }
+  },
 });

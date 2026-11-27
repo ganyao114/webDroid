@@ -199,6 +199,8 @@ struct BionicState {
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;
     uint64_t next_thread = 2, last_scheduled = 1, next_event = 1;
+    uint64_t last_signaled = 1;
+    bool prefer_signaled = false, signaled_pending = false;
     std::map<uint32_t, uint64_t> keys;
     std::map<uint64_t, GuestMutex> mutexes;
     std::map<uint64_t, GuestRwlock> rwlocks;

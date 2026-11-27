@@ -537,6 +537,26 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyUncaughtWorkerException") == 1, "A throwing uncaught-exception handler stays on its worker");
     Require(ReadInt(vm, "verifyReadyParkedCaller") == 1, "An unparked caller resumes before unrelated ready workers");
     Require(ReadInt(vm, "verifySuspendedMonitorOwnership") == 1, "A parked worker retains its other monitors");
+    Require(ReadInt(vm, "postForegroundWait") == 0, "Post a blocking main Looper message followed by another message");
+    const auto dispatchForeground = [&] {
+        vm.BeginForegroundWork();
+        try {
+            vm.CallStatic("Landroid/os/Looper;", "dispatchAllDueMessages", "(J)V",
+                          std::array{Value::Long(std::numeric_limits<int64_t>::max())});
+        } catch (const wa::interp::ForegroundDispatchPaused&) {
+            vm.EndForegroundWork();
+            return false;
+        }
+        vm.EndForegroundWork();
+        return true;
+    };
+    Require(!dispatchForeground() && vm.MainThreadWaiting(), "Main Looper yields during Object.wait");
+    vm.Collect();
+    Require(!dispatchForeground() && ReadInt(vm, "notifyForegroundWait") == 1,
+            "Later main messages stay queued while the monitor wait is pending");
+    vm.PumpManagedWorkers(std::chrono::milliseconds(5));
+    Require(dispatchForeground() && !vm.MainThreadWaiting() && ReadInt(vm, "foregroundWaitState") == 4,
+            "A notification resumes the waiting message with its reentrant monitor before the next message");
     Require(ReadInt(vm, "verifyPathMeasure") == 1, "PathMeasure samples, trims, and advances contours");
     Require(ReadInt(vm, "verifyDashPathEffect") == 1, "DashPathEffect paints dashes and leaves transparent gaps");
     Require(ReadInt(vm, "verifyLinkedTransferQueue") == 1, "A transfer queue handles timeouts and hands an item to a worker");
@@ -566,6 +586,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
     Require(ReadInt(vm, "verifyFieldReflection") == 1, "Field reflection reads DEX metadata and respects final fields");
+    Require(ReadInt(vm, "verifyParameterReflection") == 1, "Parameter reflection calls the bound AOSP annotation native");
     Require(ReadInt(vm, "verifyReflectiveArrayStore") == 1,
             "Reflective array stores use reference checks and primitive widening");
     vm.SetAndroidTargetSdkVersion(34);

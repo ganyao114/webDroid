@@ -162,6 +162,7 @@ struct MethodStats {
 
 // A Java exception is pending in the VM when this is propagated to the host.
 struct ManagedException {};
+struct ForegroundDispatchPaused {};
 
 class Vm {
  public:
@@ -228,6 +229,7 @@ class Vm {
   void RunReadyThreads();
   void BeginForegroundWork();
   void EndForegroundWork();
+  bool MainThreadWaiting() const;
   std::optional<std::chrono::steady_clock::time_point> PumpNativeWorkers(std::chrono::milliseconds budget);
   std::optional<std::chrono::steady_clock::time_point> PumpManagedWorkers(std::chrono::milliseconds budget);
 

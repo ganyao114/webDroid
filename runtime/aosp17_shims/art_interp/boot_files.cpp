@@ -567,6 +567,31 @@ void InstallFiles(Runtime& vm) {
   MountSystemCaFiles(vm);
   if (vm.options.sandboxed_files) MountCpuFiles(vm);
   auto& cl = vm.linker;
+  cl.AddBootNative("Ljava/util/zip/ZipFile;", "readEmbeddedEntryHeader",
+      "(Ljava/util/zip/ZipEntry;Ljava/nio/ByteBuffer;I)Z", [](Runtime& vm, Object*, Values args) {
+        const auto directory = vm.DirectBuffer(args[1].ref());
+        const auto position = size_t(static_cast<uint32_t>(args[2].i()));
+        std::array<uint8_t, 46> header;
+        if (!directory || position > directory->capacity || header.size() > directory->capacity - position ||
+            !(*directory->backing)->Read(directory->offset + position, header)) return Value{};
+        const auto u16 = [&](size_t offset) {
+          return uint32_t{header[offset]} | (uint32_t{header[offset + 1]} << 8);
+        };
+        const auto u32 = [&](size_t offset) { return u16(offset) | (u16(offset + 2) << 16); };
+        auto& entry = vm.NonNull(args[0].ref());
+        const auto write = [&](const char* name, const char* signature, Value value) {
+          entry.fields[vm.linker.FindField(*entry.type, name, signature, false).slot] = value;
+        };
+        write("flag", "I", Value::Int(u16(8)));
+        write("method", "I", Value::Int(u16(10)));
+        write("xdostime", "J", Value::Long(u32(12)));
+        write("crc", "J", Value::Long(u32(16)));
+        write("csize", "J", Value::Long(u32(20)));
+        write("size", "J", Value::Long(u32(24)));
+        constexpr uint8_t unix_attributes = 3;
+        if (header[5] == unix_attributes) write("extraAttributes", "I", Value::Int(u16(40)));
+        return Value::Int(true);
+      });
   for (std::string_view operation : {"stat", "lstat"}) {
     cl.AddBootNative("Landroid/system/Os;", operation, "(Ljava/lang/String;)Landroid/system/StructStat;",
         [operation](Runtime& vm, Object*, Values args) {

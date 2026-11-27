@@ -715,6 +715,7 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
         if (wait.kind != kind || wait.address != address || wait.ready)
             return false;
         wait.ready = true;
+        dbt.bionic->signaled_pending = true;
         return true;
     };
     if (wake(dbt.bionic->main) && !all)

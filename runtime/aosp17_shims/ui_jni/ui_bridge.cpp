@@ -836,6 +836,9 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
                                    Value::Int(tick.viewport_h), Value::Int(tick.density_dpi),
                                    Value::Int(state.needs_draw)};
         outcome = vm.CallStatic(detail::kRuntime, "doFrame", "(JIIIZ)I", arguments).i();
+    } catch (const interp::ForegroundDispatchPaused&) {
+        state.Abort();
+        return WA_SF_OK;
     } catch (...) {
         state.Abort();
         throw;

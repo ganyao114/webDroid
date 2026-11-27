@@ -1,0 +1,38 @@
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
+@@ -701,15 +701,17 @@
+             name = zc.toString(cen, pos + CENHDR, nlen);
+         }
+         ZipEntry e = new ZipEntry(name);
+-        e.flag = CENFLG(cen, pos);
+-        e.xdostime = CENTIM(cen, pos);
+-        e.crc = CENCRC(cen, pos);
+-        e.size = CENLEN(cen, pos);
+-        e.csize = CENSIZ(cen, pos);
+-        e.method = CENHOW(cen, pos);
+-        if (CENVEM_FA(cen, pos) == FILE_ATTRIBUTES_UNIX) {
+-            // read all bits in this field, including sym link attributes
+-            e.extraAttributes = CENATX_PERMS(cen, pos) & 0xFFFF;
++        if (!readEmbeddedEntryHeader(e, cen, pos)) {
++            e.flag = CENFLG(cen, pos);
++            e.xdostime = CENTIM(cen, pos);
++            e.crc = CENCRC(cen, pos);
++            e.size = CENLEN(cen, pos);
++            e.csize = CENSIZ(cen, pos);
++            e.method = CENHOW(cen, pos);
++            if (CENVEM_FA(cen, pos) == FILE_ATTRIBUTES_UNIX) {
++                // read all bits in this field, including sym link attributes
++                e.extraAttributes = CENATX_PERMS(cen, pos) & 0xFFFF;
++            }
+         }
+ 
+         if (elen != 0) {
+@@ -726,6 +728,8 @@
+         lastEntryPos = pos;
+         return e;
+     }
++
++    private static native boolean readEmbeddedEntryHeader(ZipEntry entry, ByteBuffer cen, int pos);
+ 
+     /**
+      * Returns the number of entries in the ZIP file.

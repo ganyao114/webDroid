@@ -809,6 +809,41 @@ public final class SmokeActivity extends Activity {
         return Thread.holdsLock(SmokeActivity.class) && System.nanoTime() - before >= 1_000_000;
     }
 
+    private static int foregroundWaitState;
+
+    private static synchronized void foregroundWait() {
+        synchronized (SmokeActivity.class) {
+            foregroundWaitState = 1;
+            try {
+                while (foregroundWaitState == 1) SmokeActivity.class.wait();
+                foregroundWaitState = Thread.holdsLock(SmokeActivity.class) ? 3 : -1;
+            } catch (InterruptedException exception) {
+                foregroundWaitState = -1;
+            }
+        }
+    }
+
+    public static int postForegroundWait() {
+        foregroundWaitState = 0;
+        if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
+        var handler = new Handler(Looper.getMainLooper());
+        handler.post(SmokeActivity::foregroundWait);
+        handler.post(() -> foregroundWaitState = foregroundWaitState == 3 ? 4 : -1);
+        return foregroundWaitState;
+    }
+
+    public static int notifyForegroundWait() {
+        new Thread(() -> {
+            synchronized (SmokeActivity.class) {
+                foregroundWaitState = 2;
+                SmokeActivity.class.notify();
+            }
+        }).start();
+        return foregroundWaitState;
+    }
+
+    public static int foregroundWaitState() { return foregroundWaitState; }
+
     public static int verifySynchronizedWorkerSleep() throws Exception {
         var task = new FutureTask<>(SmokeActivity::sleepHoldingMonitor);
         new Thread(task).start();
@@ -1390,6 +1425,20 @@ public final class SmokeActivity extends Activity {
         } catch (IllegalAccessException expected) {
             return 1;
         }
+    }
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @java.lang.annotation.Target(java.lang.annotation.ElementType.PARAMETER)
+    private @interface ParameterLabel { String value(); }
+
+    private static void annotatedParameters(@ParameterLabel("first") int first, int second) {}
+
+    public static int verifyParameterReflection() throws ReflectiveOperationException {
+        var method = SmokeActivity.class.getDeclaredMethod("annotatedParameters", int.class, int.class);
+        var parameters = method.getParameters();
+        var label = parameters[0].getAnnotation(ParameterLabel.class);
+        return label != null && "first".equals(label.value())
+                && parameters[1].getAnnotation(ParameterLabel.class) == null ? 1 : 0;
     }
 
     public static int verifyReflectiveArrayStore() {

@@ -196,6 +196,9 @@ export class ForegroundWorkerApk {
     this.#input?.dispose();
     this.#audio?.dispose();
     this.#webview?.dispose();
+    this.#input = this.#audio = this.#webview = this.#back = undefined;
+    this.#state = undefined;
+    this.#labels = [];
     this.#overlays.clear();
     this.#host?.remove();
     this.#shutdown = this.#dispose();

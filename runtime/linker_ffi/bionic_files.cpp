@@ -237,6 +237,9 @@ bool TransferEvent(wa_host_call_ctx_t& ctx, int descriptor, uint64_t address, ui
                 PosixResult(ctx, -1);
                 return true;
             }
+            // poll and epoll recheck their descriptors on resume. A task posted
+            // through eventfd should wake the polling dispatcher immediately.
+            Wake(dbt, WaitKind::Io, 0);
         }
         event->count += value;
         if (event->count)

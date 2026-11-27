@@ -600,7 +600,7 @@ struct Session {
         } work{booted ? &vm : nullptr};
         if (booted) vm.BeginForegroundWork();
         if (!frame_pending) {
-            {
+            if (!vm.MainThreadWaiting()) {
                 const BootProfile::Scope phase(BootProfile::ActivityTransition);
                 ApplyActivityRequests();
             }
@@ -610,7 +610,7 @@ struct Session {
         vm.SetGcPaused(true);
         int32_t status;
         try {
-            if (!frame_pending) {
+            if (!frame_pending && !vm.MainThreadWaiting()) {
                 input_events += ui.DispatchInputEvents(vm, scene.get());
             }
             auto tick = display;
@@ -626,7 +626,7 @@ struct Session {
         if (status != WA_SF_OK && !frame_pending) return SurfaceStatus(status);
         if (!frame_pending) CountCommands();
         // Posted focus changes can complete on a later tick than the originating input.
-        ObserveActivity();
+        if (!vm.MainThreadWaiting()) ObserveActivity();
         return SurfaceStatus(status);
     }
 
@@ -1180,7 +1180,7 @@ int32_t wa_system_app_tick(int64_t nanos) {
         if (nanos >= 0) s.last_time = std::max(s.last_time, static_cast<uint64_t>(nanos));
         s.media.Pump();
         wa_webview_event_t event{};
-        while (wa_webview_poll(s.scene.get(), &event) == 1) {
+        while (!s.vm.MainThreadWaiting() && wa_webview_poll(s.scene.get(), &event) == 1) {
             if (event.status != WA_WEBVIEW_PAGE_LOADED || event.text_len > sizeof(event.text)) continue;
             const auto view = s.webviews.find(event.webview_id);
             const std::string_view payload(event.text, event.text_len);

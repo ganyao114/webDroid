@@ -1847,3 +1847,5 @@ patches/1174-hosted-wifi-signal-level.patch
 patches/1175-managed-subscriptions-annotations.patch
 patches/1176-hosted-audio-device-ports.patch
 patches/1177-embedded-toast-overlay-window.patch
+patches/1178-cooperative-main-monitor-wait.patch
+patches/1179-embedded-zip-entry-header.patch
