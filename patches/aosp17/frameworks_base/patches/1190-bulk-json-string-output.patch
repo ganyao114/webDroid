@@ -1,0 +1,12 @@
+--- a/libcore/json/src/main/java/org/json/JSONStringer.java
++++ b/libcore/json/src/main/java/org/json/JSONStringer.java
+@@ -310,0 +311,2 @@
++    private static native int findEscape(String value, int start);
++
+@@ -314,0 +317,6 @@
++            int next = findEscape(value, i);
++            out.append(value, i, next);
++            if (next == length) {
++                break;
++            }
++            i = next;

@@ -38,6 +38,7 @@ struct HostSymbol {
     void* user;
     bool builtin;
     uint64_t address;
+    bool defer_with_callbacks = true;
 #ifdef __EMSCRIPTEN__
     FastHostFn fast = nullptr;
 #endif
@@ -134,7 +135,7 @@ int32_t CallJniMethod(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& 
                       wa_guest_call_result_t& result);
 int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      wa_host_symbol_fn function, void* user, bool builtin = false,
-                     uint64_t* address = nullptr);
+                     uint64_t* address = nullptr, bool defer_with_callbacks = true);
 int32_t RegisterData(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      uint64_t address, bool builtin = true);
 void RunThreadDestructors(wa_dbt& dbt);

@@ -1239,8 +1239,9 @@ int32_t wa_system_app_pump_workers(void) {
         s.worker_pump = true;
         s.vm.CollectIfNeeded();
         s.media.Pump();
-        const auto native = s.vm.PumpNativeWorkers(milliseconds(3));
-        const auto managed = s.vm.PumpManagedWorkers(milliseconds(2));
+        const auto managed = s.vm.PumpManagedWorkers(milliseconds(6));
+        const bool managed_pending = managed && *managed <= Clock::now();
+        const auto native = s.vm.PumpNativeWorkers(milliseconds(managed_pending ? 2 : 4));
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
                                      managed.value_or(Clock::time_point::max()));
         if (wakeup == Clock::time_point::max()) return INT32_MAX;

@@ -112,6 +112,9 @@ struct GuestThread {
     std::vector<pollfd> poll_wait;
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
+    Deadline last_epoll_activity{};
+    uint64_t epoll_wait_set = 0;
+    bool epoll_notified = false;
 #endif
     GuestWait wait;
     CondWait cond_wait;
@@ -354,7 +357,9 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
-bool RunReadyWorker(wa_dbt& dbt, bool expedite_only = false, bool allow_callbacks = true);
+enum class WorkerSelection { Any, Expedited, Io };
+bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
+                    bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
 int Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);

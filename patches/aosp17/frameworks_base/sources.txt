@@ -259,6 +259,7 @@ frameworks/base/core/java/android/os/BadParcelableException.java
 frameworks/base/core/java/android/os/BadTypeParcelableException.java
 frameworks/base/core/java/android/os/BaseBundle.java
 frameworks/base/core/java/android/os/Bundle.java
+frameworks/base/core/java/android/os/CountDownTimer.java
 frameworks/base/core/java/android/os/Handler.java
 frameworks/base/core/java/android/os/HandlerThread.java
 frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java
@@ -1867,3 +1868,4 @@ patches/1186-embedded-worker-message-deadlines.patch
 patches/1187-embedded-sensor-manager.patch
 patches/1188-embedded-sqlite-sort-keys.patch
 patches/1189-bulk-json-string-scan.patch
+patches/1190-bulk-json-string-output.patch

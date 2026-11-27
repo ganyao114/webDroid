@@ -478,6 +478,77 @@ bool FindHandler(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
   return false;
 }
 
+// Match a read-only char[] scan using a bound, a register match, and two
+// constant matches. The uncommon paths stay in the interpreter.
+std::optional<MethodCodeCache::CharArrayScan> MatchCharArrayScan(const MethodCodeCache& cache,
+                                                               uint32_t backedge, int32_t offset) {
+  if (offset >= -1 || int64_t(backedge) + offset < 0) return std::nullopt;
+  const auto& code = cache.code;
+  const auto at = [&](int64_t pc, I::Code op) -> const I* {
+    if (pc < 0 || pc >= backedge || !cache.instruction_widths[pc]) return nullptr;
+    const auto& instruction = code.InstructionAt(pc);
+    return instruction.Opcode() == op ? &instruction : nullptr;
+  };
+  const auto* step = at(backedge - 1, I::MOVE);
+  if (!step) return std::nullopt;
+  const uint32_t head = backedge + offset;
+  uint32_t cursor = head;
+  while (at(cursor, I::CONST_4) || at(cursor, I::CONST_16)) cursor += cache.instruction_widths[cursor];
+  const auto* check = at(cursor, I::IF_GE);
+  const auto* advance = at(cursor + 2, I::ADD_INT_LIT8);
+  const auto* load = at(cursor + 4, I::AGET_CHAR);
+  const auto* compare = at(cursor + 6, I::IF_NE);
+  if (!check || !advance || !load || !compare || compare->VRegC_22t() <= 0) return std::nullopt;
+
+  const unsigned index = check->VRegA_22t(), limit = check->VRegB_22t();
+  const unsigned next = step->VRegB_12x(), array = load->VRegB_23x(), match = compare->VRegB_22t();
+  if (step->VRegA_12x() != index || advance->VRegA_22b() != next || advance->VRegB_22b() != index ||
+      advance->VRegC_22b() != 1 || load->VRegA_23x() != index || load->VRegC_23x() != index ||
+      compare->VRegA_22t() != index) return std::nullopt;
+
+  std::array inputs{index, limit, next, array, match};
+  std::ranges::sort(inputs);
+  if (std::ranges::adjacent_find(inputs) != inputs.end()) return std::nullopt;
+  for (uint32_t pc = head; pc != cursor; pc += cache.instruction_widths[pc]) {
+    if (std::ranges::binary_search(inputs, code.InstructionAt(pc).VRegA())) return std::nullopt;
+  }
+
+  const auto constant_compare = [&](uint32_t pc) -> const I* {
+    const auto* value = at(pc, I::CONST_16);
+    const auto* branch = at(pc + 2, I::IF_NE);
+    if (!value || !branch || branch->VRegC_22t() <= 0 ||
+        std::ranges::binary_search(inputs, value->VRegA_21s()) ||
+        branch->VRegA_22t() != index || branch->VRegB_22t() != value->VRegA_21s()) return nullptr;
+    return branch;
+  };
+  const auto second = cursor + 6 + compare->VRegC_22t();
+  const auto* second_branch = constant_compare(second);
+  if (!second_branch) return std::nullopt;
+  const auto third = second + 2 + second_branch->VRegC_22t();
+  const auto* third_branch = constant_compare(third);
+  if (!third_branch || third + 2 + third_branch->VRegC_22t() != backedge - 1) return std::nullopt;
+  return MethodCodeCache::CharArrayScan{backedge, index, limit, array, match,
+      code.InstructionAt(second).VRegB_21s(), code.InstructionAt(third).VRegB_21s()};
+}
+
+void AdvanceCharArrayScan(ShadowFrame& frame, const MethodCodeCache::CharArrayScan& scan) {
+  const auto start = frame.Reg(scan.index).i();
+  const auto limit = frame.Reg(scan.limit).i();
+  const auto* array = frame.Reg(scan.array).ref();
+  if (start < 0 || limit <= start || limit - start < 16 || !array ||
+      array->type->descriptor != "[C" || static_cast<size_t>(limit) > array->elements.size()) return;
+  const auto match = frame.Reg(scan.match).i();
+  const auto begin = array->elements.begin() + start;
+  const auto end = array->elements.begin() + std::min<int64_t>(limit, int64_t(start) + 1024);
+  const auto found = std::find_if(begin, end, [&](Value value) {
+    const auto ch = value.i();
+    return ch == match || ch == scan.second || ch == scan.third;
+  });
+  // Execute the final ordinary iteration so its registers remain visible to
+  // the next branch, including when the scan reaches the buffer limit.
+  if (found > begin + 1) frame.Reg(scan.index) = Value::Int(start + (found - begin) - 1);
+}
+
 }  // namespace
 
 MethodCodeCache::MethodCodeCache(const art::DexFile& dex, const art::dex::CodeItem* item)
@@ -530,6 +601,10 @@ void MethodCodeCache::PrepareSites() {
     const size_t width = CodeWidth(code, pc);
     if (!width) break;
     const auto op = instruction.Opcode();
+    if (op == I::GOTO) {
+      if (auto scan = MatchCharArrayScan(*this, pc, instruction.VRegA_10t()))
+        char_array_scans.push_back(*scan);
+    }
     const bool invoke = IsInvoke(op);
     if (invoke || IsMemberAccess(op)) {
       if (indices.empty()) indices.resize(code.InsnsSizeInCodeUnits(), UINT32_MAX);
@@ -762,7 +837,14 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
                       PayloadAt(*this, code, pc + insn.VRegB_31t(), I::kArrayDataSignature));
             break;
           case I::THROW: Throw(f.Reg(insn.VRegA_11x()).ref());
-          case I::GOTO: next = branch_target(insn.VRegA_10t()); break;
+          case I::GOTO:
+            next = branch_target(insn.VRegA_10t());
+            if (!cache.char_array_scans.empty()) {
+              const auto scan = std::ranges::find(cache.char_array_scans, pc,
+                                                 &MethodCodeCache::CharArrayScan::backedge);
+              if (scan != cache.char_array_scans.end()) AdvanceCharArrayScan(f, *scan);
+            }
+            break;
           case I::GOTO_16: next = branch_target(insn.VRegA_20t()); break;
           case I::GOTO_32: next = branch_target(insn.VRegA_30t()); break;
           case I::PACKED_SWITCH:

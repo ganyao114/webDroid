@@ -234,10 +234,11 @@ class HybridNativeRuntime {
         const auto start = dbt::Clock::now();
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
-        const auto burst = dbt_->bionic->browser_network
-            ? std::chrono::milliseconds(5) : std::chrono::milliseconds(20);
+        const bool browser_network = dbt_->bionic->browser_network;
+        const auto burst = std::chrono::milliseconds(browser_network ? 4 : 20);
         constexpr unsigned slice_limit = 256;
 #else
+        constexpr bool browser_network = false;
         constexpr auto burst = std::chrono::milliseconds(10);
         constexpr unsigned slice_limit = 64;
 #endif
@@ -248,8 +249,10 @@ class HybridNativeRuntime {
         for (unsigned slice = 0; slice < slice_limit; ++slice) {
             const auto now = dbt::Clock::now();
             if (now >= burst_deadline) break;
-            const bool expedite_only = now >= deadline;
-            if (!dbt::RunReadyWorker(*dbt_, expedite_only, allow_callbacks)) break;
+            auto selection = dbt::WorkerSelection::Any;
+            if (now >= deadline)
+                selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
+            if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, burst_deadline)) break;
         }
         const auto wakeup = dbt::NextWorkerWakeup(*dbt_, allow_callbacks);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};

@@ -713,6 +713,15 @@ GuestThread* FindThread(wa_dbt& dbt, uint64_t id) {
 
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
     const auto wake = [&](GuestThread& thread) {
+#ifdef __EMSCRIPTEN__
+        // A notification can arrive while the event loop is processing a
+        // previous batch. Preserve priority even without a parked epoll call.
+        if (dbt.bionic->browser_network && kind == WaitKind::Epoll && !thread.exited &&
+            thread.epoll_wait_set == address) {
+            thread.epoll_notified = true;
+            dbt.bionic->signaled_pending = true;
+        }
+#endif
         auto& wait = thread.wait;
         if (wait.kind != kind || wait.address != address || wait.ready)
             return false;

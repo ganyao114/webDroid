@@ -398,9 +398,9 @@ void Runtime::CheckForegroundBudget() {
     next_native_checkpoint = Clock::time_point::max();
     struct ResetCheckpoint {
       Clock::time_point& due;
-      ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(2); }
+      ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(4); }
     } reset{next_native_checkpoint};
-    RunReadyNativeThreads(std::chrono::milliseconds(2), false);
+    RunReadyNativeThreads(std::chrono::milliseconds(1), false);
   }
 #else
   if (now < worker_deadline) return;

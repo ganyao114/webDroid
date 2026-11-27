@@ -2006,6 +2006,14 @@ std::u16string CharSlice(Runtime& vm, const Object& chars, int32_t offset, int32
   if (offset < 0 || count < 0 || static_cast<uint64_t>(offset) + count > vm.ArrayLength(chars)) {
     vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
   }
+  if (chars.type->descriptor == "[C" && !vm.DirectArray(chars)) {
+    std::u16string result(count, u'\0');
+    const auto first = chars.elements.begin() + offset;
+    std::transform(first, first + count, result.begin(), [](Value value) {
+      return static_cast<char16_t>(value.i());
+    });
+    return result;
+  }
   std::u16string result;
   result.reserve(count);
   for (int32_t i = 0; i < count; ++i) result += static_cast<char16_t>(vm.ArrayElement(chars, offset + i).i());
@@ -3161,7 +3169,14 @@ void InstallStrings(Runtime& vm) {
     if (offset < 0 || static_cast<uint64_t>(offset) + length > vm.ArrayLength(dest)) {
       vm.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
     }
-    for (size_t i = 0; i < length; ++i) vm.StoreArrayElement(dest, offset + i, Value::Int(self->text[start + i]));
+    if (dest.type->descriptor == "[C" && !vm.DirectArray(dest)) {
+      const auto first = self->text.begin() + start;
+      std::transform(first, first + length, dest.elements.begin() + offset,
+                     [](char16_t ch) { return Value::Int(ch); });
+    } else {
+      for (size_t i = 0; i < length; ++i)
+        vm.StoreArrayElement(dest, offset + i, Value::Int(self->text[start + i]));
+    }
     return Value{};
   });
   const Builtin bytes = [](Runtime& vm, Object* self, Values a) {
@@ -3437,24 +3452,31 @@ void InstallStrings(Runtime& vm) {
         const Builtin operation = [insert, parameter](Runtime& vm, Object* self, Values args) {
           const int32_t start = insert ? args[0].i() : static_cast<int32_t>(self->text.size());
           Values a = args.subspan(insert);
-          std::u16string value;
-          if (parameter.front() == '[') {
-            const auto& chars = vm.NonNull(a[0].ref());
-            value = CharSlice(vm, chars, a.size() == 1 ? 0 : a[1].i(),
-                              a.size() == 1 ? vm.ArrayLength(chars) : a[2].i());
-          } else if (parameter.starts_with("Ljava/lang/CharSequence;")) {
-            value = SequenceText(vm, a[0].ref());
-            if (a.size() == 3) {
-              const auto first = a[1].i(), end = a[2].i();
-              if (first < 0 || first > end || static_cast<size_t>(end) > value.size()) {
-                vm.Fail("Ljava/lang/IndexOutOfBoundsException;");
-              }
-              value = value.substr(first, end - first);
+          const auto* object = parameter.front() == 'L' ? a[0].ref() : nullptr;
+          const auto* string = object && object->type == vm.string_class ? &object->text : nullptr;
+          std::u16string converted;
+          if (!string) {
+            if (parameter.front() == '[') {
+              const auto& chars = vm.NonNull(a[0].ref());
+              converted = CharSlice(vm, chars, a.size() == 1 ? 0 : a[1].i(),
+                                    a.size() == 1 ? vm.ArrayLength(chars) : a[2].i());
+            } else if (parameter.starts_with("Ljava/lang/CharSequence;")) {
+              converted = SequenceText(vm, a[0].ref());
+            } else if (parameter.front() == 'L') {
+              converted = JavaText(vm, a[0].ref());
+            } else {
+              converted = PrimitiveText(parameter.front(), a[0]);
             }
-          } else if (parameter.front() == 'L') {
-            value = JavaText(vm, a[0].ref());
-          } else {
-            value = PrimitiveText(parameter.front(), a[0]);
+          }
+          // Keep range appends proportional to the slice, even when the
+          // input is a large document and only a few characters are needed.
+          std::u16string_view value = string ? *string : converted;
+          if (parameter == "Ljava/lang/CharSequence;II") {
+            const auto first = a[1].i(), end = a[2].i();
+            if (first < 0 || first > end || static_cast<size_t>(end) > value.size()) {
+              vm.Fail("Ljava/lang/IndexOutOfBoundsException;");
+            }
+            value = value.substr(first, end - first);
           }
           if (start < 0 || static_cast<size_t>(start) > self->text.size()) {
             vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
@@ -4196,6 +4218,16 @@ void Runtime::InstallBootClasses() {
         const auto quote = static_cast<char16_t>(args[2].i());
         const auto end = std::find_if(text.begin() + start, text.end(),
                                       [quote](char16_t ch) { return ch == quote || ch == u'\\'; });
+        return Value::Int(static_cast<int32_t>(end - text.begin()));
+      });
+  linker.AddBootNative("Lorg/json/JSONStringer;", "findEscape", "(Ljava/lang/String;I)I",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& text = vm.NonNull(args[0].ref()).text;
+        const auto start = static_cast<size_t>(args[1].i());
+        if (start > text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
+        const auto end = std::find_if(text.begin() + start, text.end(), [](char16_t ch) {
+          return ch <= 0x1f || ch == u'"' || ch == u'\\' || ch == u'/';
+        });
         return Value::Int(static_cast<int32_t>(end - text.begin()));
       });
   InstallRegex(*this);

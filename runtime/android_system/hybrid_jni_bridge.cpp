@@ -203,12 +203,19 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
         for (unsigned i = first; i < names.size(); ++i) {
             auto& thunk = thunks[i];
             thunk = {this, static_cast<uint16_t>(i), vm};
+            const auto slot = static_cast<Slot>(i);
+            // Buffer access and primitive-array copies cannot call back into
+            // Java. They can finish during a native-only scheduler turn.
+            const bool buffer_access = !vm &&
+                ((slot >= Slot::NewBooleanArray && slot <= Slot::SetDoubleArrayRegion) ||
+                 slot == Slot::GetArrayLength || slot == Slot::GetPrimitiveArrayCritical ||
+                 slot == Slot::ReleasePrimitiveArrayCritical || slot == Slot::GetDirectBufferCapacity ||
+                 slot == Slot::GetDirectBufferAddress);
             uint64_t address;
             CheckGuest(dbt::RegisterHost(dbt, vm ? "JavaVM" : "JNIEnv", names[i], Trampoline,
-                                        &thunk, false, &address));
+                                        &thunk, false, &address, !buffer_access));
 #ifdef __EMSCRIPTEN__
             if (!vm) {
-                const auto slot = static_cast<Slot>(i);
                 if (slot == Slot::IsSameObject || slot == Slot::DeleteLocalRef ||
                     slot == Slot::ExceptionCheck || slot == Slot::GetArrayLength)
                     dbt::RegisterFastHost(dbt, address, FastEnvCall);
@@ -1205,19 +1212,29 @@ void HybridJniBridge::DispatchArrays(Slot slot, wa_host_call_ctx_t& ctx) {
     };
     const auto transfer = [&](bool into_java, uint64_t address, int32_t index, size_t count) {
         std::array<uint8_t, 1024> bytes;
+        auto* backing = vm.DirectArray(array);
         for (size_t done = 0; done < count;) {
             const size_t chunk = std::min(count - done, bytes.size() / width);
             if (into_java) memory_.Read(address + done * width, bytes.data(), chunk * width);
-            for (size_t i = 0; i < chunk; ++i) {
-                auto* part = bytes.data() + i * width;
-                const auto element = static_cast<int32_t>(index + done + i);
-                if (into_java) {
-                    uint64_t bits = 0;
-                    std::memcpy(&bits, part, width);
-                    vm.StoreArrayElement(array, element, Value::Bits(bits));
-                } else {
-                    const auto bits = vm.ArrayElement(array, element).bits();
-                    std::memcpy(part, &bits, width);
+            if (backing && type == 'B') {
+                const auto region = std::span(bytes).first(chunk);
+                const auto at = index + done;
+                const bool copied = into_java ? backing->Write(at, region) : backing->Read(at, region);
+                if (!copied) vm.Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+            } else {
+                for (size_t i = 0; i < chunk; ++i) {
+                    auto* part = bytes.data() + i * width;
+                    const auto element = static_cast<int32_t>(index + done + i);
+                    if (into_java) {
+                        uint64_t bits = 0;
+                        std::memcpy(&bits, part, width);
+                        if (backing) vm.StoreArrayElement(array, element, Value::Bits(bits));
+                        else array.elements[element] = Normalize(Value::Bits(bits), type);
+                    } else {
+                        const auto item = backing ? vm.ArrayElement(array, element) : array.elements[element];
+                        const auto bits = item.bits();
+                        std::memcpy(part, &bits, width);
+                    }
                 }
             }
             if (!into_java) memory_.Write(address + done * width, bytes.data(), chunk * width);

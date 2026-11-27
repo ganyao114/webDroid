@@ -16,7 +16,8 @@ export const Errno = Object.freeze({
 export const maxConnections = 256;
 export const maxDataBytes = 64 * 1024;
 export const maxFrameBytes = maxDataBytes + 5;
-export const windowBytes = 128 * 1024;
+// Keep several TLS records in flight across browser worker turns.
+export const windowBytes = 512 * 1024;
 export const frameOverhead = 256;
 export const maxDnsAddresses = 32;
 

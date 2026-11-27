@@ -96,6 +96,12 @@ struct InvokeCache {
 };
 
 struct MethodCodeCache {
+  struct CharArrayScan {
+    uint32_t backedge;
+    unsigned index, limit, array, match;
+    int32_t second, third;
+  };
+
   MethodCodeCache(const art::DexFile& dex, const art::dex::CodeItem* item);
   void VerifyRegisters(Runtime& runtime, const Method& method);
   void PrepareSites();
@@ -105,6 +111,7 @@ struct MethodCodeCache {
   std::vector<uint32_t> site_indices;
   std::vector<MemberCache> members;
   std::vector<InvokeCache> invokes;
+  std::vector<CharArrayScan> char_array_scans;
   bool sites_prepared = false;
 };
 

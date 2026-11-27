@@ -289,7 +289,8 @@ static void AddHostSlot(wa_dbt& dbt, HostSymbol symbol) {
 }
 
 int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name,
-                     wa_host_symbol_fn function, void* user, bool builtin, uint64_t* address) {
+                     wa_host_symbol_fn function, void* user, bool builtin, uint64_t* address,
+                     bool defer_with_callbacks) {
     for (const auto slot : HostSlots(dbt, name)) {
         auto& symbol = dbt.hosts[slot];
         if (symbol.soname == soname) {
@@ -301,6 +302,7 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
             symbol.function = function;
             symbol.user = user;
             symbol.builtin = builtin;
+            symbol.defer_with_callbacks = defer_with_callbacks;
 #ifdef __EMSCRIPTEN__
             symbol.fast = nullptr;
 #endif
@@ -311,7 +313,7 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
     constexpr auto capacity = (WA_HOST_STUB_LIMIT - WA_HOST_STUB_BASE) / WA_HOST_STUB_STRIDE;
     if (dbt.hosts.size() == capacity) return WA_ERR_NOMEM;
     const auto stub = WA_HOST_STUB_BASE + dbt.hosts.size() * WA_HOST_STUB_STRIDE;
-    AddHostSlot(dbt, {std::string(soname), std::string(name), function, user, builtin, stub});
+    AddHostSlot(dbt, {std::string(soname), std::string(name), function, user, builtin, stub, defer_with_callbacks});
     if (address) *address = stub;
     return WA_OK;
 }

@@ -1309,6 +1309,9 @@ int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int mill
     auto& dbt = *ctx.dbt;
     auto& thread = *dbt.running;
     const auto revision = epoll ? epoll->revision : 0;
+#ifdef __EMSCRIPTEN__
+    if (epoll && dbt.bionic->browser_network) thread.epoll_wait_set = epoll->id;
+#endif
     if (thread.io_deadline == Deadline{}) {
         thread.io_deadline = millis < 0 ? kNoDeadline : Clock::now() + milliseconds(millis);
     }
@@ -1319,6 +1322,12 @@ int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int mill
         RefreshTimers(dbt);
         const auto result = poll(descriptors.data(), descriptors.size(), 0);
         const auto now = Clock::now();
+#ifdef __EMSCRIPTEN__
+        if (epoll && dbt.bionic->browser_network) {
+            thread.epoll_notified = false;
+            if (result > 0) thread.last_epoll_activity = now;
+        }
+#endif
         if (result != 0 || now >= thread.io_deadline) {
             thread.io_deadline = {};
             thread.poll_wait.clear();

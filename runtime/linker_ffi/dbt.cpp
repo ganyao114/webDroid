@@ -71,8 +71,10 @@ constexpr uint64_t kTimedWakeTimeSlice = 262144;
 constexpr unsigned kIoBurstSlices = 64;
 constexpr uint64_t kBrowserTimeSlice = 65536;
 constexpr unsigned kBrowserIoBurstSlices = 16;
+constexpr uint64_t kBrowserJitCheckInterval = 4096;
 constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
 constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
+constexpr auto kRecentEpollActivity = std::chrono::seconds(1);
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
 constexpr unsigned kIoBurstSlices = 32;
@@ -712,7 +714,8 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
     if (offset % WA_HOST_STUB_STRIDE || index >= dbt.hosts.size() || !dbt.hosts[index].function)
         return WA_ERR_FAULT;
 
-    if (dbt.defer_callbacks && dbt.running->resumable && !dbt.hosts[index].builtin) {
+    if (dbt.defer_callbacks && dbt.running->resumable &&
+        !dbt.hosts[index].builtin && dbt.hosts[index].defer_with_callbacks) {
         dbt.running->callback_deferred = true;
         return kThreadParked;
     }
@@ -1133,7 +1136,8 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         memory.observe_jit = jit;
         if (prepare_jit()) {
             auto& locked = access();
-            const auto allowance = std::min(slice, thread.steps_left - release_at);
+            auto allowance = std::min(slice, thread.steps_left - release_at);
+            if (deadline != kNoDeadline) allowance = std::min(allowance, kBrowserJitCheckInterval);
             auto result = jit->Run(cpu, state.pc, static_cast<uint32_t>(allowance), locked, caller_wait);
             if (result.status != WA_OK) {
                 dbt.last_pc = GuestAddress<State>(state.pc);
@@ -1382,6 +1386,10 @@ bool ReadyPoll(const GuestThread& thread) {
     const auto& wait = thread.wait;
     return wait.ready && !wait.error && !thread.poll_wait.empty() && IsPollWait(wait.kind);
 }
+
+bool RecentlyPolledEpoll(const GuestThread& thread, Deadline now) {
+    return thread.last_epoll_activity != Deadline{} && now - thread.last_epoll_activity < kRecentEpollActivity;
+}
 #endif
 
 bool SleepUntilProgress(wa_dbt& dbt) {
@@ -1444,7 +1452,7 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
             // callbacks out of that stack until the caller actually waits.
             if (dbt.bionic->browser_network) allow_callbacks = waiting;
 #endif
-            if (!RunReadyWorker(dbt, false, allow_callbacks) && waiting &&
+            if (!RunReadyWorker(dbt, WorkerSelection::Any, allow_callbacks) && waiting &&
                 !thread.wait.ready && !SleepUntilProgress(dbt)) {
                 thread.wait.ready = true;
                 thread.wait.error = GuestErrno(EDEADLK);
@@ -1680,7 +1688,8 @@ Deadline wa::dbt::NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks) {
     return wakeup;
 }
 
-bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbacks) {
+bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_callbacks,
+                             [[maybe_unused]] Deadline deadline) {
     struct RestoreCallbacks {
         bool& defer;
         bool previous;
@@ -1691,9 +1700,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         return Runnable(thread) && (!dbt.defer_callbacks || !thread.callback_deferred);
     };
     auto& state = *dbt.bionic;
+    const bool expedite_only = selection != WorkerSelection::Any;
+    const bool io_only = selection == WorkerSelection::Io;
     const bool timed_condition = ExpireWaits(dbt);
 #ifdef __EMSCRIPTEN__
-    if (expedite_only && !timed_condition && !(state.browser_network && state.signaled_pending)) return false;
+    if (expedite_only && !io_only && !timed_condition && !(state.browser_network && state.signaled_pending))
+        return false;
 #else
     if (expedite_only && !timed_condition) return false;
 #endif
@@ -1717,10 +1729,49 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
 #else
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
 #endif
-    if (state.expedited_slices < expedited_limit && (state.signaled_pending || timed_condition)) {
-        next = select(state.last_signaled, [](const GuestThread& thread) {
-            return thread.wait.ready && !thread.wait.error;
-        });
+#ifdef __EMSCRIPTEN__
+    if (state.browser_network && !io_only && caller_wait && state.expedited_slices < expedited_limit) {
+        uint64_t dependency = 0;
+        if (caller_wait->kind == WaitKind::Join) {
+            dependency = caller_wait->address;
+        } else if (caller_wait->kind == WaitKind::Mutex) {
+            const auto mutex = state.mutexes.find(caller_wait->address);
+            if (mutex != state.mutexes.end()) dependency = mutex->second.owner;
+        }
+        if (const auto worker = state.threads.find(dependency);
+            worker != state.threads.end() && runnable(worker->second)) next = worker;
+    }
+#endif
+    if (next == state.threads.end() && state.expedited_slices < expedited_limit &&
+        (state.signaled_pending || timed_condition || io_only)) {
+#ifdef __EMSCRIPTEN__
+        if (state.browser_network) {
+            next = select(state.last_signaled, [](const GuestThread& thread) {
+                return thread.epoll_notified && (thread.wait.kind == WaitKind::None || ReadyPoll(thread));
+            });
+            if (next == state.threads.end() && timed_condition) {
+                // An event loop can carry work for a short condition wait
+                // while it is already runnable or servicing other descriptors.
+                const auto now = Clock::now();
+                next = select(state.last_signaled, [now](const GuestThread& thread) {
+                    return (thread.wait.kind == WaitKind::Epoll && ReadyPoll(thread)) ||
+                        (thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now));
+                });
+            }
+            if (next == state.threads.end()) next = select(state.last_signaled, ReadyPoll);
+            if (next == state.threads.end() && io_only) {
+                next = select(state.last_signaled, [](const GuestThread& thread) {
+                    return (thread.wait.ready && !thread.wait.error && IsIoWait(thread.wait.kind)) ||
+                        (thread.wait.kind == WaitKind::None && thread.io_burst && thread.io_burst_slices);
+                });
+                if (next == state.threads.end()) return false;
+            }
+        }
+#endif
+        if (next == state.threads.end())
+            next = select(state.last_signaled, [](const GuestThread& thread) {
+                return thread.wait.ready && !thread.wait.error;
+            });
 #ifndef __EMSCRIPTEN__
         if (next == state.threads.end() && timed_condition) {
             const auto previous = state.threads.find(state.last_signaled);
@@ -1751,7 +1802,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
             if (state.browser_network && dbt.defer_callbacks) {
                 state.signaled_pending = std::ranges::any_of(state.threads, [](const auto& entry) {
                     const auto& thread = entry.second;
-                    return thread.callback_deferred && thread.io_burst_slices;
+                    return thread.callback_deferred && (thread.io_burst_slices || thread.epoll_notified);
                 });
             }
 #endif
@@ -1765,7 +1816,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
 #ifdef __EMSCRIPTEN__
         // Give another worker a turn between bursts while a woken I/O loop
         // has work. Otherwise the burst would end at the fairness limit.
-        if (expedite_only && !(state.signaled_pending && state.expedited_slices >= expedited_limit))
+        if (io_only || (expedite_only && !(state.signaled_pending && state.expedited_slices >= expedited_limit)))
             return false;
 #else
         if (expedite_only) return false;
@@ -1788,6 +1839,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         thread.io_burst_slices = kIoBurstSlices;
 #endif
     }
+#ifdef __EMSCRIPTEN__
+    if (std::exchange(thread.epoll_notified, false)) {
+        thread.io_burst = true;
+        thread.io_burst_slices = kBrowserIoBurstSlices;
+    }
+#endif
     // Give a woken event loop enough instructions to drain completions before
     // the next round-robin turn. The boost limit still gives ordinary work a turn.
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
@@ -1805,9 +1862,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         thread.steps_left = kCallBudget;
         int32_t status;
 #ifdef __EMSCRIPTEN__
+        const auto slice_start = Clock::now();
+        const bool active_io = thread.io_burst ||
+            (timed_condition && RecentlyPolledEpoll(thread, slice_start));
         const auto slice_deadline = state.browser_network
-            ? Clock::now() + (expedited && (thread.io_burst || timed_condition)
-                ? kBrowserIoSliceTime : kBrowserWorkerSliceTime)
+            ? std::min(deadline, slice_start + (expedited && active_io
+                ? kBrowserIoSliceTime : kBrowserWorkerSliceTime))
             : kNoDeadline;
 #else
         const auto slice_deadline = kNoDeadline;

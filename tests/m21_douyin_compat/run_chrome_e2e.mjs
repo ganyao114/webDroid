@@ -233,6 +233,7 @@ async function run() {
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
     assert.deepEqual(candidate?.decoder, expectedDecoder, 'Saved rate settings lack the hardware decoder flags');
+    assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
     for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
       assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,
