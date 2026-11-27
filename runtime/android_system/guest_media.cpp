@@ -292,8 +292,10 @@ int32_t MediaCodecs::DequeueInput(Decoder& codec) {
     Pump();
     if (codec.state != Decoder::State::Started) return InvalidOperation;
     if (codec.error) return codec.error;
+    // A client can retain dequeued output while submitting its next input.
+    // DequeueOutput limits those leases independently of the pending frames.
     if (codec.input_owned || codec.eos || requests_.size() >= kInputQueueLimit ||
-        codec.outputs.size() + codec.dequeued.size() >= OutputBufferCount) return TryAgain;
+        codec.outputs.size() >= OutputBufferCount) return TryAgain;
     codec.input_owned = true;
     return 0;
 }

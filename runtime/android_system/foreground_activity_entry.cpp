@@ -1237,13 +1237,19 @@ int32_t wa_system_app_pump_workers(void) {
     return Running("Pump foreground guest threads", [](Session& s) -> int32_t {
         using namespace std::chrono;
         s.worker_pump = true;
+#ifdef __EMSCRIPTEN__
+        // Service native timed handoffs before another Java turn or collection.
+        s.vm.PumpNativeDeadlineWorkers(milliseconds(2));
+#endif
         s.vm.CollectIfNeeded();
         s.media.Pump();
         const auto managed = s.vm.PumpManagedWorkers(milliseconds(6));
         const bool managed_pending = managed && *managed <= Clock::now();
         const auto native = s.vm.PumpNativeWorkers(milliseconds(managed_pending ? 2 : 4));
+        // A native callback can wake Java after the managed turn has ended.
+        const auto next_managed = s.vm.NextManagedWorkerWakeup();
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
-                                     managed.value_or(Clock::time_point::max()));
+                                     next_managed.value_or(Clock::time_point::max()));
         if (wakeup == Clock::time_point::max()) return INT32_MAX;
         const auto now = Clock::now();
         if (wakeup <= now) return 0;

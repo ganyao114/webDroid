@@ -174,6 +174,9 @@ struct GuestEpoll {
     uint64_t id = 0;
     uint64_t revision = 0;
     int last_ready = -1;
+#ifdef __EMSCRIPTEN__
+    std::optional<std::pair<int, uint64_t>> local_notification;
+#endif
 };
 struct GuestDescriptor {
     int host;
@@ -377,7 +380,7 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
-enum class WorkerSelection { Any, Expedited, Io };
+enum class WorkerSelection { Any, Expedited, Io, Deadline };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);

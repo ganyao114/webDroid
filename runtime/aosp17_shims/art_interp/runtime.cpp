@@ -518,10 +518,15 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   auto first = bounded && next_worker != workers.end() ? next_worker : workers.begin();
   // Threads started by a callback become eligible on the next scheduler turn.
   const auto last = std::prev(workers.end());
-  const auto advance = [&](auto worker) { return worker == last ? workers.begin() : std::next(worker); };
   size_t remaining = workers.size();
   bool resume_owner = false;
   bool resume_signaled = false;
+  auto signaled = workers.end();
+  const auto ordinary_first = first;
+  const auto advance = [&](auto worker) {
+    if (std::exchange(resume_signaled, false)) return ordinary_first;
+    return worker == last ? workers.begin() : std::next(worker);
+  };
   if (awaited_monitor || preferred_thread) {
     const auto owner = std::ranges::find(workers,
         awaited_monitor ? awaited_monitor->monitor_owner : preferred_thread, &Worker::thread);
@@ -535,7 +540,6 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   }
 #ifdef __EMSCRIPTEN__
   if (options.browser_worker_scheduling && bounded && !resume_owner && consecutive_worker_wakes < 4) {
-    auto signaled = workers.end();
     for (auto candidate = workers.begin(); candidate != workers.end(); ++candidate) {
       if (candidate->wake_order && !candidate->frames.empty() && candidate->RunnableAt(now) &&
           (signaled == workers.end() || candidate->wake_order < signaled->wake_order)) {
@@ -546,13 +550,17 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       // Resume a producer handoff promptly while keeping the normal cursor
       // for workers with new tasks or expired timers.
       first = signaled;
-      remaining = 1;
+      // A nested wait must return to its caller after servicing the handoff.
+      const bool nested = active_worker || attached_native_callbacks || monitor_wait ||
+          foreground_message_deadline || park_permit || awaited_monitor || preferred_thread;
+      remaining = nested ? 1 : remaining + 1;
       resume_signaled = true;
     }
   }
 #endif
   for (auto worker = first; remaining; worker = advance(worker), --remaining) {
     if (bounded && Clock::now() >= deadline) break;
+    if (worker == signaled && !resume_signaled) continue;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
     if (monitor_wait && monitor_wait->ready && monitor_wait->thread == current.value.ref()) break;
@@ -658,7 +666,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
 
 std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads(
     std::chrono::milliseconds budget, bool allow_callbacks) {
-  return guest_native ? guest_native->RunReadyThreads(budget, allow_callbacks) : std::nullopt;
+  return guest_native ? guest_native->RunReadyThreads(budget, allow_callbacks, NativeWorkerMode::All) : std::nullopt;
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
@@ -1149,8 +1157,15 @@ bool Vm::MainThreadWaiting() const { return runtime_->suspended_main_dispatch.ha
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
   return runtime_->RunReadyNativeThreads(budget);
 }
+void Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
+  if (runtime_->guest_native)
+    runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline);
+}
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
   runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);
+  return NextManagedWorkerWakeup();
+}
+std::optional<std::chrono::steady_clock::time_point> Vm::NextManagedWorkerWakeup() const {
   return runtime_->NextThreadWakeup();
 }
 void Vm::SetHostAddressLookup(HostAddressLookup lookup) { runtime_->host_address_lookup = lookup; }

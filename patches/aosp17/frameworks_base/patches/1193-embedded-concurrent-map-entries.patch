@@ -1,0 +1,67 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
+@@ -101 +101,6 @@
+     public long mappingCount() { return size(); }
++
++    @Override
++    public Set<Map.Entry<K,V>> entrySet() {
++        return new EntrySetView<>(this, super.entrySet());
++    }
+@@ -314 +319,57 @@
+     }
++
++    static final class EntrySetView<K,V> extends CollectionView<K,V,Map.Entry<K,V>>
++        implements Set<Map.Entry<K,V>> {
++        private final Set<Map.Entry<K,V>> entries;
++
++        EntrySetView(ConcurrentHashMap<K,V> map, Set<Map.Entry<K,V>> entries) {
++            super(map);
++            this.entries = entries;
++        }
++
++        @Override public boolean contains(Object entry) { return entries.contains(entry); }
++        @Override public boolean remove(Object entry) { return entries.remove(entry); }
++        @Override public boolean add(Map.Entry<K,V> entry) { return entries.add(entry); }
++        @Override public boolean addAll(Collection<? extends Map.Entry<K,V>> c) {
++            return entries.addAll(c);
++        }
++
++        @Override
++        public Iterator<Map.Entry<K,V>> iterator() {
++            // A callback can modify the map while another guest thread traverses it.
++            Iterator<Map.Entry<K,V>> snapshot = new ArrayList<>(entries).iterator();
++            return new Iterator<Map.Entry<K,V>>() {
++                private K lastKey;
++
++                @Override public boolean hasNext() { return snapshot.hasNext(); }
++
++                @Override public Map.Entry<K,V> next() {
++                    Map.Entry<K,V> entry = snapshot.next();
++                    lastKey = entry.getKey();
++                    return entry;
++                }
++
++                @Override public void remove() {
++                    if (lastKey == null) throw new IllegalStateException();
++                    map.remove(lastKey);
++                    lastKey = null;
++                }
++            };
++        }
++
++        @Override public int hashCode() {
++            int hash = 0;
++            for (Map.Entry<K,V> entry : this) hash += entry.hashCode();
++            return hash;
++        }
++
++        @Override public boolean equals(Object other) {
++            if (other == this) return true;
++            return other instanceof Set<?> set && containsAll(set) && set.containsAll(this);
++        }
++
++        @Override public Spliterator<Map.Entry<K,V>> spliterator() {
++            return Spliterators.spliteratorUnknownSize(iterator(),
++                    Spliterator.DISTINCT | Spliterator.CONCURRENT | Spliterator.NONNULL);
++        }
++    }

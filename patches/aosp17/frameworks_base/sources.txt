@@ -1885,3 +1885,4 @@ patches/1189-bulk-json-string-scan.patch
 patches/1190-bulk-json-string-output.patch
 patches/1191-embedded-offscreen-egl.patch
 patches/1192-embedded-break-iterator.patch
+patches/1193-embedded-concurrent-map-entries.patch

@@ -151,6 +151,9 @@ class HybridNativeRuntime {
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlclose", DlDispatch<&HybridNativeRuntime::DlClose>, this));
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlerror", DlDispatch<&HybridNativeRuntime::DlError>, this));
         if (jni) {
+#ifdef __EMSCRIPTEN__
+            managed_ = &jni->Vm();
+#endif
             for (const auto& [name, value] : jni->Vm().environment) {
                 if (GetEnvironment(name) != value) SetEnvironment(name, value, true);
             }
@@ -227,7 +230,8 @@ class HybridNativeRuntime {
         return stats;
     }
 
-    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks) {
+    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
+                                                 interp::NativeWorkerMode mode) {
         std::lock_guard lock(dbt_->mutex);
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
@@ -237,24 +241,40 @@ class HybridNativeRuntime {
         const bool browser_network = dbt_->bionic->browser_network;
         const auto burst = std::chrono::milliseconds(browser_network
             ? (dbt::HasReactorDeadline(*dbt_, start) ? 9 : 5) : 20);
+        const auto* managed = browser_network ? managed_ : nullptr;
+        const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
+            managed->monitor_wait || managed->foreground_message_deadline);
         constexpr unsigned slice_limit = 256;
 #else
         constexpr bool browser_network = false;
         constexpr auto burst = std::chrono::milliseconds(10);
         constexpr unsigned slice_limit = 64;
 #endif
-        const auto burst_deadline = allow_callbacks ? start + std::max(budget, burst)
-                                                    : deadline;
+        const bool deadline_only = mode == interp::NativeWorkerMode::Deadline;
+        const auto burst_deadline = allow_callbacks && !deadline_only ? start + std::max(budget, burst) : deadline;
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
         for (unsigned slice = 0; slice < slice_limit; ++slice) {
             const auto now = dbt::Clock::now();
-            if (now >= burst_deadline) break;
-            auto selection = dbt::WorkerSelection::Any;
+            auto limit = burst_deadline;
+#ifdef __EMSCRIPTEN__
+            if (managed && managed->NextThreadWakeup().value_or(dbt::kNoDeadline) <= now) {
+                limit = nested_managed_wait
+                    ? std::min(deadline, start + interp::Runtime::kManagedWaitSlice / 2) : deadline;
+            }
+            const auto managed_wakes = managed ? managed->worker_wake_order : 0;
+#endif
+            if (now >= limit) break;
+            auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
-            if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, burst_deadline)) break;
+            if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit)) break;
+#ifdef __EMSCRIPTEN__
+            // An attached pthread can post a Java task while draining native I/O.
+            if (managed && managed->worker_wake_order != managed_wakes) break;
+#endif
         }
+        if (deadline_only) return std::nullopt;
         const auto wakeup = dbt::NextWorkerWakeup(*dbt_, allow_callbacks);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }
@@ -626,6 +646,9 @@ class HybridNativeRuntime {
     }
 
     const ApkArchive& apk_;
+#ifdef __EMSCRIPTEN__
+    interp::Runtime* managed_ = nullptr;
+#endif
     const wa_guest_arch_t arch_;
     std::map<std::string, Library, std::less<>> libraries_;
     std::map<uint32_t, Library*> files_;
@@ -734,8 +757,8 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
     }
 
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget,
-                                                 bool allow_callbacks) override {
-        return runtime_ ? runtime_->RunReadyThreads(budget, allow_callbacks) : std::nullopt;
+                                                 bool allow_callbacks, interp::NativeWorkerMode mode) override {
+        return runtime_ ? runtime_->RunReadyThreads(budget, allow_callbacks, mode) : std::nullopt;
     }
 
     void SyncFiles() noexcept override {

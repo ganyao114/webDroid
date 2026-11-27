@@ -75,7 +75,7 @@ constexpr uint64_t kBrowserJitCheckInterval = 4096;
 constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
 constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
 constexpr auto kRecentEpollActivity = std::chrono::seconds(1);
-constexpr auto kRecentWorkerWake = std::chrono::milliseconds(100);
+constexpr auto kRecentWorkerWake = std::chrono::milliseconds(250);
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
 constexpr unsigned kIoBurstSlices = 32;
@@ -1389,7 +1389,8 @@ bool ExpireWaits(wa_dbt& dbt) {
     const auto expire = [&](GuestThread& thread) {
         auto& wait = thread.wait;
 #ifdef __EMSCRIPTEN__
-        if (wait.short_condition && !wait.error) timed_condition = true;
+        if (wait.short_condition && !wait.error && (wait.ready || wait.deadline > now))
+            timed_condition = true;
 #endif
         if (wait.ready) return;
 #ifdef __EMSCRIPTEN__
@@ -1495,6 +1496,9 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
     } else {
         ActiveThread active(dbt, thread);
         thread.steps_left = budget;
+#ifdef __EMSCRIPTEN__
+        auto next_background_slice = Clock::now();
+#endif
         while (true) {
             if (thread.wait.kind == WaitKind::None || thread.wait.ready) {
                 status = RunSlice(dbt, thread, cpu, true);
@@ -1505,9 +1509,22 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
             const bool waiting = thread.wait.kind != WaitKind::None && !thread.wait.ready;
             bool allow_callbacks = waiting || !thread.owned_mutexes;
 #ifdef __EMSCRIPTEN__
-            // A runnable JNI caller will return to Java. Keep unrelated
-            // callbacks out of that stack until the caller actually waits.
-            if (dbt.bionic->browser_network) allow_callbacks = waiting;
+            if (dbt.bionic->browser_network) {
+                allow_callbacks = waiting;
+                const auto now = Clock::now();
+                if (now >= next_background_slice) {
+                    const auto limit = now + kBrowserWorkerSliceTime;
+                    // A synchronous wait cannot return to the foreground pump.
+                    // Give timed handoffs a turn even if this caller is blocked.
+                    const bool expedited = RunReadyWorker(dbt, WorkerSelection::Deadline, allow_callbacks, limit);
+                    if (!waiting && !expedited)
+                        RunReadyWorker(dbt, WorkerSelection::Any, false, limit);
+                    next_background_slice = Clock::now() + kIoPollInterval;
+                }
+                // A runnable JNI caller can continue without entering an
+                // unrelated callback on its Java stack.
+                if (!waiting || thread.wait.ready) continue;
+            }
 #endif
             if (!RunReadyWorker(dbt, WorkerSelection::Any, allow_callbacks) && waiting &&
                 !thread.wait.ready && !SleepUntilProgress(dbt)) {
@@ -1772,10 +1789,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     const bool io_only = selection == WorkerSelection::Io;
     const bool timed_condition = ExpireWaits(dbt);
 #ifdef __EMSCRIPTEN__
+    const bool deadline_only = selection == WorkerSelection::Deadline;
+    if (deadline_only && (!state.browser_network || !timed_condition)) return false;
     if (expedite_only && !io_only && !timed_condition && !(state.browser_network && state.signaled_pending))
         return false;
 #else
-    if (expedite_only && !timed_condition) return false;
+    if (selection == WorkerSelection::Deadline || (expedite_only && !timed_condition)) return false;
 #endif
     const auto& wait = dbt.running->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
@@ -1799,12 +1818,27 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
 #endif
 #ifdef __EMSCRIPTEN__
     bool deadline_dependency = false;
-    if (state.browser_network && timed_condition && state.expedited_slices < expedited_limit) {
+    if (state.browser_network && selection == WorkerSelection::Any && caller_wait) {
+        uint64_t dependency = 0;
+        if (caller_wait->kind == WaitKind::Join) {
+            dependency = caller_wait->address;
+        } else if (caller_wait->kind == WaitKind::Mutex) {
+            const auto mutex = state.mutexes.find(caller_wait->address);
+            if (mutex != state.mutexes.end()) dependency = mutex->second.owner;
+        }
+        // Finishing a synchronous call lets the waiting Java stack resume.
+        if (const auto worker = state.threads.find(dependency);
+            worker != state.threads.end() && runnable(worker->second)) next = worker;
+    }
+    if (next == state.threads.end() && state.browser_network && timed_condition &&
+        (deadline_only || state.expedited_slices < expedited_limit)) {
         const auto now = Clock::now();
         auto earliest = kNoDeadline;
+        bool waiter_ready = false;
         const auto consider = [&](const GuestThread& waiter) {
             const auto& condition = waiter.wait;
-            if (!condition.short_condition || condition.error || condition.deadline >= earliest) return;
+            if (!condition.short_condition || condition.error || condition.deadline >= earliest ||
+                (!condition.ready && condition.deadline <= now)) return;
             auto worker = state.threads.find(condition.ready ? waiter.id : condition.wake_dependency);
             if (worker != state.threads.end() && worker->second.wait.kind == WaitKind::Mutex &&
                 !worker->second.wait.ready) {
@@ -1813,16 +1847,22 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             }
             if (worker == state.threads.end() || !runnable(worker->second)) return;
             earliest = condition.deadline;
+            waiter_ready = condition.ready;
             next = worker;
         };
         consider(state.main);
         for (const auto& [id, thread] : state.threads) consider(thread);
-        const auto relay = select(state.last_signaled, [&](const GuestThread& worker) {
-            return worker.notification_deadline > now && worker.notification_deadline <= earliest &&
-                   worker.notification_deadline != kNoDeadline;
-        });
-        if (relay != state.threads.end() && (next == state.threads.end() || !next->second.wait.ready)) {
-            next = relay;
+        if (!waiter_ready) {
+            for (const auto& [id, worker] : state.threads) {
+                if (runnable(worker) && worker.notification_deadline > now)
+                    earliest = std::min(earliest, worker.notification_deadline);
+            }
+            // A notified worker inherits the producer's deadline. Rotate among
+            // workers at that deadline even while the reactor remains runnable.
+            const auto relay = select(state.last_signaled, [&](const GuestThread& worker) {
+                return worker.notification_deadline != kNoDeadline && worker.notification_deadline == earliest;
+            });
+            if (relay != state.threads.end()) next = relay;
         }
         if (next != state.threads.end() && earliest != kNoDeadline &&
             (next->second.notification_deadline <= now || earliest < next->second.notification_deadline)) {
@@ -1830,40 +1870,39 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         }
         deadline_dependency = next != state.threads.end();
     }
-    if (next == state.threads.end() && state.browser_network && !io_only && caller_wait &&
-        state.expedited_slices < expedited_limit) {
-        uint64_t dependency = 0;
-        if (caller_wait->kind == WaitKind::Join) {
-            dependency = caller_wait->address;
-        } else if (caller_wait->kind == WaitKind::Mutex) {
-            const auto mutex = state.mutexes.find(caller_wait->address);
-            if (mutex != state.mutexes.end()) dependency = mutex->second.owner;
-        }
-        if (const auto worker = state.threads.find(dependency);
-            worker != state.threads.end() && runnable(worker->second)) next = worker;
+    if (deadline_only && !deadline_dependency) {
+        next = select(state.last_signaled, [](const GuestThread& thread) {
+            return thread.epoll_notified && (thread.wait.kind == WaitKind::None || ReadyPoll(thread));
+        });
+        if (next == state.threads.end()) return false;
+        deadline_dependency = true;
     }
 #endif
     if (next == state.threads.end() && state.expedited_slices < expedited_limit &&
         (state.signaled_pending || timed_condition || io_only)) {
 #ifdef __EMSCRIPTEN__
         if (state.browser_network) {
-            next = select(state.last_signaled, [](const GuestThread& thread) {
-                if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
-                return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices);
-            });
+            if (timed_condition) {
+                // A dispatcher can enqueue to a worker that is already running
+                // or signal it before the producer enters its timed wait.
+                next = select(state.last_signaled, [](const GuestThread& thread) {
+                    const auto& wait = thread.wait;
+                    return wait.ready && !wait.error &&
+                        (wait.kind == WaitKind::Cond || wait.kind == WaitKind::Sem || wait.kind == WaitKind::Futex);
+                });
+                deadline_dependency = next != state.threads.end();
+            }
             if (next == state.threads.end() && timed_condition && HasReactorDeadline(dbt, Clock::now())) {
-                // A running reactor can accept a task without a new fd notification.
                 next = select(state.last_signaled, [](const GuestThread& thread) {
                     return thread.epoll_wait_set &&
                         (thread.wait.kind == WaitKind::None || thread.wait.kind == WaitKind::Epoll);
                 });
                 deadline_dependency = next != state.threads.end();
             }
-            if (next == state.threads.end() && timed_condition) {
-                // A reactor may already be running when the work is posted.
-                const auto now = Clock::now();
-                next = select(state.last_signaled, [now](const GuestThread& thread) {
-                    return thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now);
+            if (next == state.threads.end()) {
+                next = select(state.last_signaled, [](const GuestThread& thread) {
+                    if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
+                    return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices);
                 });
             }
             if (next == state.threads.end() && io_only) {
@@ -1917,7 +1956,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     const bool expedited = next != state.threads.end();
     if (expedited) {
         state.last_signaled = next->first;
-        ++state.expedited_slices;
+        if (state.expedited_slices < expedited_limit) ++state.expedited_slices;
     } else {
 #ifdef __EMSCRIPTEN__
         // Give another worker a turn between bursts while a woken I/O loop

@@ -109,6 +109,7 @@ void WakeLocalReaders(wa_dbt& dbt, int descriptor) {
             const auto peer = descriptors.find(watched);
             if (peer != descriptors.end() && peer->second.pipe_id == source->second.pipe_id &&
                 peer->second.second_endpoint != source->second.second_endpoint) {
+                entry.epoll->local_notification = {watched, interest.revision};
                 Wake(dbt, WaitKind::Epoll, entry.epoll->id);
                 break;
             }

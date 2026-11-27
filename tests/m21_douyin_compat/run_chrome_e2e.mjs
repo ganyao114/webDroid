@@ -28,6 +28,7 @@ const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 
   (decoder.bytevc1 === 1 || decoder.bytevc1 === -1);
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
+const hasUpdateDialog = labels => labels.some(({ text }) => text === '检测到更新');
 
 function feedText(labels) {
   return labels.filter(({ text, x, y }) => {
@@ -61,6 +62,7 @@ async function run() {
   let warmBoot = false;
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
+  let lastUpdateTap = -Infinity;
   const playbackMarks = new Map();
   const videoToolboxFrames = [];
   const captureError = message => {
@@ -215,8 +217,8 @@ async function run() {
     }
     const tab = await waitFor('returning user recommendation tab', ({ labels }) => {
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
-      return labels.find(({ text, y }) => text === '推荐' && y < height * .25);
-    });
+      return !hasUpdateDialog(labels) && labels.find(({ text, y }) => text === '推荐' && y < height * .25);
+    }, dismissUpdate);
     // The user's first gesture allows the page's AudioContext to start.
     await touch('touchStart', tab);
     await touch('touchEnd');
@@ -365,6 +367,17 @@ async function run() {
     return send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x: point.x, y: point.y, id: 0 }] : [] });
   }
 
+  async function dismissUpdate({ labels, time }) {
+    if (!hasUpdateDialog(labels)) return false;
+    const later = labels.findLast(({ text }) => text === '以后再说');
+    if (later && time - lastUpdateTap >= 2000) {
+      lastUpdateTap = time;
+      await touch('touchStart', later);
+      await touch('touchEnd');
+    }
+    return true;
+  }
+
   async function swipe(startY, endY) {
     const x = width * .5;
     await touch('touchStart', { x, y: height * startY });
@@ -407,7 +420,8 @@ async function run() {
       const { stats, labels } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
-      if (!currentAuthor || !stats || !matches(snapshot) || !labels.some(({ text }) => text === '推荐') ||
+      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) ||
+          !labels.some(({ text }) => text === '推荐') ||
           hasPrivacyDialog(labels) || labels.some(({ text }) => networkErrors.has(text))) {
         start = undefined;
         return;
@@ -446,7 +460,9 @@ async function run() {
       report.lastPlaybackInterval = interval;
       start = snapshot;
       firstImage = image;
-    }, onPending, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000) });
+    }, async snapshot => {
+      if (!await dismissUpdate(snapshot)) await onPending?.(snapshot);
+    }, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000) });
   }
 
   async function save(number, screenshot) {
