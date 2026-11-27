@@ -536,6 +536,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifySynchronizedWorkerSleep") == 1, "A worker can sleep inside a synchronized method");
     Require(ReadInt(vm, "verifyUncaughtWorkerException") == 1, "A throwing uncaught-exception handler stays on its worker");
     Require(ReadInt(vm, "verifyReadyParkedCaller") == 1, "An unparked caller resumes before unrelated ready workers");
+    Require(ReadInt(vm, "verifyParkHandoff") == 1, "An unparked caller can release a monitor before the next task needs it");
     Require(ReadInt(vm, "verifyExecutorDependency") == 1, "A future can dispatch the executor worker that owns its task");
     Require(ReadInt(vm, "verifyReflectiveWorkerWait") == 1, "A reflected method can wait and return from a resumed worker");
     Require(ReadInt(vm, "verifySuspendedMonitorOwnership") == 1, "A parked worker retains its other monitors");

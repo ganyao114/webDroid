@@ -441,7 +441,7 @@ struct Runtime {
                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
                        const Object* preferred_thread = nullptr);
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
-      std::chrono::milliseconds budget = std::chrono::milliseconds(5));
+      std::chrono::milliseconds budget = std::chrono::milliseconds(5), bool allow_callbacks = true);
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
                                   Object* monitor = nullptr);
@@ -505,12 +505,26 @@ struct Runtime {
     uint64_t Size() const { return reader ? backing_size : bytes.size(); }
   };
   struct FileHandle {
+    struct HostFile {
+      explicit HostFile(int descriptor) : fd(descriptor) {}
+      ~HostFile();
+      int fd;
+    };
     std::shared_ptr<GuestFile> file;
     uint64_t position = 0;
     bool readable;
     bool writable;
     bool append;
+    std::shared_ptr<HostFile> backing;
+
+    uint64_t Size() const;
   };
+  std::string app_data_directory;
+  bool IsAppDataPath(std::string_view path) const {
+    return !app_data_directory.empty() && path.starts_with(app_data_directory) &&
+        (path.size() == app_data_directory.size() || path[app_data_directory.size()] == '/') &&
+        !read_only_paths.contains(path);
+  }
   // An empty pointer denotes a directory. Open descriptors keep unlinked files alive.
   std::map<std::string, std::shared_ptr<GuestFile>, std::less<>> guest_files{{"/", {}}};
   std::set<std::string, std::less<>> read_only_paths;
@@ -551,7 +565,7 @@ struct Runtime {
   const LoopDispatch* loop_dispatch = nullptr;
   std::vector<std::vector<SuspendedFrame>> suspended_loops;
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
-      bool allow_monitors, size_t native_frames);
+      bool allow_monitors, size_t native_frames, bool budget_preemption = false);
   void TrySuspendMainDispatch(Object& monitor, std::chrono::steady_clock::time_point deadline,
                               bool waiting, size_t native_frames);
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
@@ -597,8 +611,12 @@ struct Runtime {
   uint64_t worker_wake_order = 0;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;
+  const Value* worker_park_permit = nullptr;
   std::optional<std::chrono::steady_clock::time_point> foreground_message_deadline;
   std::chrono::steady_clock::time_point worker_deadline = std::chrono::steady_clock::time_point::max();
+#ifdef __EMSCRIPTEN__
+  std::chrono::steady_clock::time_point next_native_checkpoint{};
+#endif
   unsigned worker_checkpoints = 0;
   const Field* current_thread_field = nullptr;
   bool gc_paused = false;

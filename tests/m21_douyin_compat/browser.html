@@ -10,6 +10,7 @@
 <div id="surface"></div>
 <script type="module">
   import { buildUrl, fallbackDexName, frameworkArchiveName, resourcesName } from '/web/launcher/assets.mjs';
+  import { readAppDataArchive } from '/web/launcher/app_data.mjs';
   import { ForegroundWorkerApk } from '/web/launcher/foreground_worker_apk.mjs';
 
   const apkName = 'douyin_arm64.apk';
@@ -17,6 +18,47 @@
   const surface = document.querySelector('#surface');
   const started = performance.now();
   const test = globalThis.douyinTest = { errors: [], phase: 'loading APK and framework' };
+  test.rateSettings = async () => {
+    const key = 'bitrate_manager_sp_rate_setting';
+    try {
+      const root = await navigator.storage.getDirectory();
+      const data = await root.getDirectoryHandle('wa-app-data-v1');
+      const handle = await data.getFileHandle(`${packageName}.bin`);
+      const file = await handle.getFile();
+      if (!file.size) return null;
+      const entries = await readAppDataArchive(file);
+      const preference = entries.get(`shared_prefs/${key}.xml`);
+      if (preference?.data) {
+        const document = new DOMParser().parseFromString(await preference.data.text(), 'application/xml');
+        const value = Array.from(document.getElementsByTagName('string'))
+          .find(node => node.getAttribute('name') === key)?.textContent;
+        if (value) return settings(JSON.parse(value), preference.modified, 'shared_prefs');
+      }
+      // Keva can store the same preference in an mmap-backed repository.
+      for (const [name, entry] of entries) {
+        if (!name.includes(key) || !name.endsWith('.blk') || !entry.data) continue;
+        const bytes = await entry.data.text();
+        if (!bytes.includes(key)) continue;
+        const start = bytes.indexOf('{');
+        const end = bytes.lastIndexOf('}');
+        if (start < 0 || end <= start) continue;
+        try { return settings(JSON.parse(bytes.slice(start, end + 1)), entry.modified, 'keva'); }
+        catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      }
+    } catch (error) {
+      if (error.name !== 'NotFoundError' && error.name !== 'NotReadableError') throw error;
+    }
+    return null;
+  };
+
+  function settings(response, modified, storage) {
+    if (response?.status_code !== 0) return null;
+    const flags = response.player_type_v2;
+    return { modified, storage, decoder: flags ? {
+      player: flags.player_type, avc: flags.h264_decode_type,
+      hevc: flags.h265_decode_type ?? flags.bytevc1_decode_type,
+    } : null };
+  }
   const onError = error => test.errors.push(error.stack ?? error.message);
   async function read(name, blob = false) {
     const response = await fetch(new URL(name, buildUrl));

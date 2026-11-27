@@ -33,6 +33,8 @@ int32_t wa_system_app_tick(int64_t frame_time_ns);
 // Takes over guest worker dispatch from tick on the same VM thread. Returns
 // the delay in milliseconds until the next worker is due, or INT32_MAX when idle.
 int32_t wa_system_app_pump_workers(void);
+// Write native MAP_SHARED changes back to the foreground filesystem.
+void wa_system_app_sync_data(void);
 int32_t wa_system_app_resize(int32_t width, int32_t height, int32_t density_dpi);
 // Returns 1 if the activity is still running, 0 after it finishes, or a WA_ERR_*.
 int32_t wa_system_app_send_back(void);

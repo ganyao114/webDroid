@@ -1,0 +1,220 @@
+--- a/frameworks/base/core/java/android/app/SharedPreferencesImpl.java
++++ b/frameworks/base/core/java/android/app/SharedPreferencesImpl.java
+@@ -21,9 +21,21 @@
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.ravenwood.annotation.RavenwoodKeepWholeClass;
+-
++import android.util.AtomicFile;
++import android.util.Log;
++
++import com.android.org.kxml2.io.KXmlParser;
++import com.android.org.kxml2.io.KXmlSerializer;
+ import com.android.internal.annotations.GuardedBy;
+-
++import com.android.internal.util.XmlUtils;
++
++import org.xmlpull.v1.XmlPullParserException;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
+ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.HashSet;
+@@ -34,13 +46,18 @@
+ import java.util.Set;
+ import java.util.WeakHashMap;
+ 
++/** @hide */
+ @RavenwoodKeepWholeClass
+-final class SharedPreferencesImpl implements SharedPreferences {
++public final class SharedPreferencesImpl implements SharedPreferences {
++    private static final String TAG = "SharedPreferencesImpl";
+     private static final Object CONTENT = new Object();
++    private static final Map<String, SharedPreferencesImpl> sPreferences = new HashMap<>();
+ 
+     // Acquire mLock before EditorImpl.mEditorLock.
+     private final Object mLock = new Object();
++    private final AtomicFile mFile;
+     private final boolean mNotifyOnClear;
++    @GuardedBy("mLock") private boolean mDirty;
+ 
+     @GuardedBy("mLock")
+     private final Map<String, Object> mMap = new HashMap<>();
+@@ -49,9 +66,55 @@
+     private final WeakHashMap<OnSharedPreferenceChangeListener, Object> mListeners =
+             new WeakHashMap<OnSharedPreferenceChangeListener, Object>();
+ 
+-    /** Preferences are retained in the guest process by UiRuntime's package context. */
+-    SharedPreferencesImpl(boolean notifyOnClear) {
++    public static SharedPreferences get(File file, boolean notifyOnClear) {
++        synchronized (sPreferences) {
++            return sPreferences.computeIfAbsent(file.getAbsolutePath(),
++                    path -> new SharedPreferencesImpl(new File(path), notifyOnClear));
++        }
++    }
++
++    /** @hide */
++    public static boolean delete(File file) {
++        synchronized (sPreferences) {
++            sPreferences.remove(file.getAbsolutePath());
++            new AtomicFile(file).delete();
++            return !file.exists();
++        }
++    }
++
++    private SharedPreferencesImpl(File file, boolean notifyOnClear) {
++        mFile = new AtomicFile(file);
+         mNotifyOnClear = notifyOnClear;
++        try (FileInputStream input = mFile.openRead()) {
++            var parser = XmlUtils.makeTyped(new KXmlParser());
++            parser.setInput(input, "UTF-8");
++            @SuppressWarnings("unchecked")
++            var values = (Map<String, ?>) XmlUtils.readValueXml(parser, new String[1]);
++            if (values != null) mMap.putAll(values);
++        } catch (FileNotFoundException ignored) {
++            // The app has no preferences for this file yet.
++        } catch (IOException | XmlPullParserException | RuntimeException error) {
++            Log.w(TAG, "Cannot read " + file, error);
++        }
++    }
++
++    @GuardedBy("mLock")
++    private boolean writeToFile() {
++        FileOutputStream output = null;
++        try {
++            output = mFile.startWrite();
++            var serializer = XmlUtils.makeTyped(new KXmlSerializer());
++            serializer.setOutput(output, "UTF-8");
++            serializer.startDocument(null, true);
++            XmlUtils.writeMapXml(mMap, null, serializer);
++            serializer.endDocument();
++            mFile.finishWrite(output);
++            return !new File(mFile.getBaseFile().getPath() + ".new").exists();
++        } catch (IOException | XmlPullParserException | RuntimeException error) {
++            mFile.failWrite(output);
++            Log.w(TAG, "Cannot write " + mFile.getBaseFile(), error);
++            return false;
++        }
+     }
+ 
+     @Override
+@@ -145,12 +208,14 @@
+         final boolean keysCleared;
+         @Nullable final List<String> keysModified;
+         @Nullable final Set<OnSharedPreferenceChangeListener> listeners;
++        final boolean written;
+ 
+         private MemoryCommitResult(boolean keysCleared, @Nullable List<String> keysModified,
+-                @Nullable Set<OnSharedPreferenceChangeListener> listeners) {
++                @Nullable Set<OnSharedPreferenceChangeListener> listeners, boolean written) {
+             this.keysCleared = keysCleared;
+             this.keysModified = keysModified;
+             this.listeners = listeners;
++            this.written = written;
+         }
+     }
+ 
+@@ -225,7 +290,7 @@
+ 
+         @Override
+         public void apply() {
+-            notifyListeners(commitToMemory());
++            commit();
+         }
+ 
+         private MemoryCommitResult commitToMemory() {
+@@ -242,6 +307,7 @@
+ 
+                 synchronized (mEditorLock) {
+                     if (mClear) {
++                        mDirty |= !mMap.isEmpty();
+                         mMap.clear();
+                         keysCleared = true;
+                         mClear = false;
+@@ -268,6 +334,7 @@
+                             mMap.put(k, v);
+                         }
+ 
++                        mDirty = true;
+                         if (hasListeners) {
+                             keysModified.add(k);
+                         }
+@@ -275,14 +342,18 @@
+ 
+                     mModified.clear();
+                 }
+-            }
+-            return new MemoryCommitResult(keysCleared, keysModified, listeners);
++                // The guest writes through memory-backed files. The embedder
++                // handles storage I/O asynchronously after the guest returns.
++                if (mDirty) mDirty = !writeToFile();
++                return new MemoryCommitResult(keysCleared, keysModified, listeners, !mDirty);
++            }
+         }
+ 
+         @Override
+         public boolean commit() {
+-            apply();
+-            return true;
++            MemoryCommitResult result = commitToMemory();
++            notifyListeners(result);
++            return result.written;
+         }
+ 
+         private void notifyListeners(final MemoryCommitResult mcr) {
+--- a/frameworks/base/core/java/android/content/Context.java
++++ b/frameworks/base/core/java/android/content/Context.java
+@@ -46,6 +46,7 @@
+ import android.app.BroadcastOptions;
+ import android.app.GameManager;
+ import android.app.GrammaticalInflectionManager;
++import android.app.SharedPreferencesImpl;
+ import android.app.appfunctions.AppFunctionManager;
+ import android.app.people.PeopleManager;
+ import android.companion.virtual.VirtualDeviceManager;
+@@ -1437,7 +1438,9 @@
+      *
+      * @see #MODE_PRIVATE
+      */
+-    public abstract SharedPreferences getSharedPreferences(String name, @PreferencesMode int mode);
++    public SharedPreferences getSharedPreferences(String name, @PreferencesMode int mode) {
++        return getSharedPreferences(getSharedPreferencesPath(name), mode);
++    }
+ 
+     /**
+      * Retrieve and hold the contents of the preferences file, returning
+@@ -1460,7 +1463,7 @@
+      */
+     @SuppressWarnings("HiddenAbstractMethod")
+     public SharedPreferences getSharedPreferences(File file, @PreferencesMode int mode) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return SharedPreferencesImpl.get(file, getApplicationInfo().targetSdkVersion >= Build.VERSION_CODES.R);
+     }
+ 
+     /**
+@@ -1491,7 +1494,7 @@
+      * @see #getSharedPreferences(String, int)
+      */
+     public boolean deleteSharedPreferences(String name) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return SharedPreferencesImpl.delete(getSharedPreferencesPath(name));
+     }
+ 
+     /** @hide */
+@@ -1596,7 +1599,11 @@
+      */
+     @SuppressWarnings("HiddenAbstractMethod")
+     public File getSharedPreferencesPath(String name) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        String filename = name + ".xml";
++        if (filename.indexOf('/') >= 0 || filename.indexOf('\0') >= 0) {
++            throw new IllegalArgumentException("Invalid shared preferences name " + name);
++        }
++        return new File(new File(getDataDir(), "shared_prefs"), filename);
+     }
+ 
+     /**

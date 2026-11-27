@@ -165,8 +165,11 @@ frameworks/base/location/java/android/location/GpsStatus.java
 frameworks/base/location/java/android/location/LocationListener.java
 frameworks/base/location/java/android/location/LocationManager.java
 frameworks/base/location/java/android/location/OnNmeaMessageListener.java
+frameworks/base/core/java/android/hardware/Camera.java
+frameworks/base/core/java/android/hardware/CameraInfo.java
 frameworks/base/core/java/android/hardware/camera2/CameraAccessException.java
 frameworks/base/core/java/android/hardware/camera2/CameraManager.java
+frameworks/base/graphics/java/android/graphics/ImageFormat.java
 frameworks/base/media/java/android/media/midi/MidiDeviceInfo.java
 frameworks/base/media/java/android/media/midi/MidiDeviceService.java
 frameworks/base/media/java/android/media/midi/MidiDeviceStatus.java
@@ -1850,3 +1853,7 @@ patches/1177-embedded-toast-overlay-window.patch
 patches/1178-cooperative-main-monitor-wait.patch
 patches/1179-embedded-zip-entry-header.patch
 patches/1180-embedded-executor-dependencies.patch
+patches/1181-bulk-zip-directory-read.patch
+patches/1182-persistent-shared-preferences.patch
+patches/1183-embedded-window-display-configuration.patch
+patches/1184-embedded-legacy-camera.patch

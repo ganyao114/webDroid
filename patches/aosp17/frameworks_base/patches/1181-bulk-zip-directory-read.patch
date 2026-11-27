@@ -1,0 +1,27 @@
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
+@@ -728,6 +728,9 @@
+         lastEntryPos = pos;
+         return e;
+     }
++
++    private static native void readEmbeddedCentralDirectory(RandomAccessFile file, long offset,
++            ByteBuffer destination) throws IOException;
+ 
+     private static native boolean readEmbeddedEntryHeader(ZipEntry entry, ByteBuffer cen, int pos);
+ 
+@@ -1653,13 +1656,7 @@
+                 }
+                 cenlen = (int) (end.cenlen + ENDHDR);
+                 cen = this.cen = ByteBuffer.allocateDirect(cenlen).order(ByteOrder.LITTLE_ENDIAN);
+-                byte[] chunk = new byte[Math.min(BUF_SIZE, cenlen)];
+-                for (int offset = 0; offset < cenlen;) {
+-                    int count = Math.min(chunk.length, cenlen - offset);
+-                    readFullyAt(chunk, 0, count, cenpos + offset);
+-                    cen.put(offset, chunk, 0, count);
+-                    offset += count;
+-                }
++                readEmbeddedCentralDirectory(zfile, cenpos, cen);
+                 this.total = end.centot;
+             } else {
+                 // Android-changed: don't keep CEN bytes in heap memory after initialization.

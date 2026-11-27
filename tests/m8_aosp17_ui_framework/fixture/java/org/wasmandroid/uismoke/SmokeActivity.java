@@ -45,6 +45,7 @@ import android.graphics.PathMeasure;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.VectorDrawable;
+import android.hardware.Camera;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -240,6 +241,8 @@ public final class SmokeActivity extends Activity {
         inspectInputAndWindow();
         inspectRemoteViews();
         inspectPreferences();
+        verify(Camera.getNumberOfCameras() == 0 && Camera.open() == null,
+                "Legacy camera discovery with no available hardware");
         inspectCoreLibrary();
     }
     @Override protected void onStart() { record(2); }
@@ -487,6 +490,10 @@ public final class SmokeActivity extends Activity {
         File directory = new File("/data/user/0/org.wasmandroid.uismoke/cache");
         if (!directory.mkdirs() || !directory.isDirectory()) return 0;
         File file = new File(directory, "stream-test");
+        File relative = new File("stream-test");
+        File absolute = relative.getAbsoluteFile();
+        if (!absolute.isAbsolute() || !relative.getAbsolutePath().equals(absolute.getPath())
+                || !file.getPath().equals(file.getAbsoluteFile().getPath())) return 0;
         PrintStream stdout = System.out;
         if (stdout == null || System.err == null || stdout == System.err) return 0;
         try (PrintStream output = new PrintStream(new FileOutputStream(file), true, "UTF-8")) {
@@ -890,6 +897,30 @@ public final class SmokeActivity extends Activity {
         new Thread(first).start();
         new Thread(second).start();
         return first.get() == 42 && !second.isDone() && second.get() == 43 ? 1 : 0;
+    }
+
+    private static final Object parkHandoffLock = new Object();
+
+    private static class AfterParkHandoff {
+        static final int result;
+        static {
+            synchronized (parkHandoffLock) {
+                result = 43;
+            }
+        }
+    }
+
+    public static int verifyParkHandoff() throws Exception {
+        var first = new FutureTask<>(() -> 42);
+        var next = new FutureTask<>(() -> AfterParkHandoff.result);
+        synchronized (parkHandoffLock) {
+            new Thread(() -> {
+                first.run();
+                next.run();
+            }).start();
+            if (first.get() != 42 || next.isDone()) return 0;
+        }
+        return next.get(1, TimeUnit.SECONDS) == 43 ? 1 : 0;
     }
 
     public static int verifyExecutorDependency() throws Exception {

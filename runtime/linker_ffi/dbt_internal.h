@@ -115,6 +115,7 @@ struct wa_dbt {
     bool wasm_jit_unavailable = false;
 #endif
     wa::dbt::GuestThread* running;
+    bool defer_callbacks = false;
     uint64_t next_tls_id = 1, next_tls_offset = 64;
     uint64_t image_loads = 0, image_unloads = 0;
     uint64_t last_pc = 0;

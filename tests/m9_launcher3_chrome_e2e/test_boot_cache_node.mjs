@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 
@@ -77,12 +80,11 @@ function indexedDb() {
 }
 
 function opfs() {
-  const files = new Map();
-  const state = { files, evicted: [], aborted: 0, writeFailures: 0 };
-  let directoryExists = false;
+  const directories = new Map();
+  const state = { files: new Map(), evicted: [], aborted: 0, writeFailures: 0 };
   let clock = 0;
   let locks = Promise.resolve();
-  const directory = {
+  const directory = files => ({
     async *entries() { yield* files; },
     async removeEntry(name) {
       assert(files.delete(name));
@@ -92,7 +94,7 @@ function opfs() {
       if (!files.has(name)) {
         if (!create) throw missing();
         const file = { kind: 'file', content: new Uint8Array(), modified: ++clock };
-        file.getFile = async () => ({ size: file.content.byteLength, lastModified: file.modified });
+        file.getFile = async () => Object.assign(new Blob([file.content]), { lastModified: file.modified });
         file.createSyncAccessHandle = async () => ({
           getSize: () => file.content.byteLength,
           read(target, { at }) {
@@ -111,7 +113,9 @@ function opfs() {
         file.createWritable = async () => {
           const chunks = [];
           return {
-            async write(data) { chunks.push(data.slice()); },
+            async write(data) {
+              chunks.push(data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data.slice());
+            },
             async close() {
               if (state.writeFailures > 0) {
                 --state.writeFailures;
@@ -132,19 +136,20 @@ function opfs() {
       }
       return files.get(name);
     },
-  };
+  });
   state.navigator = {
     storage: { getDirectory: async () => ({
       async getDirectoryHandle(name, { create = false } = {}) {
-        assert.equal(name, 'wa-dex-cache-v1');
-        if (!create && !directoryExists) throw missing();
-        directoryExists = true;
-        return directory;
+        if (!directories.has(name)) {
+          if (!create) throw missing();
+          directories.set(name, directory(name === 'wa-dex-cache-v1' ? state.files : new Map()));
+        }
+        return directories.get(name);
       },
     }) },
     locks: {
       request(name, operation) {
-        assert.equal(name, 'wa-dex-cache-v1');
+        assert.match(name, /^wa-(dex-cache-v1|app-data-v1\/[^/]+\.bin)$/);
         const held = locks.then(operation);
         locks = held.catch(() => {});
         return held;
@@ -399,4 +404,96 @@ test('absent and denied browser storage both allow boot', async t => {
   assert.equal(denied.stats.jitCacheLoaded, 0);
   assert.equal(denied.stats.dexCacheMisses, 2);
   denied.close();
+});
+
+function appModule(t) {
+  const root = fs.mkdtempSync(join(tmpdir(), 'wa-app-data-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return { FS: {
+    analyzePath: path => ({ object: fs.lstatSync(join(root, path), { throwIfNoEntry: false }) }),
+    isDir: mode => (mode & 0o170000) === 0o040000,
+    isFile: mode => (mode & 0o170000) === 0o100000,
+    mkdirTree: path => fs.mkdirSync(join(root, path), { recursive: true }),
+    readdir: path => ['.', '..', ...fs.readdirSync(join(root, path))],
+    lstat: path => fs.lstatSync(join(root, path)),
+    readFile: path => new Uint8Array(fs.readFileSync(join(root, path))),
+    writeFile: (path, data) => fs.writeFileSync(join(root, path), data),
+    chmod: (path, mode) => fs.chmodSync(join(root, path), mode),
+    utime: (path, atime, mtime) => fs.utimesSync(join(root, path), new Date(atime), new Date(mtime)),
+    unlink: path => fs.unlinkSync(join(root, path)),
+    symlink: (target, path) => fs.symlinkSync(join(root, target), join(root, path)),
+  } };
+}
+
+test('OPFS app data restores private files and permissions across APK updates', async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  const path = `/data/user/0/${packageName}`;
+  const cold = createBootCache(packageName, apk, { appData: true });
+  const module = appModule(t);
+  const { FS } = module;
+  await cold.hydrate(module);
+  assert.equal(cold.stats.appDataRestoredFiles, 0);
+  for (const directory of ['shared_prefs', 'files/keva', 'files/empty', 'cache', 'code_cache'])
+    FS.mkdirTree(`${path}/${directory}`);
+  const preference = `${path}/shared_prefs/settings.xml`;
+  const payload = '<map><boolean name="consent" value="true" /></map>';
+  FS.writeFile(preference, payload);
+  FS.chmod(preference, 0o600);
+  FS.utime(preference, 1_700_000_000_000, 1_700_000_000_000);
+  FS.writeFile(`${path}/cache/frame`, 'temp');
+  FS.writeFile(`${path}/code_cache/run`, 'temp');
+  FS.writeFile(`${path}/files/large.bin`, new Uint8Array(4 * 1024 * 1024 + 1));
+  FS.symlink(preference, `${path}/files/alias`);
+  module._wa_system_app_sync_data = () => FS.writeFile(`${path}/files/keva/config`, 'native bytes');
+
+  storage.writeFailures = 1;
+  await cold.flush(module);
+  assert.equal(cold.stats.appDataErrors, 1);
+  await cold.flush(module);
+  assert.equal(cold.stats.appDataFlushes, 1);
+  cold.close();
+
+  const warm = createBootCache(packageName, apk.subarray(0, -1), { appData: true });
+  const next = appModule(t);
+  await warm.hydrate(next);
+  assert.equal(warm.stats.appDataRestoredFiles, 2);
+  assert.equal(new TextDecoder().decode(next.FS.readFile(preference)), payload);
+  assert.equal(new TextDecoder().decode(next.FS.readFile(`${path}/files/keva/config`)), 'native bytes');
+  assert.equal(next.FS.lstat(preference).mode & 0o777, 0o600);
+  assert.equal(next.FS.lstat(preference).mtimeMs, 1_700_000_000_000);
+  assert.deepEqual(next.FS.readdir(`${path}/files`).sort(), ['.', '..', 'empty', 'keva']);
+  assert.deepEqual(next.FS.readdir(path).sort(), ['.', '..', 'files', 'shared_prefs']);
+  await warm.flush(next);
+  assert.equal(warm.stats.appDataFlushes, 0);
+
+  const other = createBootCache('org.wasmandroid.other', apk, { appData: true });
+  await other.hydrate(appModule(t));
+  assert.equal(other.stats.appDataRestoredFiles, 0);
+  warm.close();
+  other.close();
+});
+
+test('OPFS app data merges concurrent saves and preserves guest deletions', async t => {
+  installStorage(t, undefined, opfs().navigator);
+  const path = `/data/user/0/${packageName}`;
+  const start = async () => {
+    const cache = createBootCache(packageName, apk, { appData: true });
+    const module = appModule(t);
+    await cache.hydrate(module);
+    t.after(() => cache.close());
+    return { cache, module, FS: module.FS };
+  };
+  const first = await start();
+  first.FS.mkdirTree(path);
+  first.FS.writeFile(`${path}/old`, 'old');
+  await first.cache.flush(first.module);
+  const second = await start();
+  first.FS.unlink(`${path}/old`);
+  first.FS.writeFile(`${path}/first`, 'one');
+  second.FS.writeFile(`${path}/second`, 'two');
+  await Promise.all([first.cache.flush(first.module), second.cache.flush(second.module)]);
+  const warm = await start();
+  assert.equal(warm.cache.stats.appDataRestoredFiles, 2);
+  assert.deepEqual(warm.FS.readdir(path).sort(), ['.', '..', 'first', 'second']);
 });

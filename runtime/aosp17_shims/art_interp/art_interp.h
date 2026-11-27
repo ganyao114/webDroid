@@ -112,7 +112,8 @@ class GuestNativeLibraries {
   virtual std::vector<GuestNativeImage> Images() const = 0;
   virtual std::string ProcessMaps() const = 0;
   virtual std::optional<std::chrono::steady_clock::time_point> RunReadyThreads(
-      std::chrono::milliseconds budget) = 0;
+      std::chrono::milliseconds budget, bool allow_callbacks) = 0;
+  virtual void SyncFiles() noexcept = 0;
   virtual void Shutdown() noexcept = 0;
 };
 
@@ -187,6 +188,9 @@ class Vm {
   void MountReadOnlyGeneratedFile(std::string_view path, FileSnapshot snapshot);
   // Opens a host-owned immutable file at the same guest path, without copying it.
   void MountReadOnlyHostFile(const std::string& path);
+  // Share the browser foreground app's private filesystem with its native code.
+  void SetAppDataDirectory(std::string path);
+  void SyncGuestNativeFiles() noexcept;
   // The view stays valid until the file changes or its generated contents are read again.
   std::optional<std::span<const uint8_t>> ReadGuestFile(std::string_view path) const;
   // Adds the numbered DEX entries atomically, in DEX order. DEX files loaded

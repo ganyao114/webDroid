@@ -1,0 +1,10 @@
+--- a/frameworks/base/core/java/android/view/ViewRootImpl.java
++++ b/frameworks/base/core/java/android/view/ViewRootImpl.java
+@@ -181,7 +181,6 @@
+             mHeight = height;
+             mDensity = density;
+             mWinFrame.set(0, 0, width, height);
+-            mContext.getResources().updateDisplay(width, height, density);
+             mCanvas = new Canvas(width, height, density);
+             requestLayout();
+             requestApplyInsets();

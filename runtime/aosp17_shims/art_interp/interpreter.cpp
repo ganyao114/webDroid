@@ -350,6 +350,23 @@ bool IsMemberAccess(uint8_t opcode) {
   return target;
 }
 
+void RememberExecutorSubmission(Object* executor, Object* command) {
+  if (!command) return;
+  auto* pool = executor->type;
+  while (pool && pool->descriptor != "Ljava/util/concurrent/ThreadPoolExecutor;") pool = pool->super;
+  if (!pool) return;
+  auto* future = command->type;
+  while (future && future->descriptor != "Ljava/util/concurrent/FutureTask;") future = future->super;
+  if (!future) return;
+  const auto state = future->fields.find(MemberKey("state", "I"));
+  const auto dependency = future->fields.find(MemberKey("embeddedExecutor", "Ljava/lang/ref/WeakReference;"));
+  const auto reference = pool->fields.find(MemberKey("embeddedSelf", "Ljava/lang/ref/WeakReference;"));
+  if (state != future->fields.end() && !command->fields[state->second.slot].i() &&
+      dependency != future->fields.end() && reference != pool->fields.end()) {
+    command->fields[dependency->second.slot] = executor->fields[reference->second.slot];
+  }
+}
+
 Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, const I& insn,
                         uint8_t opcode, const InvokeRegisters& registers, InvokeCache* cache) {
   if (!registers.range && registers.size() > I::kMaxVarArgRegs) {
@@ -380,6 +397,11 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
   if (count == 0 && pos == registers.size()) return runtime.Invoke(*target, receiver, {});
   if (count == 1 && pos + 1 == registers.size() && !IsWide(target->shorty[1])) {
     const std::array arg{f.Read(registers[pos], target->shorty[1])};
+    // Executor overrides can wrap a FutureTask before the upstream pool sees
+    // it. Keep the original task's dependency for a cooperative get() wait.
+    if (receiver && target->name == "execute" && target->signature == "(Ljava/lang/Runnable;)V" &&
+        target->owner->descriptor != "Ljava/util/concurrent/ThreadPoolExecutor;")
+      RememberExecutorSubmission(receiver, arg[0].ref());
     return runtime.Invoke(*target, receiver, arg);
   }
   std::array<Value, I::kMaxVarArgRegs> local;
@@ -612,9 +634,12 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
   const uint16_t* insns = code.Insns();
   const uint32_t size = code.InsnsSizeInCodeUnits();
   const uint8_t* widths = cache.instruction_widths.data();
-  const bool bounded_worker = worker_deadline != std::chrono::steady_clock::time_point::max();
+  bool bounded = worker_deadline != std::chrono::steady_clock::time_point::max();
+#ifdef __EMSCRIPTEN__
+  bounded |= !active_worker && foreground_message_deadline.has_value();
+#endif
   const auto checkpoint = [&] {
-    if (bounded_worker && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();
+    if (bounded && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();
   };
   const auto branch_target = [&](int32_t offset) {
     if (offset <= 0) checkpoint();

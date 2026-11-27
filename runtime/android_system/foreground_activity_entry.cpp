@@ -57,6 +57,7 @@ constexpr uint32_t kActivityLayer = 1;
 constexpr uint64_t kMatchDisabled = 0x200;
 constexpr uint64_t kMatchDefaultOnly = 0x10000;
 constexpr std::string_view kAssetPath = "/android_asset/";
+constexpr std::string_view kUserDataPath = "/data/user/0/";
 constexpr size_t kMaxWebViewFileSize = 2 * 1024 * 1024;
 
 double MillisecondsSince(Clock::time_point start) {
@@ -285,10 +286,10 @@ std::string WebViewFilePath(std::string_view url, std::string_view package) {
         if (ch == '\0' || ch == '\\') return {};
         path += ch;
     }
-    const std::string data_path = "/data/user/0/" + std::string(package) + '/';
+    const std::string data_path = std::string(kUserDataPath) + std::string(package) + '/';
     const std::string_view root = path.starts_with(kAssetPath) ? kAssetPath : std::string_view(data_path);
     if (!path.starts_with(root)) return {};
-    // Guest storage has no symlinks. A normalized path must stay in the same root.
+    // A normalized path must stay in the same root.
     path = std::filesystem::path(path).lexically_normal().string();
     return path.starts_with(root) && path.size() > root.size() ? path : std::string{};
 }
@@ -1075,6 +1076,14 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
     s.boot_attempted = true;
 
     s.vm.SetSystemProperty("org.wasmandroid.processName", process);
+#ifdef __EMSCRIPTEN__
+    const auto& data_package = s.package_name;
+    if (data_package.empty() || data_package.starts_with('.') || data_package.ends_with('.') ||
+        data_package.contains("..") ||
+        data_package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") != data_package.npos)
+        return WA_ERR_INVALID;
+    s.vm.SetAppDataDirectory(std::string(kUserDataPath) + data_package);
+#endif
     MountProcessFiles(s.vm, process);
     s.vm.MountReadOnlyHostFile(apk_path);
     const auto dex_start = Clock::now();
@@ -1237,6 +1246,10 @@ int32_t wa_system_app_pump_workers(void) {
     });
 }
 
+void wa_system_app_sync_data(void) {
+    if (session) session->vm.SyncGuestNativeFiles();
+}
+
 int32_t wa_system_app_resize(int32_t width, int32_t height, int32_t dpi) {
     return Api("Resize foreground activity", [&]() -> int32_t {
         if (!session) return WA_ERR_NOENT;
@@ -1292,11 +1305,27 @@ int32_t wa_system_app_read_webview_file(uint32_t id, const char* url, uint8_t* o
             if (size > 0 && out && ExtractToMemory(archive.get(), &entry, out, size) != 0) return WA_ERR_INTERNAL;
             return size;
         }
-        const auto bytes = session->vm.ReadGuestFile(path);
-        if (!bytes) return WA_ERR_NOENT;
-        const int32_t size = WebViewFileSize(bytes->size(), out, cap);
-        if (size > 0 && out) std::memcpy(out, bytes->data(), size);
-        return size;
+        if (const auto bytes = session->vm.ReadGuestFile(path)) {
+            const int32_t size = WebViewFileSize(bytes->size(), out, cap);
+            if (size > 0 && out) std::memcpy(out, bytes->data(), size);
+            return size;
+        }
+#ifdef __EMSCRIPTEN__
+        // Native code can create symlinks. A WebView file must remain in the app's data directory.
+        std::error_code error;
+        const auto resolved = std::filesystem::canonical(path, error).string();
+        const auto root = std::string(kUserDataPath) + session->package_name + '/';
+        if (error || !resolved.starts_with(root) || !std::filesystem::is_regular_file(resolved, error))
+            return WA_ERR_NOENT;
+        const auto length = std::filesystem::file_size(resolved, error);
+        if (error) return WA_ERR_INTERNAL;
+        const int32_t size = WebViewFileSize(length, out, cap);
+        if (size <= 0 || !out) return size;
+        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(resolved.c_str(), "rb"), std::fclose);
+        return file && std::fread(out, 1, size, file.get()) == static_cast<size_t>(size) ? size : WA_ERR_INTERNAL;
+#else
+        return WA_ERR_NOENT;
+#endif
     });
 }
 

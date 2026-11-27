@@ -156,6 +156,7 @@ class HybridNativeRuntime {
             }
             dbt_->bionic->find_guest_file = [&vm = jni->Vm()](std::string_view path)
                 -> std::optional<dbt::GuestMountedFile> {
+                if (vm.IsAppDataPath(path)) return std::nullopt;
                 const auto entry = vm.guest_files.find(path);
                 if (entry == vm.guest_files.end()) return std::nullopt;
                 const auto& file = entry->second;
@@ -189,6 +190,11 @@ class HybridNativeRuntime {
     wa_guest_arch_t Arch() const { return arch_; }
     HybridJniBridge& Jni() { return *jni_; }
 
+    void SyncFiles() noexcept {
+        std::lock_guard lock(dbt_->mutex);
+        dbt_->bionic->FlushSharedMappings();
+    }
+
     std::optional<std::string> GetEnvironment(std::string_view name) const {
         return dbt::GetGuestEnvironment(*dbt_, name);
     }
@@ -221,22 +227,30 @@ class HybridNativeRuntime {
         return stats;
     }
 
-    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget) {
+    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks) {
         std::lock_guard lock(dbt_->mutex);
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
         const auto start = dbt::Clock::now();
         const auto deadline = start + budget;
-        const auto burst_deadline = start + std::max(budget, std::chrono::milliseconds(10));
+#ifdef __EMSCRIPTEN__
+        constexpr auto burst = std::chrono::milliseconds(20);
+        constexpr unsigned slice_limit = 256;
+#else
+        constexpr auto burst = std::chrono::milliseconds(10);
+        constexpr unsigned slice_limit = 64;
+#endif
+        const auto burst_deadline = allow_callbacks ? start + std::max(budget, burst)
+                                                    : deadline;
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
-        for (unsigned slice = 0; slice < 64; ++slice) {
+        for (unsigned slice = 0; slice < slice_limit; ++slice) {
             const auto now = dbt::Clock::now();
             if (now >= burst_deadline) break;
             const bool expedite_only = now >= deadline;
-            if (!dbt::RunReadyWorker(*dbt_, expedite_only)) break;
+            if (!dbt::RunReadyWorker(*dbt_, expedite_only, allow_callbacks)) break;
         }
-        const auto wakeup = dbt::NextWorkerWakeup(*dbt_);
+        const auto wakeup = dbt::NextWorkerWakeup(*dbt_, allow_callbacks);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }
 
@@ -714,8 +728,13 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
         return runtime_ ? runtime_->ProcessMaps() : std::string{};
     }
 
-    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget) override {
-        return runtime_ ? runtime_->RunReadyThreads(budget) : std::nullopt;
+    std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget,
+                                                 bool allow_callbacks) override {
+        return runtime_ ? runtime_->RunReadyThreads(budget, allow_callbacks) : std::nullopt;
+    }
+
+    void SyncFiles() noexcept override {
+        if (runtime_) runtime_->SyncFiles();
     }
 
     void Shutdown() noexcept override {

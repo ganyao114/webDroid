@@ -209,6 +209,12 @@ export class ForegroundWorkerApk {
     const worker = this.#worker;
     let timer;
     try {
+      if (worker && this.#ready) {
+        await Promise.race([worker.request('prepareShutdown'), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Timed out saving foreground app data')), 15000);
+        })]);
+        clearTimeout(timer);
+      }
       if (worker) await Promise.race([
         worker.request('shutdown'),
         new Promise(resolve => { timer = setTimeout(resolve, 3000); }),

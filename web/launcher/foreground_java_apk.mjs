@@ -279,8 +279,9 @@ export class ForegroundJavaApk {
 
   async start(bytes) {
     const { loadSystem, launcherModule, assets, packages, surface, launch, viewport, locale, backend } = this.options;
-    const cache = this.#cache = createBootCache(launch.package, bytes);
+    const cache = this.#cache = createBootCache(launch.package, bytes, { appData: true });
     const module = await loadSystem();
+    await cache.hydrate(module);
     if (this.#closed) return;
     if (module === launcherModule) throw new Error('The foreground Activity requires an isolated android_system instance');
     this.#size = viewport();
@@ -400,12 +401,13 @@ export class ForegroundJavaApk {
       this.#shutdown = this.#creating.catch(() => {}).then(() => this.#dispose());
       return this.#shutdown;
     }
-    this.#dispose();
+    this.#shutdown = this.#dispose();
+    return this.#shutdown;
   }
 
-  #dispose() {
+  async #dispose() {
     const abi = this.#abi, compositor = this.#compositor, input = this.#input;
-    this.#cache?.close();
+    const cache = this.#cache;
     this.#cache = undefined;
     this.#abi = this.#compositor = this.#input = this.#host = this.#state = this.#tap = undefined;
     try {
@@ -414,7 +416,12 @@ export class ForegroundJavaApk {
       try {
         compositor?.dispose();
       } finally {
-        abi?.dispose();
+        try {
+          abi?.dispose();
+          if (abi) await cache?.flush(abi.module);
+        } finally {
+          cache?.close();
+        }
       }
     }
   }

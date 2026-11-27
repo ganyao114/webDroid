@@ -19,6 +19,9 @@ const width = 480;
 const height = 800;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
+const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
+const expectedDecoder = { player: 0, avc: 1, hevc: 1 };
+const hasHardwareFlags = decoder => Object.entries(expectedDecoder).every(([key, value]) => decoder?.[key] === value);
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 
@@ -48,7 +51,7 @@ async function run() {
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
   const timeout = Number(values.timeout ?? 240_000);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
-  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [],
+  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
     nativePlayback: { tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 } };
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   const captureError = message => {
@@ -112,36 +115,37 @@ async function run() {
     await send('Target.setAutoAttach', autoAttach);
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
-    const decoderTrace = report.decoderTrace = { videoToolbox: 0, ffmpeg: 0 };
+    let decoderTrace;
     cdp.on('Tracing.dataCollected', ({ value }) => {
+      if (!decoderTrace) return;
       for (const { name } of value) {
-        if (name === 'VideoToolboxVideoDecoder') ++decoderTrace.videoToolbox;
-        if (name === 'FFmpegVideoDecoder') ++decoderTrace.ffmpeg;
+        const key = name === 'VideoToolboxVideoDecoder' ? 'videoToolbox' : name === 'FFmpegVideoDecoder' ? 'ffmpeg' : null;
+        if (!key) continue;
+        ++decoderTrace[key];
+        if (decoderTrace !== report.coldDecoderTrace) ++report.decoderTrace[key];
       }
     });
-    await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
-    stopDecoderTrace = async () => {
-      stopDecoderTrace = undefined;
-      await Promise.all([cdp.send('Tracing.end'),
-        once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10_000) })]);
-    };
+    async function startDecoderTrace(trace) {
+      decoderTrace = trace;
+      await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
+      stopDecoderTrace = async () => {
+        stopDecoderTrace = undefined;
+        await Promise.all([cdp.send('Tracing.end'),
+          once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10_000) })]);
+        decoderTrace = undefined;
+      };
+    }
 
+    await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace());
     report.cold = await boot('cold');
-    const landing = await waitFor('privacy consent or the recommendation tab', snapshot => {
-      const { labels } = snapshot;
-      if (hasPrivacyDialog(labels)) {
-        const consent = labels.findLast(({ text }) => text === '同意');
-        return consent && { tap: consent, privacy: true };
-      }
-      const feed = labels.find(({ text, y }) => text === '推荐' && y < height * .25);
-      return feed && labels.some(({ text }) => text === '首页') &&
-        { tap: labels.find(({ text }) => text === '刷新') ?? feed, privacy: false };
-    });
-    report.privacyConsentTapped = landing.privacy;
+    const consent = await waitFor('the cold launch privacy consent', ({ labels }) =>
+      hasPrivacyDialog(labels) && labels.findLast(({ text }) => text === '同意'));
     const inputBeforeTap = last.stats.inputEventsProcessed;
-    await touch('touchStart', landing.tap);
+    const consentAt = await evaluate('Date.now()');
+    await touch('touchStart', consent);
     await touch('touchEnd');
-    let lastConsentMs = landing.privacy ? last.time : -Infinity;
+    report.privacyConsentTapped = true;
+    let lastConsentMs = last.time;
     const dismissConsent = async ({ labels, time }) => {
       if (!hasPrivacyDialog(labels)) return false;
       const consent = labels.findLast(({ text }) => text === '同意');
@@ -149,17 +153,43 @@ async function run() {
         lastConsentMs = time;
         await touch('touchStart', consent);
         await touch('touchEnd');
-        report.privacyConsentTapped = true;
       }
       return true;
     };
     await waitFor('recommendation tab and processed tap', ({ labels, stats }) =>
       stats?.inputEventsProcessed >= inputBeforeTap + 2 && !hasPrivacyDialog(labels), dismissConsent);
+    let lastDataFlush, candidate;
+    await waitFor('a post-consent write of the hardware decoder settings', async ({ stats }) => {
+      if (stats?.appDataFlushes !== lastDataFlush) {
+        lastDataFlush = stats?.appDataFlushes;
+        const saved = await evaluate('douyinTest.rateSettings()');
+        if (saved && saved.modified !== candidate?.modified) {
+          candidate = saved;
+          report.rateSettings = { storage: saved.storage, decoder: saved.decoder,
+            savedMsAfterConsent: saved.modified - consentAt,
+            observedMsAfterConsent: await evaluate('Date.now()') - consentAt };
+        }
+      }
+      return candidate?.modified >= consentAt && hasHardwareFlags(candidate.decoder);
+    }, dismissConsent, { budget: Math.min(timeout, 45_000), allowTimeout: true });
+    report.coldAfterConsent = metrics(last.stats);
+    await evaluate('douyinTest.app.close()');
+    await stopDecoderTrace();
 
+    const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
+    await startDecoderTrace(report.video1DecoderTrace = newDecoderTrace());
+    report.warm = await boot('warm');
+    const tab = await waitFor('returning user recommendation tab', ({ labels }) => {
+      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
+      return labels.find(({ text, y }) => text === '推荐' && y < height * .25);
+    });
+    // The user's first gesture allows the page's AudioContext to start.
+    await touch('touchStart', tab);
+    await touch('touchEnd');
     let lastRefreshMs = last.time;
-    const first = await playback('video 1', undefined, async snapshot => {
-      if (await dismissConsent(snapshot)) return;
+    const first = await playback('video 1', hardwareEnabled, undefined, async snapshot => {
       const { labels, stats, time } = snapshot;
+      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       if (time - lastRefreshMs < 20_000 || stats?.decoded > 0 || feedText(labels).length ||
           !labels.some(({ text }) => text === '推荐') || !labels.some(({ text }) => text === '首页')) return;
       const refresh = labels.find(({ text }) => text === '刷新');
@@ -171,39 +201,29 @@ async function run() {
       } else {
         await swipe(.38, .75);
       }
-    }).catch(error => {
-      const author = feedAuthor(last?.labels ?? []);
-      if (report.errors.length || !author || !last.stats || hasPrivacyDialog(last.labels)) throw error;
-      report.video1Failure = { error: error.message, author, metrics: metrics(last.stats) };
-      return null;
     });
-    if (first) {
-      report.video1 = first.metrics;
-      report.screenshots.push(await save(1, first.screenshot));
-    }
-    const firstAuthor = first?.author ?? report.video1Failure.author;
+    report.video1 = first.metrics;
+    await stopDecoderTrace();
+    await startDecoderTrace(report.video2DecoderTrace = newDecoderTrace());
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
     await swipe(.78, .27);
-    const second = await playback('video 2 after upward swipe', ({ labels, stats }) =>
+    const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats }) =>
       stats.inputEventsProcessed >= inputBeforeSwipe + 3 &&
-      feedAuthor(labels) !== firstAuthor);
+      feedAuthor(labels) !== first.author);
     report.video2 = second.metrics;
     report.swipeInputEvents = last.stats.inputEventsProcessed - inputBeforeSwipe;
-    if (first) {
-      report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
-      assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
-    }
-    report.screenshots.push(await save(2, second.screenshot));
-    if (!first) throw new Error(report.video1Failure.error);
-    assert(report.privacyConsentTapped, 'Cold boot did not display and accept the privacy dialog');
+    report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
+    assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
-    assert(decoderTrace.videoToolbox > 0 && decoderTrace.ffmpeg === 0,
+    assert.deepEqual(candidate?.decoder, expectedDecoder, 'Saved rate settings lack the hardware decoder flags');
+    assert(report.decoderTrace.videoToolbox > 0 && report.decoderTrace.ffmpeg === 0,
       'Chrome did not use VideoToolbox hardware decoding for the live feed');
-
+    assert([first, second].every(({ metrics }) => metrics.decoded > 0 && metrics.videoUploads > 0));
+    assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= 15_000,
+      'Douyin did not save its rate settings within 15 seconds of the consent tap');
     await evaluate('douyinTest.app.close()');
-    report.warm = await boot('warm');
     assert.deepEqual(report.errors, []);
-    await evaluate('douyinTest.app.close()');
+    report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));
   } catch (error) {
     const failure = { error: error.message, lastPhase: last?.phase,
@@ -234,8 +254,8 @@ async function run() {
     return result.value;
   }
 
-  async function waitFor(description, predicate, onPending) {
-    const deadline = performance.now() + timeout;
+  async function waitFor(description, predicate, onPending, { budget = timeout, allowTimeout = false } = {}) {
+    const deadline = performance.now() + budget;
     while (performance.now() < deadline) {
       last = await evaluate(`({ time: performance.now(), url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
         phase: globalThis.douyinTest?.phase,
@@ -249,7 +269,7 @@ async function run() {
       await onPending?.(last);
       await delay(100);
     }
-    throw new Error(`Timed out waiting for ${description}`);
+    if (!allowTimeout) throw new Error(`Timed out waiting for ${description}`);
   }
 
   async function boot(kind) {
@@ -269,10 +289,12 @@ async function run() {
     assert.equal(stats.nativeAbi, 'arm64-v8a');
     assert.equal(stats.dexFiles, 54);
     assert.equal(stats.dexClasses, 570034);
+    assert.equal(stats.appDataErrors, 0);
     if (kind === 'warm') {
+      assert(stats.appDataRestoredFiles > 0 && stats.appDataRestoredBytes > 0, 'Warm boot missed private app data');
       assert(stats.dexClassCacheHits > 0, 'Warm boot missed the OPFS DEX class index');
       assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
-    }
+    } else assert.equal(stats.appDataRestoredFiles, 0, 'Cold boot restored private app data');
     return { firstFrameMs: state.ready, ...metrics(stats) };
   }
 
@@ -304,10 +326,11 @@ async function run() {
     return { screenshot: Buffer.from(data, 'base64'), pixels };
   }
 
-  async function playback(description, matches = () => true, onPending) {
+  async function playback(description, hardwareEnabled, matches = () => true, onPending) {
     let start, firstImage, author;
     return waitFor(`sustained playback of ${description}`, async snapshot => {
       const { stats, labels } = snapshot;
+      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
       if (!currentAuthor || !stats || !matches(snapshot) || !labels.some(({ text }) => text === '推荐') ||
           hasPrivacyDialog(labels) || labels.some(({ text }) => networkErrors.has(text))) {
@@ -338,14 +361,17 @@ async function run() {
       const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
         bitmapUploads, audioFrames, sampleRate: stats.audio_sample_rate,
         rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
-      if (decoded > 0 && videoUploads > 0 && audioFrames > 0 && fps >= 50 && motion > 5) {
+      // Record what played even when the settings response omits hardware flags.
+      // The acceptance checks still require the WebCodecs path for both videos.
+      const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
+      if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5) {
         delete report.lastPlaybackInterval;
         return { ...image, author, metrics: interval };
       }
       report.lastPlaybackInterval = interval;
       start = snapshot;
       firstImage = image;
-    }, onPending);
+    }, onPending, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000) });
   }
 
   async function save(number, screenshot) {
@@ -359,7 +385,8 @@ async function run() {
 function metrics(stats) {
   const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
-    'backend', 'avg_fps', 'presentedFrames', 'decoded', 'videoUploads', 'bitmap_uploads',
+    'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
+    'backend', 'avg_fps', 'presentedFrames', 'configured', 'decoded', 'videoUploads', 'bitmap_uploads',
     'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];
   return Object.fromEntries(keys.map(key => [key, stats[key]]));
 }

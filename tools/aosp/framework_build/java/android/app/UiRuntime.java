@@ -11,7 +11,6 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
-import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageInfo;
@@ -24,7 +23,6 @@ import android.content.res.TypedArray;
 import android.content.res.XmlResourceParser;
 import android.hardware.display.DisplayManager;
 import android.os.BatteryManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -75,8 +73,6 @@ public final class UiRuntime {
         Pointer(int id, float x, float y) { this.id = id; this.x = x; this.y = y; }
     }
     private static final class AppContext extends Context {
-        private static final android.util.ArrayMap<String, android.util.ArrayMap<String, SharedPreferences>>
-                packagePreferences = new android.util.ArrayMap<>();
         final Resources resources;
         final ApplicationInfo info;
         Application application;
@@ -235,13 +231,6 @@ public final class UiRuntime {
             configuredResources.clear();
             packages.closePackageResources();
             resources.close();
-        }
-        @Override public SharedPreferences getSharedPreferences(String name, int mode) {
-            synchronized (packagePreferences) {
-                return packagePreferences.computeIfAbsent(info.packageName, key -> new android.util.ArrayMap<>())
-                        .computeIfAbsent(name, key -> new SharedPreferencesImpl(
-                                info.targetSdkVersion >= Build.VERSION_CODES.R));
-            }
         }
         @Override public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String permission,
                                                  Handler handler, int flags) {
@@ -651,6 +640,9 @@ public final class UiRuntime {
             LocaleList locales = resources.getConfiguration().getLocales();
             if (!locales.isEmpty()) LocaleList.setDefault(locales);
             if (width > 0 && height > 0) resources.updateDisplay(width, height, density);
+            frameWidth = width;
+            frameHeight = height;
+            frameDensity = density;
             Manifest manifest = readManifest(resources, apkPath, requested, withFramework ? 1 : 0);
             manifest.info.nativeLibraryDir = nativeLibraryDir;
             manifest.info.uid = android.os.Process.myUid();
@@ -957,20 +949,19 @@ public final class UiRuntime {
     public static int doFrame(long nanos, int width, int height, int dpi, boolean force) {
         Looper looper = Looper.getMainLooper();
         if (looper == null) return 0;
-        if (context != null) {
-            var display = context.resources.getDisplayMetrics();
-            if (width != display.widthPixels || height != display.heightPixels || dpi != display.densityDpi) {
-                context.resources.updateDisplay(width, height, dpi);
-                context.application.onConfigurationChanged(context.resources.getConfiguration());
-                context.displays.dispatchDisplayChanged();
-                current.onConfigurationChanged(context.resources.getConfiguration());
-            }
-        }
-        Looper.dispatchAllDueMessages(nanos / 1_000_000);
-        boolean draw = current != null && current.isResumed() && !current.isFinishing();
+        // Apps can adjust their own resource metrics. Compare the host viewport with its last value.
+        boolean displayChanged = width != frameWidth || height != frameHeight || dpi != frameDensity;
         frameWidth = width;
         frameHeight = height;
         frameDensity = dpi;
+        if (context != null && displayChanged) {
+            context.resources.updateDisplay(width, height, dpi);
+            context.application.onConfigurationChanged(context.resources.getConfiguration());
+            context.displays.dispatchDisplayChanged();
+            current.onConfigurationChanged(context.resources.getConfiguration());
+        }
+        Looper.dispatchAllDueMessages(nanos / 1_000_000);
+        boolean draw = current != null && current.isResumed() && !current.isFinishing();
         forceDraw = force;
         drew = false;
         Choreographer.getInstance().doFrame(nanos, draw ? TRAVERSE : null);

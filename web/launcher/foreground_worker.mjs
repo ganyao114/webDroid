@@ -80,7 +80,7 @@ serveWorker({
       });
       // Wait briefly for cache preloading in parallel with instantiation so warm
       // launches hydrate before synchronous boot blocks the worker event loop.
-      const cache = bootCache = createBootCache(launch.package, apk, { dex: true });
+      const cache = bootCache = createBootCache(launch.package, apk, { dex: true, appData: true });
       netBridge = createNetBridge();
       const cacheBudget = new Promise(resolve => setTimeout(resolve, 250));
       const [module, , { size: apkSize, read }] = await Promise.all([
@@ -95,6 +95,7 @@ serveWorker({
         Promise.race([cache.ready.catch(() => {}), cacheBudget]),
         netBridge.ready(),
       ]);
+      await cache.hydrate(module);
       module.waNetBridge = netBridge;
       const source = measureApkReads(apkSize, read);
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
@@ -171,11 +172,24 @@ serveWorker({
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
   pixels() { return compositor.pixels(); },
   hold() { compositor.stop(); stopWorkerPump(); },
+  async prepareShutdown() {
+    compositor?.stop();
+    stopWorkerPump();
+    if (abi) await bootCache?.flush(abi.module);
+  },
   async shutdown() {
     compositor?.stop();
     stopWorkerPump();
     try {
-      if (abi) await bootCache?.flush(abi.module);
+      if (abi) {
+        const { module } = abi;
+        compositor?.dispose();
+        compositor = undefined;
+        abi.dispose();
+        abi = undefined;
+        // Java shutdown hooks and native unmaps can write private files.
+        await bootCache?.flush(module);
+      }
     } finally {
       dispose();
     }

@@ -229,6 +229,7 @@ std::optional<int> TryAcquireMutex(wa_dbt& dbt, uint64_t address, uint32_t flags
     if (!mutex.owner) {
         dbt.running->wait = {};
         mutex = {self, 1};
+        ++dbt.running->owned_mutexes;
         return 0;
     }
     if (mutex.owner == self && ((flags >> 14) & 3) == 1) {
@@ -257,6 +258,7 @@ int UnlockMutex(wa_dbt& dbt, uint64_t address) {
     if (it == mutexes.end() || it->second.owner != dbt.running->id)
         return Error(EPERM);
     if (!--it->second.depth) {
+        --dbt.running->owned_mutexes;
         it->second.owner = 0;
         Wake(dbt, WaitKind::Mutex, address);
     }

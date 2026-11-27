@@ -1,3 +1,5 @@
+import { AppDataCache } from './app_data.mjs';
+
 export const CACHE_SCHEMA_VERSION = 1;
 
 const sampleBytes = 4096;
@@ -542,32 +544,48 @@ export function createBootCache(packageName, source, options = {}) {
   let indexedDB, storage, locks;
   try { indexedDB = globalThis.indexedDB; }
   catch { /* IndexedDB is disabled. */ }
-  if (options.dex) {
+  if (options.dex || options.appData) {
     try {
       storage = globalThis.navigator?.storage;
       locks = globalThis.navigator?.locks;
     } catch { /* OPFS is disabled. */ }
   }
   const start = performance.now();
-  const key = indexedDB || storage?.getDirectory
+  const dexStorage = options.dex && storage?.getDirectory ? storage : undefined;
+  const key = indexedDB || dexStorage
     ? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
     : null;
   const jit = indexedDB ? new JitCache(indexedDB, key, stats) : undefined;
-  const dex = storage?.getDirectory ? new DexCache(storage, locks, key, stats) : undefined;
-  const dexClasses = storage?.getDirectory ? new DexClassCache(storage, locks, key) : undefined;
+  const dex = dexStorage ? new DexCache(dexStorage, locks, key, stats) : undefined;
+  const dexClasses = dexStorage ? new DexClassCache(dexStorage, locks, key) : undefined;
+  if (options.appData) Object.assign(stats, {
+    appDataRestoredFiles: 0, appDataRestoredBytes: 0, appDataSavedFiles: 0, appDataFlushes: 0, appDataErrors: 0,
+  });
+  const appData = options.appData && storage?.getDirectory ? new AppDataCache(storage, locks, packageName, stats) : undefined;
   const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
-  const flush = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush()]);
-  let scheduled = false, timer;
+  const flush = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush(),
+    appData?.flush(module)]);
+  let scheduled = false, timer, appDataTimer, savingAppData = false;
   return { jit, dex, dexClasses, stats, ready, flush,
+    hydrate: module => appData?.hydrate(module),
     scheduleFlush(module) {
-      if (scheduled || (!jit && !dex)) return;
-      scheduled = true;
-      timer = setTimeout(() => void flush(module), 0);
+      if (!scheduled && (jit || dex)) {
+        scheduled = true;
+        timer = setTimeout(() => void flush(module), 0);
+      }
+      if (appData && appDataTimer === undefined) appDataTimer = setInterval(async () => {
+        if (savingAppData) return;
+        savingAppData = true;
+        try { await appData.flush(module); }
+        finally { savingAppData = false; }
+      }, 2500);
     },
     close() {
       clearTimeout(timer);
+      clearInterval(appDataTimer);
+      appData?.close();
       jit?.close();
       dex?.close();
       dexClasses?.close();

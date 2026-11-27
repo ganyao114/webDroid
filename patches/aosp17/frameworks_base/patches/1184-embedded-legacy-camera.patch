@@ -1,0 +1,462 @@
+--- a/frameworks/base/core/java/android/hardware/Camera.java
++++ b/frameworks/base/core/java/android/hardware/Camera.java
+@@ -16,52 +16,27 @@
+ 
+ package android.hardware;
+ 
+-import static android.companion.virtual.VirtualDeviceParams.DEVICE_POLICY_DEFAULT;
+-import static android.companion.virtual.VirtualDeviceParams.DEVICE_POLICY_INVALID;
+-import static android.companion.virtual.VirtualDeviceParams.POLICY_TYPE_CAMERA;
+-import static android.content.Context.DEVICE_ID_DEFAULT;
+-import static android.system.OsConstants.EACCES;
+-import static android.system.OsConstants.EINVAL;
+-import static android.system.OsConstants.ENODEV;
+-
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.annotation.SdkConstant;
+ import android.annotation.SdkConstant.SdkConstantType;
+ import android.annotation.SuppressLint;
+ import android.annotation.TestApi;
+-import android.app.ActivityThread;
+-import android.app.AppOpsManager;
+-import android.companion.virtual.VirtualDeviceManager;
+ import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.AttributionSource.ScopedParcelState;
+ import android.content.Context;
+ import android.content.res.CameraCompatibilityInfo;
+ import android.graphics.ImageFormat;
+ import android.graphics.Point;
+ import android.graphics.Rect;
+ import android.graphics.SurfaceTexture;
+-import android.hardware.camera2.CameraManager;
+-import android.media.AudioAttributes;
+-import android.media.IAudioService;
+ import android.os.Build;
+ import android.os.Handler;
+-import android.os.IBinder;
+ import android.os.Looper;
+ import android.os.Message;
+-import android.os.Parcel;
+-import android.os.Process;
+-import android.os.RemoteException;
+-import android.os.ServiceManager;
+ import android.text.TextUtils;
+ import android.util.Log;
+ import android.view.Surface;
+ import android.view.SurfaceHolder;
+-
+-import com.android.internal.R;
+-import com.android.internal.annotations.GuardedBy;
+-import com.android.internal.app.IAppOpsCallback;
+-import com.android.internal.app.IAppOpsService;
+ 
+ import java.io.IOException;
+ import java.lang.ref.WeakReference;
+@@ -197,15 +172,6 @@
+     private boolean mFaceDetectionRunning = false;
+     private final Object mAutoFocusCallbackLock = new Object();
+ 
+-    private final Object mShutterSoundLock = new Object();
+-    // for AppOps
+-    private @Nullable IAppOpsService mAppOps;
+-    private IAppOpsCallback mAppOpsCallback;
+-    @GuardedBy("mShutterSoundLock")
+-    private boolean mHasAppOpsPlayAudio = true;
+-    @GuardedBy("mShutterSoundLock")
+-    private boolean mShutterSoundEnabledFromApp = true;
+-
+     private static final int NO_ERROR = 0;
+ 
+     /**
+@@ -285,7 +251,8 @@
+      *   cameras or an error was encountered enumerating them.
+      */
+     public static int getNumberOfCameras() {
+-        return getNumberOfCameras(ActivityThread.currentApplication().getApplicationContext());
++        // The embedded runtime does not expose camera devices.
++        return 0;
+     }
+ 
+     /**
+@@ -298,14 +265,9 @@
+     @SuppressLint("UnflaggedApi") // @TestApi without associated feature.
+     @TestApi
+     public static int getNumberOfCameras(@NonNull Context context) {
+-        try (ScopedParcelState clientAttribution =
+-                context.getAttributionSource().asScopedParcelState()) {
+-            return _getNumberOfCameras(
+-                    clientAttribution.getParcel(), getDevicePolicyFromContext(context));
+-        }
+-    }
+-
+-    private static native int _getNumberOfCameras(Parcel clientAttributionParcel, int devicePolicy);
++        Objects.requireNonNull(context);
++        return getNumberOfCameras();
++    }
+ 
+     /**
+      * Returns the information about a particular camera.
+@@ -316,9 +278,7 @@
+      *    low-level failure).
+      */
+     public static void getCameraInfo(int cameraId, CameraInfo cameraInfo) {
+-        Context context = ActivityThread.currentApplication().getApplicationContext();
+-        final CameraCompatibilityInfo compatInfo = CameraManager.getRotationOverride(context);
+-        getCameraInfo(cameraId, context, compatInfo, cameraInfo);
++        throw new RuntimeException("Unknown camera ID");
+     }
+ 
+     /**
+@@ -330,46 +290,8 @@
+     @TestApi
+     public static void getCameraInfo(int cameraId, @NonNull Context context,
+             CameraCompatibilityInfo compatInfo, CameraInfo cameraInfo) {
+-        try (ScopedParcelState clientAttribution =
+-                context.getAttributionSource().asScopedParcelState()) {
+-            _getCameraInfo(
+-                    cameraId,
+-                    compatInfo,
+-                    clientAttribution.getParcel(),
+-                    getDevicePolicyFromContext(context),
+-                    cameraInfo);
+-        }
+-
+-        IBinder b = ServiceManager.getService(Context.AUDIO_SERVICE);
+-        IAudioService audioService = IAudioService.Stub.asInterface(b);
+-        try {
+-            if (audioService.isCameraSoundForced()) {
+-                // Only set this when sound is forced; otherwise let native code
+-                // decide.
+-                cameraInfo.canDisableShutterSound = false;
+-            }
+-        } catch (RemoteException e) {
+-            Log.e(TAG, "Audio service is unavailable for queries");
+-        }
+-    }
+-
+-    private native static void _getCameraInfo(
+-            int cameraId,
+-            CameraCompatibilityInfo compatInfo,
+-            Parcel clientAttributionParcel,
+-            int devicePolicy,
+-            CameraInfo cameraInfo);
+-
+-    private static int getDevicePolicyFromContext(Context context) {
+-        if (context.getDeviceId() == DEVICE_ID_DEFAULT) {
+-            return DEVICE_POLICY_DEFAULT;
+-        }
+-
+-        VirtualDeviceManager virtualDeviceManager =
+-                context.getSystemService(VirtualDeviceManager.class);
+-        return virtualDeviceManager == null
+-                ? DEVICE_POLICY_INVALID
+-                : virtualDeviceManager.getDevicePolicy(context.getDeviceId(), POLICY_TYPE_CAMERA);
++        Objects.requireNonNull(context);
++        getCameraInfo(cameraId, cameraInfo);
+     }
+ 
+     /**
+@@ -462,9 +384,7 @@
+      * @see android.app.admin.DevicePolicyManager#getCameraDisabled(android.content.ComponentName)
+      */
+     public static Camera open(int cameraId) {
+-        Context context = ActivityThread.currentApplication().getApplicationContext();
+-        final CameraCompatibilityInfo compatInfo = CameraManager.getRotationOverride(context);
+-        return open(cameraId, context, compatInfo);
++        throw new RuntimeException("Camera initialization failed");
+     }
+ 
+     /**
+@@ -476,7 +396,9 @@
+     @TestApi
+     public static Camera open(int cameraId, @NonNull Context context,
+             @NonNull CameraCompatibilityInfo compatInfo) {
+-        return new Camera(cameraId, context, compatInfo);
++        Objects.requireNonNull(context);
++        Objects.requireNonNull(compatInfo);
++        return open(cameraId);
+     }
+ 
+     /**
+@@ -547,69 +469,6 @@
+         return open(cameraId);
+     }
+ 
+-    private int cameraInit(int cameraId, Context context, CameraCompatibilityInfo compatInfo) {
+-        mShutterCallback = null;
+-        mRawImageCallback = null;
+-        mJpegCallback = null;
+-        mPreviewCallback = null;
+-        mPostviewCallback = null;
+-        mUsingPreviewAllocation = false;
+-        mZoomListener = null;
+-
+-        Looper looper;
+-        if ((looper = Looper.myLooper()) != null) {
+-            mEventHandler = new EventHandler(this, looper);
+-        } else if ((looper = Looper.getMainLooper()) != null) {
+-            mEventHandler = new EventHandler(this, looper);
+-        } else {
+-            mEventHandler = null;
+-        }
+-
+-        boolean forceSlowJpegMode = shouldForceSlowJpegMode();
+-
+-        try (ScopedParcelState clientAttribution =
+-                context.getAttributionSource().asScopedParcelState()) {
+-            return native_setup(
+-                    new WeakReference<>(this),
+-                    cameraId,
+-                    compatInfo,
+-                    forceSlowJpegMode,
+-                    clientAttribution.getParcel(),
+-                    getDevicePolicyFromContext(context));
+-        }
+-    }
+-
+-    private boolean shouldForceSlowJpegMode() {
+-        Context applicationContext = ActivityThread.currentApplication().getApplicationContext();
+-        String[] slowJpegPackageNames = applicationContext.getResources().getStringArray(
+-                R.array.config_forceSlowJpegModeList);
+-        String callingPackageName = applicationContext.getPackageName();
+-        for (String packageName : slowJpegPackageNames) {
+-            if (TextUtils.equals(packageName, callingPackageName)) {
+-                return true;
+-            }
+-        }
+-        return false;
+-    }
+-
+-    /** used by Camera#open, Camera#open(int) */
+-    Camera(int cameraId, @NonNull Context context, CameraCompatibilityInfo compatInfo) {
+-        Objects.requireNonNull(context);
+-        final int err = cameraInit(cameraId, context, compatInfo);
+-        if (checkInitErrors(err)) {
+-            if (err == -EINVAL) {
+-                throw new RuntimeException("Parsing arguments failed");
+-            } else if (err == -EACCES) {
+-                throw new RuntimeException("Fail to connect to camera service");
+-            } else if (err == -ENODEV) {
+-                throw new RuntimeException("Camera initialization failed");
+-            }
+-            // Should never hit this.
+-            throw new RuntimeException("Unknown camera error");
+-        }
+-        initAppOps();
+-    }
+-
+     /**
+      * @hide
+      */
+@@ -628,47 +487,12 @@
+      * An empty Camera for testing purpose.
+      */
+     Camera() {}
+-
+-    private void initAppOps() {
+-        IBinder b = ServiceManager.getService(Context.APP_OPS_SERVICE);
+-        mAppOps = IAppOpsService.Stub.asInterface(b);
+-        // initialize mHasAppOpsPlayAudio
+-        updateAppOpsPlayAudio();
+-        // register a callback to monitor whether the OP_PLAY_AUDIO is still allowed
+-        mAppOpsCallback = new IAppOpsCallbackWrapper(this);
+-        try {
+-            mAppOps.startWatchingMode(AppOpsManager.OP_PLAY_AUDIO,
+-                    ActivityThread.currentPackageName(), mAppOpsCallback);
+-        } catch (RemoteException e) {
+-            Log.e(TAG, "Error registering appOps callback", e);
+-            mHasAppOpsPlayAudio = false;
+-        }
+-    }
+-
+-    private void releaseAppOps() {
+-        try {
+-            if (mAppOps != null) {
+-                mAppOps.stopWatchingMode(mAppOpsCallback);
+-            }
+-        } catch (Exception e) {
+-            // nothing to do here, the object is supposed to be released anyway
+-        }
+-    }
+ 
+     @Override
+     protected void finalize() {
+         release();
+     }
+ 
+-    @UnsupportedAppUsage
+-    private native int native_setup(
+-            Object cameraThis,
+-            int cameraId,
+-            CameraCompatibilityInfo compatMode,
+-            boolean forceSlowJpegMode,
+-            Parcel clientAttributionParcel,
+-            int devicePolicy);
+-
+     private native final void native_release();
+ 
+     /**
+@@ -677,9 +501,8 @@
+      * <p>You must call this as soon as you're done with the Camera object.</p>
+      */
+     public final void release() {
+-        native_release();
++        if (mNativeContext != 0) native_release();
+         mFaceDetectionRunning = false;
+-        releaseAppOps();
+     }
+ 
+     /**
+@@ -1617,32 +1440,7 @@
+      * @see ShutterCallback
+      */
+     public final boolean enableShutterSound(boolean enabled) {
+-        boolean canDisableShutterSound = true;
+-        IBinder b = ServiceManager.getService(Context.AUDIO_SERVICE);
+-        IAudioService audioService = IAudioService.Stub.asInterface(b);
+-        try {
+-            if (audioService.isCameraSoundForced()) {
+-                canDisableShutterSound = false;
+-            }
+-        } catch (RemoteException e) {
+-            Log.e(TAG, "Audio service is unavailable for queries");
+-        }
+-        if (!enabled && !canDisableShutterSound) {
+-            return false;
+-        }
+-        synchronized (mShutterSoundLock) {
+-            mShutterSoundEnabledFromApp = enabled;
+-            // Return the result of _enableShutterSound(enabled) in all cases.
+-            // If the shutter sound can be disabled, disable it when the device is in DnD mode.
+-            boolean ret = _enableShutterSound(enabled);
+-            if (enabled && !mHasAppOpsPlayAudio) {
+-                Log.i(TAG, "Shutter sound is not allowed by AppOpsManager");
+-                if (canDisableShutterSound) {
+-                    _enableShutterSound(false);
+-                }
+-            }
+-            return ret;
+-        }
++        throw new RuntimeException("Camera is not connected");
+     }
+ 
+     /**
+@@ -1662,61 +1460,7 @@
+      * @hide
+      */
+     public final boolean disableShutterSound() {
+-        return _enableShutterSound(/*enabled*/false);
+-    }
+-
+-    private native final boolean _enableShutterSound(boolean enabled);
+-
+-    private static class IAppOpsCallbackWrapper extends IAppOpsCallback.Stub {
+-        private final WeakReference<Camera> mWeakCamera;
+-
+-        IAppOpsCallbackWrapper(Camera camera) {
+-            mWeakCamera = new WeakReference<Camera>(camera);
+-        }
+-
+-        @Override
+-        public void opChanged(int op, int uid, String packageName, String persistentDeviceId) {
+-            if (op == AppOpsManager.OP_PLAY_AUDIO) {
+-                final Camera camera = mWeakCamera.get();
+-                if (camera != null) {
+-                    camera.updateAppOpsPlayAudio();
+-                }
+-            }
+-        }
+-    }
+-
+-    private void updateAppOpsPlayAudio() {
+-        synchronized (mShutterSoundLock) {
+-            boolean oldHasAppOpsPlayAudio = mHasAppOpsPlayAudio;
+-            try {
+-                int mode = AppOpsManager.MODE_IGNORED;
+-                if (mAppOps != null) {
+-                    mode = mAppOps.checkAudioOperation(AppOpsManager.OP_PLAY_AUDIO,
+-                            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+-                            Process.myUid(), ActivityThread.currentPackageName());
+-                }
+-                mHasAppOpsPlayAudio = mode == AppOpsManager.MODE_ALLOWED;
+-            } catch (RemoteException e) {
+-                Log.e(TAG, "AppOpsService check audio operation failed");
+-                mHasAppOpsPlayAudio = false;
+-            }
+-            if (oldHasAppOpsPlayAudio != mHasAppOpsPlayAudio) {
+-                if (!mHasAppOpsPlayAudio) {
+-                    IBinder b = ServiceManager.getService(Context.AUDIO_SERVICE);
+-                    IAudioService audioService = IAudioService.Stub.asInterface(b);
+-                    try {
+-                        if (audioService.isCameraSoundForced()) {
+-                            return;
+-                        }
+-                    } catch (RemoteException e) {
+-                        Log.e(TAG, "Audio service is unavailable for queries");
+-                    }
+-                    _enableShutterSound(false);
+-                } else {
+-                    enableShutterSound(mShutterSoundEnabledFromApp);
+-                }
+-            }
+-        }
++        return enableShutterSound(false);
+     }
+ 
+     /**
+--- a/frameworks/base/graphics/java/android/graphics/ImageFormat.java
++++ b/frameworks/base/graphics/java/android/graphics/ImageFormat.java
+@@ -16,10 +16,7 @@
+ 
+ package android.graphics;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.IntDef;
+-
+-import com.android.internal.camera.flags.Flags;
+ 
+ import java.lang.annotation.ElementType;
+ import java.lang.annotation.Retention;
+@@ -232,7 +229,6 @@
+      * @see android.hardware.camera2.CameraDevice
+      *
+      */
+-    @FlaggedApi(android.media.codec.Flags.FLAG_P210_FORMAT_SUPPORT)
+     public static final int YCBCR_P210 = 0x3c;
+ 
+     /**
+@@ -858,7 +854,6 @@
+      * @see android.media.ImageReader
+      * @see android.hardware.camera2.CameraDevice
+      */
+-    @FlaggedApi(Flags.FLAG_CAMERA_RAW14_FORMAT)
+     public static final int RAW14 = 0x2C;
+ 
+     /**
+@@ -993,7 +988,6 @@
+      * Format as described in ISO/IEC 23008-12:2024 with HDR gain map according
+      * to ISO/CD 21496‐1.</p>
+      */
+-    @FlaggedApi(Flags.FLAG_CAMERA_HEIF_GAINMAP)
+     public static final int HEIC_ULTRAHDR = 0x1006;
+ 
+     /**
+@@ -1090,17 +1084,6 @@
+             case JPEG_R:
+                 return true;
+         }
+-        if (android.media.codec.Flags.p210FormatSupport() && format == YCBCR_P210) {
+-            return true;
+-        }
+-        if (Flags.cameraHeifGainmap()){
+-            if (format == HEIC_ULTRAHDR) {
+-                return true;
+-            }
+-        }
+-        if (Flags.cameraRaw14Format() && format == RAW14) {
+-            return true;
+-        }
+         return false;
+     }
+ }

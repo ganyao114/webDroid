@@ -31,7 +31,7 @@ export class LauncherHost {
   #assets;
   #session;
   #active;
-  #retiring = new Set();
+  #retiring = new Map();
   #initialization;
   #shutdown;
   #phase = 'starting';
@@ -387,6 +387,9 @@ export class LauncherHost {
       });
       active = this.#active = { launch, foreground };
       this.#setPhase('opening-app');
+      const previous = this.#retiring.get(launch.package);
+      if (previous) await previous;
+      if (active !== this.#active) return;
       await foreground.start(source);
     } catch (error) {
       if (!active || active === this.#active) this.#launchFailed(active, error);
@@ -408,9 +411,12 @@ export class LauncherHost {
     try {
       const shutdown = active.foreground.close();
       if (shutdown) {
-        const closed = shutdown.catch(error => this.onError?.(error));
-        this.#retiring.add(closed);
-        void closed.finally(() => this.#retiring.delete(closed));
+        const pkg = active.launch.package;
+        const closed = Promise.all([this.#retiring.get(pkg), shutdown.catch(error => this.onError?.(error))]);
+        this.#retiring.set(pkg, closed);
+        void closed.finally(() => {
+          if (this.#retiring.get(pkg) === closed) this.#retiring.delete(pkg);
+        });
       }
     } catch (error) {
       this.onError?.(error);
@@ -489,7 +495,7 @@ export class LauncherHost {
       this.#disposeSession();
       this.#apks.clear();
       this.#assets = this.#module = undefined;
-      await Promise.all([...this.#retiring, this.#audio.close()]);
+      await Promise.all([...this.#retiring.values(), this.#audio.close()]);
     });
     return this.#shutdown;
   }

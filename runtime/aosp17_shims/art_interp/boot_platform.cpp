@@ -1336,6 +1336,16 @@ Object* ParkDependency(Runtime& vm, const Object* blocker, const Field& executor
   return nullptr;
 }
 
+bool ReadyToAcquireLock(Runtime& vm, Object* blocker, Object* thread) {
+  for (auto* type = blocker ? blocker->type : nullptr; type; type = type->super) {
+    if (type->descriptor != "Ljava/util/concurrent/locks/ReentrantLock$Sync;") continue;
+    if (CallVirtual(vm, blocker, "getState", "()J").j() != 0) return false;
+    const auto first = CallVirtual(vm, blocker, "getFirstQueuedThread", "()Ljava/lang/Thread;").ref();
+    return !first || first == thread;
+  }
+  return false;
+}
+
 const Field& InstallThread(Runtime& vm) {
   auto& cl = vm.linker;
   constexpr auto kThread = "Ljava/lang/Thread;";
@@ -1496,7 +1506,13 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(context, "unpark", "(Ljava/lang/Thread;)V", art::kAccStatic,
       [&park_permit](Runtime& vm, Object*, Values args) {
         if (auto* target = args[0].ref()) {
-          target->fields[park_permit.slot] = Value::Int(!vm.WakeThread(target, false));
+          auto& permit = target->fields[park_permit.slot];
+          permit = Value::Int(!vm.WakeThread(target, false));
+          // A synchronous park can run the worker that releases its lock.
+          // Return to the caller at the handoff before running the next task.
+          if (permit.i() && vm.worker_park_permit == &permit) {
+            vm.TrySuspendWorker(0, false, nullptr);
+          }
         }
         return Value{};
       });
@@ -1523,7 +1539,8 @@ const Field& InstallThread(Runtime& vm) {
         vm.TrySuspendWorker(delay_ns, false, nullptr);
         // A synchronous wait can run a known dependency directly, even when
         // the Java stack crosses a class initializer or native call.
-        const auto* blocker = active.fields[park_blocker.slot].ref();
+        auto* blocker = active.fields[park_blocker.slot].ref();
+        if (ReadyToAcquireLock(vm, blocker, &active)) return Value{};
         auto* owner = ParkDependency(vm, blocker, executor, executor_task);
         // Keep a native or locked caller on the stack and let other guest
         // workers run, as when the foreground thread waits for a guest task.
@@ -1540,6 +1557,7 @@ const Field& InstallThread(Runtime& vm) {
         if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {
           return Value{};
         }
+        if (ReadyToAcquireLock(vm, blocker, &active)) return Value{};
         const auto wakeup = vm.NextThreadWakeup();
         if (!wakeup && !native_wakeup && !delay_ns) {
           vm.Fail("Ljava/lang/IllegalStateException;", "The cooperative guest cannot park indefinitely");

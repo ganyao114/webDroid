@@ -153,7 +153,7 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
 }
 
 std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFrames(
-    const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames) {
+    const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames, bool budget_preemption) {
   std::vector<SuspendedFrame> frames;
   if (native_frames > call_depth) return std::nullopt;
   size_t depth = call_depth - native_frames + 1;
@@ -161,6 +161,13 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   auto* reflection = reflection_call;
   for (auto* frame = active_trace; frame != dispatch.boundary; frame = frame->caller) {
     if (!frame || frame->depth != --depth || frame->method->name == "<clinit>") return std::nullopt;
+    if (budget_preemption) {
+      const std::string_view type = frame->method->owner->descriptor;
+      // Let the queue publish its handoff and the synchronizer publish its
+      // owner before yielding to a thread that might wait on either.
+      if (type.starts_with("Ljava/util/concurrent/locks/") ||
+          type == "Ljava/util/concurrent/LinkedBlockingQueue;") return std::nullopt;
+    }
     while (held && held->depth > depth) held = held->caller;
     auto* monitor = held && held->depth == depth ? held->object : nullptr;
     if (!allow_monitors && (monitor || !frame->frame_roots.values.empty())) return std::nullopt;
@@ -253,6 +260,11 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
       TrySuspendWorker(0, false, nullptr, &monitor, *native_frames);
       TrySuspendMainDispatch(monitor, Clock::time_point::max(), false, *native_frames);
     }
+    const auto owner = std::ranges::find(workers, monitor.monitor_owner, &Worker::thread);
+    if (owner != workers.end() && owner->RunnableAt(Clock::now())) {
+      RunReadyThreads(nullptr, nullptr, &monitor, Clock::now() + kManagedWaitSlice);
+      if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
+    }
     const auto native_wakeup = RunReadyNativeThreads();
     if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
     const auto next = NextThreadWakeup();
@@ -330,14 +342,37 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
 
 void Runtime::CheckForegroundBudget() {
   using Clock = std::chrono::steady_clock;
-  if (Clock::now() < worker_deadline) return;
-  // JNI callbacks can acquire Java monitors from a synchronous native call.
-  // Let their owners leave synchronized sections before a budget-driven yield.
-  if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0)) {
+  const auto now = Clock::now();
+#ifdef __EMSCRIPTEN__
+  const auto deadline = active_worker ? worker_deadline
+      : foreground_message_deadline.value_or(Clock::time_point::max());
+  if (deadline == Clock::time_point::min() || now < deadline) return;
+  // A worker that can unwind can keep the monitors in its saved frames.
+  if (worker_dispatch && current_thread_field->value.ref() == active_worker->thread) {
+    if (auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 0, true)) {
+      frames->back().repeat_instruction = true;
+      active_worker->unwinding_for_suspend = true;
+      throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
+    }
+  }
+  // A worker in an initializer or synchronous JNI callback cannot unwind to
+  // the browser. Give native event loops a turn while that Java stack is live.
+  if (guest_native && now >= next_native_checkpoint) {
+    next_native_checkpoint = Clock::time_point::max();
+    struct ResetCheckpoint {
+      Clock::time_point& due;
+      ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(2); }
+    } reset{next_native_checkpoint};
+    RunReadyNativeThreads(std::chrono::milliseconds(2), false);
+  }
+#else
+  if (now < worker_deadline) return;
+  if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0, true)) {
     frames->back().repeat_instruction = true;
     active_worker->unwinding_for_suspend = true;
     throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
   }
+#endif
 }
 
 [[noreturn]] void Runtime::SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
@@ -422,6 +457,13 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   const bool bounded = deadline != Clock::time_point::max();
   const auto now = Clock::now();
   const LoopDispatch dispatch{active_trace, call_depth};
+  const Value* locked_caller_permit = nullptr;
+  if (park_permit) {
+    bool locked = method_monitor != nullptr;
+    for (auto* frame = active_trace; frame && !locked; frame = frame->caller)
+      locked = !frame->frame_roots.values.empty();
+    if (locked) locked_caller_permit = park_permit;
+  }
   struct SweepFinished {
     Runtime& vm;
     bool outermost;
@@ -468,6 +510,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       Object* previous_exception;
       Worker* outer_worker;
       const LoopDispatch* outer_dispatch;
+      const Value* outer_park_permit;
       Clock::time_point outer_deadline;
       unsigned outer_checkpoints;
       ~Reset() {
@@ -477,11 +520,13 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
         vm.exception = previous_exception;
         vm.active_worker = outer_worker;
         vm.worker_dispatch = outer_dispatch;
+        vm.worker_park_permit = outer_park_permit;
         vm.worker_deadline = outer_deadline;
         vm.worker_checkpoints = outer_checkpoints;
       }
     } reset{*this, current, native_peer, previous, previous_exception, std::exchange(active_worker, &*worker),
-            std::exchange(worker_dispatch, &dispatch), std::exchange(worker_deadline, deadline),
+            std::exchange(worker_dispatch, &dispatch), std::exchange(worker_park_permit, locked_caller_permit),
+            std::exchange(worker_deadline, deadline),
             std::exchange(worker_checkpoints, 0)};
     worker->running = true;
     worker->monitor = nullptr;
@@ -541,8 +586,8 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
 }
 
 std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads(
-    std::chrono::milliseconds budget) {
-  return guest_native ? guest_native->RunReadyThreads(budget) : std::nullopt;
+    std::chrono::milliseconds budget, bool allow_callbacks) {
+  return guest_native ? guest_native->RunReadyThreads(budget, allow_callbacks) : std::nullopt;
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
