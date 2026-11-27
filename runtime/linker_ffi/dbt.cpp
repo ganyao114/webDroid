@@ -1847,19 +1847,17 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         (state.signaled_pending || timed_condition || io_only)) {
 #ifdef __EMSCRIPTEN__
         if (state.browser_network) {
-            if (timed_condition && HasReactorDeadline(dbt, Clock::now())) {
+            next = select(state.last_signaled, [](const GuestThread& thread) {
+                if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
+                return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices);
+            });
+            if (next == state.threads.end() && timed_condition && HasReactorDeadline(dbt, Clock::now())) {
                 // A running reactor can accept a task without a new fd notification.
                 next = select(state.last_signaled, [](const GuestThread& thread) {
                     return thread.epoll_wait_set &&
                         (thread.wait.kind == WaitKind::None || thread.wait.kind == WaitKind::Epoll);
                 });
                 deadline_dependency = next != state.threads.end();
-            }
-            if (next == state.threads.end()) {
-                next = select(state.last_signaled, [](const GuestThread& thread) {
-                    if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
-                    return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices);
-                });
             }
             if (next == state.threads.end() && timed_condition) {
                 // A reactor may already be running when the work is posted.

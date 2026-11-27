@@ -1,0 +1,146 @@
+--- a/libcore/ojluni/src/main/java/java/text/BreakIterator.java
++++ b/libcore/ojluni/src/main/java/java/text/BreakIterator.java
+@@ -43,0 +44 @@
++import java.util.Arrays;
+@@ -456,3 +457 @@
+-        // Android-changed: Switched to ICU.
+-        return new IcuIteratorWrapper(
+-                android.icu.text.BreakIterator.getWordInstance(locale));
++        return new PlatformBreakIterator(locale.toLanguageTag(), PlatformBreakIterator.WORD);
+@@ -482,3 +481 @@
+-        // Android-changed: Switched to ICU.
+-        return new IcuIteratorWrapper(
+-                android.icu.text.BreakIterator.getLineInstance(locale));
++        return new PlatformBreakIterator(locale.toLanguageTag(), PlatformBreakIterator.LINE);
+@@ -508,3 +505 @@
+-        // Android-changed: Switched to ICU.
+-        return new IcuIteratorWrapper(
+-                android.icu.text.BreakIterator.getCharacterInstance(locale));
++        return new PlatformBreakIterator(locale.toLanguageTag(), PlatformBreakIterator.CHARACTER);
+@@ -534,3 +529 @@
+-        // Android-changed: Switched to ICU.
+-        return new IcuIteratorWrapper(
+-                android.icu.text.BreakIterator.getSentenceInstance(locale));
++        return new PlatformBreakIterator(locale.toLanguageTag(), PlatformBreakIterator.SENTENCE);
+@@ -592,3 +585,118 @@
+-        // Android-changed: Switched to ICU.
+-        return android.icu.text.BreakIterator.getAvailableLocales();
+-    }
++        throw new UnsupportedOperationException("Break iterator locale enumeration is unavailable");
++    }
++
++    /** Iterates UTF-16 offsets supplied by the platform's Unicode segmenter. */
++    private static final class PlatformBreakIterator extends BreakIterator {
++        // ICU UBreakIteratorType values, also used by the browser bridge.
++        static final int CHARACTER = 0;
++        static final int WORD = 1;
++        static final int LINE = 2;
++        static final int SENTENCE = 3;
++        private final String locale;
++        private final int type;
++        private CharacterIterator text = new StringCharacterIterator("");
++        private int[] boundaries = {0};
++        private int index;
++
++        PlatformBreakIterator(String locale, int type) {
++            this.locale = locale;
++            this.type = type;
++        }
++
++        private static native int[] getBoundaries(String text, String locale, int type);
++
++        @Override public Object clone() {
++            PlatformBreakIterator copy = (PlatformBreakIterator) super.clone();
++            copy.text = (CharacterIterator) text.clone();
++            return copy;
++        }
++
++        @Override public int current() {
++            return text.getBeginIndex() + boundaries[index];
++        }
++
++        @Override public int first() {
++            index = 0;
++            return current();
++        }
++
++        @Override public int last() {
++            index = boundaries.length - 1;
++            return current();
++        }
++
++        @Override public int next() {
++            return next(1);
++        }
++
++        @Override public int previous() {
++            return next(-1);
++        }
++
++        @Override public int next(int count) {
++            long target = (long) index + count;
++            if (target < 0) {
++                first();
++                return DONE;
++            }
++            if (target >= boundaries.length) {
++                last();
++                return DONE;
++            }
++            index = (int) target;
++            return current();
++        }
++
++        private int search(int offset) {
++            if (offset < text.getBeginIndex() || offset > text.getEndIndex()) {
++                throw new IllegalArgumentException("Offset out of bounds");
++            }
++            return Arrays.binarySearch(boundaries, offset - text.getBeginIndex());
++        }
++
++        @Override public int following(int offset) {
++            int found = search(offset);
++            index = found >= 0 ? found : -found - 1;
++            return found >= 0 ? next() : current();
++        }
++
++        @Override public int preceding(int offset) {
++            int found = search(offset);
++            index = found >= 0 ? found : -found - 1;
++            return previous();
++        }
++
++        @Override public boolean isBoundary(int offset) {
++            int found = search(offset);
++            index = found >= 0 ? found : -found - 1;
++            return found >= 0;
++        }
++
++        @Override public CharacterIterator getText() {
++            CharacterIterator copy = (CharacterIterator) text.clone();
++            copy.setIndex(current());
++            return copy;
++        }
++
++        @Override public void setText(String value) {
++            setText(new StringCharacterIterator(value), value);
++        }
++
++        @Override public void setText(CharacterIterator value) {
++            CharacterIterator copy = (CharacterIterator) value.clone();
++            int start = copy.getBeginIndex();
++            int end = copy.getEndIndex();
++            StringBuilder buffer = new StringBuilder(end - start);
++            for (int i = start; i < end; i++) {
++                buffer.append(copy.setIndex(i));
++            }
++            setText(copy, buffer.toString());
++        }
++
++        private void setText(CharacterIterator iterator, String value) {
++            boundaries = getBoundaries(value, locale, type);
++            text = iterator;
++            index = 0;
++        }
++    }
++

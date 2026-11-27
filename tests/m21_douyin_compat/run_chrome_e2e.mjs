@@ -21,6 +21,7 @@ const rateSettingsBudget = 45_000;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
+const playbackMarkPrefix = 'douyin-playback-sample-';
 // An omitted ByteVC1 setting leaves Douyin's default in effect. The media
 // traces below verify which decoder actually played each video.
 const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 &&
@@ -56,9 +57,12 @@ async function run() {
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
   const newNativePlayback = () => ({ tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 });
   const report = { errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
-    nativePlayback: newNativePlayback() };
+    nativePlayback: newNativePlayback(), warmNetworkErrors: [] };
   let warmBoot = false;
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
+  let playbackSamples = 0;
+  const playbackMarks = new Map();
+  const videoToolboxFrames = [];
   const captureError = message => {
     const error = String(message);
     if (!report.errors.includes(error)) report.errors.push(error);
@@ -126,16 +130,26 @@ async function run() {
     let decoderTrace;
     cdp.on('Tracing.dataCollected', ({ value }) => {
       if (!decoderTrace) return;
-      for (const { name } of value) {
-        const key = name === 'VideoToolboxVideoDecoder' ? 'videoToolbox' : name === 'FFmpegVideoDecoder' ? 'ffmpeg' : null;
-        if (!key) continue;
-        ++decoderTrace[key];
-        if (decoderTrace !== report.coldDecoderTrace) ++report.decoderTrace[key];
+      for (const { name, cat, ts, args } of value) {
+        if (cat === 'blink.user_timing' && name.startsWith(playbackMarkPrefix)) {
+          playbackMarks.set(name, ts);
+        } else if (cat === 'media' && (name === 'FFmpegVideoDecoder' ||
+            typeof args?.decoder === 'string' && args.decoder.startsWith('FFmpegVideoDecoder ('))) {
+          ++decoderTrace.ffmpeg;
+        } else if (cat === 'media' && name === 'MojoVideoDecoderService::OnDecoderOutput' &&
+            typeof args?.video_frame === 'string' && args.video_frame.includes('MacosVideoToolbox') &&
+            /\blabel: VideoToolboxVideoDecoder\b/.test(args.video_frame)) {
+          // Chrome may label the first decoder selection "Unknown Video Decoder"
+          // before Mojo has initialized it. The GPU's output identifies the
+          // decoder that actually produced each frame.
+          ++decoderTrace.videoToolbox;
+          if (warmBoot) videoToolboxFrames.push(ts);
+        }
       }
     });
-    async function startDecoderTrace(trace) {
+    async function startDecoderTrace(trace, categories) {
       decoderTrace = trace;
-      await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
+      await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' });
       stopDecoderTrace = async () => {
         stopDecoderTrace = undefined;
         const [, [traceResult]] = await Promise.all([cdp.send('Tracing.end'),
@@ -145,7 +159,7 @@ async function run() {
       };
     }
 
-    await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace());
+    await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace(), 'media');
     report.cold = await boot('cold');
     const consent = await waitFor('the cold launch privacy consent', ({ labels }) =>
       hasPrivacyDialog(labels) && labels.findLast(({ text }) => text === '同意'));
@@ -190,7 +204,7 @@ async function run() {
     await stopDecoderTrace();
 
     const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
-    await startDecoderTrace(report.video1DecoderTrace = newDecoderTrace());
+    await startDecoderTrace(report.decoderTrace, 'media,blink.user_timing');
     report.warm = await boot('warm');
     const warmSettings = await evaluate('douyinTest.rateSettings()');
     report.warmRateSettings = warmSettings && { storage: warmSettings.storage, file: warmSettings.name,
@@ -225,8 +239,6 @@ async function run() {
       }
     });
     report.video1 = first.metrics;
-    await stopDecoderTrace();
-    await startDecoderTrace(report.video2DecoderTrace = newDecoderTrace());
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
     await swipe(.78, .27);
     const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats }) =>
@@ -237,8 +249,13 @@ async function run() {
     report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
+    report.video1DecoderTrace = tracePlayback(first);
+    report.video2DecoderTrace = tracePlayback(second);
     await evaluate('douyinTest.app.close()');
     assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
+    assert.equal(candidate.storage, 'keva', 'Cold boot did not persist the decoder settings in Keva');
+    assert.equal(report.warmRateSettings?.storage, 'keva', 'Warm boot did not restore the decoder settings from Keva');
+    assert.deepEqual(report.warmNetworkErrors, [], 'Warm boot displayed a network error');
     assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.tlsOpenFailures, 0, 'Warm playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
@@ -290,6 +307,11 @@ async function run() {
         isolated: crossOriginIsolated, stats: globalThis.douyinTest?.app?.stats(),
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
       last.errors.forEach(captureError);
+      if (warmBoot) {
+        for (const { text } of last.labels) {
+          if (networkErrors.has(text) && !report.warmNetworkErrors.includes(text)) report.warmNetworkErrors.push(text);
+        }
+      }
       assert.deepEqual(report.errors, [], description);
       assert(!last.stats?.finishing, 'Douyin finished running');
       const found = await predicate(last);
@@ -354,8 +376,10 @@ async function run() {
   }
 
   async function capture() {
+    const mark = playbackMarkPrefix + ++playbackSamples;
     const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     const pixels = await evaluate(`(async () => {
+      performance.mark(${JSON.stringify(mark)});
       const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
       const canvas = new OffscreenCanvas(48, 48);
       const context = canvas.getContext('2d');
@@ -364,7 +388,17 @@ async function run() {
       image.close();
       return Array.from(context.getImageData(0, 0, canvas.width, canvas.height).data);
     })()`);
-    return { screenshot: Buffer.from(data, 'base64'), pixels };
+    return { screenshot: Buffer.from(data, 'base64'), pixels, mark };
+  }
+
+  function tracePlayback({ startMark, mark }) {
+    const start = playbackMarks.get(startMark);
+    const end = playbackMarks.get(mark);
+    assert(start < end, 'Chrome did not trace the playback sample interval');
+    return {
+      videoToolbox: videoToolboxFrames.filter(ts => ts >= start && ts <= end).length,
+      ffmpeg: report.decoderTrace.ffmpeg,
+    };
   }
 
   async function playback(description, hardwareEnabled, matches = () => true, onPending) {
@@ -407,7 +441,7 @@ async function run() {
       const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
       if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5) {
         delete report.lastPlaybackInterval;
-        return { ...image, author, metrics: interval };
+        return { ...image, startMark: firstImage.mark, author, metrics: interval };
       }
       report.lastPlaybackInterval = interval;
       start = snapshot;

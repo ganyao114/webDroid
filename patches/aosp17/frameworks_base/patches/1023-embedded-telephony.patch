@@ -20203,7 +20203,7 @@
  }
 --- a/frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
 +++ b/frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
-@@ -16,5431 +16,21 @@
+@@ -16,5431 +16,26 @@
  
  package android.telephony;
  
@@ -25636,6 +25636,11 @@
 -        }
 +        return INVALID_SIM_SLOT_INDEX;
      }
++
++    /** Returns the default mobile data subscription, when present. */
++    public static int getDefaultDataSubscriptionId() {
++        return INVALID_SUBSCRIPTION_ID;
++    }
  }
 --- a/frameworks/base/core/java/android/content/Context.java
 +++ b/frameworks/base/core/java/android/content/Context.java

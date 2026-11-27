@@ -163,6 +163,7 @@ class HybridJniBridge::AttachedThreadScope {
     explicit AttachedThreadScope(HybridJniBridge& owner)
         : vm_(owner.Vm()), thread_(owner.CurrentAttachedThread()), roots_(vm_, saved_) {
         if (!thread_) return;
+        ++vm_.attached_native_callbacks;
         saved_[0] = std::exchange(vm_.current_thread_field->value, Value::Ref(thread_));
         // A pending JNI exception belongs to the attached thread across callbacks.
         saved_[1] = Value::Ref(std::exchange(vm_.exception, thread_->payload.ref()));
@@ -174,6 +175,7 @@ class HybridJniBridge::AttachedThreadScope {
         thread_->payload = Value::Ref(vm_.exception);
         vm_.exception = saved_[1].ref();
         vm_.current_thread_field->value = saved_[0];
+        --vm_.attached_native_callbacks;
     }
 
   private:

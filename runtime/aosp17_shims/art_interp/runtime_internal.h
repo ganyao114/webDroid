@@ -628,6 +628,7 @@ struct Runtime {
   std::chrono::steady_clock::time_point next_native_checkpoint{};
 #endif
   unsigned worker_checkpoints = 0;
+  unsigned attached_native_callbacks = 0;
   Field* current_thread_field = nullptr;
   bool gc_paused = false;
   bool inline_caches = true;

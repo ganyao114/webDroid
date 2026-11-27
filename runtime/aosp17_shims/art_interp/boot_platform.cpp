@@ -807,6 +807,71 @@ Function HostIcuApi(Runtime& vm, const char* name) {
   vm.Fail("Ljava/lang/UnsupportedOperationException;", std::string("Host ICU is unavailable for ") + name);
 }
 
+#ifdef __EMSCRIPTEN__
+EM_JS_DEPS(wa_break_iterator, "$UTF8ToString");
+EM_JS(int, SegmentBoundaries, (const char16_t* input, int length, const char* locale, int type, int32_t* boundaries), {
+  if (typeof Intl.Segmenter !== 'function') return -1;
+  const granularity = ['grapheme', 'word', null, 'sentence'][type];
+  if (granularity === null) return -2;
+  const start = input >>> 1;
+  let text = "";
+  for (let offset = 0; offset < length; offset += 4096) {
+    text += String.fromCharCode(...HEAPU16.subarray(start + offset,
+        start + Math.min(length, offset + 4096)));
+  }
+  // Android resource locales can represent a region as "-rXX".
+  const languageTag = UTF8ToString(locale).replace(/-r(?=(?:[a-z]{2}|[0-9]{3})(?:-|$))/i, '-');
+  let segmenter;
+  try {
+    segmenter = new Intl.Segmenter(languageTag, { granularity });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    segmenter = new Intl.Segmenter(undefined, { granularity });
+  }
+  let count = 0;
+  const output = boundaries >>> 2;
+  for (const segment of segmenter.segment(text)) HEAP32[output + count++] = segment.index;
+  HEAP32[output + count++] = length;
+  return count;
+});
+#endif
+
+void InstallBreakIterator(ClassLinker& cl) {
+  cl.AddBootNative("Ljava/text/BreakIterator$PlatformBreakIterator;", "getBoundaries",
+      "(Ljava/lang/String;Ljava/lang/String;I)[I", [](Runtime& vm, Object*, Values args) {
+        const auto& text = vm.NonNull(args[0].ref()).text;
+        const auto locale = EncodeUtf8(vm.NonNull(args[1].ref()).text);
+        // The Java factories pass the ICU UBreakIteratorType values.
+        const auto type = args[2].i();
+        std::vector<int32_t> boundaries;
+#ifdef __EMSCRIPTEN__
+        boundaries.resize(text.size() + 1);
+        const auto count = SegmentBoundaries(text.data(), text.size(), locale.c_str(), type, boundaries.data());
+        if (count == -2) vm.Fail("Ljava/lang/UnsupportedOperationException;", "Line break iteration requires ICU");
+        if (count < 0) vm.Fail("Ljava/lang/UnsupportedOperationException;", "Intl.Segmenter is unavailable");
+        boundaries.resize(count);
+#else
+        using Open = void* (*)(int, const char*, const char16_t*, int32_t, int32_t*);
+        using Close = void (*)(void*);
+        using Next = int32_t (*)(void*);
+        const auto open = HostIcuApi<Open>(vm, "ubrk_open");
+        const auto close = HostIcuApi<Close>(vm, "ubrk_close");
+        const auto next = HostIcuApi<Next>(vm, "ubrk_next");
+        int32_t status = 0;
+        const std::unique_ptr<void, Close> iterator(
+            open(type, locale.c_str(), text.data(), text.size(), &status), close);
+        if (status > 0 || !iterator) vm.Fail("Ljava/lang/IllegalArgumentException;", "ICU could not segment text");
+        boundaries.push_back(0);
+        for (auto offset = next(iterator.get()); offset >= 0; offset = next(iterator.get())) {
+          boundaries.push_back(offset);
+        }
+#endif
+        auto* result = vm.NewArray(vm.linker.Resolve("[I"), boundaries.size());
+        std::transform(boundaries.begin(), boundaries.end(), result->elements.begin(), Value::Int);
+        return Value::Ref(result);
+      });
+}
+
 bool IsValidAsciiDomain(std::u16string_view domain, bool std3) {
   if (domain.size() > 255) return false;
   while (!domain.empty()) {
@@ -1460,7 +1525,11 @@ const Field& InstallThread(Runtime& vm) {
   });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) {
-        // A hosted foreground session dispatches workers outside the UI transaction.
+#ifdef __EMSCRIPTEN__
+        // A queued worker may need the producer that is still on the stack.
+        if (vm.options.browser_worker_scheduling && (vm.active_worker || vm.attached_native_callbacks))
+          return Value{};
+#endif
         if (!vm.foreground_message_deadline) vm.RunReadyThreads();
         return Value{};
       });
@@ -2338,6 +2407,7 @@ void InstallPlatform(Runtime& vm) {
 #endif
   InstallSystem(vm);
   InstallInetAddresses(vm.linker);
+  InstallBreakIterator(vm.linker);
   InstallIdn(vm.linker);
   InstallCurrency(vm.linker);
   InstallVmRuntime(vm);

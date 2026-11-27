@@ -19,6 +19,8 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.BreakIterator;
+import java.text.StringCharacterIterator;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
@@ -360,6 +362,15 @@ public final class SmokeActivity extends Activity {
     }
 
     private void inspectTextLayout() {
+        BreakIterator breaks = BreakIterator.getCharacterInstance();
+        breaks.setText(new StringCharacterIterator("xA\u0301\ud83d\ude00\0", 1, 6, 1));
+        verify(breaks.first() == 1 && breaks.next() == 3 && breaks.next() == 5
+                && breaks.next() == 6 && breaks.next() == BreakIterator.DONE,
+                "Character boundaries preserve UTF-16 offsets in a text range");
+        verify(!breaks.isBoundary(4) && breaks.current() == 5 && breaks.preceding(4) == 3
+                && breaks.getText().getIndex() == 3, "Character boundary queries update the iterator position");
+        breaks.setText("汉字");
+        verify(breaks.next(2) == 2 && breaks.next() == BreakIterator.DONE, "Character boundaries for a string");
         TextView label = new TextView(this);
         label.setSingleLine();
         label.setHorizontallyScrolling(false);

@@ -485,10 +485,13 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   auto& default_run = linker.FindMethod(thread, "run", "()V", false);
   using Clock = std::chrono::steady_clock;
   // A park or monitor wait can dispatch another worker from inside a JNI
-  // callback. Bound that turn when the outer pump is running on a deadline.
-  const bool waiter = park_permit || monitor_wait || awaited_monitor;
-  if (deadline == Clock::time_point::max() && waiter &&
-      (foreground_message_deadline || worker_deadline != Clock::time_point::max())) {
+  // callback. Bound nested dispatch so the outer producer can resume.
+  bool bound_turn = (park_permit || monitor_wait || awaited_monitor) &&
+      (foreground_message_deadline || worker_deadline != Clock::time_point::max());
+#ifdef __EMSCRIPTEN__
+  bound_turn |= options.browser_worker_scheduling && (active_worker || attached_native_callbacks);
+#endif
+  if (deadline == Clock::time_point::max() && bound_turn) {
     deadline = Clock::now() + kManagedWaitSlice;
   }
   const bool bounded = deadline != Clock::time_point::max();

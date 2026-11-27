@@ -901,6 +901,8 @@ libcore/ojluni/src/main/java/java/text/Format.java
 libcore/ojluni/src/main/java/java/text/FieldPosition.java
 libcore/ojluni/src/main/java/java/text/CharacterIterator.java
 libcore/ojluni/src/main/java/java/text/AttributedCharacterIterator.java
+libcore/ojluni/src/main/java/java/text/BreakIterator.java
+libcore/ojluni/src/main/java/java/text/StringCharacterIterator.java
 libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicMarkableReference.java
 libcore/ojluni/src/main/java/java/util/Date.java
 libcore/ojluni/src/main/java/java/io/ByteArrayInputStream.java
@@ -1882,3 +1884,4 @@ patches/1188-embedded-sqlite-sort-keys.patch
 patches/1189-bulk-json-string-scan.patch
 patches/1190-bulk-json-string-output.patch
 patches/1191-embedded-offscreen-egl.patch
+patches/1192-embedded-break-iterator.patch
