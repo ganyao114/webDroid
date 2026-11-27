@@ -30,6 +30,7 @@
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
+#include "bionic_internal.h"
 #include <emscripten/heap.h>
 #endif
 
@@ -730,6 +731,9 @@ struct Session {
     std::map<uint32_t, WebViewLayer> webviews;
     Vm vm{wa::interp::Options{.gc_interval = 4096, .verify_dex = true, .capture_exception_stack = true,
         .sandboxed_files = true,
+#ifdef __EMSCRIPTEN__
+        .browser_worker_scheduling = wa::dbt::BrowserSocketsEnabled(),
+#endif
         .system_properties = {{"org.wasmandroid.foreground", "true"}, {"os.arch", "aarch64"},
             {"ro.product.name", "webdroid"},
             {"ro.product.brand", "WebDroid"},

@@ -29,7 +29,11 @@
 #include <utility>
 
 wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
-    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()), running(&bionic->main) {}
+    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()), running(&bionic->main) {
+#ifdef __EMSCRIPTEN__
+    bionic->browser_network = wa::dbt::BrowserSocketsEnabled();
+#endif
+}
 wa_dbt::~wa_dbt() {
     for (const auto& [address, allocation] : allocations)
         wa::softmmu::Unmap(mmu, address, allocation.mapped_size);
@@ -60,6 +64,9 @@ constexpr uint64_t kTimeSlice = 8192;
 constexpr uint64_t kWakeTimeSlice = 131072;
 constexpr uint64_t kTimedWakeTimeSlice = 262144;
 constexpr unsigned kIoBurstSlices = 64;
+constexpr uint64_t kBrowserWakeTimeSlice = 32768;
+constexpr unsigned kBrowserIoBurstSlices = 16;
+constexpr auto kWorkerSliceTime = std::chrono::milliseconds(2);
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
 constexpr unsigned kIoBurstSlices = 32;
@@ -988,7 +995,7 @@ template <typename State> uint64_t GuestAddress(uint64_t pc) {
 }
 
 template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, uint64_t slice,
-                                     const GuestWait* caller_wait = nullptr) {
+                                     const GuestWait* caller_wait, [[maybe_unused]] Deadline deadline) {
     auto& thread = *dbt.running;
     auto* profile = BootProfile::active;
     ExecutionMemory memory{dbt};
@@ -1024,6 +1031,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         release();
         return jit->Prepare(state.pc);
     };
+    uint64_t next_deadline_check = slice;
 #endif
     while (true) {
         const auto pc = GuestAddress<State>(state.pc);
@@ -1032,6 +1040,12 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         dbt.last_pc = pc;
         if (thread.steps_left == 0)
             return WA_ERR_TIMEDOUT;
+#ifdef __EMSCRIPTEN__
+        if (deadline != kNoDeadline && slice <= next_deadline_check) {
+            if (Clock::now() >= deadline) slice = 0;
+            next_deadline_check = slice - std::min<uint64_t>(slice, 1024);
+        }
+#endif
         if (!slice) {
             state.reservation_valid = 0;
             return kThreadYielded;
@@ -1240,11 +1254,44 @@ bool Runnable(const GuestThread& thread) {
            (thread.wait.kind == WaitKind::None || thread.wait.ready);
 }
 
+bool IsPollWait(WaitKind kind) {
+    return kind == WaitKind::Io || kind == WaitKind::Epoll || kind == WaitKind::Connect;
+}
+
 bool ExpireWaits(wa_dbt& dbt) {
     const auto now = Clock::now();
     bool timed_condition = false;
-    const auto expire = [&](GuestWait& wait) {
-        if (wait.ready || wait.deadline == kNoDeadline) return;
+    auto& state = *dbt.bionic;
+#ifdef __EMSCRIPTEN__
+    const bool probe = state.browser_network && now >= state.next_poll_probe;
+    if (probe) state.next_poll_probe = now + kIoPollInterval;
+    bool timers_refreshed = false;
+    const auto saved_errno = errno;
+#endif
+    const auto expire = [&](GuestThread& thread) {
+        auto& wait = thread.wait;
+        if (wait.ready) return;
+#ifdef __EMSCRIPTEN__
+        if (probe && wait.kind == WaitKind::Dns && BrowserDnsReady(thread.dns_request)) {
+            wait.ready = true;
+            wait.error = 0;
+            state.signaled_pending = true;
+            return;
+        }
+        if (probe && !thread.poll_wait.empty() && IsPollWait(wait.kind)) {
+            if (!timers_refreshed) {
+                RefreshTimers(dbt);
+                timers_refreshed = true;
+            }
+            if (poll(thread.poll_wait.data(), thread.poll_wait.size(), 0) > 0) {
+                wait.ready = true;
+                wait.error = 0;
+                state.signaled_pending = true;
+                return;
+            }
+        }
+#endif
+        if (wait.deadline == kNoDeadline) return;
         if (wait.deadline <= now) {
             wait.ready = true;
             wait.error = GuestErrno(ETIMEDOUT);
@@ -1252,20 +1299,30 @@ bool ExpireWaits(wa_dbt& dbt) {
             timed_condition = true;
         }
     };
-    expire(dbt.bionic->main.wait);
-    for (auto& [id, thread] : dbt.bionic->threads) expire(thread.wait);
+    expire(state.main);
+    for (auto& [id, thread] : state.threads) expire(thread);
+#ifdef __EMSCRIPTEN__
+    errno = saved_errno;
+#endif
     return timed_condition;
 }
 
 Deadline NextWaitCheck(const GuestWait& wait, Deadline now) {
-    return wait.kind == WaitKind::Io || wait.kind == WaitKind::Epoll
+    return IsPollWait(wait.kind) || wait.kind == WaitKind::Dns
         ? std::min(wait.deadline, now + kIoPollInterval) : wait.deadline;
 }
 
 bool IsIoWait(WaitKind kind) {
-    return kind == WaitKind::Io || kind == WaitKind::Epoll || kind == WaitKind::EventRead ||
+    return IsPollWait(kind) || kind == WaitKind::Dns || kind == WaitKind::EventRead ||
            kind == WaitKind::EventWrite;
 }
+
+#ifdef __EMSCRIPTEN__
+bool ReadyPoll(const GuestThread& thread) {
+    const auto& wait = thread.wait;
+    return wait.ready && !wait.error && !thread.poll_wait.empty() && IsPollWait(wait.kind);
+}
+#endif
 
 bool SleepUntilProgress(wa_dbt& dbt) {
     const auto now = Clock::now();
@@ -1283,12 +1340,13 @@ bool SleepUntilProgress(wa_dbt& dbt) {
 }
 
 int32_t RunSlice(wa_dbt& dbt, GuestThread& thread, GuestCpu& cpu, bool resumable,
-                 const GuestWait* caller_wait = nullptr, uint64_t quantum = kTimeSlice) {
+                 const GuestWait* caller_wait = nullptr, uint64_t quantum = kTimeSlice,
+                 Deadline deadline = kNoDeadline) {
     const CallDepth frame{thread.depth};
     thread.resumable = resumable;
     const auto slice = resumable ? quantum : UINT64_MAX;
-    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, slice, caller_wait)
-                                     : Run(dbt, cpu, cpu.arm64, slice, caller_wait);
+    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, slice, caller_wait, deadline)
+                                     : Run(dbt, cpu, cpu.arm64, slice, caller_wait, deadline);
 }
 
 int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
@@ -1530,6 +1588,9 @@ int32_t wa::dbt::StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine,
 }
 
 void wa::dbt::ReleaseThread(wa_dbt& dbt, GuestThread& thread) {
+#ifdef __EMSCRIPTEN__
+    if (const auto request = std::exchange(thread.dns_request, 0)) CancelBrowserDns(request);
+#endif
     const auto stack_base = std::exchange(thread.stack_base, 0);
     if (thread.owns_stack && stack_base)
         softmmu::Unmap(dbt.mmu, stack_base - WA_PAGE_SIZE, thread.stack_size + WA_PAGE_SIZE);
@@ -1564,12 +1625,16 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     const auto runnable = [&](const GuestThread& thread) {
         return Runnable(thread) && (!dbt.defer_callbacks || !thread.callback_deferred);
     };
+    auto& state = *dbt.bionic;
     const bool timed_condition = ExpireWaits(dbt);
+#ifdef __EMSCRIPTEN__
+    if (expedite_only && !timed_condition && !(state.browser_network && state.signaled_pending)) return false;
+#else
     if (expedite_only && !timed_condition) return false;
+#endif
     const auto& wait = dbt.running->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
     if (caller_wait && caller_wait->ready) return false;
-    auto& state = *dbt.bionic;
     const auto select = [&](uint64_t after, auto eligible) {
         auto next = state.threads.upper_bound(after);
         for (size_t count = state.threads.size(); count; --count, ++next) {
@@ -1582,14 +1647,19 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     // Run signaled workers ahead of an existing I/O burst. They may do the
     // computation the I/O worker is waiting for on another guest pthread.
     auto next = state.threads.end();
+#ifdef __EMSCRIPTEN__
+    const unsigned expedited_limit = state.browser_network || timed_condition ? kConsecutiveBoosts : 1;
+#else
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
+#endif
     if (state.expedited_slices < expedited_limit && (state.signaled_pending || timed_condition)) {
 #ifdef __EMSCRIPTEN__
-        if (timed_condition) {
-            // Give polling event loops time to deliver data for a pending condition deadline.
-            next = select(state.last_signaled, [](const GuestThread& thread) {
-                return (thread.wait.ready && IsIoWait(thread.wait.kind)) ||
-                    (thread.wait.kind == WaitKind::None && thread.io_burst_slices && thread.burst_from_io);
+        if (state.browser_network || timed_condition) {
+            next = select(state.last_signaled, [&](const GuestThread& thread) {
+                const bool ready_io = state.browser_network ? ReadyPoll(thread)
+                    : thread.wait.ready && IsIoWait(thread.wait.kind);
+                return ready_io ||
+                    (thread.wait.kind == WaitKind::None && thread.io_burst && thread.io_burst_slices);
             });
         }
 #endif
@@ -1620,7 +1690,19 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
                     (timed_condition && thread.wait.ready && IsIoWait(thread.wait.kind));
             });
         }
-        if (next == state.threads.end()) state.signaled_pending = false;
+        if (next == state.threads.end()) {
+            state.signaled_pending = false;
+#ifdef __EMSCRIPTEN__
+            // A native-only turn can reach a JNI callback while draining I/O.
+            // Preserve its boost until the scheduler can enter Java again.
+            if (state.browser_network && dbt.defer_callbacks) {
+                state.signaled_pending = std::ranges::any_of(state.threads, [](const auto& entry) {
+                    const auto& thread = entry.second;
+                    return thread.callback_deferred && thread.io_burst_slices;
+                });
+            }
+#endif
+        }
     }
     const bool expedited = next != state.threads.end();
     if (expedited) {
@@ -1645,14 +1727,22 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     const auto& ready = thread.wait;
     if (ready.ready && (IsIoWait(ready.kind) ||
         (!ready.error && (ready.kind == WaitKind::Cond || ready.kind == WaitKind::Futex)))) {
-        thread.burst_from_io = IsIoWait(ready.kind);
+#ifdef __EMSCRIPTEN__
+        thread.io_burst = state.browser_network ? ReadyPoll(thread) : IsIoWait(ready.kind);
+        thread.io_burst_slices = state.browser_network
+            ? (ready.error ? 0 : kBrowserIoBurstSlices) : kIoBurstSlices;
+#else
         thread.io_burst_slices = kIoBurstSlices;
+#endif
     }
     // Give a woken event loop enough instructions to drain completions before
     // the next round-robin turn. The boost limit still gives ordinary work a turn.
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
 #ifdef __EMSCRIPTEN__
-    if (expedited && timed_condition && thread.io_burst_slices) quantum = kTimedWakeTimeSlice;
+    if (expedited && thread.io_burst_slices) {
+        if (state.browser_network) quantum = kBrowserWakeTimeSlice;
+        else if (timed_condition) quantum = kTimedWakeTimeSlice;
+    }
 #endif
     if (thread.io_burst_slices && --thread.io_burst_slices) state.signaled_pending = true;
     {
@@ -1661,8 +1751,13 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         // Budget this slice and any synchronous guest callbacks it invokes.
         thread.steps_left = kCallBudget;
         int32_t status;
+#ifdef __EMSCRIPTEN__
+        const auto slice_deadline = state.browser_network ? Clock::now() + kWorkerSliceTime : kNoDeadline;
+#else
+        const auto slice_deadline = kNoDeadline;
+#endif
         try {
-            status = RunSlice(dbt, thread, *thread.cpu, true, caller_wait, quantum);
+            status = RunSlice(dbt, thread, *thread.cpu, true, caller_wait, quantum, slice_deadline);
         } catch (const GuestFault& fault) {
             status = fault.status;
         } catch (const std::bad_alloc&) {

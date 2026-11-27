@@ -47,10 +47,10 @@ EM_JS(void, PairBrowserSockets, (int first, int second), {
     b.pairWith(a);
 });
 
-EM_JS(int, BrowserSetAddress, (int fd, int family, const char* host, int port, int nonblock, int bind), {
+EM_JS(int, BrowserSetAddress, (int fd, int family, const char* host, int port, int bind), {
     const file = FS.getStream(fd);
     if (bind) return file.waNetSocket.bind(family, UTF8ToString(host), port);
-    return file.waNetSocket.connect(family, UTF8ToString(host), port, Boolean(file.flags & nonblock));
+    return file.waNetSocket.connect(family, UTF8ToString(host), port);
 });
 
 EM_JS(int, BrowserListen, (int fd, int backlog), { return FS.getStream(fd).waNetSocket.listen(backlog); });
@@ -107,6 +107,41 @@ EM_JS(int, BrowserResolve, (const char* host, int port, int family, char* output
     return Module['waNetBridge'].resolve(UTF8ToString(host), port, family,
                                         HEAPU8.subarray(start, start + (length >>> 0)));
 });
+
+EM_JS(double, BrowserStartResolve, (const char* host, int port, int family), {
+    return Module['waNetBridge'].startResolve(UTF8ToString(host), port, family);
+});
+
+EM_JS(int, BrowserResolveReady, (uint32_t request), {
+    return Module['waNetBridge'].resolveReady(request >>> 0);
+});
+
+EM_JS(int, BrowserReadResolve, (uint32_t request, char* output, size_t length), {
+    const start = output >>> 0;
+    return Module['waNetBridge'].readResolve(request >>> 0,
+        HEAPU8.subarray(start, start + (length >>> 0)));
+});
+
+EM_JS(void, BrowserFinishResolve, (uint32_t request), {
+    Module['waNetBridge'].finishResolve(request >>> 0);
+});
+
+int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, std::span<char> output) {
+    auto& request = dbt.running->dns_request;
+    if (!request) {
+        const auto started = BrowserStartResolve(node, port, family);
+        if (started < 0) return static_cast<int>(started);
+        request = static_cast<uint32_t>(started);
+    }
+    const auto deadline = Clock::now() + std::chrono::seconds(30);
+    int error = 0;
+    if (dbt.running->wait.kind == WaitKind::Dns || !BrowserResolveReady(request)) {
+        error = Park(dbt, WaitKind::Dns, request, deadline);
+    }
+    const int result = error ? -error : BrowserReadResolve(request, output.data(), output.size());
+    CancelBrowserDns(std::exchange(request, 0));
+    return result;
+}
 
 int BrowserResult(int result) {
     if (result >= 0) return result;
@@ -331,7 +366,43 @@ int SetBrowserAddress(int fd, const Address& address, bool bind = false) {
             if (!if_indextoname(in->sin6_scope_id, host.data() + end + 1)) return -1;
         }
     }
-    return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), host.data(), port, O_NONBLOCK, bind));
+    return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), host.data(), port, bind));
+}
+
+int ConnectBrowserSocket(wa_dbt& dbt, int fd, const Address& address) {
+    using namespace std::chrono;
+    auto& thread = *dbt.running;
+    const bool resuming = thread.wait.kind == WaitKind::Connect && thread.wait.address == uint64_t(fd);
+    double timeout[2]{};
+    BrowserTimeout(fd, 0, 1, timeout);
+    const auto send_timeout = duration<double>(timeout[0] + timeout[1] / 1e6);
+    const bool has_timeout = send_timeout.count() > 0;
+    if (!resuming) {
+        const auto result = SetBrowserAddress(fd, address);
+        if (result == 0 || errno != EINPROGRESS || (fcntl(fd, F_GETFL, 0) & O_NONBLOCK))
+            return result;
+        const auto now = Clock::now();
+        const auto pending = has_timeout ? send_timeout : duration<double>(seconds(35));
+        thread.io_deadline = now + duration_cast<Clock::duration>(
+            std::min(pending, duration<double>(kNoDeadline - now)));
+    }
+    int result;
+    while ((result = FinishHostedStreamSocket(fd)) == 0) {
+        if (Clock::now() >= thread.io_deadline) {
+            errno = has_timeout ? EINPROGRESS : ETIMEDOUT;
+            break;
+        }
+        thread.poll_wait.assign(1, pollfd{fd, POLLOUT, 0});
+        const auto error = Park(dbt, WaitKind::Connect, fd, thread.io_deadline);
+        if (error && error != GuestErrno(ETIMEDOUT)) {
+            errno = HostErrno(error);
+            break;
+        }
+    }
+    thread.wait = {};
+    thread.poll_wait.clear();
+    thread.io_deadline = {};
+    return result > 0 ? 0 : -1;
 }
 #endif
 
@@ -448,7 +519,8 @@ template <bool Bind> void SetAddress(wa_host_call_ctx_t& ctx) {
         return PosixResult(ctx, -1);
 #ifdef __EMSCRIPTEN__
     if (IsBrowserSocket(fd)) {
-        return PosixResult(ctx, SetBrowserAddress(fd, address, Bind));
+        if constexpr (Bind) return PosixResult(ctx, SetBrowserAddress(fd, address, true));
+        return PosixResult(ctx, ConnectBrowserSocket(*ctx.dbt, fd, address));
     }
 #endif
     const auto result =
@@ -759,7 +831,8 @@ int AiFlags(int flags) {
     return result;
 }
 
-int LookupAddress(const char* node, const char* service, const addrinfo* hints, addrinfo** result) {
+int LookupAddress(const char* node, const char* service, const addrinfo* hints, addrinfo** result,
+                  [[maybe_unused]] wa_dbt* dbt = nullptr) {
 #ifdef __EMSCRIPTEN__
     if (BrowserNetworkAvailable()) {
         addrinfo options = hints ? *hints : addrinfo{};
@@ -789,7 +862,9 @@ int LookupAddress(const char* node, const char* service, const addrinfo* hints, 
         const bool mapped = options.ai_family == AF_INET6 && (options.ai_flags & AI_V4MAPPED);
         const int family = options.ai_family == AF_INET ? 4 : options.ai_family == AF_INET6 && !mapped ? 6 : 0;
         std::array<char, 32 * (INET6_ADDRSTRLEN + IF_NAMESIZE)> addresses;
-        const int length = BrowserResolve(node, port, family, addresses.data(), addresses.size() - 1);
+        const int length = dbt ? ResolveOnGuestThread(*dbt, node, port, family,
+            std::span(addresses).first(addresses.size() - 1))
+            : BrowserResolve(node, port, family, addresses.data(), addresses.size() - 1);
         if (length < 0) {
             const auto error = HostErrno(-length);
             if (error == ENOENT) return EAI_NONAME;
@@ -849,6 +924,12 @@ template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(w
         return;
     }
     if (!supported) {
+#ifdef __EMSCRIPTEN__
+        if (const auto request = std::exchange(dbt.running->dns_request, 0)) {
+            CancelBrowserDns(request);
+            dbt.running->wait = {};
+        }
+#endif
         mem.WriteWord(result, 0);
         SetErrno(dbt, GuestErrno(ENETUNREACH));
         ctx.ret0 = GuestGai(EAI_SYSTEM);
@@ -865,8 +946,8 @@ template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(w
         hints.ai_protocol = mem.Read<int32_t>(hints_pointer + 12);
     }
     addrinfo* first = nullptr;
-    const auto code = ResolveHostedAddress(node_pointer ? node.c_str() : nullptr,
-        service_pointer ? service.c_str() : nullptr, hints_pointer ? &hints : nullptr, &first);
+    const auto code = LookupAddress(node_pointer ? node.c_str() : nullptr,
+        service_pointer ? service.c_str() : nullptr, hints_pointer ? &hints : nullptr, &first, &dbt);
     ctx.ret0 = GuestGai(code);
     if (code == EAI_SYSTEM)
         SetErrno(dbt, GuestErrno(errno));
@@ -1341,6 +1422,12 @@ template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
 } // namespace
 
 #ifdef __EMSCRIPTEN__
+bool BrowserSocketsEnabled() { return BrowserNetworkAvailable(); }
+
+bool BrowserDnsReady(uint32_t request) { return BrowserResolveReady(request); }
+
+void CancelBrowserDns(uint32_t request) { BrowserFinishResolve(request); }
+
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags) {
     auto& thread = *dbt.running;
     if (result < 0 && errno == EAGAIN && !(flags & 0x40) && IsBrowserSocket(fd) &&
@@ -1356,11 +1443,13 @@ bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, uns
                 : kNoDeadline;
         }
         if (now < thread.io_deadline) {
-            Park(dbt, WaitKind::Io, fd, std::min(thread.io_deadline, now + milliseconds(2)));
+            thread.poll_wait.assign(1, pollfd{fd, static_cast<short>(sending ? POLLOUT : POLLIN), 0});
+            Park(dbt, WaitKind::Io, fd, thread.io_deadline);
             return true;
         }
     }
     thread.io_deadline = {};
+    thread.poll_wait.clear();
     if (thread.wait.kind == WaitKind::Io && thread.wait.address == uint64_t(fd)) thread.wait = {};
     return false;
 }

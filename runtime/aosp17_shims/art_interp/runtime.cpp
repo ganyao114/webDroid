@@ -25,6 +25,7 @@ struct WorkerSuspended {
   bool interruptible;
   Object* monitor;
   Object* acquire;
+  bool parked = false;
 };
 
 struct MonitorGuard {
@@ -247,15 +248,24 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
       wait->ready = true;
       return true;
     }
-    if (suspended_main_dispatch && suspended_main_dispatch->depth && suspended_main_dispatch->thread == thread) {
-      suspended_main_dispatch->ready = true;
+    if (auto& wait = suspended_main_dispatch; wait && wait->depth && wait->thread == thread) {
+      wait->ready = true;
       return true;
     }
   }
+#ifdef __EMSCRIPTEN__
+  if (auto& wait = suspended_main_dispatch; wait && !wait->ready && wait->thread == thread &&
+      !wait->monitor) {
+    wait->ready = true;
+    return true;
+  }
+#endif
   const auto worker = std::ranges::find(workers, thread, &Worker::thread);
   if (worker == workers.end() || worker->running || worker->finished || worker->frames.empty() ||
-      (worker->acquire && !worker->interruptible) ||
-      (worker->interruptible && !interrupt)) return false;
+      (worker->acquire && !worker->interruptible) || (worker->interruptible && !interrupt)) return false;
+#ifdef __EMSCRIPTEN__
+  if (options.browser_worker_scheduling && !interrupt && !worker->parked) return false;
+#endif
   worker->due = std::chrono::steady_clock::time_point::min();
   worker->wake_order = ++worker_wake_order;
   worker->interrupted = worker->interruptible && interrupt;
@@ -273,7 +283,7 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
   while (monitor.monitor_depth && !HoldsMonitor(monitor)) {
     if (native_frames) {
       TrySuspendWorker(0, false, nullptr, &monitor, *native_frames);
-      TrySuspendMainDispatch(monitor, Clock::time_point::max(), false, *native_frames);
+      TrySuspendMainDispatch(&monitor, Clock::time_point::max(), false, *native_frames);
     }
     const auto owner = std::ranges::find(workers, monitor.monitor_owner, &Worker::thread);
     if (owner != workers.end() && owner->RunnableAt(Clock::now())) {
@@ -338,8 +348,11 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::NextThreadWakeup()
 }
 
 void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
-                               Object* acquire, size_t native_frames) {
+                               Object* acquire, size_t native_frames, bool parked) {
   if (!worker_dispatch) return;
+#ifdef __EMSCRIPTEN__
+  if (options.browser_worker_scheduling && current_thread_field->value.ref() != active_worker->thread) return;
+#endif
   auto frames = CaptureSuspendedFrames(*worker_dispatch, true, native_frames);
   if (!frames) return;
   using Clock = std::chrono::steady_clock;
@@ -352,7 +365,7 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
   frames->back().repeat_instruction = acquire != nullptr;
   active_worker->unwinding_for_suspend = true;
   active_worker->releasing = monitor;
-  throw WorkerSuspended{std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor};
+  throw WorkerSuspended{std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor, parked};
 }
 
 void Runtime::CheckForegroundBudget() {
@@ -368,6 +381,15 @@ void Runtime::CheckForegroundBudget() {
       frames->back().repeat_instruction = true;
       active_worker->unwinding_for_suspend = true;
       throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
+    }
+  }
+  if (options.browser_worker_scheduling && !active_worker && loop_dispatch) {
+    if (auto frames = CaptureSuspendedFrames(*loop_dispatch, true, 0, true)) {
+      frames->back().repeat_instruction = true;
+      suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), nullptr,
+          current_thread_field->value.ref(), Clock::time_point::min(), 0, true});
+      unwinding_main_wait = true;
+      throw ForegroundDispatchPaused{};
     }
   }
   // A worker in an initializer or synchronous JNI callback cannot unwind to
@@ -395,17 +417,17 @@ void Runtime::CheckForegroundBudget() {
   Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
 }
 
-void Runtime::TrySuspendMainDispatch(Object& monitor, std::chrono::steady_clock::time_point deadline,
+void Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                                      bool waiting, size_t native_frames) {
   if (!foreground_message_deadline || !loop_dispatch || active_worker) return;
   auto frames = CaptureSuspendedFrames(*loop_dispatch, true, native_frames);
   if (!frames) return;
   frames->back().repeat_instruction = !waiting;
-  suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), &monitor,
-      current_thread_field->value.ref(), deadline, waiting ? monitor.monitor_depth : 0, !waiting});
-  if (waiting) {
-    monitor.monitor_depth = 0;
-    monitor.monitor_owner = nullptr;
+  suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), monitor,
+      current_thread_field->value.ref(), deadline, waiting && monitor ? monitor->monitor_depth : 0, !waiting});
+  if (waiting && monitor) {
+    monitor->monitor_depth = 0;
+    monitor->monitor_owner = nullptr;
   }
   unwinding_main_wait = true;
   throw ForegroundDispatchPaused{};
@@ -418,7 +440,7 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
   const auto deadline = timeout ? start + std::min(Clock::time_point::max() - start,
       std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(*timeout)))
       : Clock::time_point::max();
-  TrySuspendMainDispatch(monitor, deadline, true, 1);
+  TrySuspendMainDispatch(&monitor, deadline, true, 1);
   auto* thread = current_thread_field->value.ref();
 
   // A native caller keeps its stack while the other guest threads run.
@@ -496,6 +518,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   const auto advance = [&](auto worker) { return worker == last ? workers.begin() : std::next(worker); };
   size_t remaining = workers.size();
   bool resume_owner = false;
+  bool resume_signaled = false;
   if (awaited_monitor || preferred_thread) {
     const auto owner = std::ranges::find(workers,
         awaited_monitor ? awaited_monitor->monitor_owner : preferred_thread, &Worker::thread);
@@ -507,6 +530,24 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       resume_owner = true;
     }
   }
+#ifdef __EMSCRIPTEN__
+  if (options.browser_worker_scheduling && bounded && !resume_owner && consecutive_worker_wakes < 4) {
+    auto signaled = workers.end();
+    for (auto candidate = workers.begin(); candidate != workers.end(); ++candidate) {
+      if (candidate->wake_order && !candidate->frames.empty() && candidate->RunnableAt(now) &&
+          (signaled == workers.end() || candidate->wake_order < signaled->wake_order)) {
+        signaled = candidate;
+      }
+    }
+    if (signaled != workers.end()) {
+      // Resume a producer handoff promptly while keeping the normal cursor
+      // for workers with new tasks or expired timers.
+      first = signaled;
+      remaining = 1;
+      resume_signaled = true;
+    }
+  }
+#endif
   for (auto worker = first; remaining; worker = advance(worker), --remaining) {
     if (bounded && Clock::now() >= deadline) break;
     // A nested scheduler turn belongs to its own caller. An outer waiter
@@ -514,8 +555,17 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     if (monitor_wait && monitor_wait->ready && monitor_wait->thread == current.value.ref()) break;
     if ((park_permit && park_permit->i()) || (interrupt_flag && interrupt_flag->i())) break;
     if (awaited_monitor && !awaited_monitor->monitor_depth) break;
+#ifdef __EMSCRIPTEN__
+    if (!worker->RunnableAt(options.browser_worker_scheduling && bounded ? Clock::now() : now)) continue;
+#else
     if (!worker->RunnableAt(now)) continue;
-    if (bounded && !resume_owner) next_worker = std::next(worker);
+#endif
+    if (resume_signaled) {
+      ++consecutive_worker_wakes;
+    } else if (bounded && !resume_owner) {
+      consecutive_worker_wakes = 0;
+      next_worker = std::next(worker);
+    }
     RootScope roots(*this, {}, current.value.ref());
     auto* previous_exception = roots.Hold(std::exchange(exception, nullptr));
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));
@@ -593,6 +643,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       worker->frames = std::move(suspended.frames);
       worker->due = suspended.due;
       worker->interruptible = suspended.interruptible;
+      worker->parked = suspended.parked;
       worker->monitor = suspended.monitor;
       worker->acquire = suspended.acquire;
     } catch (...) {
@@ -631,7 +682,7 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
     try {
       if (suspended_main_dispatch) {
         auto& wait = *suspended_main_dispatch;
-        if ((!wait.ready && Clock::now() < wait.deadline) || wait.monitor->monitor_depth)
+        if ((!wait.ready && Clock::now() < wait.deadline) || (wait.monitor && wait.monitor->monitor_depth))
           throw ForegroundDispatchPaused{};
         RootScope roots(*this, {}, wait.thread);
         roots.Hold(wait.monitor);

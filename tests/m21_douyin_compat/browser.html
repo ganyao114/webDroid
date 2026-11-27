@@ -95,8 +95,8 @@
     if (response?.status_code !== 0) return null;
     const flags = response.player_type_v2;
     return { modified, storage, decoder: flags ? {
-      player: flags.player_type, avc: flags.h264_decode_type,
-      hevc: flags.h265_decode_type ?? flags.bytevc1_decode_type,
+      player: flags.player_type, h264: flags.h264_decode_type,
+      bytevc1: flags.bytevc1_decode_type,
     } : null };
   }
   const onError = error => test.errors.push(error.stack ?? error.message);

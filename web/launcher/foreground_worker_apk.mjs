@@ -210,22 +210,30 @@ export class ForegroundWorkerApk {
 
   async #dispose() {
     const worker = this.#worker;
-    // Wake blocked guest socket calls before asking the foreground worker to save.
-    if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
-    let timer;
+    const closeTransport = () => {
+      if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
+    };
+    let timer, transportTimer;
     try {
       if (worker && this.#ready) {
+        // Give the worker time to stop and save before closing its sockets.
+        // A blocked socket can also keep the worker from receiving the request.
+        transportTimer = setTimeout(closeTransport, 3000);
         await Promise.race([worker.request('prepareShutdown'), new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('Timed out saving foreground app data')), 15000);
         })]);
         clearTimeout(timer);
+        clearTimeout(transportTimer);
       }
+      closeTransport();
       if (worker) await Promise.race([
         worker.request('shutdown'),
         new Promise(resolve => { timer = setTimeout(resolve, 3000); }),
       ]);
     } finally {
       clearTimeout(timer);
+      clearTimeout(transportTimer);
+      closeTransport();
       worker?.close();
       const staged = await this.#staging?.catch(() => null);
       await staged?.remove();

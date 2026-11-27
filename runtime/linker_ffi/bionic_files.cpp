@@ -1301,24 +1301,38 @@ int PollEvents(int flags, bool to_host) {
     return result;
 }
 
-int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int millis, uint64_t epoll = 0) {
+constexpr int kPollSetChanged = -2;
+
+int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int millis,
+             const GuestEpoll* epoll = nullptr) {
     using namespace std::chrono;
     auto& dbt = *ctx.dbt;
     auto& thread = *dbt.running;
+    const auto revision = epoll ? epoll->revision : 0;
     if (thread.io_deadline == Deadline{}) {
         thread.io_deadline = millis < 0 ? kNoDeadline : Clock::now() + milliseconds(millis);
     }
     while (true) {
+        // A synchronous call keeps these descriptors on its stack while other
+        // guest threads can register, rearm, or close descriptors.
+        if (epoll && epoll->revision != revision) return kPollSetChanged;
         RefreshTimers(dbt);
         const auto result = poll(descriptors.data(), descriptors.size(), 0);
         const auto now = Clock::now();
         if (result != 0 || now >= thread.io_deadline) {
             thread.io_deadline = {};
+            thread.poll_wait.clear();
             thread.wait = {};
             return result;
         }
-        const auto wake = std::min(thread.io_deadline, now + milliseconds(2));
-        Park(dbt, epoll ? WaitKind::Epoll : WaitKind::Io, epoll, wake);
+        auto wake = std::min(thread.io_deadline, now + milliseconds(2));
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network) {
+            thread.poll_wait = descriptors;
+            wake = thread.io_deadline;
+        }
+#endif
+        Park(dbt, epoll ? WaitKind::Epoll : WaitKind::Io, epoll ? epoll->id : 0, wake);
     }
 }
 
@@ -1359,12 +1373,19 @@ void EpollControl(wa_host_call_ctx_t& ctx) {
     if (op != 1 && found == epoll->interests.end()) return Fail(ctx, ENOENT);
     if (op == 2) {
         epoll->interests.erase(found);
+        ++epoll->revision;
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network) Wake(dbt, WaitKind::Epoll, epoll->id);
+#endif
         return;
     }
     if (!ctx.args[3]) return Fail(ctx, EFAULT);
     const auto event = GuestMemory(ctx).Read<EpollEvent>(ctx.args[3]);
     if (event.events & ~(kEpollPollFlags | kEpollOneShot)) return Fail(ctx, ENOTSUP);
     epoll->interests.insert_or_assign(fd, GuestEpoll::Interest{event.events, event.data, ++epoll->revision});
+#ifdef __EMSCRIPTEN__
+    if (dbt.bionic->browser_network) Wake(dbt, WaitKind::Epoll, epoll->id);
+#endif
 }
 
 void EpollWait(wa_host_call_ctx_t& ctx) {
@@ -1377,15 +1398,22 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
     std::vector<pollfd> descriptors;
     std::vector<std::pair<int, uint64_t>> guest_fds;
     const auto& interests = epoll->interests;
-    const auto start = interests.upper_bound(epoll->last_ready);
-    for (auto it = start; guest_fds.size() < interests.size();) {
-        if (it == interests.end()) it = interests.begin();
-        const auto& [fd, interest] = *it++;
-        guest_fds.emplace_back(fd, interest.revision);
-        const auto host = interest.enabled ? HostFd(dbt, fd) : -1;
-        descriptors.push_back({host, static_cast<short>(PollEvents(interest.events, true)), 0});
-    }
-    const auto result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]), epoll->id);
+    int result;
+    do {
+        descriptors.clear();
+        guest_fds.clear();
+        auto it = interests.upper_bound(epoll->last_ready);
+        for (size_t visited = 0; visited < interests.size(); ++visited) {
+            if (it == interests.end()) it = interests.begin();
+            const auto& [fd, interest] = *it++;
+            if (!interest.enabled) continue;
+            const auto host = HostFd(dbt, fd);
+            if (host < 0) continue;
+            guest_fds.emplace_back(fd, interest.revision);
+            descriptors.push_back({host, static_cast<short>(PollEvents(interest.events, true)), 0});
+        }
+        result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]), epoll.get());
+    } while (result == kPollSetChanged);
     if (result < 0) return PosixResult(ctx, result);
     const GuestMemory memory(ctx);
     int written = 0;
@@ -1400,7 +1428,10 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
         memory.Write(ctx.args[1] + written * sizeof(EpollEvent), EpollEvent{ready, 0, interest.data});
         ++written;
         epoll->last_ready = fd;
-        if (interest.events & kEpollOneShot) interest.enabled = false;
+        if (interest.events & kEpollOneShot) {
+            interest.enabled = false;
+            ++epoll->revision;
+        }
     }
     ctx.ret0 = written;
 }
@@ -1425,23 +1456,33 @@ void Poll(wa_host_call_ctx_t& ctx) {
     const auto count = ctx.args[1];
     if (count > kIovLimit)
         return Fail(ctx, EINVAL);
-    std::vector<pollfd> fds(count);
+    std::vector<pollfd> fds;
+    std::vector<size_t> indices;
     std::vector<bool> invalid(count);
     int missing = 0;
     for (size_t i = 0; i < count; ++i) {
         const auto address = ctx.args[0] + i * 8;
         const auto guest_fd = mem.Read<int32_t>(address);
-        fds[i].fd = guest_fd < 0 ? -1 : HostFd(*ctx.dbt, guest_fd);
-        invalid[i] = guest_fd >= 0 && fds[i].fd < 0;
-        missing += invalid[i];
-        fds[i].events = PollEvents(mem.Read<int16_t>(address + 4), true);
+        if (guest_fd < 0) continue;
+        const auto host = HostFd(*ctx.dbt, guest_fd);
+        if (host < 0) {
+            invalid[i] = true;
+            ++missing;
+            continue;
+        }
+        const auto events = static_cast<short>(PollEvents(mem.Read<int16_t>(address + 4), true));
+        fds.push_back({host, events, 0});
+        indices.push_back(i);
     }
     const auto result = PollWait(ctx, fds, missing ? 0 : static_cast<int32_t>(ctx.args[2]));
     PosixResult(ctx, result < 0 ? result : result + missing);
-    if (result >= 0)
-        for (size_t i = 0; i < count; ++i)
-            mem.Write<int16_t>(ctx.args[0] + i * 8 + 6,
-                               invalid[i] ? 0x20 : PollEvents(fds[i].revents, false));
+    if (result < 0) return;
+    size_t ready = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto events = ready < indices.size() && indices[ready] == i
+            ? PollEvents(fds[ready++].revents, false) : invalid[i] ? 0x20 : 0;
+        mem.Write<int16_t>(ctx.args[0] + i * 8 + 6, events);
+    }
 }
 
 template <int Operation> void FdSet(wa_host_call_ctx_t& ctx) {

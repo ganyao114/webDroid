@@ -127,6 +127,9 @@ struct Options {
   bool verify_dex = true;  // Disable only for trusted, previously verified inputs.
   bool capture_exception_stack = false;
   bool sandboxed_files = false;
+#ifdef __EMSCRIPTEN__
+  bool browser_worker_scheduling = false;
+#endif
   // Java's process state is supplied by the embedder.
   std::unordered_map<std::string, std::string> system_properties;
   std::unordered_map<std::string, std::string> environment;

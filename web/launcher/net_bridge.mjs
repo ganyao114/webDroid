@@ -4,7 +4,6 @@ import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, fram
 
 const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, LISTENING: 4 });
 const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010;
-const connectTimeout = 35_000;
 const dnsTimeout = 30_000;
 
 function loopbackAddress(host) {
@@ -87,7 +86,7 @@ class StreamSocket {
 
   get remote() { return this.#remote; }
 
-  connect(family, host, port, nonblocking) {
+  connect(family, host, port) {
     this.bridge.pump();
     if (this.#state === State.CONNECTED) return -Errno.EISCONN;
     if (this.#state === State.CONNECTING) return -Errno.EALREADY;
@@ -109,13 +108,7 @@ class StreamSocket {
     this.#remote = true;
     if (this.#options.get('6:1')) this.#setRemoteOption(1, 1);
     if (this.#options.get('1:9')) this.#setRemoteOption(2, 1);
-    if (nonblocking) return -Errno.EINPROGRESS;
-    const timeout = this.#timeout(1);
-    return this.bridge.wait(() => {
-      if (this.#state === State.CONNECTED) return 0;
-      if (this.#state === State.FAILED) return -this.#failure;
-      return undefined;
-    }, timeout || connectTimeout, timeout ? -Errno.EINPROGRESS : -Errno.ETIMEDOUT);
+    return -Errno.EINPROGRESS;
   }
 
   event(type, body) {
@@ -492,23 +485,41 @@ class NetBridge {
     }
   }
 
-  resolve(host, port, family, output) {
+  startResolve(host, port, family) {
     const target = targetBody(host, port, family);
     if (!readTarget(target)) return -Errno.ENOENT;
     const id = this.#id();
-    const request = {};
-    this.#dns.set(id, request);
+    this.#dns.set(id, {});
+    if (this.command(Net.DNS_RESOLVE, id, target)) return id;
+    this.#dns.delete(id);
+    return this.closed ? -Errno.ENETDOWN : -Errno.EAGAIN;
+  }
+
+  resolveReady(id) {
+    this.pump();
+    const request = this.#dns.get(id);
+    return !request || !!request.error || !!request.body || this.closed;
+  }
+
+  readResolve(id, output) {
+    const request = this.#dns.get(id);
+    if (!request) return -Errno.ENOENT;
+    if (request.error) return -request.error;
+    if (!request.body) return this.closed ? -Errno.ENETDOWN : undefined;
+    if (request.body.length > output.length) return -Errno.ENOBUFS;
+    output.set(request.body);
+    return request.body.length;
+  }
+
+  finishResolve(id) { this.#dns.delete(id); }
+
+  resolve(host, port, family, output) {
+    const id = this.startResolve(host, port, family);
+    if (id < 0) return id;
     try {
-      if (!this.command(Net.DNS_RESOLVE, id, target)) return this.closed ? -Errno.ENETDOWN : -Errno.EAGAIN;
-      return this.wait(() => {
-        if (request.error) return -request.error;
-        if (!request.body) return undefined;
-        if (request.body.length > output.length) return -Errno.ENOBUFS;
-        output.set(request.body);
-        return request.body.length;
-      }, dnsTimeout);
+      return this.wait(() => this.readResolve(id, output), dnsTimeout);
     } finally {
-      this.#dns.delete(id);
+      this.finishResolve(id);
     }
   }
 

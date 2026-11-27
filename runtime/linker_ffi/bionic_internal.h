@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <functional>
 #include <optional>
+#include <poll.h>
 #include <set>
 #include <tuple>
 
@@ -28,6 +29,9 @@ int SetHostedStreamSocketOption(int fd, int level, int option, int value);
 int ShutdownHostedStreamSocket(int fd, int how);
 int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
 #ifdef __EMSCRIPTEN__
+bool BrowserSocketsEnabled();
+bool BrowserDnsReady(uint32_t request);
+void CancelBrowserDns(uint32_t request);
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
 #else
 inline bool RetryBrowserSocketIo(wa_dbt&, int, int64_t, bool, unsigned = 0) { return false; }
@@ -56,6 +60,8 @@ enum class WaitKind {
     File,
     Futex,
     Signal,
+    Connect,
+    Dns,
     Io,
     Epoll,
     EventRead,
@@ -100,8 +106,12 @@ struct GuestThread {
     bool callback_deferred = false;
     unsigned owned_mutexes = 0;
     unsigned io_burst_slices = 0;
-    bool burst_from_io = false;
+    bool io_burst = false;
     Deadline io_deadline{};
+    std::vector<pollfd> poll_wait;
+#ifdef __EMSCRIPTEN__
+    uint32_t dns_request = 0;
+#endif
     GuestWait wait;
     CondWait cond_wait;
     std::map<uint32_t, uint64_t> tls_keys;
@@ -202,6 +212,10 @@ struct GuestMappingPage {
 
 struct BionicState {
     Deadline started = Clock::now();
+#ifdef __EMSCRIPTEN__
+    bool browser_network = false;
+    Deadline next_poll_probe{};
+#endif
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;
     uint64_t next_thread = 2, last_scheduled = 1, next_event = 1;

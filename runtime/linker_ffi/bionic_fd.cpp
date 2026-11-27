@@ -99,7 +99,12 @@ std::shared_ptr<GuestEpoll> EpollFor(const wa_dbt& dbt, int descriptor) {
 
 void RemoveEpollInterests(wa_dbt& dbt, int descriptor) {
     for (const auto& [id, entry] : dbt.bionic->descriptors) {
-        if (entry.epoll) entry.epoll->interests.erase(descriptor);
+        if (entry.epoll && entry.epoll->interests.erase(descriptor)) {
+            ++entry.epoll->revision;
+#ifdef __EMSCRIPTEN__
+            if (dbt.bionic->browser_network) Wake(dbt, WaitKind::Epoll, entry.epoll->id);
+#endif
+        }
     }
 }
 

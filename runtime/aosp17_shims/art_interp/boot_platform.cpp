@@ -1452,6 +1452,10 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(context, "canSuspendWorker", "()Z", art::kAccStatic, [](Runtime& vm, Object*, Values) {
     // A JNI callback may be nested under a Java worker and still have a native
     // frame on the stack. Its Looper can dispatch pending work without parking.
+#ifdef __EMSCRIPTEN__
+    if (vm.options.browser_worker_scheduling && vm.active_worker &&
+        vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
+#endif
     return Value::Int(vm.worker_dispatch && vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1).has_value());
   });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
@@ -1536,7 +1540,7 @@ const Field& InstallThread(Runtime& vm) {
         } else if (time < 0) {
           return Value{};
         }
-        vm.TrySuspendWorker(delay_ns, false, nullptr);
+        vm.TrySuspendWorker(delay_ns, false, nullptr, nullptr, 1, true);
         // A synchronous wait can run a known dependency directly, even when
         // the Java stack crosses a class initializer or native call.
         auto* blocker = active.fields[park_blocker.slot].ref();
@@ -1552,6 +1556,9 @@ const Field& InstallThread(Runtime& vm) {
                                       std::chrono::nanoseconds(*delay_ns)))
             : max_delay;
         const auto deadline = now + delay;
+#ifdef __EMSCRIPTEN__
+        if (vm.options.browser_worker_scheduling) vm.TrySuspendMainDispatch(nullptr, deadline, true, 1);
+#endif
         if (owner) {
           const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);
           if (dependency != vm.workers.end() && dependency->RunnableAt(now)) {
@@ -1573,9 +1580,15 @@ const Field& InstallThread(Runtime& vm) {
         }
         const auto until = std::min({wakeup.value_or(deadline), native_wakeup.value_or(deadline), deadline});
         if (until > Clock::now()) std::this_thread::sleep_until(until);
-        if (wakeup && *wakeup <= until) {
+#ifdef __EMSCRIPTEN__
+        const auto managed_deadline = vm.options.browser_worker_scheduling
+            ? std::min(deadline, Clock::now() + Runtime::kManagedWaitSlice) : Clock::time_point::max();
+#else
+        const auto managed_deadline = Clock::time_point::max();
+#endif
+        if (wakeup && *wakeup <= until && Clock::now() < managed_deadline) {
           vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot], nullptr,
-                             Clock::time_point::max(), owner);
+                             managed_deadline, owner);
           active.fields[park_permit.slot] = {};
         }
         return Value{};

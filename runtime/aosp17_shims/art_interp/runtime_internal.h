@@ -566,10 +566,10 @@ struct Runtime {
   std::vector<std::vector<SuspendedFrame>> suspended_loops;
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
       bool allow_monitors, size_t native_frames, bool budget_preemption = false);
-  void TrySuspendMainDispatch(Object& monitor, std::chrono::steady_clock::time_point deadline,
+  void TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                               bool waiting, size_t native_frames);
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
-                        Object* acquire = nullptr, size_t native_frames = 1);
+                        Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
   struct MonitorWait {
     Object& monitor;
@@ -595,6 +595,7 @@ struct Runtime {
     std::optional<std::chrono::steady_clock::time_point> due = std::chrono::steady_clock::time_point::min();
     bool interruptible = false;
     bool interrupted = false;
+    bool parked = false;
     bool running = false;
     bool finished = false;
     Object* monitor = nullptr;
@@ -610,6 +611,7 @@ struct Runtime {
   std::list<Worker> workers;
   std::list<Worker>::iterator next_worker = workers.end();
   uint64_t worker_wake_order = 0;
+  unsigned consecutive_worker_wakes = 0;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;
   const Value* worker_park_permit = nullptr;

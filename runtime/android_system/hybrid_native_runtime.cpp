@@ -234,7 +234,8 @@ class HybridNativeRuntime {
         const auto start = dbt::Clock::now();
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
-        constexpr auto burst = std::chrono::milliseconds(20);
+        const auto burst = dbt_->bionic->browser_network
+            ? std::chrono::milliseconds(5) : std::chrono::milliseconds(20);
         constexpr unsigned slice_limit = 256;
 #else
         constexpr auto burst = std::chrono::milliseconds(10);

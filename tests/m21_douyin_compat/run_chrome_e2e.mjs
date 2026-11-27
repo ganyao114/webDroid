@@ -21,7 +21,7 @@ const rateSettingsBudget = 45_000;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
-const expectedDecoder = { player: 0, avc: 1, hevc: 1 };
+const expectedDecoder = { player: 0, h264: 1, bytevc1: 1 };
 const hasHardwareFlags = decoder => Object.entries(expectedDecoder).every(([key, value]) => decoder?.[key] === value);
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
@@ -52,8 +52,10 @@ async function run() {
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
   const timeout = Number(values.timeout ?? 240_000);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
+  const newNativePlayback = () => ({ tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 });
   const report = { errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
-    nativePlayback: { tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 } };
+    nativePlayback: newNativePlayback() };
+  let warmBoot = false;
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   const captureError = message => {
     const error = String(message);
@@ -93,11 +95,14 @@ async function run() {
         const label = 'Android stderr: Uncaught guest worker exception: ';
         for (const { value } of args) {
           if (typeof value !== 'string') continue;
-          if (value.includes('verify_custom_callbak') && value.includes('try do verify call')) {
-            ++report.nativePlayback.tlsVerifierCalls;
+          let key;
+          if (value.includes('verify_custom_callbak') && value.includes('try do verify call')) key = 'tlsVerifierCalls';
+          if (value.includes('vcn_tls_open') && value.includes('open fail')) key = 'tlsOpenFailures';
+          if (value.includes('ByteVC1 decoder') && value.includes('is created')) key = 'softwareDecoderCreations';
+          if (key) {
+            ++report.nativePlayback[key];
+            if (warmBoot) ++report.warmNativePlayback[key];
           }
-          if (value.includes('vcn_tls_open') && value.includes('open fail')) ++report.nativePlayback.tlsOpenFailures;
-          if (value.includes('ByteVC1 decoder') && value.includes('is created')) ++report.nativePlayback.softwareDecoderCreations;
           if (!value.startsWith(label)) continue;
           const exception = value.slice(label.length).trim();
           report.guestWorkerExceptions[exception] = (report.guestWorkerExceptions[exception] ?? 0) + 1;
@@ -228,6 +233,7 @@ async function run() {
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
     assert.deepEqual(candidate?.decoder, expectedDecoder, 'Saved rate settings lack the hardware decoder flags');
+    assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
     for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
       assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,
         `Chrome did not use VideoToolbox hardware decoding for video ${index + 1}`);
@@ -288,6 +294,10 @@ async function run() {
   }
 
   async function boot(kind) {
+    if (kind === 'warm') {
+      warmBoot = true;
+      report.warmNativePlayback = newNativePlayback();
+    }
     const url = new URL(douyinPage, server.origin);
     url.searchParams.set('boot', kind);
     const { errorText } = await send('Page.navigate', { url: url.href });
