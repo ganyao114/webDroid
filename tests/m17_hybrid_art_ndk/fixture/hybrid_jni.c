@@ -42,6 +42,19 @@ static jstring native_abi(JNIEnv* env, jclass unused) {
                      "umov %0, v0.d[0]" : "=r"(round) : : "v0");
     if (round != UINT64_C(0x6363636363636363))
         return ENV(env, NewStringUTF, "ARM64 AES instruction failed");
+    uint64_t mixed, restored;
+    const uint64_t column = UINT64_C(0x455313db);
+    __asm__ volatile(
+        ".arch_extension crypto\n\t"
+        "fmov d0, %x[column]\n\t"
+        "aesmc v1.16b, v0.16b\n\t"
+        "aesimc v2.16b, v1.16b\n\t"
+        "umov %x[mixed], v1.d[0]\n\t"
+        "umov %x[restored], v2.d[0]"
+        : [mixed] "=r"(mixed), [restored] "=r"(restored)
+        : [column] "r"(column) : "v0", "v1", "v2");
+    if (mixed != UINT64_C(0xbca14d8e) || restored != column)
+        return ENV(env, NewStringUTF, "ARM64 AES column transform failed");
     return ENV(env, NewStringUTF, "arm64-v8a");
 #else
     return ENV(env, NewStringUTF, "armeabi-v7a");

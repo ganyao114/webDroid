@@ -177,9 +177,14 @@ frameworks/base/media/java/android/media/midi/MidiReceiver.java
 frameworks/base/core/java/android/os/CancellationSignal.java
 frameworks/base/core/java/android/os/OperationCanceledException.java
 frameworks/base/core/java/android/hardware/Sensor.java
+frameworks/base/core/java/android/hardware/SensorAdditionalInfo.java
 frameworks/base/core/java/android/hardware/SensorEvent.java
 frameworks/base/core/java/android/hardware/SensorEventListener.java
 frameworks/base/core/java/android/hardware/SensorEventListener2.java
+frameworks/base/core/java/android/hardware/SensorListener.java
+frameworks/base/core/java/android/hardware/SensorManager.java
+frameworks/base/core/java/android/hardware/TriggerEvent.java
+frameworks/base/core/java/android/hardware/TriggerEventListener.java
 frameworks/base/core/java/android/hardware/input/InputSensorInfo.java
 frameworks/base/core/java/android/widget/ViewAnimator.java
 frameworks/base/core/java/android/widget/ViewFlipper.java
@@ -1859,3 +1864,6 @@ patches/1183-embedded-window-display-configuration.patch
 patches/1184-embedded-legacy-camera.patch
 patches/1185-embedded-provider-call.patch
 patches/1186-embedded-worker-message-deadlines.patch
+patches/1187-embedded-sensor-manager.patch
+patches/1188-embedded-sqlite-sort-keys.patch
+patches/1189-bulk-json-string-scan.patch

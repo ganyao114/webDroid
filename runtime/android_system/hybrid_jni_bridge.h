@@ -45,6 +45,7 @@ class HybridJniBridge {
     struct LocalFrames {
         std::vector<std::vector<uint32_t>> frames;
         size_t floor = 0;
+        jobject attached_thread = nullptr;
     };
     struct Registration {
         uint64_t address = 0;
@@ -100,6 +101,7 @@ class HybridJniBridge {
                           Query, Perform, Unsupported };
 
     class Frame;
+    class AttachedThreadScope;
     static int32_t Trampoline(wa_host_call_ctx_t* ctx, void* user);
 #ifdef __EMSCRIPTEN__
     static bool FastEnvCall(dbt::FastHostCall& call);
@@ -123,6 +125,8 @@ class HybridJniBridge {
     void DispatchPlatform(interp::Method& method, wa_host_call_ctx_t& ctx);
 
     bool IsMainThread() const;
+    bool UsesBrowserScheduling();
+    interp::Object* CurrentAttachedThread();
     bool HasLocalFrame() const;
     LocalFrames& CurrentFrames();
     void PushFrame(size_t capacity);

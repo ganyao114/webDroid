@@ -17,6 +17,11 @@
 #include "runtime/ir/optimize.h"
 #include "softmmu_internal.h"
 
+#ifdef __EMSCRIPTEN__
+#include "runtime/arch/x86/vector_crypto.h"
+#include <wasm_simd128.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -64,9 +69,10 @@ constexpr uint64_t kTimeSlice = 8192;
 constexpr uint64_t kWakeTimeSlice = 131072;
 constexpr uint64_t kTimedWakeTimeSlice = 262144;
 constexpr unsigned kIoBurstSlices = 64;
-constexpr uint64_t kBrowserWakeTimeSlice = 32768;
+constexpr uint64_t kBrowserTimeSlice = 65536;
 constexpr unsigned kBrowserIoBurstSlices = 16;
-constexpr auto kWorkerSliceTime = std::chrono::milliseconds(2);
+constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
+constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
 constexpr unsigned kIoBurstSlices = 32;
@@ -84,6 +90,14 @@ struct CallDepth {
     explicit CallDepth(unsigned& depth) : depth(depth) { ++depth; }
     ~CallDepth() { --depth; }
     unsigned& depth;
+};
+
+struct ScopedCallBudget {
+    GuestThread& thread;
+    uint64_t remaining;
+    ScopedCallBudget(GuestThread& thread, uint64_t budget)
+        : thread(thread), remaining(std::exchange(thread.steps_left, budget)) {}
+    ~ScopedCallBudget() { thread.steps_left = remaining; }
 };
 
 uint64_t AlignDown(uint64_t address, uint64_t align) {
@@ -326,7 +340,48 @@ uint64_t Arm64LogicalImmediate(uint32_t word) {
     return bits;
 }
 
-// These integer instructions are already validated by SwiftVM's decoder.
+#ifdef __EMSCRIPTEN__
+v128_t AesMixColumns(v128_t value) {
+    const auto next = wasm_i8x16_shuffle(value, value, 1, 2, 3, 0, 5, 6, 7, 4,
+                                       9, 10, 11, 8, 13, 14, 15, 12);
+    const auto pairs = wasm_v128_xor(value, next);
+    const auto opposite = wasm_i8x16_shuffle(pairs, pairs, 2, 3, 0, 1, 6, 7, 4, 5,
+                                           10, 11, 8, 9, 14, 15, 12, 13);
+    const auto reduction = wasm_v128_and(wasm_i8x16_lt(pairs, wasm_i8x16_splat(0)),
+                                        wasm_i8x16_splat(0x1b));
+    // For each row, combine the other pair and twice the adjacent pair.
+    return wasm_v128_xor(wasm_v128_xor(next, opposite),
+                        wasm_v128_xor(wasm_i8x16_add(pairs, pairs), reduction));
+}
+
+bool ExecuteArm64Aes(uint32_t word, Arm64State& state) {
+    using namespace rt::x86::crypto;
+    const auto output = word & 31;
+    const auto source = wasm_v128_load(state.q[(word >> 5) & 31]);
+    v128_t result;
+    switch (word & 0xfffffc00u) {
+    case 0x4e284800u: // AESE
+    case 0x4e285800u: { // AESD
+        const auto keyed = wasm_v128_xor(wasm_v128_load(state.q[output]), source);
+        const auto op = word & 0x1000 ? Operation::AesDecryptLast : Operation::AesEncryptLast;
+        result = std::bit_cast<v128_t>(Execute(op, std::bit_cast<Block128>(keyed)));
+        break;
+    }
+    case 0x4e286800u: // AESMC
+        result = AesMixColumns(source);
+        break;
+    case 0x4e287800u: // AESIMC
+        result = std::bit_cast<v128_t>(Execute(Operation::AesInverseMixColumns, std::bit_cast<Block128>(source)));
+        break;
+    default:
+        return false;
+    }
+    wasm_v128_store(state.q[output], result);
+    return true;
+}
+#endif
+
+// These instructions are already validated by SwiftVM's decoder.
 // Unhandled forms use the same decoded instruction in the general interpreter.
 bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionMemory& memory,
                       rt::frontend::StepResult& step) {
@@ -344,6 +399,11 @@ bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionM
     const auto pc = state.pc;
     uint64_t next = pc + 4;
     switch (family) {
+#ifdef __EMSCRIPTEN__
+    case Arm64Family::CryptoAES:
+        if (!ExecuteArm64Aes(word, state)) return false;
+        break;
+#endif
     case Arm64Family::AddSubWithCarry: {
         const auto lhs = narrow(read(rn), wide);
         const auto operand = narrow(read(rm), wide);
@@ -1378,7 +1438,12 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
             // Let runnable synchronous calls release their guest mutexes
             // before dispatching an unrelated callback.
             const bool waiting = thread.wait.kind != WaitKind::None && !thread.wait.ready;
-            const bool allow_callbacks = waiting || !thread.owned_mutexes;
+            bool allow_callbacks = waiting || !thread.owned_mutexes;
+#ifdef __EMSCRIPTEN__
+            // A runnable JNI caller will return to Java. Keep unrelated
+            // callbacks out of that stack until the caller actually waits.
+            if (dbt.bionic->browser_network) allow_callbacks = waiting;
+#endif
             if (!RunReadyWorker(dbt, false, allow_callbacks) && waiting &&
                 !thread.wait.ready && !SleepUntilProgress(dbt)) {
                 thread.wait.ready = true;
@@ -1644,8 +1709,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         }
         return state.threads.end();
     };
-    // Run signaled workers ahead of an existing I/O burst. They may do the
-    // computation the I/O worker is waiting for on another guest pthread.
+    // Resume signaled workers before continuing an existing I/O burst.
+    // A socket loop can be waiting for a thread it just signaled to run.
     auto next = state.threads.end();
 #ifdef __EMSCRIPTEN__
     const unsigned expedited_limit = state.browser_network || timed_condition ? kConsecutiveBoosts : 1;
@@ -1653,21 +1718,9 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
 #endif
     if (state.expedited_slices < expedited_limit && (state.signaled_pending || timed_condition)) {
-#ifdef __EMSCRIPTEN__
-        if (state.browser_network || timed_condition) {
-            next = select(state.last_signaled, [&](const GuestThread& thread) {
-                const bool ready_io = state.browser_network ? ReadyPoll(thread)
-                    : thread.wait.ready && IsIoWait(thread.wait.kind);
-                return ready_io ||
-                    (thread.wait.kind == WaitKind::None && thread.io_burst && thread.io_burst_slices);
-            });
-        }
-#endif
-        if (next == state.threads.end()) {
-            next = select(state.last_signaled, [](const GuestThread& thread) {
-                return thread.wait.ready && !thread.wait.error;
-            });
-        }
+        next = select(state.last_signaled, [](const GuestThread& thread) {
+            return thread.wait.ready && !thread.wait.error;
+        });
 #ifndef __EMSCRIPTEN__
         if (next == state.threads.end() && timed_condition) {
             const auto previous = state.threads.find(state.last_signaled);
@@ -1676,7 +1729,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         }
 #endif
 #ifdef __EMSCRIPTEN__
-        if (next == state.threads.end() && timed_condition) {
+        if (next == state.threads.end() && (state.browser_network || timed_condition)) {
             // Finish work started by a wakeup before polling event loops whose
             // short I/O timers expired without a signal.
             next = select(state.last_signaled, [](const GuestThread& thread) {
@@ -1739,10 +1792,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     // the next round-robin turn. The boost limit still gives ordinary work a turn.
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
 #ifdef __EMSCRIPTEN__
-    if (expedited && thread.io_burst_slices) {
-        if (state.browser_network) quantum = kBrowserWakeTimeSlice;
-        else if (timed_condition) quantum = kTimedWakeTimeSlice;
-    }
+    if (state.browser_network)
+        quantum = kBrowserTimeSlice;
+    else if (expedited && thread.io_burst_slices && timed_condition)
+        quantum = kTimedWakeTimeSlice;
 #endif
     if (thread.io_burst_slices && --thread.io_burst_slices) state.signaled_pending = true;
     {
@@ -1752,7 +1805,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
         thread.steps_left = kCallBudget;
         int32_t status;
 #ifdef __EMSCRIPTEN__
-        const auto slice_deadline = state.browser_network ? Clock::now() + kWorkerSliceTime : kNoDeadline;
+        const auto slice_deadline = state.browser_network
+            ? Clock::now() + (expedited && (thread.io_burst || timed_condition)
+                ? kBrowserIoSliceTime : kBrowserWorkerSliceTime)
+            : kNoDeadline;
 #else
         const auto slice_deadline = kNoDeadline;
 #endif
@@ -1784,6 +1840,19 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     if (thread.detached) state.threads.erase(next);
     return true;
 }
+
+#ifdef __EMSCRIPTEN__
+void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
+    auto& thread = *dbt.running;
+    // An event loop can read immediately from a continuously readable socket.
+    // Reward progress even when the preceding poll did not need to park.
+    if (thread.running && thread.cpu) {
+        thread.io_burst = true;
+        thread.io_burst_slices = kBrowserIoBurstSlices;
+        dbt.bionic->signaled_pending = true;
+    }
+}
+#endif
 
 int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
     auto& thread = *dbt.running;
@@ -1963,6 +2032,15 @@ int32_t wa_dbt_call_abi(wa_dbt_t* dbt, uint64_t entry_vaddr, const wa_guest_call
 
 int32_t wa::dbt::CallJniMethod(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& frame,
                                wa_guest_call_result_t& result) {
+#ifdef __EMSCRIPTEN__
+    std::lock_guard lock(dbt.mutex);
+    // JNI can call another native method from a managed callback. The nested
+    // invocation has its own watchdog, independent of the suspended caller.
+    if (dbt.bionic->browser_network && dbt.running->depth) {
+        const ScopedCallBudget budget(*dbt.running, kJniMethodBudget);
+        return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
+    }
+#endif
     return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
 }
 
@@ -1976,11 +2054,7 @@ int32_t wa::dbt::CallInitializer(wa_dbt& dbt, uint64_t entry, const wa_guest_cal
     std::lock_guard lock(dbt.mutex);
     // An initializer can run inside dlopen from another guest native call.
     // Its watchdog allowance is independent of the caller's remaining steps.
-    struct RestoreBudget {
-        GuestThread& thread;
-        uint64_t remaining;
-        ~RestoreBudget() { thread.steps_left = remaining; }
-    } restore{*dbt.running, std::exchange(dbt.running->steps_left, kInitializerBudget)};
+    const ScopedCallBudget budget(*dbt.running, kInitializerBudget);
     return CallAbi(&dbt, entry, &frame, &result, kInitializerBudget);
 }
 

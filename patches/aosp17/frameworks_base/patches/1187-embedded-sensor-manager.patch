@@ -1,0 +1,27 @@
+--- a/frameworks/base/core/java/android/hardware/SensorManager.java
++++ b/frameworks/base/core/java/android/hardware/SensorManager.java
+@@ -105,3 +104,0 @@
+-    // Legacy sensor manager implementation.  Guarded by mSensorListByType during initialization.
+-    private LegacySensorManager mLegacySensorManager;
+-
+@@ -407 +404,2 @@
+-        return getLegacySensorManager().getSensors();
++        // The embedded runtime has no legacy sensor backend.
++        return 0;
+@@ -629 +627 @@
+-        return getLegacySensorManager().registerListener(listener, sensors, rate);
++        return false;
+@@ -662 +659,0 @@
+-        getLegacySensorManager().unregisterListener(listener, sensors);
+@@ -1971,11 +1967,0 @@
+-    private LegacySensorManager getLegacySensorManager() {
+-        synchronized (mSensorListByType) {
+-            if (mLegacySensorManager == null) {
+-                Log.i(TAG, "This application is using deprecated SensorManager API which will "
+-                        + "be removed someday.  Please consider switching to the new API.");
+-                mLegacySensorManager = new LegacySensorManager(this);
+-            }
+-            return mLegacySensorManager;
+-        }
+-    }
+-

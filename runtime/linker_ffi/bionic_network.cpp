@@ -1430,6 +1430,8 @@ void CancelBrowserDns(uint32_t request) { BrowserFinishResolve(request); }
 
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags) {
     auto& thread = *dbt.running;
+    if (result > 0 && !sending && !(flags & 0x2) && dbt.bionic->browser_network && IsBrowserSocket(fd))
+        NoteBrowserSocketRead(dbt);
     if (result < 0 && errno == EAGAIN && !(flags & 0x40) && IsBrowserSocket(fd) &&
         !(fcntl(fd, F_GETFL, 0) & O_NONBLOCK)) {
         using namespace std::chrono;

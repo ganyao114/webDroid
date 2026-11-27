@@ -158,6 +158,31 @@ class HybridJniBridge::Frame {
     size_t depth_, old_floor_, host_depth_, host_floor_;
 };
 
+class HybridJniBridge::AttachedThreadScope {
+  public:
+    explicit AttachedThreadScope(HybridJniBridge& owner)
+        : vm_(owner.Vm()), thread_(owner.CurrentAttachedThread()), roots_(vm_, saved_) {
+        if (!thread_) return;
+        saved_[0] = std::exchange(vm_.current_thread_field->value, Value::Ref(thread_));
+        // A pending JNI exception belongs to the attached thread across callbacks.
+        saved_[1] = Value::Ref(std::exchange(vm_.exception, thread_->payload.ref()));
+        thread_->payload = {};
+    }
+
+    ~AttachedThreadScope() {
+        if (!thread_) return;
+        thread_->payload = Value::Ref(vm_.exception);
+        vm_.exception = saved_[1].ref();
+        vm_.current_thread_field->value = saved_[0];
+    }
+
+  private:
+    Runtime& vm_;
+    Object* thread_;
+    std::array<Value, 2> saved_{};
+    RootScope roots_;
+};
+
 HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu, wa_guest_arch_t arch)
     : jni_(jni), dbt_(dbt), arch_(arch), memory_(mmu, arch) {
     constexpr std::array env_names{
@@ -230,6 +255,7 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
 HybridJniBridge::~HybridJniBridge() {
     dbt_.on_thread_exit = nullptr;
     dbt_.thread_exit_context = nullptr;
+    while (!attached_threads_.empty()) DetachThread(attached_threads_.begin()->first);
     for (const auto& [id, manager] : asset_managers_) jni_.DeleteWeak(manager);
     for (auto& [id, window] : windows_) {
         ClearWindowLock(window);
@@ -390,9 +416,14 @@ int32_t HybridJniBridge::Trampoline(wa_host_call_ctx_t* ctx, void* user) {
     if (ctx->args[0] != (thunk.invocation ? bridge.java_vm_ : bridge.jni_env_) ||
         (!thunk.invocation && !bridge.HasLocalFrame())) return WA_ERR_FAULT;
     try {
-        if (thunk.method) bridge.DispatchPlatform(*thunk.method, *ctx);
-        else if (thunk.invocation) bridge.DispatchVm(thunk.slot, *ctx);
-        else bridge.Dispatch(static_cast<Slot>(thunk.slot), *ctx);
+        if (thunk.invocation) {
+            bridge.DispatchVm(thunk.slot, *ctx);
+        } else {
+            std::optional<AttachedThreadScope> thread;
+            if (bridge.UsesBrowserScheduling()) thread.emplace(bridge);
+            if (thunk.method) bridge.DispatchPlatform(*thunk.method, *ctx);
+            else bridge.Dispatch(static_cast<Slot>(thunk.slot), *ctx);
+        }
         return WA_OK;
     } catch (const ManagedException&) {
         // JNI returns to native code with the exception pending.
@@ -416,9 +447,11 @@ bool HybridJniBridge::FastEnvCall(dbt::FastHostCall& call) try {
     case Slot::DeleteLocalRef:
         bridge.DeleteReference(call.args[1], JNILocalRefType);
         return true;
-    case Slot::ExceptionCheck:
-        call.result = bridge.Vm().exception != nullptr;
+    case Slot::ExceptionCheck: {
+        const auto* thread = bridge.CurrentAttachedThread();
+        call.result = (thread ? thread->payload.ref() : bridge.Vm().exception) != nullptr;
         return true;
+    }
     case Slot::GetArrayLength: {
         const auto* array = JniBridge::Read(bridge.Ref(call.args[1]));
         if (!array || !array->type->IsArray()) return false;
@@ -513,6 +546,21 @@ void HybridJniBridge::DispatchVm(uint16_t slot, wa_host_call_ctx_t& ctx) {
                 try {
                     it->second.frames.emplace_back();
                     it->second.floor = 1;
+                    auto& runtime = Vm();
+                    if (UsesBrowserScheduling()) {
+                        auto& thread = *runtime.current_thread_field->owner;
+                        RootScope roots(runtime);
+                        const auto name = roots.Hold(Value::Ref(runtime.NewString(DecodeUtf8(dbt_.running->name))));
+                        auto& ctor = runtime.linker.FindMethod(thread, "<init>", "(Ljava/lang/String;)V", false);
+                        auto* attached = roots.Hold(runtime.NewObject(thread, ctor, {&name, 1}));
+                        const auto& daemon = runtime.linker.FindField(thread, "daemon", "Z", false);
+                        const auto& peer = runtime.linker.FindField(thread, "nativePeer", "J", false);
+                        const auto& started = runtime.linker.FindField(thread, "started", "Z", false);
+                        attached->fields[daemon.slot] = Value::Int(slot == 7);
+                        attached->fields[peer.slot] = Value::Long(dbt_.running->id);
+                        attached->fields[started.slot] = Value::Int(1);
+                        it->second.attached_thread = jni_.Global(attached);
+                    }
                 } catch (...) {
                     attached_threads_.erase(it);
                     throw;
@@ -548,6 +596,19 @@ void HybridJniBridge::DispatchVm(uint16_t slot, wa_host_call_ctx_t& ctx) {
 
 bool HybridJniBridge::IsMainThread() const {
     return dbt_.running == &dbt_.bionic->main;
+}
+
+bool HybridJniBridge::UsesBrowserScheduling() {
+#ifdef __EMSCRIPTEN__
+    return Vm().options.browser_worker_scheduling;
+#else
+    return false;
+#endif
+}
+
+interp::Object* HybridJniBridge::CurrentAttachedThread() {
+    return !IsMainThread() && dbt_.running->depth == 1
+        ? JniBridge::Read(CurrentFrames().attached_thread) : nullptr;
 }
 
 bool HybridJniBridge::HasLocalFrame() const {
@@ -589,6 +650,14 @@ void HybridJniBridge::DetachThread(uint64_t thread) {
     const auto found = attached_threads_.find(thread);
     if (found == attached_threads_.end()) return;
     ForgetFrames(found->second, 0);
+    if (auto ref = found->second.attached_thread) {
+        auto& runtime = Vm();
+        auto* object = JniBridge::Read(ref);
+        const auto& peer = runtime.linker.FindField(*object->type, "nativePeer", "J", false);
+        object->fields[peer.slot] = {};
+        object->payload = {};
+        jni_.DeleteGlobal(ref);
+    }
     attached_threads_.erase(found);
 }
 
@@ -924,6 +993,21 @@ std::optional<Value> HybridJniBridge::Invoke(interp::Method& method, Object* rec
     try {
         const auto address = Lookup(method);
         if (!address) return std::nullopt;
+        struct RestoreGuestThread {
+            dbt::GuestThread*& running;
+            dbt::GuestThread* previous;
+            ~RestoreGuestThread() { running = previous; }
+        } restore{dbt_.running, dbt_.running};
+        auto& main = dbt_.bionic->main;
+        if (UsesBrowserScheduling() && !main.running && !IsMainThread()) {
+            const auto thread = attached_threads_.find(dbt_.running->id);
+            // Run managed work through its ordinary JNI entry thread when an
+            // unrelated attached pthread has a blocking callback on the stack.
+            if (thread != attached_threads_.end() &&
+                JniBridge::Read(thread->second.attached_thread) != Vm().current_thread_field->value.ref()) {
+                dbt_.running = &main;
+            }
+        }
         Frame frame(*this);
         dbt::CallArguments arguments(arch_);
         arguments.Add(ArgKind::Word, jni_env_);

@@ -573,6 +573,15 @@ static BootProfile::Phase InterpreterPhase(const Method& method) {
 
 Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const Value> args,
                              std::span<const SuspendedFrame> suspended) {
+  // ASCII is normalized in every Unicode form. Certificate verification
+  // canonicalizes these names repeatedly on an I/O thread.
+  if (suspended.empty() && method.name == "normalize" &&
+      method.owner->descriptor == "Ljava/text/Normalizer;" &&
+      method.signature == "(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Ljava/lang/String;" &&
+      args[0].ref() && args[0].ref()->type == string_class && args[1].ref() &&
+      std::ranges::all_of(args[0].ref()->text, [](char16_t unit) { return unit <= 0x7f; })) {
+    return args[0];
+  }
   const auto& dex = *method.owner->dex;
   if (!method.code_cache) {
     auto cache = std::make_unique<MethodCodeCache>(dex, method.code);

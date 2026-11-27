@@ -1,0 +1,10 @@
+--- a/libcore/json/src/main/java/org/json/JSONTokener.java
++++ b/libcore/json/src/main/java/org/json/JSONTokener.java
+@@ -193,0 +194,2 @@
++    private static native int findQuoteOrEscape(String input, int start, char quote);
++
+@@ -215,0 +218,4 @@
++            pos = findQuoteOrEscape(in, pos, quote);
++            if (pos == inLength) {
++                break;
++            }

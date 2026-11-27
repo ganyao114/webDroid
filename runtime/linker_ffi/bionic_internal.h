@@ -33,6 +33,7 @@ bool BrowserSocketsEnabled();
 bool BrowserDnsReady(uint32_t request);
 void CancelBrowserDns(uint32_t request);
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
+void NoteBrowserSocketRead(wa_dbt& dbt);
 #else
 inline bool RetryBrowserSocketIo(wa_dbt&, int, int64_t, bool, unsigned = 0) { return false; }
 #endif

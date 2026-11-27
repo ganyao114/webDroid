@@ -53,6 +53,7 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 import org.wasmandroid.ui.XmlValues;
@@ -95,7 +96,7 @@ public final class UiRuntime {
                 this.handler = handler;
             }
         }
-        private final ArrayList<ReceiverRegistration> receivers = new ArrayList<>();
+        private final CopyOnWriteArrayList<ReceiverRegistration> receivers = new CopyOnWriteArrayList<>();
         final PackageManager packages;
         final ContentResolver resolver;
         private LayoutInflater inflater;
@@ -255,14 +256,9 @@ public final class UiRuntime {
             return batteryState;
         }
         @Override public void unregisterReceiver(BroadcastReceiver receiver) {
-            boolean removed = false;
-            for (int i = receivers.size() - 1; i >= 0; i--) {
-                if (receivers.get(i).receiver == receiver) {
-                    receivers.remove(i);
-                    removed = true;
-                }
+            if (!receivers.removeIf(registration -> registration.receiver == receiver)) {
+                super.unregisterReceiver(receiver);
             }
-            if (!removed) super.unregisterReceiver(receiver);
         }
         @Override public void sendBroadcast(Intent intent) {
             if (intent.getPackage() != null && !intent.getPackage().equals(getPackageName())) return;

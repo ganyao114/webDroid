@@ -3366,6 +3366,9 @@ void InstallStrings(Runtime& vm) {
     }
     cl.AddMethod(builder, "length", "()I", 0, str.methods.at(MemberKey("length", "()I")).builtin);
     cl.AddMethod(builder, "charAt", "(I)C", 0, str.methods.at(MemberKey("charAt", "(I)C")).builtin);
+    for (const auto* method : {"indexOf", "lastIndexOf"})
+      for (const auto* signature : {"(Ljava/lang/String;)I", "(Ljava/lang/String;I)I"})
+        cl.AddMethod(builder, method, signature, 0, str.methods.at(MemberKey(method, signature)).builtin);
     const Builtin copy_substring = [](Runtime& vm, Object* self, Values a) {
       const auto end = a.size() == 1 ? static_cast<int32_t>(self->text.size()) : a[1].i();
       return StringValue(vm, std::u16string(Substring(vm, *self, a[0].i(), end)));
@@ -4185,6 +4188,16 @@ void Runtime::InstallBootClasses() {
   InstallObject(*this);
   InstallThrowable(*this);
   InstallStrings(*this);
+  linker.AddBootNative("Lorg/json/JSONTokener;", "findQuoteOrEscape", "(Ljava/lang/String;IC)I",
+      [](Runtime& vm, Object*, Values args) {
+        const auto& text = vm.NonNull(args[0].ref()).text;
+        const auto start = static_cast<size_t>(args[1].i());
+        if (start > text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
+        const auto quote = static_cast<char16_t>(args[2].i());
+        const auto end = std::find_if(text.begin() + start, text.end(),
+                                      [quote](char16_t ch) { return ch == quote || ch == u'\\'; });
+        return Value::Int(static_cast<int32_t>(end - text.begin()));
+      });
   InstallRegex(*this);
   InstallMessageDigest(*this);
   InstallChecksum(*this);

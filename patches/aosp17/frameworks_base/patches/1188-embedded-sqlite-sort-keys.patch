@@ -1,0 +1,15 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -2438 +2438,5 @@
+-            String[] terms = order.split(",");
++            String[] parts = order.split(",");
++            String[][] terms = new String[parts.length][];
++            for (int i = 0; i < parts.length; ++i) {
++                terms[i] = parts[i].trim().split("\\s+");
++            }
+@@ -2451,3 +2455,2 @@
+-    private static int compareRows(ContentValues first, ContentValues second, String[] terms) {
+-        for (String term : terms) {
+-            String[] tokens = term.trim().split("\\s+");
++    private static int compareRows(ContentValues first, ContentValues second, String[][] terms) {
++        for (String[] tokens : terms) {
