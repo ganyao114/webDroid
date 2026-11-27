@@ -1,0 +1,45 @@
+--- a/frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java
++++ b/frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java
+@@ -91,31 +91,33 @@
+         return mQuitting && (mFinished || mMessages == null);
+     }
+ 
+-    private boolean hasWorkLocked(long now) {
++    private Message nextEligibleMessageLocked() {
+         Message message = mMessages;
+         if (message != null && message.target == null) {
+             do {
+                 message = message.next;
+             } while (message != null && !message.isAsynchronous());
+         }
+-        return mQuitting || (message != null && message.when <= now);
++        return message;
+     }
+ 
+     void waitForWork(long now) {
+         synchronized (this) {
+-            if (!hasWorkLocked(now)) {
+-                try {
+-                    wait();
+-                } catch (InterruptedException ignored) {
+-                    // Interrupting a HandlerThread does not quit its Looper.
+-                }
++            Message message = nextEligibleMessageLocked();
++            if (mQuitting || (message != null && message.when <= now)) return;
++            try {
++                // A worker can have a deadline before the host starts dispatching frames.
++                wait(message == null ? 0 : message.when - now);
++            } catch (InterruptedException ignored) {
++                // Interrupting a HandlerThread does not quit its Looper.
+             }
+         }
+     }
+ 
+     void wakeIfReady(long now) {
+         synchronized (this) {
+-            if (hasWorkLocked(now)) notifyAll();
++            Message message = nextEligibleMessageLocked();
++            if (mQuitting || (message != null && message.when <= now)) notifyAll();
+         }
+     }
+ 

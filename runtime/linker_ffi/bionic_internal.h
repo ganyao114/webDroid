@@ -100,6 +100,7 @@ struct GuestThread {
     bool callback_deferred = false;
     unsigned owned_mutexes = 0;
     unsigned io_burst_slices = 0;
+    bool burst_from_io = false;
     Deadline io_deadline{};
     GuestWait wait;
     CondWait cond_wait;

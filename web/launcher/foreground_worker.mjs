@@ -154,7 +154,7 @@ serveWorker({
           cache.scheduleFlush(module);
         },
       });
-      return { memory: module.wasmMemory.buffer, input: module._wa_sf_input(scene),
+      return { memory: module.wasmMemory.buffer, networkSignals: netBridge.signals, input: module._wa_sf_input(scene),
         audioRing: module._wa_guest_audio_ring?.() >>> 0,
         webviewRequests: module._wa_sf_webview_requests(scene), webviewEvents: module._wa_sf_webview_events(scene) };
     } catch (error) {

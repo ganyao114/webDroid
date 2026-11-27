@@ -1552,6 +1552,15 @@ const Field& InstallThread(Runtime& vm) {
                                       std::chrono::nanoseconds(*delay_ns)))
             : max_delay;
         const auto deadline = now + delay;
+        if (owner) {
+          const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);
+          if (dependency != vm.workers.end() && dependency->RunnableAt(now)) {
+            vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot], nullptr,
+                               std::min(deadline, now + Runtime::kManagedWaitSlice), owner);
+            active.fields[park_permit.slot] = {};
+            return Value{};
+          }
+        }
         // A native callback may supply the runnable this Java thread is waiting for.
         const auto native_wakeup = vm.RunReadyNativeThreads();
         if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {

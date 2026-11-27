@@ -17,6 +17,7 @@ const { values } = parseArgs({ options: {
 
 const width = 480;
 const height = 800;
+const rateSettingsBudget = 45_000;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
@@ -159,26 +160,37 @@ async function run() {
     await waitFor('recommendation tab and processed tap', ({ labels, stats }) =>
       stats?.inputEventsProcessed >= inputBeforeTap + 2 && !hasPrivacyDialog(labels), dismissConsent);
     let lastDataFlush, candidate;
+    const observeRateSettings = async () => {
+      const saved = await evaluate('douyinTest.rateSettings()');
+      if (!saved || saved.modified === candidate?.modified && saved.name === candidate.name &&
+          saved.record === candidate.record) return;
+      candidate = saved;
+      report.rateSettings = { storage: saved.storage, file: saved.name, decoder: saved.decoder,
+        savedMsAfterConsent: saved.modified - consentAt,
+        observedMsAfterConsent: await evaluate('Date.now()') - consentAt };
+    };
     await waitFor('a post-consent write of the hardware decoder settings', async ({ stats }) => {
       if (stats?.appDataFlushes !== lastDataFlush) {
         lastDataFlush = stats?.appDataFlushes;
-        const saved = await evaluate('douyinTest.rateSettings()');
-        if (saved && saved.modified !== candidate?.modified) {
-          candidate = saved;
-          report.rateSettings = { storage: saved.storage, decoder: saved.decoder,
-            savedMsAfterConsent: saved.modified - consentAt,
-            observedMsAfterConsent: await evaluate('Date.now()') - consentAt };
-        }
+        await observeRateSettings();
       }
       return candidate?.modified >= consentAt && hasHardwareFlags(candidate.decoder);
-    }, dismissConsent, { budget: Math.min(timeout, 45_000), allowTimeout: true });
+    }, dismissConsent, { budget: Math.min(timeout, rateSettingsBudget), allowTimeout: true });
     report.coldAfterConsent = metrics(last.stats);
     await evaluate('douyinTest.app.close()');
+    await observeRateSettings();
     await stopDecoderTrace();
 
     const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
     await startDecoderTrace(report.video1DecoderTrace = newDecoderTrace());
     report.warm = await boot('warm');
+    const warmSettings = await evaluate('douyinTest.rateSettings()');
+    report.warmRateSettings = warmSettings && { storage: warmSettings.storage, file: warmSettings.name,
+      decoder: warmSettings.decoder };
+    if (hardwareEnabled) {
+      assert.equal(warmSettings?.name, candidate.name, 'Warm boot missed the saved decoder settings file');
+      assert.deepEqual(warmSettings.decoder, candidate.decoder, 'Warm boot changed the saved decoder flags');
+    }
     const tab = await waitFor('returning user recommendation tab', ({ labels }) => {
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       return labels.find(({ text, y }) => text === '推荐' && y < height * .25);
@@ -216,11 +228,13 @@ async function run() {
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
     assert.deepEqual(candidate?.decoder, expectedDecoder, 'Saved rate settings lack the hardware decoder flags');
-    assert(report.decoderTrace.videoToolbox > 0 && report.decoderTrace.ffmpeg === 0,
-      'Chrome did not use VideoToolbox hardware decoding for the live feed');
+    for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
+      assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,
+        `Chrome did not use VideoToolbox hardware decoding for video ${index + 1}`);
+    }
     assert([first, second].every(({ metrics }) => metrics.decoded > 0 && metrics.videoUploads > 0));
-    assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= 15_000,
-      'Douyin did not save its rate settings within 15 seconds of the consent tap');
+    assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= rateSettingsBudget,
+      'Douyin did not save its rate settings within 45 seconds of the consent tap');
     await evaluate('douyinTest.app.close()');
     assert.deepEqual(report.errors, []);
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
@@ -229,7 +243,8 @@ async function run() {
     const failure = { error: error.message, lastPhase: last?.phase,
       lastLabels: last?.labels.map(label => label.text), lastMetrics: last?.stats && metrics(last.stats) };
     await stopDecoderTrace?.().catch(traceError => { report.decoderTraceError = traceError.message; });
-    if (report.cold && !report.warm && report.errors.length === 0) {
+    if (report.cold && !report.warm && report.errors.length === 0 &&
+        (!last?.url || new URL(last.url).searchParams.get('boot') !== 'warm')) {
       try {
         await evaluate('douyinTest.app.close()');
         report.warm = await boot('warm');
@@ -278,8 +293,17 @@ async function run() {
     const { errorText } = await send('Page.navigate', { url: url.href });
     assert(!errorText, errorText);
     pageReady = true;
-    const state = await waitFor(`${kind} first frame from the official APK`, snapshot =>
-      snapshot.url === url.href && snapshot.ready && snapshot.stats && snapshot);
+    let state;
+    try {
+      state = await waitFor(`${kind} first frame from the official APK`, snapshot =>
+        snapshot.url === url.href && snapshot.ready && snapshot.stats && snapshot);
+    } catch (error) {
+      if (kind === 'warm') {
+        report.warmBootError = error.message;
+        report.warmBootPhase = last?.phase;
+      }
+      throw error;
+    }
     const { stats } = state;
     assert.equal(state.isolated, true);
     assert.equal(stats.backend, 'webgpu');

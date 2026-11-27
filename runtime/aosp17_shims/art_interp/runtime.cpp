@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -154,8 +155,17 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
 
 std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFrames(
     const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames, bool budget_preemption) {
-  std::vector<SuspendedFrame> frames;
   if (native_frames > call_depth) return std::nullopt;
+  if (call_depth - native_frames <= dispatch.depth) return std::nullopt;
+  struct CapturedFrame {
+    const ActiveTraceFrame* frame;
+    Object* monitor;
+    char reflected_return = 0;
+  };
+  // Validate the stack before copying registers. A JNI caller may attempt to
+  // park repeatedly with an unsuspendable native frame below its Java callback.
+  std::vector<CapturedFrame> captures;
+  captures.reserve(call_depth - native_frames - dispatch.depth);
   size_t depth = call_depth - native_frames + 1;
   auto* held = method_monitor;
   auto* reflection = reflection_call;
@@ -171,18 +181,23 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     while (held && held->depth > depth) held = held->caller;
     auto* monitor = held && held->depth == depth ? held->object : nullptr;
     if (!allow_monitors && (monitor || !frame->frame_roots.values.empty())) return std::nullopt;
-    const auto slots = frame->frame_roots.borrowed;
-    frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, frame->frame_roots.values,
-                      monitor});
+    captures.push_back({frame, monitor});
     while (reflection && reflection->depth >= depth) reflection = reflection->caller;
     if (reflection && reflection->depth > dispatch.depth && reflection->depth == depth - 1) {
       // Method.invoke only needs to box the target result or wrap its exception.
-      frames.back().reflected_return = reflection->return_type;
+      captures.back().reflected_return = reflection->return_type;
       --depth;
     }
   }
-  if (frames.empty() || depth != dispatch.depth + 1) return std::nullopt;
-  std::ranges::reverse(frames);
+  if (captures.empty() || depth != dispatch.depth + 1) return std::nullopt;
+  std::vector<SuspendedFrame> frames;
+  frames.reserve(captures.size());
+  for (auto it = captures.rbegin(); it != captures.rend(); ++it) {
+    const auto& [frame, monitor, reflected_return] = *it;
+    const auto slots = frame->frame_roots.borrowed;
+    frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, frame->frame_roots.values,
+                      monitor, false, reflected_return});
+  }
   return frames;
 }
 
@@ -448,7 +463,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   auto& default_run = linker.FindMethod(thread, "run", "()V", false);
   using Clock = std::chrono::steady_clock;
   // A park or monitor wait can dispatch another worker from inside a JNI
-  // callback. Give that worker a turn without making the outer pump unbounded.
+  // callback. Bound that turn when the outer pump is running on a deadline.
   const bool waiter = park_permit || monitor_wait || awaited_monitor;
   if (deadline == Clock::time_point::max() && waiter &&
       (foreground_message_deadline || worker_deadline != Clock::time_point::max())) {
@@ -467,16 +482,18 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   struct SweepFinished {
     Runtime& vm;
     bool outermost;
-    std::list<Worker>::iterator next;
     ~SweepFinished() {
       if (outermost) {
-        vm.workers.splice(vm.workers.end(), vm.workers, vm.workers.begin(), next);
+        while (vm.next_worker != vm.workers.end() && vm.next_worker->finished) ++vm.next_worker;
         std::erase_if(vm.workers, [](const Worker& worker) { return worker.finished; });
       }
     }
-  } sweep{*this, !active_worker, workers.begin()};
+  } sweep{*this, !active_worker};
+  // Keep a shared cursor without reordering the list under nested scheduler turns.
+  auto first = bounded && next_worker != workers.end() ? next_worker : workers.begin();
   // Threads started by a callback become eligible on the next scheduler turn.
-  auto first = workers.begin();
+  const auto last = std::prev(workers.end());
+  const auto advance = [&](auto worker) { return worker == last ? workers.begin() : std::next(worker); };
   size_t remaining = workers.size();
   bool resume_owner = false;
   if (awaited_monitor || preferred_thread) {
@@ -490,7 +507,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       resume_owner = true;
     }
   }
-  for (auto worker = first; remaining; ++worker, --remaining) {
+  for (auto worker = first; remaining; worker = advance(worker), --remaining) {
     if (bounded && Clock::now() >= deadline) break;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
@@ -498,7 +515,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     if ((park_permit && park_permit->i()) || (interrupt_flag && interrupt_flag->i())) break;
     if (awaited_monitor && !awaited_monitor->monitor_depth) break;
     if (!worker->RunnableAt(now)) continue;
-    if (bounded && !resume_owner) sweep.next = std::next(worker);
+    if (bounded && !resume_owner) next_worker = std::next(worker);
     RootScope roots(*this, {}, current.value.ref());
     auto* previous_exception = roots.Hold(std::exchange(exception, nullptr));
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));

@@ -1,0 +1,67 @@
+--- a/frameworks/base/core/java/android/content/ContentResolver.java
++++ b/frameworks/base/core/java/android/content/ContentResolver.java
+@@ -1897,13 +1897,24 @@
+     @Override
+     public final @Nullable Bundle call(@NonNull String authority, @NonNull String method,
+             @Nullable String arg, @Nullable Bundle extras) {
+-        if (mWrapped == null) {
+-            throw new UnsupportedOperationException("No content provider for this resolver");
+-        }
++        Objects.requireNonNull(authority, "authority");
++        Objects.requireNonNull(method, "method");
++        ContentInterface provider = mWrapped;
++        if (provider == null && mContext != null) {
++            final int userId = mContext.getUserId();
++            if (ContentProvider.getUserIdFromAuthority(authority, userId) == userId) {
++                authority = ContentProvider.getAuthorityWithoutUserId(authority);
++                if (android.provider.Settings.AUTHORITY.equals(authority)) {
++                    return android.provider.Settings.callEmbedded(this, method, arg, extras);
++                }
++                provider = mContext.getPackageManager().acquireEmbeddedProvider(authority);
++            }
++        }
++        if (provider == null) throw new IllegalArgumentException("Unknown authority " + authority);
+         try {
+-            return mWrapped.call(authority, method, arg, extras);
++            return provider.call(authority, method, arg, extras);
+         } catch (RemoteException e) {
+-            throw new RuntimeException(e);
++            return null;
+         }
+     }
+ 
+--- a/frameworks/base/core/java/android/provider/Settings.java
++++ b/frameworks/base/core/java/android/provider/Settings.java
+@@ -3451,6 +3451,32 @@
+     private static final String SYSTEM_PACKAGE_NAME = "android";
+ 
+     public static final String AUTHORITY = "settings";
++
++    /** @hide Read settings from the embedded resolver's existing settings store. */
++    public static @Nullable Bundle callEmbedded(ContentResolver resolver, String method,
++            @Nullable String name, @Nullable Bundle extras) {
++        final int userId = resolver.getUserId();
++        if (extras != null && extras.getInt(CALL_METHOD_USER_KEY, userId) != userId) {
++            return null;
++        }
++        final String value;
++        switch (method) {
++            case CALL_METHOD_GET_SYSTEM:
++                value = System.getStringForUser(resolver, name, userId);
++                break;
++            case CALL_METHOD_GET_SECURE:
++                value = Secure.getStringForUser(resolver, name, userId);
++                break;
++            case CALL_METHOD_GET_GLOBAL:
++                value = Global.getStringForUser(resolver, name, userId);
++                break;
++            default:
++                return null;
++        }
++        Bundle result = new Bundle();
++        result.putString(NameValueTable.VALUE, value);
++        return result;
++    }
+ 
+     private static final String TAG = "Settings";
+     private static final boolean LOCAL_LOGV = false;

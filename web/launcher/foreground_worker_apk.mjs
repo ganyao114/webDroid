@@ -4,6 +4,7 @@ import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 import { createForegroundSurface } from './foreground_java_apk.mjs';
+import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
 
@@ -39,6 +40,7 @@ export class ForegroundWorkerApk {
   #abort = new AbortController();
   #staging;
   #worker;
+  #networkSignals;
   #observer;
   #host;
   #input;
@@ -76,11 +78,12 @@ export class ForegroundWorkerApk {
     const { frameworkDex, fallbackDex, resources } = assets;
     const catalog = [...(packages ?? [])].filter(([name]) => name !== launch.apkName);
     this.#size = viewport();
-    const { memory, input, audioRing, webviewRequests, webviewEvents } = await worker.request('open', {
+    const { memory, networkSignals, input, audioRing, webviewRequests, webviewEvents } = await worker.request('open', {
       handle, canvas: offscreen, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
       packages: catalog, launch, locale, backend,
     }, [offscreen]);
     if (signal.aborted) return;
+    this.#networkSignals = networkSignals;
     const audio = this.#audio = new PcmAudioOutput({ wasmMemory: { buffer: memory } }, audioRing);
     for (const event of ['pointerdown', 'pointerup', 'keydown']) {
       host.addEventListener(event, () => audio.unlock(), { capture: true, signal });
@@ -207,6 +210,8 @@ export class ForegroundWorkerApk {
 
   async #dispose() {
     const worker = this.#worker;
+    // Wake blocked guest socket calls before asking the foreground worker to save.
+    if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
     let timer;
     try {
       if (worker && this.#ready) {

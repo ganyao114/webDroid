@@ -589,6 +589,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
     Require(ReadInt(vm, "verifyFieldReflection") == 1, "Field reflection reads DEX metadata and respects final fields");
+    Require(ReadInt(vm, "verifyClassAnnotations") == 1, "Class reflection reads declared and inherited DEX annotations");
     Require(ReadInt(vm, "verifyParameterReflection") == 1, "Parameter reflection calls the bound AOSP annotation native");
     Require(ReadInt(vm, "verifyReflectiveArrayStore") == 1,
             "Reflective array stores use reference checks and primitive widening");
@@ -654,12 +655,14 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
                                .height = kHeight,
                                .framework_resource_apk = system_resources});
     Require(ReadInt(vm, "lifecycle") == 123, "Launch ran onCreate/onStart/onResume");
+    Require(ReadInt(vm, "verifyDelayedWorkerMessage") == 1, "HandlerThread delivers a delayed message before the first frame");
     Require(ReadInt(vm, "verifyResultReceiver") == 1, "Parcel ResultReceiver delivers results on its Handler");
     Require(ReadInt(vm, "verifyRunningTask") == 1, "ActivityManager reports the current embedded task");
     Require(ReadInt(vm, "verifyHostedNetworkServices") == 1, "Hosted Wi-Fi and telephony services and network interfaces resolve");
     Require(ReadInt(vm, "verifySQLiteCursorFactories") == 1,
             "SQLite queries use the selected cursor factory and its bindings");
     Require(ReadInt(vm, "verifyProviderQuery") == 1, "ContentResolver queries installed providers in its user");
+    Require(ReadInt(vm, "verifyProviderCall") == 1, "ContentResolver calls installed providers in its user");
     Require(ReadInt(vm, "verifyResolverMissingProvider") == 1,
             "ContentResolver reports a missing asset with FileNotFoundException");
     Require(ReadInt(vm, "verifyManifestServiceProcess") == 1, "Only services assigned to the current process start locally");

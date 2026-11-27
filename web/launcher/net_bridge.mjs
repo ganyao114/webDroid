@@ -1,4 +1,4 @@
-import { BridgeState, Errno, FrameRing, Net, Signal, frameOverhead, maxConnections, maxDataBytes,
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxConnections, maxDataBytes,
   netFrame, readEndpoints, readFrame, readTarget, readUint, targetBody, uintBody, wake,
   windowBytes } from './net_bridge_protocol.mjs';
 
@@ -555,9 +555,7 @@ class NetBridge {
     if (this.#terminated) return;
     this.#terminated = true;
     this.#controls.length = 0;
-    Atomics.store(this.signals, Signal.STATE, BridgeState.CLOSED);
-    wake(this.signals, Signal.WORKER);
-    wake(this.signals, Signal.CLIENT);
+    closeNetworkTransport(this.signals);
     this.worker.terminate();
   }
 }

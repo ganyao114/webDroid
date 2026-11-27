@@ -93,6 +93,12 @@ export function wake(signals, index) {
   Atomics.notify(signals, index);
 }
 
+export function closeNetworkTransport(signals) {
+  if (Atomics.exchange(signals, Signal.STATE, BridgeState.CLOSED) === BridgeState.CLOSED) return;
+  wake(signals, Signal.WORKER);
+  wake(signals, Signal.CLIENT);
+}
+
 // One producer and one consumer per ring. The write index publishes a complete
 // length-prefixed message, including messages that wrap around the buffer.
 export class FrameRing {

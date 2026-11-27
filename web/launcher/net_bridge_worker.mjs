@@ -1,4 +1,4 @@
-import { BridgeState, FrameRing, Signal, frameOverhead, maxConnections, readFrame, wake,
+import { BridgeState, FrameRing, Signal, closeNetworkTransport, frameOverhead, maxConnections, readFrame, wake,
   windowBytes } from './net_bridge_protocol.mjs';
 
 const webSocketHighWater = 512 * 1024;
@@ -13,11 +13,7 @@ export async function runNetworkWorker({ url, control, commands, events }) {
   let socket;
   const work = () => wake(signals, Signal.WORKER);
   const publish = () => wake(signals, Signal.CLIENT);
-  const stop = () => {
-    Atomics.store(signals, Signal.STATE, BridgeState.CLOSED);
-    work();
-    publish();
-  };
+  const stop = () => closeNetworkTransport(signals);
 
   try {
     socket = new WebSocket(url);

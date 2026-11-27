@@ -160,13 +160,18 @@ std::string SimpleClassName(const Class& cls) {
                                        descriptor.size() - std::max<size_t>(1, first) - 1));
 }
 
-const uint8_t* ClassAnnotation(const Class& cls, std::string_view descriptor,
-                              art::DexFile::DexVisibility visibility) {
+const art::dex::AnnotationSetItem* ClassAnnotations(const Class& cls) {
   if (!cls.dex) return nullptr;
   const auto& dex = *cls.dex;
   const auto* dir = dex.GetAnnotationsDirectory(dex.GetClassDef(cls.definition));
-  const auto* set = dir ? dex.GetClassAnnotationSet(dir) : nullptr;
+  return dir ? dex.GetClassAnnotationSet(dir) : nullptr;
+}
+
+const uint8_t* ClassAnnotation(const Class& cls, std::string_view descriptor,
+                              art::DexFile::DexVisibility visibility) {
+  const auto* set = ClassAnnotations(cls);
   if (!set) return nullptr;
+  const auto& dex = *cls.dex;
   for (uint32_t i = 0; i < set->size_; ++i) {
     const auto* item = dex.GetAnnotationItem(set, i);
     if (item->visibility_ != static_cast<uint8_t>(visibility)) continue;
@@ -503,22 +508,37 @@ Value MaterializeAnnotation(Runtime& vm, const art::DexFile& dex, const uint8_t*
   return vm.Invoke(create, nullptr, std::array{Value::Ref(vm.ClassObject(type)), Value::Ref(members)});
 }
 
-Value DeclaredRuntimeAnnotations(Runtime& vm, const Class& owner, const art::dex::AnnotationSetItem* set) {
-  auto& array = vm.linker.Resolve("[Ljava/lang/annotation/Annotation;");
-  if (!set) return Value::Ref(vm.NewArray(array, 0));
-  const auto& dex = *owner.dex;
-  std::vector<const art::dex::AnnotationItem*> visible;
-  for (uint32_t i = 0; i < set->size_; ++i) {
-    const auto* item = dex.GetAnnotationItem(set, i);
-    if (item->visibility_ == static_cast<uint8_t>(art::DexFile::DexVisibility::kRuntime)) visible.push_back(item);
+Value RuntimeAnnotations(Runtime& vm, const Class& owner, const art::dex::AnnotationSetItem* set,
+                         bool inherit = false) {
+  struct Annotation {
+    const art::DexFile* dex;
+    const uint8_t* data;
+    Class* type;
+  };
+  std::vector<Annotation> visible;
+  const auto collect = [&](const art::DexFile& dex, const art::dex::AnnotationSetItem& annotations, bool inherited) {
+    for (uint32_t i = 0; i < annotations.size_; ++i) {
+      const auto* item = dex.GetAnnotationItem(&annotations, i);
+      if (item->visibility_ != static_cast<uint8_t>(art::DexFile::DexVisibility::kRuntime)) continue;
+      const uint8_t* data = item->annotation_;
+      auto& type = vm.linker.Resolve(dex.GetTypeDescriptorView(art::dex::TypeIndex(art::DecodeUnsignedLeb128(&data))));
+      if (inherited && (!HasClassAnnotation(type, "Ljava/lang/annotation/Inherited;") ||
+          std::ranges::any_of(visible, [&](const auto& entry) { return entry.type == &type; }))) continue;
+      visible.push_back({&dex, data, &type});
+    }
+  };
+  if (set) collect(*owner.dex, *set, false);
+  if (inherit && !owner.IsInterface()) {
+    for (const auto* parent = owner.super; parent; parent = parent->super) {
+      if (const auto* annotations = ClassAnnotations(*parent)) collect(*parent->dex, *annotations, true);
+    }
   }
+  auto& array = vm.linker.Resolve("[Ljava/lang/annotation/Annotation;");
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(array, visible.size()));
   for (size_t i = 0; i < visible.size(); ++i) {
-    const uint8_t* data = visible[i]->annotation_;
-    const auto type = art::dex::TypeIndex(art::DecodeUnsignedLeb128(&data));
-    auto& annotation = vm.linker.Resolve(dex.GetTypeDescriptorView(type));
-    result->elements[i] = MaterializeAnnotation(vm, dex, data, annotation, 0);
+    auto [dex, data, type] = visible[i];
+    result->elements[i] = MaterializeAnnotation(vm, *dex, data, *type, 0);
   }
   return Value::Ref(result);
 }
@@ -532,7 +552,7 @@ Value ReadParameterAnnotations(Runtime& vm, Object* self, Values) {
   for (size_t i = 0; i < result->elements.size(); ++i) {
     const auto* set = parameters && i < parameters->size_ ?
         method.owner->dex->DataPointer<art::dex::AnnotationSetItem>(parameters->list_[i].annotations_off_) : nullptr;
-    result->elements[i] = DeclaredRuntimeAnnotations(vm, *method.owner, set);
+    result->elements[i] = RuntimeAnnotations(vm, *method.owner, set);
   }
   return Value::Ref(result);
 }
@@ -949,7 +969,7 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
       });
   bind("getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", [](Runtime& vm, Object* self, Values) {
     const auto& field = *self->reflected_field;
-    return DeclaredRuntimeAnnotations(vm, *field.owner, FieldAnnotations(field));
+    return RuntimeAnnotations(vm, *field.owner, FieldAnnotations(field));
   });
 }
 
@@ -1172,6 +1192,11 @@ void InstallReflection(Runtime& vm, Class& cls) {
     return Value::Int((self->represented_class->flags & art::kAccAnnotation) != 0);
   });
   for (const bool declared : {false, true}) {
+    cl.AddMethod(cls, declared ? "getDeclaredAnnotations" : "getAnnotations", "()[Ljava/lang/annotation/Annotation;",
+        art::kAccPublic, [declared](Runtime& vm, Object* self, Values) {
+          const auto& type = *self->represented_class;
+          return RuntimeAnnotations(vm, type, ClassAnnotations(type), !declared);
+        });
     cl.AddMethod(cls, declared ? "getDeclaredAnnotation" : "getAnnotation",
         "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", 0,
         [declared](Runtime& vm, Object* self, Values args) {
@@ -1226,6 +1251,8 @@ void InstallReflection(Runtime& vm, Class& cls) {
   });
 
   auto& accessible = cl.Define("Ljava/lang/reflect/AccessibleObject;", kObject);
+  static constexpr std::string_view accessible_interfaces[]{"Ljava/lang/reflect/AnnotatedElement;"};
+  accessible.optional_boot_interfaces = accessible_interfaces;
   cl.AddMethod(accessible, "setAccessible", "(Z)V", 0, [](Runtime&, Object* self, Values a) {
     self->payload = a[0];
     return Value{};
@@ -1288,7 +1315,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   executable_native("getDeclaredAnnotationsNative", "()[Ljava/lang/annotation/Annotation;",
       [](Runtime& vm, Object* self, Values) {
         const auto& method = *self->reflected_method;
-        return DeclaredRuntimeAnnotations(vm, *method.owner, MethodAnnotations(method));
+        return RuntimeAnnotations(vm, *method.owner, MethodAnnotations(method));
       });
   executable_native("getParameterAnnotationsNative", "()[[Ljava/lang/annotation/Annotation;", ReadParameterAnnotations);
   cl.AddBootNative("Ljava/lang/reflect/Parameter;", "getAnnotationNative",

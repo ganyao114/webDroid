@@ -170,6 +170,13 @@ public final class SmokeActivity extends Activity {
     }
 
     public static final class DefaultProvider extends TestProvider {
+        @Override public Bundle call(String authority, String method, String arg, Bundle extras) {
+            Bundle result = new Bundle();
+            result.putString("authority", authority);
+            result.putString("method", method);
+            return result;
+        }
+
         @Override public Cursor query(Uri uri, String[] projection, String selection,
                 String[] selectionArgs, String sortOrder) {
             if (!"org.wasmandroid.uismoke.default".equals(uri.getAuthority())) {
@@ -786,6 +793,19 @@ public final class SmokeActivity extends Activity {
         return 1;
     }
 
+    public static int verifyDelayedWorkerMessage() {
+        HandlerThread worker = new HandlerThread("delayed-worker");
+        worker.start();
+        Handler handler = new Handler(worker.getLooper());
+        ConditionVariable delivered = new ConditionVariable();
+        try {
+            handler.post(() -> handler.postDelayed(delivered::open, 20));
+            return delivered.block(500) ? 1 : 0;
+        } finally {
+            worker.quitSafely();
+        }
+    }
+
     public static int verifyNestedThreadWait() {
         ConditionVariable ready = new ConditionVariable();
         ConditionVariable finished = new ConditionVariable();
@@ -1101,6 +1121,22 @@ public final class SmokeActivity extends Activity {
                 && resolver.query(Uri.parse("content://10@org.wasmandroid.uismoke.default"), null, null, null, null) == null
                 && resolver.query(Uri.parse("content://org.wasmandroid.uismoke.remote"), null, null, null, null) == null
                 && providerQueries == 1 ? 1 : 0;
+    }
+
+    public static int verifyProviderCall() {
+        var resolver = active.getContentResolver();
+        var result = resolver.call(Uri.parse("content://0@org.wasmandroid.uismoke.default"), "ping", null, null);
+        if (result == null || !"org.wasmandroid.uismoke.default".equals(result.getString("authority"))
+                || !"ping".equals(result.getString("method"))) return 0;
+        android.provider.Settings.Global.putString(resolver, "wasmandroid_smoke", "stored");
+        var setting = resolver.call(Uri.parse("content://settings/global"), "GET_global", "wasmandroid_smoke", null);
+        if (setting == null || !"stored".equals(setting.getString("value"))) return 0;
+        try {
+            resolver.call("10@org.wasmandroid.uismoke.default", "ping", null, null);
+            return 0;
+        } catch (IllegalArgumentException expected) {
+            return 1;
+        }
     }
 
     public static int verifyResolverMissingProvider() {
@@ -1473,7 +1509,8 @@ public final class SmokeActivity extends Activity {
             return 0;
         }
         var label = field.getAnnotation(FieldLabel.class);
-        var declared = field.getDeclaredAnnotations();
+        java.lang.reflect.AnnotatedElement element = field;
+        var declared = element.getAnnotations();
         if (!field.isAnnotationPresent(FieldLabel.class) || label == null || !"reflected".equals(label.value())
                 || label.order() != 1 || declared.length != 1 || declared[0].annotationType() != FieldLabel.class) {
             return 0;
@@ -1484,6 +1521,29 @@ public final class SmokeActivity extends Activity {
         } catch (IllegalAccessException expected) {
             return 1;
         }
+    }
+
+    @java.lang.annotation.Inherited
+    @Retention(RetentionPolicy.RUNTIME)
+    private @interface ClassLabel { String value(); }
+
+    @ClassLabel("base")
+    private static class AnnotatedClass {}
+    private static final class AnnotationChild extends AnnotatedClass {}
+    @ClassLabel("override")
+    private static final class AnnotationOverride extends AnnotatedClass {}
+
+    public static int verifyClassAnnotations() {
+        java.lang.reflect.AnnotatedElement base = AnnotatedClass.class;
+        java.lang.reflect.AnnotatedElement child = AnnotationChild.class;
+        java.lang.reflect.AnnotatedElement override = AnnotationOverride.class;
+        var declared = base.getDeclaredAnnotations();
+        var inherited = child.getAnnotations();
+        var replaced = override.getAnnotations();
+        return declared.length == 1 && ((ClassLabel) declared[0]).value().equals("base")
+                && child.getDeclaredAnnotations().length == 0
+                && inherited.length == 1 && ((ClassLabel) inherited[0]).value().equals("base")
+                && replaced.length == 1 && ((ClassLabel) replaced[0]).value().equals("override") ? 1 : 0;
     }
 
     @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)

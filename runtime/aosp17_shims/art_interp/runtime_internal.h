@@ -608,6 +608,7 @@ struct Runtime {
     }
   };
   std::list<Worker> workers;
+  std::list<Worker>::iterator next_worker = workers.end();
   uint64_t worker_wake_order = 0;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;

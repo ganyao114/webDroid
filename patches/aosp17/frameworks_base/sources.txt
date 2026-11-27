@@ -1857,3 +1857,5 @@ patches/1181-bulk-zip-directory-read.patch
 patches/1182-persistent-shared-preferences.patch
 patches/1183-embedded-window-display-configuration.patch
 patches/1184-embedded-legacy-camera.patch
+patches/1185-embedded-provider-call.patch
+patches/1186-embedded-worker-message-deadlines.patch

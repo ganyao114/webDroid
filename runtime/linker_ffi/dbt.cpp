@@ -1584,9 +1584,20 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     auto next = state.threads.end();
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
     if (state.expedited_slices < expedited_limit && (state.signaled_pending || timed_condition)) {
-        next = select(state.last_signaled, [](const GuestThread& thread) {
-            return thread.wait.ready && !thread.wait.error;
-        });
+#ifdef __EMSCRIPTEN__
+        if (timed_condition) {
+            // Give polling event loops time to deliver data for a pending condition deadline.
+            next = select(state.last_signaled, [](const GuestThread& thread) {
+                return (thread.wait.ready && IsIoWait(thread.wait.kind)) ||
+                    (thread.wait.kind == WaitKind::None && thread.io_burst_slices && thread.burst_from_io);
+            });
+        }
+#endif
+        if (next == state.threads.end()) {
+            next = select(state.last_signaled, [](const GuestThread& thread) {
+                return thread.wait.ready && !thread.wait.error;
+            });
+        }
 #ifndef __EMSCRIPTEN__
         if (next == state.threads.end() && timed_condition) {
             const auto previous = state.threads.find(state.last_signaled);
@@ -1633,8 +1644,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only, bool allow_callbac
     thread.callback_deferred = false;
     const auto& ready = thread.wait;
     if (ready.ready && (IsIoWait(ready.kind) ||
-        (!ready.error && (ready.kind == WaitKind::Cond || ready.kind == WaitKind::Futex))))
+        (!ready.error && (ready.kind == WaitKind::Cond || ready.kind == WaitKind::Futex)))) {
+        thread.burst_from_io = IsIoWait(ready.kind);
         thread.io_burst_slices = kIoBurstSlices;
+    }
     // Give a woken event loop enough instructions to drain completions before
     // the next round-robin turn. The boost limit still gives ordinary work a turn.
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
