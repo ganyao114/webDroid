@@ -74,6 +74,11 @@ struct GuestWait {
     Deadline deadline = kNoDeadline;
     bool ready = false;
     int error = 0;
+#ifdef __EMSCRIPTEN__
+    uint64_t wake_dependency = 0;
+    bool short_condition = false;
+    bool reactor_condition = false;
+#endif
 };
 struct CondWait {
     uint64_t condition = 0, mutex = 0;
@@ -115,6 +120,12 @@ struct GuestThread {
     Deadline last_epoll_activity{};
     uint64_t epoll_wait_set = 0;
     bool epoll_notified = false;
+    struct Notification {
+        uint64_t worker = 0;
+        Deadline time{};
+    };
+    std::array<Notification, 4> worker_notifications{};
+    Deadline notification_deadline = kNoDeadline;
 #endif
     GuestWait wait;
     CondWait cond_wait;
@@ -169,6 +180,10 @@ struct GuestDescriptor {
     bool owned;
     std::shared_ptr<GuestEvent> event;
     std::shared_ptr<GuestEpoll> epoll{};
+#ifdef __EMSCRIPTEN__
+    uint64_t pipe_id = 0;
+    bool second_endpoint = false;
+#endif
 };
 struct GuestFile {
     FILE* host;
@@ -346,6 +361,11 @@ int OpenMountedFile(const GuestMountedFile& file, int flags);
 int AdoptFd(wa_dbt& dbt, int host, bool owned = true, int minimum = 0);
 int CloseFd(wa_dbt& dbt, int descriptor);
 void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t destination);
+#ifdef __EMSCRIPTEN__
+void WakeLocalReaders(wa_dbt& dbt, int descriptor);
+#else
+inline void WakeLocalReaders(wa_dbt&, int) {}
+#endif
 std::shared_ptr<GuestEvent> EventFor(const wa_dbt& dbt, int descriptor);
 std::shared_ptr<GuestEpoll> EpollFor(const wa_dbt& dbt, int descriptor);
 void RemoveEpollInterests(wa_dbt& dbt, int descriptor);
@@ -362,6 +382,10 @@ bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::An
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
+#ifdef __EMSCRIPTEN__
+void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread);
+bool HasReactorDeadline(const wa_dbt& dbt, Deadline now);
+#endif
 int Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic);
 void Yield(wa_dbt& dbt);

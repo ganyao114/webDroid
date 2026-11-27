@@ -1109,7 +1109,10 @@ void Syscall(wa_host_call_ctx_t& ctx) {
                 !wait.ready) {
                 wait.ready = true;
 #ifdef __EMSCRIPTEN__
-                if (dbt.bionic->browser_network) dbt.bionic->signaled_pending = true;
+                if (dbt.bionic->browser_network) {
+                    dbt.bionic->signaled_pending = true;
+                    NoteWorkerWake(dbt, thread);
+                }
 #endif
                 ++ctx.ret0;
             }

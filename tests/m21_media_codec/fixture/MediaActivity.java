@@ -11,6 +11,12 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
 import android.os.Bundle;
 import android.view.Choreographer;
 import android.view.Surface;
@@ -42,6 +48,7 @@ public class MediaActivity extends Activity {
     private final short[] tone = new short[800];
     private final Choreographer.FrameCallback frame = this::tick;
     private Surface ownedSurface;
+    private DummyOutput dummy;
     private TextureView textureView;
     private TextView status;
     private String mime;
@@ -74,6 +81,49 @@ public class MediaActivity extends Activity {
     boolean hevc() { return false; }
     boolean ndk() { return false; }
     boolean recordDescription() { return false; }
+
+    private static final class DummyOutput implements AutoCloseable {
+        final EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+        final EGLContext context;
+        final EGLSurface pbuffer;
+        final int[] textureName = new int[1];
+        final SurfaceTexture texture;
+        final Surface surface;
+
+        DummyOutput() {
+            int[] version = new int[2];
+            check(EGL14.eglInitialize(display, version, 0, version, 1), "Initialize EGL display");
+            EGLConfig[] configs = new EGLConfig[1];
+            int[] count = new int[1];
+            int[] attributes = {EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT, EGL14.EGL_NONE};
+            check(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0)
+                    && count[0] == 1, "Choose EGL pbuffer config");
+            context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
+                    new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+            check(!EGL14.EGL_NO_CONTEXT.equals(context), "Create EGL context");
+            check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, context),
+                    "Bind surfaceless EGL context");
+            pbuffer = EGL14.eglCreatePbufferSurface(display, configs[0],
+                    new int[] {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
+            check(!EGL14.EGL_NO_SURFACE.equals(pbuffer)
+                    && EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context), "Bind EGL pbuffer");
+            GLES20.glGenTextures(1, textureName, 0);
+            check(textureName[0] != 0 && GLES20.glGetError() == GLES20.GL_NO_ERROR, "Allocate texture");
+            texture = new SurfaceTexture(textureName[0]);
+            surface = new Surface(texture);
+        }
+
+        @Override public void close() {
+            surface.release();
+            texture.release();
+            GLES20.glDeleteTextures(1, textureName, 0);
+            check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_CONTEXT), "Unbind EGL context");
+            check(EGL14.eglDestroySurface(display, pbuffer) && EGL14.eglDestroyContext(display, context)
+                    && EGL14.eglReleaseThread() && EGL14.eglTerminate(display), "Release EGL resources");
+        }
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -169,8 +219,18 @@ public class MediaActivity extends Activity {
             } else {
                 MediaFormat format = MediaFormat.createVideoFormat(mime, WIDTH, HEIGHT);
                 format.setInteger(MediaFormat.KEY_ROTATION, 90);
-                format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
-                if (!recordDescription()) format.setByteBuffer("csd-1", ByteBuffer.wrap(config));
+                if (hevc()) {
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+                    if (!recordDescription()) format.setByteBuffer("csd-1", ByteBuffer.wrap(config));
+                } else {
+                    // Supply the AVC parameter sets with the first access unit.
+                    byte[] first = new byte[csd0.length + config.length + samples[0].length];
+                    System.arraycopy(csd0, 0, first, 0, csd0.length);
+                    System.arraycopy(config, 0, first, csd0.length, config.length);
+                    System.arraycopy(samples[0], 0, first, csd0.length + config.length, samples[0].length);
+                    samples[0] = first;
+                    config = null;
+                }
                 String name = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format);
                 check(name != null && name.startsWith("c2.webdroid.webcodecs."), "Find hardware decoder");
                 javaCodec = hevc() ? MediaCodec.createByCodecName(name) : MediaCodec.createDecoderByType(mime);
@@ -180,7 +240,8 @@ public class MediaActivity extends Activity {
                 MediaCodecInfo.CodecCapabilities caps = hardware.getCapabilitiesForType(mime);
                 check(caps.colorFormats[0] == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                         && caps.isFormatSupported(format), "Surface capabilities");
-                javaCodec.configure(format, surface, null, 0);
+                if (!hevc()) dummy = new DummyOutput();
+                javaCodec.configure(format, dummy == null ? surface : dummy.surface, null, 0);
                 javaCodec.start();
                 if (hevc()) {
                     legacy = javaCodec.getInputBuffers();
@@ -272,6 +333,13 @@ public class MediaActivity extends Activity {
             // Give the decoder a head start and release at most one frame per vsync.
             if (submitted >= DECODE_AHEAD) drainFrame();
 
+            if (dummy != null && dequeued >= 3) {
+                check(dummy.texture.getTimestamp() > 0, "Decode to the dummy Surface before switching");
+                javaCodec.setOutputSurface(ownedSurface);
+                dummy.close();
+                dummy = null;
+            }
+
             if (!flushed && dequeued == FLUSH_AFTER) {
                 if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
                 else javaCodec.flush();
@@ -309,6 +377,10 @@ public class MediaActivity extends Activity {
             javaCodec.stop();
             javaCodec.release();
             javaCodec = null;
+        }
+        if (dummy != null) {
+            dummy.close();
+            dummy = null;
         }
         audio.stop();
         audio.release();

@@ -28,10 +28,11 @@ struct Pump {
         while (read != write) {
             const auto& req = ring->entries[read % WA_CODEC_REQUEST_CAPACITY];
             const auto id = req.decoder_id;
+            const bool in_band = expected_flags == WA_CODEC_MANAGED_OUTPUT;
             switch (req.action) {
                 case WA_CODEC_CONFIGURE:
                     Require(req.codec == expected_kind && req.flags == expected_flags &&
-                        req.width == 1280 && req.height == 720 && req.byte_size > 7,
+                        req.width == 1280 && req.height == 720 && (in_band ? req.byte_size == 0 : req.byte_size > 7),
                         "Codec configuration, CSD representations, and dimensions");
                     Require(streams.try_emplace(id, Stream{req.width, req.height}).second, "Unique codec stream");
                     ++configured;
@@ -44,6 +45,10 @@ struct Pump {
                             (req.data[2] == 1 || (req.data[2] == 0 && req.data[3] == 1)),
                             "Guest copied the access unit at the requested offset");
                         Require(stream.token || (req.flags & WA_CODEC_KEY_FRAME), "First AU is a key frame");
+                        if (in_band && !stream.token) {
+                            Require(req.byte_size > 7 && (req.data[4] & 31) == 7,
+                                "First AVC access unit carries its SPS");
+                        }
                         Event({id, WA_CODEC_DECODED, stream.width, stream.height,
                                req.timestamp_us, ++stream.token});
                         ++decoded;
@@ -152,7 +157,7 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
 
 int main(int argc, char** argv) try {
     Require(argc == 6, "Expected upstream/fallback DEX, framework resources, and ARM64/ARMv7 APKs");
-    Run(argv + 1, argv[4], "", WA_CODEC_H264, WA_CODEC_PARAMETER_SETS, true);
+    Run(argv + 1, argv[4], "", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
     for (const auto* apk : {argv[4], argv[5]}) {
         Run(argv + 1, apk, "$NdkAvc", WA_CODEC_H264, WA_CODEC_AVCC, false);

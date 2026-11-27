@@ -216,6 +216,10 @@ frameworks/base/core/java/android/widget/WrapperListAdapter.java
 # Embedded widgets and input method client
 frameworks/base/core/java/android/view/inputmethod/InputMethodManager.java
 frameworks/base/core/java/android/view/inputmethod/CompletionInfo.java
+frameworks/base/core/java/android/view/inputmethod/CursorAnchorInfo.java
+frameworks/base/core/java/android/view/inputmethod/EditorBoundsInfo.java
+frameworks/base/core/java/android/view/inputmethod/SparseRectFArray.java
+frameworks/base/core/java/android/view/inputmethod/TextAppearanceInfo.java
 frameworks/base/core/java/android/widget/RemoteCollectionItemsAdapter.java
 frameworks/base/core/java/android/widget/RemoteViews.java
 
@@ -635,6 +639,14 @@ frameworks/base/media/java/android/media/VolumeAutomation.java
 frameworks/base/media/java/android/media/VolumeShaper.java
 frameworks/base/media/java/android/media/metrics/LogSessionId.java
 frameworks/base/core/java/android/media/Image.java
+frameworks/base/opengl/java/android/opengl/EGL14.java
+frameworks/base/opengl/java/android/opengl/EGLConfig.java
+frameworks/base/opengl/java/android/opengl/EGLContext.java
+frameworks/base/opengl/java/android/opengl/EGLDisplay.java
+frameworks/base/opengl/java/android/opengl/EGLObjectHandle.java
+frameworks/base/opengl/java/android/opengl/EGLSurface.java
+frameworks/base/opengl/java/android/opengl/GLES11Ext.java
+frameworks/base/opengl/java/android/opengl/GLES20.java
 
 # Activity overlays, menus and software-backed surfaces.
 frameworks/base/core/java/android/app/ActionBar.java
@@ -1869,3 +1881,4 @@ patches/1187-embedded-sensor-manager.patch
 patches/1188-embedded-sqlite-sort-keys.patch
 patches/1189-bulk-json-string-scan.patch
 patches/1190-bulk-json-string-output.patch
+patches/1191-embedded-offscreen-egl.patch

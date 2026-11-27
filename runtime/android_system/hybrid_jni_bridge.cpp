@@ -204,16 +204,22 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
             auto& thunk = thunks[i];
             thunk = {this, static_cast<uint16_t>(i), vm};
             const auto slot = static_cast<Slot>(i);
-            // Buffer access and primitive-array copies cannot call back into
-            // Java. They can finish during a native-only scheduler turn.
-            const bool buffer_access = !vm &&
+            // These JNI operations touch VM-owned storage and references without
+            // invoking managed code. Let them finish during a native-only turn.
+            const bool leaf = vm ? i == 6 /* GetEnv */ :
                 ((slot >= Slot::NewBooleanArray && slot <= Slot::SetDoubleArrayRegion) ||
+                 (slot >= Slot::NewString && slot <= Slot::ReleaseStringUTFChars) ||
+                 (slot >= Slot::GetObjectField && slot <= Slot::SetDoubleField) ||
+                 slot == Slot::NewLocalRef || slot == Slot::DeleteLocalRef ||
+                 slot == Slot::NewGlobalRef || slot == Slot::DeleteGlobalRef ||
+                 slot == Slot::IsSameObject || slot == Slot::ExceptionCheck ||
+                 slot == Slot::GetJavaVM ||
                  slot == Slot::GetArrayLength || slot == Slot::GetPrimitiveArrayCritical ||
                  slot == Slot::ReleasePrimitiveArrayCritical || slot == Slot::GetDirectBufferCapacity ||
                  slot == Slot::GetDirectBufferAddress);
             uint64_t address;
             CheckGuest(dbt::RegisterHost(dbt, vm ? "JavaVM" : "JNIEnv", names[i], Trampoline,
-                                        &thunk, false, &address, !buffer_access));
+                                        &thunk, false, &address, !leaf));
 #ifdef __EMSCRIPTEN__
             if (!vm) {
                 if (slot == Slot::IsSameObject || slot == Slot::DeleteLocalRef ||

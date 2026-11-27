@@ -231,23 +231,32 @@ bool TransferEvent(wa_host_call_ctx_t& ctx, int descriptor, uint64_t address, ui
         while (value >= UINT64_MAX - event->count)
             if (!wait(WaitKind::EventWrite))
                 return true;
-        if (value && !event->count) {
-            const char token = 1;
-            if (::write(event->notification, &token, 1) != 1) {
-                PosixResult(ctx, -1);
-                return true;
+        bool notify_epoll = !event->count;
+#ifdef __EMSCRIPTEN__
+        // A different producer can queue work while the notification is readable.
+        // Keep its dependency on the reactor in that case as well.
+        notify_epoll |= dbt.bionic->browser_network;
+#endif
+        if (value) {
+            if (!event->count) {
+                const char token = 1;
+                if (::write(event->notification, &token, 1) != 1) {
+                    PosixResult(ctx, -1);
+                    return true;
+                }
+                Wake(dbt, WaitKind::Io, 0);
             }
-            // Wake poll callers and only the epoll sets watching this event.
-            Wake(dbt, WaitKind::Io, 0);
-            for (const auto& [fd, entry] : dbt.bionic->descriptors) {
-                if (!entry.epoll) continue;
-                constexpr uint32_t input = 0x001; // EPOLLIN.
-                for (const auto& [watched_fd, interest] : entry.epoll->interests) {
-                    if (!interest.enabled || !(interest.events & input)) continue;
-                    const auto watched = dbt.bionic->descriptors.find(watched_fd);
-                    if (watched != dbt.bionic->descriptors.end() && watched->second.event == event) {
-                        Wake(dbt, WaitKind::Epoll, entry.epoll->id);
-                        break;
+            if (notify_epoll) {
+                for (const auto& [fd, entry] : dbt.bionic->descriptors) {
+                    if (!entry.epoll) continue;
+                    constexpr uint32_t input = 0x001; // EPOLLIN.
+                    for (const auto& [watched_fd, interest] : entry.epoll->interests) {
+                        if (!interest.enabled || !(interest.events & input)) continue;
+                        const auto watched = dbt.bionic->descriptors.find(watched_fd);
+                        if (watched != dbt.bionic->descriptors.end() && watched->second.event == event) {
+                            Wake(dbt, WaitKind::Epoll, entry.epoll->id);
+                            break;
+                        }
                     }
                 }
             }
@@ -295,6 +304,8 @@ template <Io op, bool Checked = false> void Transfer(wa_host_call_ctx_t& ctx) {
         do {
             result = read ? ::read(fd, bytes.data(), size) : ::write(fd, bytes.data(), size);
         } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !read));
+        if constexpr (!read)
+            if (result > 0) WakeLocalReaders(*ctx.dbt, descriptor);
     }
     PosixResult(ctx, result);
     if constexpr (read)
@@ -327,6 +338,8 @@ template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) {
     do {
         result = Read ? readv(fd, vectors.data(), count) : writev(fd, vectors.data(), count);
     } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !Read));
+    if constexpr (!Read)
+        if (result > 0) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
     PosixResult(ctx, result);
     if constexpr (Read) {
         auto remaining = std::max<ssize_t>(0, result);
@@ -1081,6 +1094,14 @@ void Close(wa_host_call_ctx_t& ctx) {
     PosixResult(ctx, CloseFd(*ctx.dbt, static_cast<int32_t>(ctx.args[0])));
 }
 
+void CopyDescriptorState(wa_dbt& dbt, int source, int target) {
+    auto& destination = dbt.bionic->descriptors.at(target);
+    auto copy = dbt.bionic->descriptors.at(source);
+    copy.host = destination.host;
+    copy.owned = destination.owned;
+    destination = std::move(copy);
+}
+
 template <bool Exact, bool Flags = false> void DuplicateFd(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const auto source = static_cast<int32_t>(ctx.args[0]);
@@ -1097,27 +1118,24 @@ template <bool Exact, bool Flags = false> void DuplicateFd(wa_host_call_ctx_t& c
         if (target != source) {
             auto& descriptors = dbt.bionic->descriptors;
             auto entry = descriptors.find(target);
-            const auto epoll = EpollFor(dbt, source);
             // Never overwrite an original host standard descriptor.
             if (entry != descriptors.end() && entry->second.host >= 3 && !entry->second.event) {
                 if (dup2(fd, entry->second.host) < 0)
                     return PosixResult(ctx, -1);
-                entry->second.event = EventFor(dbt, source);
-                entry->second.epoll = epoll;
             } else {
                 const auto copy = dup(fd);
                 if (copy < 0)
                     return PosixResult(ctx, -1);
-                const auto event = EventFor(dbt, source);
                 try {
                     if (entry != descriptors.end() && entry->second.owned)
                         close(entry->second.host);
-                    descriptors.insert_or_assign(target, GuestDescriptor{copy, true, event, epoll});
+                    descriptors.insert_or_assign(target, GuestDescriptor{copy, true, {}});
                 } catch (...) {
                     close(copy);
                     throw;
                 }
             }
+            CopyDescriptorState(dbt, source, target);
             RemoveEpollInterests(dbt, target);
             if constexpr (Flags) {
                 if (flags && fcntl(HostFd(dbt, target), F_SETFD, FD_CLOEXEC) < 0)
@@ -1127,10 +1145,7 @@ template <bool Exact, bool Flags = false> void DuplicateFd(wa_host_call_ctx_t& c
         ctx.ret0 = target;
     } else {
         const auto copy = AdoptFd(dbt, dup(fd));
-        if (copy >= 0) {
-            dbt.bionic->descriptors.at(copy).event = EventFor(dbt, source);
-            dbt.bionic->descriptors.at(copy).epoll = EpollFor(dbt, source);
-        }
+        if (copy >= 0) CopyDescriptorState(dbt, source, copy);
         PosixResult(ctx, copy);
     }
 }
@@ -1187,10 +1202,7 @@ void Fcntl(wa_host_call_ctx_t& ctx) {
             return Fail(ctx, EINVAL);
         const auto copy =
             AdoptFd(dbt, fcntl(fd, ctx.args[1] ? F_DUPFD_CLOEXEC : F_DUPFD, 0), true, value);
-        if (copy >= 0) {
-            dbt.bionic->descriptors.at(copy).event = EventFor(dbt, ctx.args[0]);
-            dbt.bionic->descriptors.at(copy).epoll = EpollFor(dbt, ctx.args[0]);
-        }
+        if (copy >= 0) CopyDescriptorState(dbt, ctx.args[0], copy);
         PosixResult(ctx, copy);
         break;
     }

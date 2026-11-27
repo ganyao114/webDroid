@@ -75,12 +75,14 @@ constexpr uint64_t kBrowserJitCheckInterval = 4096;
 constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
 constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
 constexpr auto kRecentEpollActivity = std::chrono::seconds(1);
+constexpr auto kRecentWorkerWake = std::chrono::milliseconds(100);
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
 constexpr unsigned kIoBurstSlices = 32;
 #endif
 constexpr unsigned kConsecutiveBoosts = 8;
 constexpr auto kIoPollInterval = std::chrono::milliseconds(2);
+constexpr auto kShortConditionWait = std::chrono::seconds(2);
 constexpr uint64_t kCallBudget = 10'000'000;
 constexpr uint64_t kInitializerBudget = 50'000'000;
 // Managed callers can synchronously initialize large native libraries and assets.
@@ -381,6 +383,51 @@ bool ExecuteArm64Aes(uint32_t word, Arm64State& state) {
     wasm_v128_store(state.q[output], result);
     return true;
 }
+
+bool ExecuteArm64Vector(uint32_t word, Arm64State& state, ExecutionMemory& memory,
+                        rt::frontend::StepResult& step) {
+    const unsigned dest = word & 31, source = (word >> 5) & 31;
+    const unsigned operand = (word >> 16) & 31;
+    switch (word & 0xffe0fc00u) {
+    case 0x4ea01c00u: // ORR Vd.16B, Vn.16B, Vm.16B
+        wasm_v128_store(state.q[dest],
+                        wasm_v128_or(wasm_v128_load(state.q[source]), wasm_v128_load(state.q[operand])));
+        return true;
+    case 0x6e201c00u: // EOR Vd.16B, Vn.16B, Vm.16B
+        wasm_v128_store(state.q[dest],
+                        wasm_v128_xor(wasm_v128_load(state.q[source]), wasm_v128_load(state.q[operand])));
+        return true;
+    case 0x4e001c00u: { // INS Vd.S[lane], Wn
+        if ((operand & 7) != 4) return false;
+        const uint32_t value = source == 31 ? 0 : static_cast<uint32_t>(state.gprs[source]);
+        std::memcpy(reinterpret_cast<uint8_t*>(state.q[dest]) + (operand >> 3) * sizeof(value),
+                    &value, sizeof(value));
+        return true;
+    }
+    default:
+        break;
+    }
+
+    // LD1/ST1 for a single 16-byte vector with an immediate post-increment.
+    if ((word & 0xffbff000u) != 0x4c9f7000u) return false;
+    const bool load = word & (1u << 22);
+    const auto address = state.gprs[source];
+    std::array<uint8_t, 16> data;
+    if (!load) std::memcpy(data.data(), state.q[dest], data.size());
+    const auto access = load ? ExecutionMemory::Read(&memory, address, data, false) :
+        ExecutionMemory::Write(&memory, address, data, false);
+    if (access.status != AccessStatus::Completed) {
+        state.reservation_valid = 0;
+        step.kind = StepKind::Fault;
+        step.fault_address = access.fault_address;
+        return true;
+    }
+    if (load) std::memcpy(state.q[dest], data.data(), data.size());
+    else state.reservation_valid = 0;
+    state.gprs[source] += data.size();
+    step.code_changed = access.code_changed;
+    return true;
+}
 #endif
 
 // These instructions are already validated by SwiftVM's decoder.
@@ -626,7 +673,14 @@ bool ExecuteArm64Fast(const Arm64Decoded& decoded, Arm64State& state, ExecutionM
         step.code_changed = access.code_changed;
         break;
     }
-    default: return false;
+    default:
+#ifdef __EMSCRIPTEN__
+        if (!ExecuteArm64Vector(word, state, memory, step)) return false;
+        if (step.kind == StepKind::Fault) return true;
+        break;
+#else
+        return false;
+#endif
     }
     step.instructions = 1;
     step.decoded_bytes = 4;
@@ -1334,6 +1388,9 @@ bool ExpireWaits(wa_dbt& dbt) {
 #endif
     const auto expire = [&](GuestThread& thread) {
         auto& wait = thread.wait;
+#ifdef __EMSCRIPTEN__
+        if (wait.short_condition && !wait.error) timed_condition = true;
+#endif
         if (wait.ready) return;
 #ifdef __EMSCRIPTEN__
         if (probe && wait.kind == WaitKind::Dns && BrowserDnsReady(thread.dns_request)) {
@@ -1359,7 +1416,7 @@ bool ExpireWaits(wa_dbt& dbt) {
         if (wait.deadline <= now) {
             wait.ready = true;
             wait.error = GuestErrno(ETIMEDOUT);
-        } else if (wait.kind == WaitKind::Cond && wait.deadline - now <= std::chrono::seconds(2)) {
+        } else if (wait.kind == WaitKind::Cond && wait.deadline - now <= kShortConditionWait) {
             timed_condition = true;
         }
     };
@@ -1688,6 +1745,17 @@ Deadline wa::dbt::NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks) {
     return wakeup;
 }
 
+#ifdef __EMSCRIPTEN__
+bool wa::dbt::HasReactorDeadline(const wa_dbt& dbt, Deadline now) {
+    const auto pending = [now](const GuestThread& thread) {
+        return thread.wait.reactor_condition && !thread.wait.ready && thread.wait.deadline > now;
+    };
+    return pending(dbt.bionic->main) || std::ranges::any_of(dbt.bionic->threads, [&](const auto& entry) {
+        return pending(entry.second);
+    });
+}
+#endif
+
 bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_callbacks,
                              [[maybe_unused]] Deadline deadline) {
     struct RestoreCallbacks {
@@ -1730,7 +1798,40 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
 #endif
 #ifdef __EMSCRIPTEN__
-    if (state.browser_network && !io_only && caller_wait && state.expedited_slices < expedited_limit) {
+    bool deadline_dependency = false;
+    if (state.browser_network && timed_condition && state.expedited_slices < expedited_limit) {
+        const auto now = Clock::now();
+        auto earliest = kNoDeadline;
+        const auto consider = [&](const GuestThread& waiter) {
+            const auto& condition = waiter.wait;
+            if (!condition.short_condition || condition.error || condition.deadline >= earliest) return;
+            auto worker = state.threads.find(condition.ready ? waiter.id : condition.wake_dependency);
+            if (worker != state.threads.end() && worker->second.wait.kind == WaitKind::Mutex &&
+                !worker->second.wait.ready) {
+                const auto mutex = state.mutexes.find(worker->second.wait.address);
+                if (mutex != state.mutexes.end()) worker = state.threads.find(mutex->second.owner);
+            }
+            if (worker == state.threads.end() || !runnable(worker->second)) return;
+            earliest = condition.deadline;
+            next = worker;
+        };
+        consider(state.main);
+        for (const auto& [id, thread] : state.threads) consider(thread);
+        const auto relay = select(state.last_signaled, [&](const GuestThread& worker) {
+            return worker.notification_deadline > now && worker.notification_deadline <= earliest &&
+                   worker.notification_deadline != kNoDeadline;
+        });
+        if (relay != state.threads.end() && (next == state.threads.end() || !next->second.wait.ready)) {
+            next = relay;
+        }
+        if (next != state.threads.end() && earliest != kNoDeadline &&
+            (next->second.notification_deadline <= now || earliest < next->second.notification_deadline)) {
+            next->second.notification_deadline = earliest;
+        }
+        deadline_dependency = next != state.threads.end();
+    }
+    if (next == state.threads.end() && state.browser_network && !io_only && caller_wait &&
+        state.expedited_slices < expedited_limit) {
         uint64_t dependency = 0;
         if (caller_wait->kind == WaitKind::Join) {
             dependency = caller_wait->address;
@@ -1746,23 +1847,30 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         (state.signaled_pending || timed_condition || io_only)) {
 #ifdef __EMSCRIPTEN__
         if (state.browser_network) {
-            next = select(state.last_signaled, [](const GuestThread& thread) {
-                return thread.epoll_notified && (thread.wait.kind == WaitKind::None || ReadyPoll(thread));
-            });
-            if (next == state.threads.end() && timed_condition) {
-                // An event loop can carry work for a short condition wait
-                // while it is already runnable or servicing other descriptors.
-                const auto now = Clock::now();
-                next = select(state.last_signaled, [now](const GuestThread& thread) {
-                    return (thread.wait.kind == WaitKind::Epoll && ReadyPoll(thread)) ||
-                        (thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now));
+            if (timed_condition && HasReactorDeadline(dbt, Clock::now())) {
+                // A running reactor can accept a task without a new fd notification.
+                next = select(state.last_signaled, [](const GuestThread& thread) {
+                    return thread.epoll_wait_set &&
+                        (thread.wait.kind == WaitKind::None || thread.wait.kind == WaitKind::Epoll);
+                });
+                deadline_dependency = next != state.threads.end();
+            }
+            if (next == state.threads.end()) {
+                next = select(state.last_signaled, [](const GuestThread& thread) {
+                    if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
+                    return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices);
                 });
             }
-            if (next == state.threads.end()) next = select(state.last_signaled, ReadyPoll);
+            if (next == state.threads.end() && timed_condition) {
+                // A reactor may already be running when the work is posted.
+                const auto now = Clock::now();
+                next = select(state.last_signaled, [now](const GuestThread& thread) {
+                    return thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now);
+                });
+            }
             if (next == state.threads.end() && io_only) {
                 next = select(state.last_signaled, [](const GuestThread& thread) {
-                    return (thread.wait.ready && !thread.wait.error && IsIoWait(thread.wait.kind)) ||
-                        (thread.wait.kind == WaitKind::None && thread.io_burst && thread.io_burst_slices);
+                    return thread.wait.ready && !thread.wait.error && IsIoWait(thread.wait.kind);
                 });
                 if (next == state.threads.end()) return false;
             }
@@ -1850,7 +1958,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
 #ifdef __EMSCRIPTEN__
     if (state.browser_network)
-        quantum = kBrowserTimeSlice;
+        quantum = expedited && (deadline_dependency || thread.io_burst)
+            ? kTimedWakeTimeSlice : kBrowserTimeSlice;
     else if (expedited && thread.io_burst_slices && timed_condition)
         quantum = kTimedWakeTimeSlice;
 #endif
@@ -1863,7 +1972,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         int32_t status;
 #ifdef __EMSCRIPTEN__
         const auto slice_start = Clock::now();
-        const bool active_io = thread.io_burst ||
+        const bool active_io = deadline_dependency || thread.io_burst ||
             (timed_condition && RecentlyPolledEpoll(thread, slice_start));
         const auto slice_deadline = state.browser_network
             ? std::min(deadline, slice_start + (expedited && active_io
@@ -1917,7 +2026,32 @@ void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
 int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
     auto& thread = *dbt.running;
     auto& wait = thread.wait;
-    if (wait.kind == WaitKind::None) wait = {kind, address, deadline};
+    if (wait.kind == WaitKind::None) {
+        wait = {kind, address, deadline};
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network && kind == WaitKind::Cond && deadline != kNoDeadline) {
+            const auto now = Clock::now();
+            wait.short_condition = deadline > now && deadline - now <= kShortConditionWait;
+            wait.reactor_condition = wait.short_condition && deadline - now >= std::chrono::milliseconds(250);
+            if (wait.short_condition) {
+                // The reactor may have dispatched work before the producer parked.
+                const auto promote = [&](auto&& self, const GuestThread& source, Deadline since, unsigned depth) -> void {
+                    for (const auto& notice : source.worker_notifications) {
+                        if (!notice.worker || notice.time < since) break;
+                        auto* target = FindThread(dbt, notice.worker);
+                        if (!target || target == &thread || target->exited) continue;
+                        if (&source == &thread && !wait.wake_dependency) wait.wake_dependency = target->id;
+                        if (target->notification_deadline <= now) target->notification_deadline = kNoDeadline;
+                        target->notification_deadline = std::min(target->notification_deadline, deadline);
+                        if (depth) self(self, *target, notice.time, depth - 1);
+                    }
+                };
+                promote(promote, thread, now - kRecentWorkerWake, 2);
+                thread.worker_notifications = {};
+            }
+        }
+#endif
+    }
     if (wait.kind != kind || wait.address != address) return GuestErrno(EDEADLK);
     ExpireWaits(dbt);
     if (!wait.ready) {

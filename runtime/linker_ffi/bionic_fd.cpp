@@ -68,6 +68,15 @@ void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t de
         else
             close(write_end);
         if (first >= 0 && second >= 0) {
+#ifdef __EMSCRIPTEN__
+            if (dbt.bionic->browser_network) {
+                const auto id = dbt.bionic->next_event++;
+                dbt.bionic->descriptors.at(first).pipe_id = id;
+                auto& peer = dbt.bionic->descriptors.at(second);
+                peer.pipe_id = id;
+                peer.second_endpoint = true;
+            }
+#endif
             const int32_t result[] = {first, second};
             GuestMemory(ctx).Write(destination, result, sizeof(result));
             return;
@@ -86,6 +95,27 @@ void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t de
         CloseFd(dbt, first);
     Fail(ctx, error);
 }
+
+#ifdef __EMSCRIPTEN__
+void WakeLocalReaders(wa_dbt& dbt, int descriptor) {
+    const auto& descriptors = dbt.bionic->descriptors;
+    const auto source = descriptors.find(descriptor);
+    if (source == descriptors.end() || !source->second.pipe_id) return;
+    constexpr uint32_t input = 0x001; // EPOLLIN.
+    for (const auto& [fd, entry] : descriptors) {
+        if (!entry.epoll) continue;
+        for (const auto& [watched, interest] : entry.epoll->interests) {
+            if (!interest.enabled || !(interest.events & input)) continue;
+            const auto peer = descriptors.find(watched);
+            if (peer != descriptors.end() && peer->second.pipe_id == source->second.pipe_id &&
+                peer->second.second_endpoint != source->second.second_endpoint) {
+                Wake(dbt, WaitKind::Epoll, entry.epoll->id);
+                break;
+            }
+        }
+    }
+}
+#endif
 
 std::shared_ptr<GuestEvent> EventFor(const wa_dbt& dbt, int descriptor) {
     const auto found = dbt.bionic->descriptors.find(descriptor);

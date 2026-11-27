@@ -81,6 +81,7 @@ function webSocketReader(onMessage, onControl, fail) {
 function proxyClient(ws, head, done) {
   const sockets = new Map();
   const dns = new Set();
+  const lookups = new Map();
   let closing = false;
 
   function disconnect(payload) {
@@ -92,6 +93,7 @@ function proxyClient(ws, head, done) {
     }
     sockets.clear();
     dns.clear();
+    lookups.clear();
     if (payload) {
       ws.end(webSocketFrame(8, payload));
       ws.setTimeout(1000, () => ws.destroy());
@@ -153,7 +155,14 @@ function proxyClient(ws, head, done) {
   function resolve(id, target) {
     if (dns.size >= maxDnsRequests) return error(id, Errno.EAGAIN);
     dns.add(id);
-    void lookup(target.host, { all: true, family: target.family }).then(addresses => {
+    const key = `${target.family}:${target.host.toLowerCase()}`;
+    let pending = lookups.get(key);
+    if (!pending) {
+      pending = lookup(target.host, { all: true, family: target.family })
+        .finally(() => lookups.delete(key));
+      lookups.set(key, pending);
+    }
+    void pending.then(addresses => {
       const ips = [...new Set(addresses.map(item => item.address))].slice(0, maxDnsAddresses);
       send(Net.DNS_RESULT, id, wireBytes(ips.join('\n')));
     }, cause => error(id, cause.code === 'ENOTFOUND' ? Errno.ENOENT : Errno[cause.code] ?? Errno.EIO))

@@ -1,0 +1,420 @@
+--- a/frameworks/base/opengl/java/android/opengl/EGL14.java
++++ b/frameworks/base/opengl/java/android/opengl/EGL14.java
+@@ -26,0 +27,5 @@
++
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Map;
++import java.util.Set;
+@@ -151,3 +156,100 @@
+-    native private static void _nativeClassInit();
+-    static {
+-        _nativeClassInit();
++    // The embedded compositor owns the video images. A headless EGL context gives
++    // SurfaceTexture clients a texture name without allocating a window or resizing the canvas.
++    private static final EGLDisplay EMBEDDED_DISPLAY = new EGLDisplay(1);
++    private static final EGLConfig EMBEDDED_CONFIG = new EGLConfig(2);
++    private static final Map<EGLContext, Context> sContexts = new HashMap<>();
++    private static final Map<EGLSurface, Pbuffer> sSurfaces = new HashMap<>();
++    private static final ThreadLocal<Binding> sBinding = ThreadLocal.withInitial(Binding::new);
++    private static long sNextHandle = 3;
++    private static boolean sInitialized;
++
++    private static final class Context {
++        Thread owner;
++        int nextTexture = 1;
++        final Set<Integer> textures = new HashSet<>();
++    }
++
++    private static final class Pbuffer {
++        Thread owner;
++    }
++
++    private static final class Binding {
++        EGLContext handle = EGL_NO_CONTEXT;
++        Context context;
++        Pbuffer draw, read;
++        int eglError = EGL_SUCCESS;
++        int glError = GLES20.GL_NO_ERROR;
++
++        void clear() {
++            if (context != null) context.owner = null;
++            if (draw != null) draw.owner = null;
++            if (read != null) read.owner = null;
++            handle = EGL_NO_CONTEXT;
++            context = null;
++            draw = read = null;
++        }
++    }
++
++    private static boolean error(int error) {
++        sBinding.get().eglError = error;
++        return false;
++    }
++
++    private static boolean validDisplay(EGLDisplay display) {
++        if (!EMBEDDED_DISPLAY.equals(display)) return error(EGL_BAD_DISPLAY);
++        return sInitialized || error(EGL_NOT_INITIALIZED);
++    }
++
++    private static boolean validConfig(EGLDisplay display, EGLConfig config) {
++        return validDisplay(display) && (EMBEDDED_CONFIG.equals(config) || error(EGL_BAD_CONFIG));
++    }
++
++    private static boolean range(int length, int offset, int count) {
++        return offset >= 0 && count >= 0 && offset <= length - count;
++    }
++
++    private static void checkArray(int length, int offset, int count) {
++        if (!range(length, offset, count)) throw new IllegalArgumentException("Invalid EGL array range");
++    }
++
++    // Return the exclusive end of the EGL attribute pairs.
++    private static int attributesEnd(int[] attributes, int offset) {
++        if (attributes == null) return offset;
++        for (int i = offset; range(attributes.length, i, 1); i += 2) {
++            if (attributes[i] == EGL_NONE) return i;
++        }
++        throw new IllegalArgumentException("Unterminated EGL attributes");
++    }
++
++    static int embeddedGlError() {
++        Binding binding = sBinding.get();
++        int error = binding.glError;
++        binding.glError = GLES20.GL_NO_ERROR;
++        return error;
++    }
++
++    static void embeddedTextures(int count, int[] textures, int offset, boolean generate) {
++        Binding binding = sBinding.get();
++        if (count < 0) {
++            binding.glError = GLES20.GL_INVALID_VALUE;
++            return;
++        }
++        if (textures == null || !range(textures.length, offset, count)) {
++            throw new IllegalArgumentException("Invalid texture array range");
++        }
++        Context context = binding.context;
++        if (context == null) {
++            binding.glError = GLES20.GL_INVALID_OPERATION;
++            return;
++        }
++        for (int i = 0; i < count; i++) {
++            if (generate) {
++                int name;
++                do {
++                    name = context.nextTexture++;
++                } while (name == 0 || !context.textures.add(name));
++                textures[offset + i] = name;
++            } else {
++                context.textures.remove(textures[offset + i]);
++            }
++        }
+@@ -157,2 +259,7 @@
+-    public static native int eglGetError(
+-    );
++    public static int eglGetError(
++    ) {
++        Binding binding = sBinding.get();
++        int error = binding.eglError;
++        binding.eglError = EGL_SUCCESS;
++        return error;
++    }
+@@ -162 +269 @@
+-    public static native EGLDisplay eglGetDisplay(
++    public static EGLDisplay eglGetDisplay(
+@@ -164 +271,3 @@
+-    );
++    ) {
++        return eglGetDisplay((long) display_id);
++    }
+@@ -170 +279 @@
+-    public static native EGLDisplay eglGetDisplay(
++    public static EGLDisplay eglGetDisplay(
+@@ -172 +281,5 @@
+-    );
++    ) {
++        if (display_id == EGL_DEFAULT_DISPLAY) return EMBEDDED_DISPLAY;
++        error(EGL_BAD_PARAMETER);
++        return EGL_NO_DISPLAY;
++    }
+@@ -176 +289 @@
+-    public static native boolean eglInitialize(
++    public static synchronized boolean eglInitialize(
+@@ -182 +295,9 @@
+-    );
++    ) {
++        if (!EMBEDDED_DISPLAY.equals(dpy)) return error(EGL_BAD_DISPLAY);
++        if (major != null) checkArray(major.length, majorOffset, 1);
++        if (minor != null) checkArray(minor.length, minorOffset, 1);
++        sInitialized = true;
++        if (major != null) major[majorOffset] = 1;
++        if (minor != null) minor[minorOffset] = 4;
++        return true;
++    }
+@@ -186 +307 @@
+-    public static native boolean eglTerminate(
++    public static synchronized boolean eglTerminate(
+@@ -188 +309,8 @@
+-    );
++    ) {
++        if (!validDisplay(dpy)) return false;
++        sInitialized = false;
++        sContexts.clear();
++        sSurfaces.clear();
++        sBinding.get().clear();
++        return true;
++    }
+@@ -192 +320 @@
+-    public static native String eglQueryString(
++    public static synchronized String eglQueryString(
+@@ -195 +323,12 @@
+-    );
++    ) {
++        if (!validDisplay(dpy)) return null;
++        switch (name) {
++            case EGL_VENDOR: return "WasmAndroid";
++            case EGL_VERSION: return "1.4";
++            case EGL_EXTENSIONS: return "EGL_KHR_surfaceless_context";
++            case EGL_CLIENT_APIS: return "OpenGL_ES";
++            default:
++                error(EGL_BAD_PARAMETER);
++                return null;
++        }
++    }
+@@ -198 +337 @@
+-    public static native boolean eglGetConfigs(
++    public static boolean eglGetConfigs(
+@@ -205 +344,4 @@
+-    );
++    ) {
++        return eglChooseConfig(dpy, null, 0, configs, configsOffset, config_size,
++                num_config, num_configOffset);
++    }
+@@ -209 +351 @@
+-    public static native boolean eglChooseConfig(
++    public static synchronized boolean eglChooseConfig(
+@@ -218 +360,40 @@
+-    );
++    ) {
++        if (!validDisplay(dpy)) return false;
++        if (num_config == null) throw new IllegalArgumentException("Missing EGL config count");
++        checkArray(num_config.length, num_configOffset, 1);
++        if (configs != null) checkArray(configs.length, configsOffset, config_size);
++        boolean matches = true;
++        int end = attributesEnd(attrib_list, attrib_listOffset);
++        for (int i = attrib_listOffset; i < end; i += 2) {
++            int attribute = attrib_list[i];
++            int value = attrib_list[i + 1];
++            if (value == -1) continue; // EGL_DONT_CARE
++            switch (attribute) {
++                case EGL_RED_SIZE:
++                case EGL_GREEN_SIZE:
++                case EGL_BLUE_SIZE:
++                case EGL_ALPHA_SIZE:
++                    matches &= value >= 0 && value <= 8;
++                    break;
++                case EGL_DEPTH_SIZE:
++                case EGL_STENCIL_SIZE:
++                    matches &= value == 0;
++                    break;
++                case EGL_CONFIG_CAVEAT:
++                    matches &= value == EGL_NONE;
++                    break;
++                case EGL_SURFACE_TYPE:
++                    matches &= (value & ~EGL_PBUFFER_BIT) == 0;
++                    break;
++                case EGL_RENDERABLE_TYPE:
++                    matches &= (value & ~EGL_OPENGL_ES2_BIT) == 0;
++                    break;
++                default:
++                    return error(EGL_BAD_ATTRIBUTE);
++            }
++        }
++        int count = matches && (configs == null || config_size > 0) ? 1 : 0;
++        if (count != 0 && configs != null) configs[configsOffset] = EMBEDDED_CONFIG;
++        num_config[num_configOffset] = count;
++        return true;
++    }
+@@ -282,6 +463,22 @@
+-    public static native EGLSurface eglCreatePbufferSurface(
+-        EGLDisplay dpy,
+-        EGLConfig config,
+-        int[] attrib_list,
+-        int offset
+-    );
++    public static synchronized EGLSurface eglCreatePbufferSurface(
++        EGLDisplay dpy,
++        EGLConfig config,
++        int[] attrib_list,
++        int offset
++    ) {
++        if (!validConfig(dpy, config)) return EGL_NO_SURFACE;
++        int end = attributesEnd(attrib_list, offset);
++        for (int i = offset; i < end; i += 2) {
++            if (attrib_list[i] != EGL_WIDTH && attrib_list[i] != EGL_HEIGHT) {
++                error(EGL_BAD_ATTRIBUTE);
++                return EGL_NO_SURFACE;
++            }
++            if (attrib_list[i + 1] < 0) {
++                error(EGL_BAD_PARAMETER);
++                return EGL_NO_SURFACE;
++            }
++        }
++        EGLSurface surface = new EGLSurface(sNextHandle++);
++        sSurfaces.put(surface, new Pbuffer());
++        return surface;
++    }
+@@ -302 +499 @@
+-    public static native boolean eglDestroySurface(
++    public static synchronized boolean eglDestroySurface(
+@@ -305 +502,3 @@
+-    );
++    ) {
++        return validDisplay(dpy) && (sSurfaces.remove(surface) != null || error(EGL_BAD_SURFACE));
++    }
+@@ -335,2 +534,6 @@
+-    public static native boolean eglReleaseThread(
+-    );
++    public static synchronized boolean eglReleaseThread(
++    ) {
++        sBinding.get().clear();
++        sBinding.remove();
++        return true;
++    }
+@@ -395 +598 @@
+-    public static native EGLContext eglCreateContext(
++    public static synchronized EGLContext eglCreateContext(
+@@ -401 +604,23 @@
+-    );
++    ) {
++        if (!validConfig(dpy, config)) return EGL_NO_CONTEXT;
++        if (!EGL_NO_CONTEXT.equals(share_context)) {
++            error(EGL_BAD_MATCH);
++            return EGL_NO_CONTEXT;
++        }
++        int version = 1;
++        int end = attributesEnd(attrib_list, offset);
++        for (int i = offset; i < end; i += 2) {
++            if (attrib_list[i] != EGL_CONTEXT_CLIENT_VERSION) {
++                error(EGL_BAD_ATTRIBUTE);
++                return EGL_NO_CONTEXT;
++            }
++            version = attrib_list[i + 1];
++        }
++        if (version != 2) {
++            error(EGL_BAD_MATCH);
++            return EGL_NO_CONTEXT;
++        }
++        EGLContext context = new EGLContext(sNextHandle++);
++        sContexts.put(context, new Context());
++        return context;
++    }
+@@ -405 +630 @@
+-    public static native boolean eglDestroyContext(
++    public static synchronized boolean eglDestroyContext(
+@@ -408 +633,3 @@
+-    );
++    ) {
++        return validDisplay(dpy) && (sContexts.remove(ctx) != null || error(EGL_BAD_CONTEXT));
++    }
+@@ -412 +639 @@
+-    public static native boolean eglMakeCurrent(
++    public static synchronized boolean eglMakeCurrent(
+@@ -417 +644,30 @@
+-    );
++    ) {
++        if (!validDisplay(dpy)) return false;
++        Binding binding = sBinding.get();
++        boolean noSurfaces = EGL_NO_SURFACE.equals(draw) && EGL_NO_SURFACE.equals(read);
++        if (EGL_NO_CONTEXT.equals(ctx)) {
++            if (!noSurfaces) return error(EGL_BAD_MATCH);
++            binding.clear();
++            return true;
++        }
++        Context context = sContexts.get(ctx);
++        if (context == null) return error(EGL_BAD_CONTEXT);
++        Pbuffer drawBuffer = sSurfaces.get(draw);
++        Pbuffer readBuffer = sSurfaces.get(read);
++        if (!noSurfaces && (drawBuffer == null || readBuffer == null)) return error(EGL_BAD_SURFACE);
++        Thread thread = Thread.currentThread();
++        if ((context.owner != null && context.owner != thread)
++                || (drawBuffer != null && drawBuffer.owner != null && drawBuffer.owner != thread)
++                || (readBuffer != null && readBuffer.owner != null && readBuffer.owner != thread)) {
++            return error(EGL_BAD_ACCESS);
++        }
++        binding.clear();
++        binding.handle = ctx;
++        binding.context = context;
++        binding.draw = drawBuffer;
++        binding.read = readBuffer;
++        context.owner = thread;
++        if (drawBuffer != null) drawBuffer.owner = thread;
++        if (readBuffer != null) readBuffer.owner = thread;
++        return true;
++    }
+@@ -421,2 +677,4 @@
+-    public static native EGLContext eglGetCurrentContext(
+-    );
++    public static EGLContext eglGetCurrentContext(
++    ) {
++        return sBinding.get().handle;
++    }
+@@ -432,2 +690,4 @@
+-    public static native EGLDisplay eglGetCurrentDisplay(
+-    );
++    public static EGLDisplay eglGetCurrentDisplay(
++    ) {
++        return sBinding.get().context != null ? EMBEDDED_DISPLAY : EGL_NO_DISPLAY;
++    }
+--- a/frameworks/base/opengl/java/android/opengl/EGLConfig.java
++++ b/frameworks/base/opengl/java/android/opengl/EGLConfig.java
+@@ -25 +25 @@
+-    private EGLConfig(long handle) {
++    EGLConfig(long handle) {
+--- a/frameworks/base/opengl/java/android/opengl/GLES11Ext.java
++++ b/frameworks/base/opengl/java/android/opengl/GLES11Ext.java
+@@ -133,4 +132,0 @@
+-    native private static void _nativeClassInit();
+-    static {
+-        _nativeClassInit();
+-    }
+@@ -138,4 +134,4 @@
+-    private static final int GL_BYTE = GLES10.GL_BYTE;
+-    private static final int GL_FIXED = GLES10.GL_FIXED;
+-    private static final int GL_FLOAT = GLES10.GL_FLOAT;
+-    private static final int GL_SHORT = GLES10.GL_SHORT;
++    private static final int GL_BYTE = GLES20.GL_BYTE;
++    private static final int GL_FIXED = GLES20.GL_FIXED;
++    private static final int GL_FLOAT = GLES20.GL_FLOAT;
++    private static final int GL_SHORT = GLES20.GL_SHORT;
+--- a/frameworks/base/opengl/java/android/opengl/GLES20.java
++++ b/frameworks/base/opengl/java/android/opengl/GLES20.java
+@@ -334,4 +333,0 @@
+-    native private static void _nativeClassInit();
+-    static {
+-        _nativeClassInit();
+-    }
+@@ -620 +616 @@
+-    public static native void glDeleteTextures(
++    public static void glDeleteTextures(
+@@ -624 +620,3 @@
+-    );
++    ) {
++        EGL14.embeddedTextures(n, textures, offset, false);
++    }
+@@ -797 +795 @@
+-    public static native void glGenTextures(
++    public static void glGenTextures(
+@@ -801 +799,3 @@
+-    );
++    ) {
++        EGL14.embeddedTextures(n, textures, offset, true);
++    }
+@@ -968,2 +968,4 @@
+-    public static native int glGetError(
+-    );
++    public static int glGetError(
++    ) {
++        return EGL14.embeddedGlError();
++    }

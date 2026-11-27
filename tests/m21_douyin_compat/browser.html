@@ -94,9 +94,10 @@
   function settings(response, modified, storage) {
     if (response?.status_code !== 0) return null;
     const flags = response.player_type_v2;
+    // Match the primitive field's initializer when Gson leaves the key unset.
     return { modified, storage, decoder: flags ? {
       player: flags.player_type, h264: flags.h264_decode_type,
-      bytevc1: flags.bytevc1_decode_type,
+      bytevc1: Object.hasOwn(flags, 'bytevc1_decode_type') ? flags.bytevc1_decode_type : -1,
     } : null };
   }
   const onError = error => test.errors.push(error.stack ?? error.message);

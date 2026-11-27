@@ -106,12 +106,33 @@ function decoderBitstream(kind, flags, bytes) {
     ? bytes : undefined };
 }
 
+function inBandBitstream(kind, bytes) {
+  const spsType = kind === Codec.AVC ? 7 : 33;
+  const hasSps = units => units.some(unit => nalType(kind, unit) === spsType);
+  let units = annexBUnits(bytes);
+  let inputPrefix = 0;
+  if (!hasSps(units)) {
+    for (const prefix of [4, 2, 1]) {
+      const lengthUnits = lengthPrefixedUnits(bytes, prefix, kind);
+      if (!hasSps(lengthUnits)) continue;
+      units = lengthUnits;
+      inputPrefix = prefix;
+      break;
+    }
+  }
+  const parameterSets = units.filter(unit => {
+    const type = nalType(kind, unit);
+    return kind === Codec.AVC ? type === 7 || type === 8 : type >= 32 && type <= 34;
+  });
+  return { ...decoderBitstream(kind, CodecFlag.PARAMETER_SETS, writeUnits(parameterSets)), inputPrefix };
+}
+
 function normalizeAccessUnit(stream, bytes, key) {
-  const { kind, prefix, parameterSets } = stream;
+  const { kind, prefix, inputPrefix = prefix, parameterSets } = stream;
   if (kind !== Codec.AVC && kind !== Codec.HEVC) return { bytes, key };
   // Parse the configured format first. A valid four-byte NAL length can
   // share its prefix with a three-byte Annex B start code.
-  const lengthUnits = prefix ? lengthPrefixedUnits(bytes, prefix, kind) : [];
+  const lengthUnits = inputPrefix ? lengthPrefixedUnits(bytes, inputPrefix, kind) : [];
   const annex = lengthUnits.length ? [] : annexBUnits(bytes);
   let units = lengthUnits.length ? lengthUnits : annex;
   if (!units.length) {
@@ -136,6 +157,7 @@ export class MediaCodecBridge {
     this.events = new Ring(memory, events, 64, 32);
     this.platform = platform;
     this.decoders = new Map();
+    this.inBandConfigs = new Map();
     this.telemetry = { configured: 0, decoded: 0, presented: 0, unsupported: 0, errors: 0 };
     this.notifications = [];
     this.serial = 0;
@@ -180,6 +202,7 @@ export class MediaCodecBridge {
   }
 
   closeDecoder(id) {
+    this.inBandConfigs.delete(id);
     const entry = this.decoders.get(id);
     if (!entry) return;
     this.decoders.delete(id);
@@ -269,6 +292,11 @@ export class MediaCodecBridge {
     }
   }
 
+  startConfiguration(id, config, stream, managed) {
+    this.pending = true;
+    void this.configure(id, config, stream, managed).finally(() => { this.pending = false; });
+  }
+
   flush(id, entry, status, timestamp = 0) {
     this.pending = true;
     void entry.decoder.flush().then(
@@ -292,6 +320,7 @@ export class MediaCodecBridge {
       const action = m.u32(p), id = m.u32(p + 4), flags = m.u32(p + 12);
       const entry = this.decoders.get(id);
       if (action === CodecAction.AU && entry?.decoder.decodeQueueSize >= 8) return;
+      let consume = true;
       try {
         switch (action) {
           case CodecAction.CONFIGURE: {
@@ -306,16 +335,29 @@ export class MediaCodecBridge {
               hardwareAcceleration: 'prefer-hardware',
             };
             if (stream.description?.length) config.description = stream.description;
-            this.pending = true;
-            void this.configure(id, config, stream, !!(flags & CodecFlag.MANAGED_OUTPUT))
-              .finally(() => { this.pending = false; });
+            const managed = !!(flags & CodecFlag.MANAGED_OUTPUT);
+            if (managed && !nameLen && !len && (stream.kind === Codec.AVC || stream.kind === Codec.HEVC)) {
+              // A decoder may get its first SPS in-band. Derive the profile
+              // before asking WebCodecs to choose a platform decoder.
+              this.closeDecoder(id);
+              this.inBandConfigs.set(id, { kind: stream.kind, config });
+            } else {
+              this.startConfiguration(id, config, stream, managed);
+            }
             break;
           }
           case CodecAction.AU: {
-            if (!entry) break; // configure has already reported its fallback status
-            const size = m.u32(p + 24), duration = m.u32(p + 28);
-            const timestamp = Number(m.i64(p + 32));
+            const size = m.u32(p + 24);
             if (size > CODEC_AU_SIZE) throw new Error('Video access unit exceeds the ring slot');
+            const inBand = this.inBandConfigs.get(id);
+            if (inBand) {
+              const stream = inBandBitstream(inBand.kind, m.bytes.subarray(p + 88, p + 88 + size));
+              this.startConfiguration(id, { ...inBand.config, codec: stream.codec }, stream, true);
+              consume = false;
+              return; // Submit this access unit after the decoder is configured.
+            }
+            if (!entry) break; // configure has already reported its fallback status
+            const duration = m.u32(p + 28), timestamp = Number(m.i64(p + 32));
             if (size) {
               const data = m.bytes.slice(p + 88, p + 88 + size);
               const key = !!(flags & CodecFlag.KEY);
@@ -343,7 +385,7 @@ export class MediaCodecBridge {
         this.pending = false;
         this.fail(id, 4);
       } finally {
-        this.requests.consume();
+        if (consume) this.requests.consume();
       }
       if (this.pending || this.notifications.length) return;
     }
@@ -354,6 +396,7 @@ export class MediaCodecBridge {
   dispose() {
     this.closed = true;
     for (const id of this.decoders.keys()) this.closeDecoder(id);
+    this.inBandConfigs.clear();
     this.notifications.length = 0;
   }
 }

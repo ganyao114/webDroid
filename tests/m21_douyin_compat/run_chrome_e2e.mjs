@@ -21,8 +21,10 @@ const rateSettingsBudget = 45_000;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
-const expectedDecoder = { player: 0, h264: 1, bytevc1: 1 };
-const hasHardwareFlags = decoder => Object.entries(expectedDecoder).every(([key, value]) => decoder?.[key] === value);
+// An omitted ByteVC1 setting leaves Douyin's default in effect. The media
+// traces below verify which decoder actually played each video.
+const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 &&
+  (decoder.bytevc1 === 1 || decoder.bytevc1 === -1);
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 
@@ -136,9 +138,10 @@ async function run() {
       await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
       stopDecoderTrace = async () => {
         stopDecoderTrace = undefined;
-        await Promise.all([cdp.send('Tracing.end'),
+        const [, [traceResult]] = await Promise.all([cdp.send('Tracing.end'),
           once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10_000) })]);
         decoderTrace = undefined;
+        assert(!traceResult?.dataLossOccurred, 'Chrome dropped media trace events');
       };
     }
 
@@ -207,9 +210,11 @@ async function run() {
     const first = await playback('video 1', hardwareEnabled, undefined, async snapshot => {
       const { labels, stats, time } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
-      if (time - lastRefreshMs < 20_000 || stats?.decoded > 0 || feedText(labels).length ||
+      const retry = labels.some(({ text }) => networkErrors.has(text)) &&
+        labels.find(({ text }) => text === '重试');
+      if (time - lastRefreshMs < 20_000 || stats?.decoded > 0 || (!retry && feedText(labels).length) ||
           !labels.some(({ text }) => text === '推荐') || !labels.some(({ text }) => text === '首页')) return;
-      const refresh = labels.find(({ text }) => text === '刷新');
+      const refresh = retry || labels.find(({ text }) => text === '刷新');
       lastRefreshMs = time;
       report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
       if (refresh) {
@@ -232,8 +237,10 @@ async function run() {
     report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
     await stopDecoderTrace();
-    assert.deepEqual(candidate?.decoder, expectedDecoder, 'Saved rate settings lack the hardware decoder flags');
+    await evaluate('douyinTest.app.close()');
+    assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
     assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
+    assert.equal(report.warmNativePlayback.tlsOpenFailures, 0, 'Warm playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
     for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
       assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,
@@ -242,7 +249,6 @@ async function run() {
     assert([first, second].every(({ metrics }) => metrics.decoded > 0 && metrics.videoUploads > 0));
     assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= rateSettingsBudget,
       'Douyin did not save its rate settings within 45 seconds of the consent tap');
-    await evaluate('douyinTest.app.close()');
     assert.deepEqual(report.errors, []);
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));

@@ -628,6 +628,7 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
 #endif
         result = sendto(fd, bytes.data(), bytes.size(), MessageFlags(flags),
                         to.size ? to.data() : nullptr, to.size);
+        if (result > 0) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
     } else {
         Address from;
         uint64_t address = 0, count = 0;
@@ -1377,6 +1378,9 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
             if (!i)
                 PosixResult(ctx, received);
             return;
+        }
+        if constexpr (Send) {
+            if (received) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
         }
         if constexpr (!Send)
             message.Store(received);

@@ -161,6 +161,9 @@ void Create(wa_host_call_ctx_t& ctx) {
         throw;
     }
     if (started) {
+#ifdef __EMSCRIPTEN__
+        NoteWorkerWake(dbt, worker);
+#endif
         Yield(dbt);
     } else {
         ReleaseThread(dbt, worker);
@@ -711,6 +714,24 @@ GuestThread* FindThread(wa_dbt& dbt, uint64_t id) {
     return it == dbt.bionic->threads.end() ? nullptr : &it->second;
 }
 
+#ifdef __EMSCRIPTEN__
+void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread) {
+    auto& caller = *dbt.running;
+    if (!dbt.bionic->browser_network || &thread == &caller || !thread.cpu) return;
+    const auto now = Clock::now();
+    auto& notifications = caller.worker_notifications;
+    auto recent = std::ranges::find(notifications, thread.id, &GuestThread::Notification::worker);
+    if (recent == notifications.end()) --recent;
+    std::move_backward(notifications.begin(), recent, std::next(recent));
+    notifications.front() = {thread.id, now};
+    const auto deadline = caller.notification_deadline;
+    if (deadline != kNoDeadline && deadline > now) {
+        if (thread.notification_deadline <= now) thread.notification_deadline = kNoDeadline;
+        thread.notification_deadline = std::min(thread.notification_deadline, deadline);
+    }
+}
+#endif
+
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
     const auto wake = [&](GuestThread& thread) {
 #ifdef __EMSCRIPTEN__
@@ -720,6 +741,7 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
             thread.epoll_wait_set == address) {
             thread.epoll_notified = true;
             dbt.bionic->signaled_pending = true;
+            NoteWorkerWake(dbt, thread);
         }
 #endif
         auto& wait = thread.wait;
@@ -727,6 +749,10 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
             return false;
         wait.ready = true;
         dbt.bionic->signaled_pending = true;
+#ifdef __EMSCRIPTEN__
+        if (kind == WaitKind::Cond || kind == WaitKind::Sem || kind == WaitKind::EventRead)
+            NoteWorkerWake(dbt, thread);
+#endif
         return true;
     };
     if (wake(dbt.bionic->main) && !all)

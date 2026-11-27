@@ -235,7 +235,8 @@ class HybridNativeRuntime {
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
-        const auto burst = std::chrono::milliseconds(browser_network ? 4 : 20);
+        const auto burst = std::chrono::milliseconds(browser_network
+            ? (dbt::HasReactorDeadline(*dbt_, start) ? 9 : 5) : 20);
         constexpr unsigned slice_limit = 256;
 #else
         constexpr bool browser_network = false;
