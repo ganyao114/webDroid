@@ -9,26 +9,44 @@ import { createNetBridge } from './net_bridge.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
 let abi, compositor, access, bootCache, netBridge, viewport, startedAt, workerTimer;
+let workerMessage, workerMessageId = 0;
+const workerPumpChannel = new MessageChannel();
 
 function stopWorkerPump() {
   clearTimeout(workerTimer);
   workerTimer = undefined;
+  workerMessage = undefined;
 }
 
+function pumpWorkers() {
+  workerTimer = undefined;
+  try {
+    compositor.codec.pump();
+    const delay = abi.pumpWorkers();
+    compositor.codec.pump();
+    scheduleWorkerPump(delay);
+  } catch (error) {
+    compositor.stop();
+    self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+  }
+}
+
+workerPumpChannel.port1.onmessage = ({ data }) => {
+  if (data !== workerMessage) return;
+  workerMessage = undefined;
+  pumpWorkers();
+};
+
 function scheduleWorkerPump(delay = 0) {
-  if (workerTimer !== undefined || delay === 0x7fffffff) return;
-  workerTimer = setTimeout(() => {
+  if (workerMessage !== undefined || delay === 0x7fffffff) return;
+  if (delay <= 0) {
+    clearTimeout(workerTimer);
     workerTimer = undefined;
-    try {
-      compositor.codec.pump();
-      const delay = abi.pumpWorkers();
-      compositor.codec.pump();
-      scheduleWorkerPump(delay);
-    } catch (error) {
-      compositor.stop();
-      self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
-    }
-  }, delay);
+    workerMessage = ++workerMessageId;
+    workerPumpChannel.port2.postMessage(workerMessage);
+  } else if (workerTimer === undefined) {
+    workerTimer = setTimeout(pumpWorkers, delay);
+  }
 }
 
 function dispose() {
@@ -112,7 +130,6 @@ serveWorker({
           layout = [];
           published = abi.tick(Math.max(0, performance.now() - startedAt));
           // Input and frame callbacks can start or wake guest threads.
-          stopWorkerPump();
           scheduleWorkerPump();
         },
         onPresented(packet, planeOrder, output, usedOutputs) {

@@ -367,7 +367,32 @@ struct Runtime {
     std::vector<Value> monitors;
     Object* method_monitor = nullptr;
     bool repeat_instruction = false;
+    char reflected_return = 0;
   };
+  struct ReflectionCall {
+    const ReflectionCall* caller;
+    size_t depth;
+    char return_type;
+  };
+  const ReflectionCall* reflection_call = nullptr;
+  Value BoxReflectionResult(Value value, char type);
+
+  template<class InvokeTarget> Value ReflectiveCall(char type, const InvokeTarget& invoke_target) {
+    const ReflectionCall frame{reflection_call, call_depth, type};
+    struct Restore {
+      const ReflectionCall*& active;
+      const ReflectionCall* caller;
+      ~Restore() { active = caller; }
+    } restore{reflection_call, reflection_call};
+    reflection_call = &frame;
+    Value result;
+    try {
+      result = invoke_target();
+    } catch (const ManagedException&) {
+      Fail("Ljava/lang/reflect/InvocationTargetException;", {}, exception);
+    }
+    return BoxReflectionResult(result, type);
+  }
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
     if (args.size() + 1 != method.shorty.size())
       Fail("Ljava/lang/VerifyError;", "Wrong argument count for " + method.QualifiedName());
@@ -413,7 +438,8 @@ struct Runtime {
   static constexpr auto kManagedWaitSlice = std::chrono::milliseconds(2);
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
                        const Object* awaited_monitor = nullptr,
-                       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
+                       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+                       const Object* preferred_thread = nullptr);
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
       std::chrono::milliseconds budget = std::chrono::milliseconds(5));
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
@@ -550,6 +576,7 @@ struct Runtime {
   bool unwinding_main_wait = false;
   struct Worker {
     Object* thread;
+    uint64_t wake_order = 0;
     std::vector<SuspendedFrame> frames;
     std::optional<std::chrono::steady_clock::time_point> due = std::chrono::steady_clock::time_point::min();
     bool interruptible = false;
@@ -561,8 +588,13 @@ struct Runtime {
     Object* uncaught = nullptr;
     bool unwinding_for_suspend = false;
     const Object* releasing = nullptr;
+
+    bool RunnableAt(std::chrono::steady_clock::time_point now) const {
+      return !running && !finished && due && *due <= now && (!acquire || !acquire->monitor_depth);
+    }
   };
   std::list<Worker> workers;
+  uint64_t worker_wake_order = 0;
   Worker* active_worker = nullptr;
   const LoopDispatch* worker_dispatch = nullptr;
   std::optional<std::chrono::steady_clock::time_point> foreground_message_deadline;

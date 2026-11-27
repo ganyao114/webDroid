@@ -225,18 +225,18 @@ class HybridNativeRuntime {
         std::lock_guard lock(dbt_->mutex);
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
-        const auto deadline = dbt::Clock::now() + budget;
+        const auto start = dbt::Clock::now();
+        const auto deadline = start + budget;
+        const auto burst_deadline = start + std::max(budget, std::chrono::milliseconds(10));
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
         for (unsigned slice = 0; slice < 64; ++slice) {
-            if (!dbt::RunReadyWorker(*dbt_) || dbt::Clock::now() >= deadline) break;
+            const auto now = dbt::Clock::now();
+            if (now >= burst_deadline) break;
+            const bool expedite_only = now >= deadline;
+            if (!dbt::RunReadyWorker(*dbt_, expedite_only)) break;
         }
-        auto wakeup = dbt::kNoDeadline;
-        for (const auto& [id, thread] : dbt_->bionic->threads) {
-            if (!thread.cpu || thread.running || thread.exited) continue;
-            if (thread.wait.kind == dbt::WaitKind::None || thread.wait.ready) return dbt::Clock::now();
-            wakeup = std::min(wakeup, thread.wait.deadline);
-        }
+        const auto wakeup = dbt::NextWorkerWakeup(*dbt_);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }
 

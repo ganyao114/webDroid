@@ -1849,3 +1849,4 @@ patches/1176-hosted-audio-device-ports.patch
 patches/1177-embedded-toast-overlay-window.patch
 patches/1178-cooperative-main-monitor-wait.patch
 patches/1179-embedded-zip-entry-header.patch
+patches/1180-embedded-executor-dependencies.patch

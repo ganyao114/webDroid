@@ -57,6 +57,7 @@ enum class WaitKind {
     Futex,
     Signal,
     Io,
+    Epoll,
     EventRead,
     EventWrite
 };
@@ -96,6 +97,7 @@ struct GuestThread {
     unsigned depth = 0;
     int32_t status = WA_OK;
     bool detached = false, exited = false, running = false, resumable = false;
+    unsigned io_burst_slices = 0;
     Deadline io_deadline{};
     GuestWait wait;
     CondWait cond_wait;
@@ -141,6 +143,7 @@ struct GuestEpoll {
         bool enabled = true;
     };
     std::map<int, Interest> interests;
+    uint64_t id = 0;
     uint64_t revision = 0;
     int last_ready = -1;
 };
@@ -200,7 +203,8 @@ struct BionicState {
     std::map<uint64_t, GuestThread> threads;
     uint64_t next_thread = 2, last_scheduled = 1, next_event = 1;
     uint64_t last_signaled = 1;
-    bool prefer_signaled = false, signaled_pending = false;
+    unsigned expedited_slices = 0;
+    bool signaled_pending = false;
     std::map<uint32_t, uint64_t> keys;
     std::map<uint64_t, GuestMutex> mutexes;
     std::map<uint64_t, GuestRwlock> rwlocks;
@@ -332,7 +336,8 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
-bool RunReadyWorker(wa_dbt& dbt);
+bool RunReadyWorker(wa_dbt& dbt, bool expedite_only = false);
+Deadline NextWorkerWakeup(const wa_dbt& dbt);
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
 int Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic);

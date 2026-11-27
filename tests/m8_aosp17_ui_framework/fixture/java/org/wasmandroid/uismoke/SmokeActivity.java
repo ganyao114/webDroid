@@ -892,6 +892,34 @@ public final class SmokeActivity extends Activity {
         return first.get() == 42 && !second.isDone() && second.get() == 43 ? 1 : 0;
     }
 
+    public static int verifyExecutorDependency() throws Exception {
+        var unrelated = new FutureTask<>(() -> 43);
+        new Thread(unrelated).start();
+        var executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+        try {
+            int result = executor.submit(() -> 42).get(1, TimeUnit.SECONDS);
+            return result == 42 && !unrelated.isDone() && unrelated.get() == 43 ? 1 : 0;
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    public static int reflectedWait(ConditionVariable ready, ConditionVariable resume) {
+        ready.open();
+        return resume.block(1000) ? 42 : -1;
+    }
+
+    public static int verifyReflectiveWorkerWait() throws Exception {
+        var ready = new ConditionVariable();
+        var resume = new ConditionVariable();
+        var method = SmokeActivity.class.getMethod("reflectedWait", ConditionVariable.class, ConditionVariable.class);
+        var task = new FutureTask<>(() -> (Integer) method.invoke(null, ready, resume));
+        new Thread(task).start();
+        if (!ready.block(1000)) return 0;
+        resume.open();
+        return task.get(1, TimeUnit.SECONDS) == 42 ? 1 : 0;
+    }
+
     public static int verifySuspendedMonitorOwnership() {
         Object lock = new Object();
         var release = new ConditionVariable();

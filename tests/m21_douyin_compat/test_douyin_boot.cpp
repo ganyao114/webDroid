@@ -419,6 +419,7 @@ int main(int argc, char** argv) try {
     const bool observe_live = std::getenv("WA_DOUYIN_LIVE") != nullptr;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
+    Clock::duration longest_tick{};
     const auto frame_time = [&](int tick) {
         return observe_live ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()
                             : tick * kFrameNanos;
@@ -514,8 +515,22 @@ int main(int argc, char** argv) try {
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        if (observe_live) {
+            const auto next_frame = Clock::now() + std::chrono::nanoseconds(kFrameNanos);
+            while (Clock::now() < next_frame) {
+                const auto wakeup_ms = wa_system_app_pump_workers();
+                Check(wakeup_ms >= 0, "Pump live Douyin guest workers");
+                if (wakeup_ms > 0) {
+                    std::this_thread::sleep_until(
+                        std::min(next_frame, Clock::now() + std::chrono::milliseconds(wakeup_ms)));
+                }
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        const auto tick_start = Clock::now();
         Check(wa_system_app_tick(frame_time(tick + 1)), "Advance Douyin foreground frame");
+        longest_tick = std::max(longest_tick, Clock::now() - tick_start);
     }
     frame = ReadFrame();
     PrintFrame(frame);
@@ -528,6 +543,8 @@ int main(int argc, char** argv) try {
             consent_tapped ? "Dismiss the privacy dialog with a tap and render the recommendation feed"
                            : "Render the recommendation feed and process touch down/up");
     if (observe_live) {
+        std::cout << "Host live longest tick ms="
+                  << std::chrono::duration<double, std::milli>(longest_tick).count() << '\n';
         Require(!first_author.empty(), "The first live video did not render changing pixels with PCM");
         Require(second_video, "The video after the upward swipe did not render changing pixels with PCM");
     }

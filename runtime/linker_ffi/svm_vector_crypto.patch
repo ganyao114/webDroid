@@ -1,0 +1,82 @@
+--- a/vector_crypto.cpp
++++ b/vector_crypto.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include <array>
+ #include <bit>
++
++#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
++#include <arm_neon.h>
++#endif
+ 
+ namespace swift::runtime::x86::crypto {
+ namespace {
+@@ -64,17 +68,27 @@
+             value[column * 4 + row] = input[((column + (inverse ? 4 - row : row)) & 3) * 4 + row];
+ }
+ 
++constexpr Byte DoubleInField(Byte value) {
++    return static_cast<Byte>((value << 1) ^ (0x1b & -(value >> 7)));
++}
++
+ void MixColumns(Bytes& value, bool inverse) {
+-    constexpr Byte forward[4]{2, 3, 1, 1}, backward[4]{14, 11, 13, 9};
+-    const auto* factors = inverse ? backward : forward;
+-    const Bytes input = value;
+-    for (unsigned column = 0; column < 4; ++column) {
+-        for (unsigned row = 0; row < 4; ++row) {
+-            Byte result{};
+-            for (unsigned i = 0; i < 4; ++i)
+-                result ^= gfni::Multiply(input[column * 4 + i], factors[(i + 4 - row) & 3]);
+-            value[column * 4 + row] = result;
+-        }
++    for (unsigned col = 0; col < 16; col += 4) {
++        auto [a, b, c, d] = std::array{value[col], value[col + 1], value[col + 2], value[col + 3]};
++        // Precondition with the even and odd row pairs for the inverse transform.
++        if (inverse) {
++            const Byte even = DoubleInField(DoubleInField(a ^ c));
++            const Byte odd = DoubleInField(DoubleInField(b ^ d));
++            a ^= even;
++            c ^= even;
++            b ^= odd;
++            d ^= odd;
++        }
++        const Byte sum = a ^ b ^ c ^ d;
++        value[col] = a ^ sum ^ DoubleInField(a ^ b);
++        value[col + 1] = b ^ sum ^ DoubleInField(b ^ c);
++        value[col + 2] = c ^ sum ^ DoubleInField(c ^ d);
++        value[col + 3] = d ^ sum ^ DoubleInField(d ^ a);
+     }
+ }
+ 
+@@ -101,6 +115,13 @@
+                     operation == Operation::AesDecrypt || operation == Operation::AesDecryptLast;
+             const bool last = operation == Operation::AesEncryptLast ||
+                               operation == Operation::AesDecryptLast;
++#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
++            const auto data = std::bit_cast<uint8x16_t>(left);
++            const auto zero = vdupq_n_u8(0);
++            auto round = inverse ? vaesdq_u8(data, zero) : vaeseq_u8(data, zero);
++            if (!last) round = inverse ? vaesimcq_u8(round) : vaesmcq_u8(round);
++            return std::bit_cast<Block128>(veorq_u8(round, std::bit_cast<uint8x16_t>(right)));
++#else
+             auto data = Unpack(left);
+             const auto key = Unpack(right);
+             for (auto& byte : data) byte = inverse ? InverseSubstitution[byte] : Substitution[byte];
+@@ -108,11 +129,16 @@
+             if (!last) MixColumns(data, inverse);
+             for (unsigned i = 0; i < data.size(); ++i) data[i] ^= key[i];
+             return Pack(data);
++#endif
+         }
+         case Operation::AesInverseMixColumns: {
++#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
++            return std::bit_cast<Block128>(vaesimcq_u8(std::bit_cast<uint8x16_t>(left)));
++#else
+             auto data = Unpack(left);
+             MixColumns(data, true);
+             return Pack(data);
++#endif
+         }
+         case Operation::AesKeygenAssist: {
+             const auto source = Unpack(left);

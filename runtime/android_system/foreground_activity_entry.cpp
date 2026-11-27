@@ -595,17 +595,16 @@ struct Session {
         vm.CollectIfNeeded();
         if (booted && !frame_pending && !worker_pump) vm.PumpNativeWorkers(std::chrono::milliseconds(5));
         struct ForegroundWork {
-            Vm* vm;
-            ~ForegroundWork() { if (vm) vm->EndForegroundWork(); }
-        } work{booted ? &vm : nullptr};
-        if (booted) vm.BeginForegroundWork();
+            Vm& vm;
+            ~ForegroundWork() { vm.EndForegroundWork(); }
+        } work{vm};
+        vm.BeginForegroundWork();
         if (!frame_pending) {
             if (!vm.MainThreadWaiting()) {
                 const BootProfile::Scope phase(BootProfile::ActivityTransition);
                 ApplyActivityRequests();
             }
-            if (!booted) vm.RunReadyThreads();
-            else if (!worker_pump) vm.PumpManagedWorkers(std::chrono::milliseconds(4));
+            if (booted && !worker_pump) vm.PumpManagedWorkers(std::chrono::milliseconds(4));
         }
         vm.SetGcPaused(true);
         int32_t status;
@@ -616,7 +615,7 @@ struct Session {
             auto tick = display;
             tick.frame_time_ns = nanos;
             tick.frame_number = frames + 1;
-            status = ui.DoFrame(vm, tick, !booted);
+            status = ui.DoFrame(vm, tick, false);
         } catch (...) {
             vm.SetGcPaused(false);
             throw;
@@ -731,9 +730,27 @@ struct Session {
     Vm vm{wa::interp::Options{.gc_interval = 4096, .verify_dex = true, .capture_exception_stack = true,
         .sandboxed_files = true,
         .system_properties = {{"org.wasmandroid.foreground", "true"}, {"os.arch", "aarch64"},
+            {"ro.product.name", "webdroid"},
+            {"ro.product.brand", "WebDroid"},
+            {"ro.product.model", "WebDroid"},
+            {"ro.product.manufacturer", "WebDroid"},
+            {"ro.product.device", "webdroid"},
+            {"ro.product.board", "webdroid"},
+            {"ro.product.first_api_level", "37"},
             {"ro.product.cpu.abilist", "arm64-v8a,armeabi-v7a"},
             {"ro.product.cpu.abilist64", "arm64-v8a"},
-            {"ro.product.cpu.abilist32", "armeabi-v7a"}}}};
+            {"ro.product.cpu.abilist32", "armeabi-v7a"},
+            {"ro.hardware", "webdroid"},
+            {"ro.board.platform", "webdroid"},
+            {"ro.build.id", "WebDroid17"},
+            {"ro.build.type", "eng"},
+            {"ro.build.tags", "dev-keys"},
+            {"ro.build.version.release", "17"},
+            {"ro.build.version.release_or_codename", "17"},
+            {"ro.build.version.sdk", "37"},
+            {"ro.build.version.sdk_full", "37.0"},
+            {"ro.build.version.codename", "REL"},
+            {"ro.build.version.all_codenames", "REL"}}}};
     wa::ui_jni::UiBridge ui;
     wa::system::MediaCodecs media;
     std::vector<StoppedActivity> activity_stack;

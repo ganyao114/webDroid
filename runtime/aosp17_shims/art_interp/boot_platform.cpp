@@ -25,6 +25,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <android-base/parsebool.h>
+#include <android-base/parseint.h>
 #include <android-base/properties.h>
 
 #if defined(__EMSCRIPTEN__)
@@ -1308,6 +1310,32 @@ void InstallSystem(Runtime& vm) {
       });
 }
 
+Object* ParkDependency(Runtime& vm, const Object* blocker, const Field& executor, const Field& task) {
+  for (auto* type = blocker ? blocker->type : nullptr; type; type = type->super) {
+    if (type->descriptor == "Ljava/util/concurrent/locks/AbstractOwnableSynchronizer;") {
+      const auto& field = vm.linker.FindField(*type, "exclusiveOwnerThread", "Ljava/lang/Thread;", false);
+      return blocker->fields[field.slot].ref();
+    }
+    if (type->descriptor != "Ljava/util/concurrent/FutureTask;") continue;
+    const auto& runner_field = vm.linker.FindField(*type, "runner", "Ljava/lang/Thread;", false);
+    if (auto* runner = blocker->fields[runner_field.slot].ref()) return runner;
+    const auto entry = type->fields.find(MemberKey("embeddedExecutor", "Ljava/lang/ref/WeakReference;"));
+    if (entry == type->fields.end()) return nullptr;
+    const auto* reference = blocker->fields[entry->second.slot].ref();
+    const auto* pool = reference ? reference->weak_referent : nullptr;
+    const auto now = std::chrono::steady_clock::now();
+    const Runtime::Worker* candidate = nullptr;
+    for (const auto& worker : vm.workers) {
+      if (!worker.RunnableAt(now)) continue;
+      if (worker.thread->fields[task.slot].ref() == blocker) return worker.thread;
+      if (pool && worker.thread->fields[executor.slot].ref() == pool &&
+          (!candidate || worker.wake_order > candidate->wake_order)) candidate = &worker;
+    }
+    return candidate ? candidate->thread : nullptr;
+  }
+  return nullptr;
+}
+
 const Field& InstallThread(Runtime& vm) {
   auto& cl = vm.linker;
   constexpr auto kThread = "Ljava/lang/Thread;";
@@ -1335,6 +1363,8 @@ const Field& InstallThread(Runtime& vm) {
   auto& io_blocker = cl.AddField(thread, "ioBlocker", "Ljava/lang/Runnable;", false);
   auto& park_permit = cl.AddField(thread, "parkPermit", "Z", false);
   auto& park_blocker = cl.AddField(thread, "parkBlocker", kObject, false);
+  auto& executor = cl.AddField(thread, "executor", kObject, false);
+  auto& executor_task = cl.AddField(thread, "executorTask", "Ljava/lang/Runnable;", false);
   auto& target = cl.AddField(thread, "target", "Ljava/lang/Runnable;", false);
   auto& started = cl.AddField(thread, "started", "Z", false);
   auto& exception_handler = cl.AddField(thread, "uncaughtExceptionHandler", kHandler, false);
@@ -1456,6 +1486,13 @@ const Field& InstallThread(Runtime& vm) {
       [&park_blocker](Runtime& vm, Object*, Values args) {
         return vm.NonNull(args[0].ref()).fields[park_blocker.slot];
       });
+  cl.AddMethod(context, "setExecutor", "(Ljava/lang/Thread;Ljava/lang/Object;Ljava/lang/Runnable;)V", art::kAccStatic,
+      [&executor, &executor_task](Runtime& vm, Object*, Values args) {
+        auto& worker = vm.NonNull(args[0].ref());
+        worker.fields[executor.slot] = args[1];
+        worker.fields[executor_task.slot] = args[2];
+        return Value{};
+      });
   cl.AddMethod(context, "unpark", "(Ljava/lang/Thread;)V", art::kAccStatic,
       [&park_permit](Runtime& vm, Object*, Values args) {
         if (auto* target = args[0].ref()) {
@@ -1464,7 +1501,8 @@ const Field& InstallThread(Runtime& vm) {
         return Value{};
       });
   cl.AddMethod(context, "park", "(ZJ)V", art::kAccStatic,
-      [&current, &park_permit, &interrupted](Runtime& vm, Object*, Values args) {
+      [&current, &park_blocker, &park_permit, &interrupted, &executor, &executor_task]
+      (Runtime& vm, Object*, Values args) {
         vm.linker.Initialize(*current.owner);
         auto& active = *current.value.ref();
         if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {
@@ -1483,6 +1521,10 @@ const Field& InstallThread(Runtime& vm) {
           return Value{};
         }
         vm.TrySuspendWorker(delay_ns, false, nullptr);
+        // A synchronous wait can run a known dependency directly, even when
+        // the Java stack crosses a class initializer or native call.
+        const auto* blocker = active.fields[park_blocker.slot].ref();
+        auto* owner = ParkDependency(vm, blocker, executor, executor_task);
         // Keep a native or locked caller on the stack and let other guest
         // workers run, as when the foreground thread waits for a guest task.
         using Clock = std::chrono::steady_clock;
@@ -1503,9 +1545,10 @@ const Field& InstallThread(Runtime& vm) {
           vm.Fail("Ljava/lang/IllegalStateException;", "The cooperative guest cannot park indefinitely");
         }
         const auto until = std::min({wakeup.value_or(deadline), native_wakeup.value_or(deadline), deadline});
-        if (until > now) std::this_thread::sleep_until(until);
+        if (until > Clock::now()) std::this_thread::sleep_until(until);
         if (wakeup && *wakeup <= until) {
-          vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot]);
+          vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot], nullptr,
+                             Clock::time_point::max(), owner);
           active.fields[park_permit.slot] = {};
         }
         return Value{};
@@ -2205,15 +2248,35 @@ void InstallAndroid(Runtime& vm) {
     }
   }
   auto& props = cl.Define("Landroid/os/SystemProperties;", kObject, art::kAccFinal);
-  const Builtin property = [](Runtime& vm, Object*, Values a) {
-    const auto name = EncodeUtf8(vm.NonNull(a[0].ref()).text, false);
-    const auto fallback = a.size() == 2 && a[1].ref() ? EncodeUtf8(a[1].ref()->text, false) : std::string{};
+  const auto read_property = [](Runtime& vm, Value key) {
+    const auto name = EncodeUtf8(vm.NonNull(key.ref()).text, false);
     if (const auto found = vm.system_properties.find(name); found != vm.system_properties.end())
-      return StringValue(vm, found->second.empty() ? fallback : found->second);
-    return StringValue(vm, android::base::GetProperty(name, fallback));
+      return found->second;
+    return android::base::GetProperty(name, "");
+  };
+  const Builtin property = [read_property](Runtime& vm, Object*, Values a) {
+    const auto value = read_property(vm, a[0]);
+    const auto fallback = a.size() == 2 && a[1].ref() ? EncodeUtf8(a[1].ref()->text, false) : std::string{};
+    return StringValue(vm, value.empty() ? fallback : value);
   };
   cl.AddMethod(props, "get", "(Ljava/lang/String;)Ljava/lang/String;", art::kAccStatic, property);
   cl.AddMethod(props, "get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", art::kAccStatic, property);
+  cl.AddMethod(props, "getInt", "(Ljava/lang/String;I)I", art::kAccStatic,
+      [read_property](Runtime& vm, Object*, Values args) {
+        int32_t value;
+        return android::base::ParseInt(read_property(vm, args[0]), &value) ? Value::Int(value) : args[1];
+      });
+  cl.AddMethod(props, "getLong", "(Ljava/lang/String;J)J", art::kAccStatic,
+      [read_property](Runtime& vm, Object*, Values args) {
+        int64_t value;
+        return android::base::ParseInt(read_property(vm, args[0]), &value) ? Value::Long(value) : args[1];
+      });
+  cl.AddMethod(props, "getBoolean", "(Ljava/lang/String;Z)Z", art::kAccStatic,
+      [read_property](Runtime& vm, Object*, Values args) {
+        using android::base::ParseBoolResult;
+        const auto value = android::base::ParseBool(read_property(vm, args[0]));
+        return value == ParseBoolResult::kError ? args[1] : Value::Int(value == ParseBoolResult::kTrue);
+      });
 }
 
 }  // namespace

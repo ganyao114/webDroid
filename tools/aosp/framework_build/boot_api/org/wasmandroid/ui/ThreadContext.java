@@ -16,6 +16,7 @@ public final class ThreadContext {
     public static native void setIoBlocker(Runnable blocker);
     public static native void setParkBlocker(Thread thread, Object blocker);
     public static native Object getParkBlocker(Thread thread);
+    public static native void setExecutor(Thread thread, Object executor, Runnable task);
     public static native void unpark(Thread thread);
     public static native void park(boolean absolute, long time);
 }

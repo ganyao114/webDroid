@@ -158,6 +158,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   if (native_frames > call_depth) return std::nullopt;
   size_t depth = call_depth - native_frames + 1;
   auto* held = method_monitor;
+  auto* reflection = reflection_call;
   for (auto* frame = active_trace; frame != dispatch.boundary; frame = frame->caller) {
     if (!frame || frame->depth != --depth || frame->method->name == "<clinit>") return std::nullopt;
     while (held && held->depth > depth) held = held->caller;
@@ -166,6 +167,12 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     const auto slots = frame->frame_roots.borrowed;
     frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, frame->frame_roots.values,
                       monitor});
+    while (reflection && reflection->depth >= depth) reflection = reflection->caller;
+    if (reflection && reflection->depth > dispatch.depth && reflection->depth == depth - 1) {
+      // Method.invoke only needs to box the target result or wrap its exception.
+      frames.back().reflected_return = reflection->return_type;
+      --depth;
+    }
   }
   if (frames.empty() || depth != dispatch.depth + 1) return std::nullopt;
   std::ranges::reverse(frames);
@@ -184,18 +191,25 @@ Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames) {
     if (exception) throw ManagedException{};
     return {}; // The suspended park or sleep completed.
   }
-  CallDepth depth(call_depth);
-  auto& method = *frames.front().method;
-  if (auto* monitor = frames.front().method_monitor; monitor && active_worker && active_worker->acquire == monitor)
-    EnterMonitor(*monitor, std::nullopt);
-  MonitorGuard monitor_guard{*this, frames.front().method_monitor};
-  const Value result = Interpret(method, nullptr, {}, frames);
-  ++method.stats.returned;
-  return result;
+  const auto& frame = frames.front();
+  const auto resume = [&] {
+    CallDepth depth(call_depth);
+    if (frame.method_monitor && active_worker && active_worker->acquire == frame.method_monitor)
+      EnterMonitor(*frame.method_monitor, std::nullopt);
+    MonitorGuard monitor_guard{*this, frame.method_monitor};
+    const auto result = Interpret(*frame.method, nullptr, {}, frames);
+    ++frame.method->stats.returned;
+    return result;
+  };
+  if (frame.reflected_return) {
+    CallDepth depth(call_depth);
+    return ReflectiveCall(frame.reflected_return, resume);
+  }
+  return resume();
 }
 
 void Runtime::StartThread(Object* thread) {
-  workers.push_back({.thread = thread});
+  workers.push_back({.thread = thread, .wake_order = ++worker_wake_order});
 }
 
 bool Runtime::HasThread(const Object* thread) const {
@@ -221,6 +235,7 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
       (worker->acquire && !worker->interruptible) ||
       (worker->interruptible && !interrupt)) return false;
   worker->due = std::chrono::steady_clock::time_point::min();
+  worker->wake_order = ++worker_wake_order;
   worker->interrupted = worker->interruptible && interrupt;
   if (worker->interrupted) worker->monitor = nullptr;
   return true;
@@ -281,6 +296,7 @@ void Runtime::NotifyWaiters(Object& monitor, bool all) {
     if (worker.monitor != &monitor || worker.running || worker.finished || (worker.due && now >= *worker.due)) continue;
     worker.monitor = nullptr;
     worker.due = std::chrono::steady_clock::time_point::min();
+    worker.wake_order = ++worker_wake_order;
     if (!all) break;
   }
 }
@@ -315,8 +331,8 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
 void Runtime::CheckForegroundBudget() {
   using Clock = std::chrono::steady_clock;
   if (Clock::now() < worker_deadline) return;
-  // A deadline yield can run another worker, which may need these monitors
-  // from a native callback that cannot suspend.
+  // JNI callbacks can acquire Java monitors from a synchronous native call.
+  // Let their owners leave synchronized sections before a budget-driven yield.
   if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0)) {
     frames->back().repeat_instruction = true;
     active_worker->unwinding_for_suspend = true;
@@ -388,13 +404,21 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
 }
 
 void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_flag,
-                              const Object* awaited_monitor, std::chrono::steady_clock::time_point deadline) {
+                              const Object* awaited_monitor, std::chrono::steady_clock::time_point deadline,
+                              const Object* preferred_thread) {
   if (workers.empty()) return;
   auto& thread = linker.Resolve("Ljava/lang/Thread;");
   auto& current = linker.FindField(thread, "currentThread", thread.descriptor, true);
   const auto& native_peer = linker.FindField(thread, "nativePeer", "J", false);
   auto& default_run = linker.FindMethod(thread, "run", "()V", false);
   using Clock = std::chrono::steady_clock;
+  // A park or monitor wait can dispatch another worker from inside a JNI
+  // callback. Give that worker a turn without making the outer pump unbounded.
+  const bool waiter = park_permit || monitor_wait || awaited_monitor;
+  if (deadline == Clock::time_point::max() && waiter &&
+      (foreground_message_deadline || worker_deadline != Clock::time_point::max())) {
+    deadline = Clock::now() + kManagedWaitSlice;
+  }
   const bool bounded = deadline != Clock::time_point::max();
   const auto now = Clock::now();
   const LoopDispatch dispatch{active_trace, call_depth};
@@ -410,17 +434,29 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     }
   } sweep{*this, !active_worker, workers.begin()};
   // Threads started by a callback become eligible on the next scheduler turn.
+  auto first = workers.begin();
   size_t remaining = workers.size();
-  for (auto worker = workers.begin(); remaining; ++worker, --remaining) {
+  bool resume_owner = false;
+  if (awaited_monitor || preferred_thread) {
+    const auto owner = std::ranges::find(workers,
+        awaited_monitor ? awaited_monitor->monitor_owner : preferred_thread, &Worker::thread);
+    if (owner != workers.end() && owner->RunnableAt(now)) {
+      // Resume the worker that can release the monitor before running other
+      // Java work under the blocked JNI caller's stack.
+      first = owner;
+      remaining = 1;
+      resume_owner = true;
+    }
+  }
+  for (auto worker = first; remaining; ++worker, --remaining) {
     if (bounded && Clock::now() >= deadline) break;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
     if (monitor_wait && monitor_wait->ready && monitor_wait->thread == current.value.ref()) break;
     if ((park_permit && park_permit->i()) || (interrupt_flag && interrupt_flag->i())) break;
     if (awaited_monitor && !awaited_monitor->monitor_depth) break;
-    if (worker->running || worker->finished || !worker->due || *worker->due > now ||
-        (worker->acquire && worker->acquire->monitor_depth)) continue;
-    if (bounded) sweep.next = std::next(worker);
+    if (!worker->RunnableAt(now)) continue;
+    if (bounded && !resume_owner) sweep.next = std::next(worker);
     RootScope roots(*this, {}, current.value.ref());
     auto* previous_exception = roots.Hold(std::exchange(exception, nullptr));
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));
@@ -449,6 +485,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
             std::exchange(worker_checkpoints, 0)};
     worker->running = true;
     worker->monitor = nullptr;
+    worker->wake_order = 0;
     try {
       try {
         if (!worker->frames.empty()) {

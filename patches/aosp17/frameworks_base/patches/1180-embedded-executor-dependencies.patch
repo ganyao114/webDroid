@@ -1,0 +1,58 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/FutureTask.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/FutureTask.java
+@@ -105,4 +105,7 @@
+     /** The thread running the callable; CASed during run() */
+     private volatile Thread runner;
++    /** Executor whose workers can run this task while a guest caller waits. */
++    volatile java.lang.ref.WeakReference<ThreadPoolExecutor> embeddedExecutor;
++
+     /** Treiber stack of waiting threads */
+     private volatile WaitNode waiters;
+@@ -422,4 +425,5 @@
+      */
+     private void finishCompletion() {
++        embeddedExecutor = null;
+         // assert state > COMPLETING;
+         for (WaitNode q; (q = waiters) != null;) {
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/ThreadPoolExecutor.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/ThreadPoolExecutor.java
+@@ -472,4 +472,7 @@
+      */
+     private final HashSet<Worker> workers = new HashSet<>();
++
++    private final java.lang.ref.WeakReference<ThreadPoolExecutor> embeddedSelf =
++            new java.lang.ref.WeakReference<>(this);
+ 
+     /**
+@@ -895,4 +898,5 @@
+                 }
+                 if (workerAdded) {
++                    org.wasmandroid.ui.ThreadContext.setExecutor(t, this, firstTask);
+                     t.start();
+                     workerStarted = true;
+@@ -1073,4 +1077,5 @@
+         try {
+             while (task != null || (task = getTask()) != null) {
++                org.wasmandroid.ui.ThreadContext.setExecutor(wt, this, task);
+                 w.lock();
+                 // If pool is stopping, ensure thread is interrupted;
+@@ -1093,4 +1098,5 @@
+                     }
+                 } finally {
++                    org.wasmandroid.ui.ThreadContext.setExecutor(wt, this, null);
+                     task = null;
+                     w.completedTasks++;
+@@ -1100,4 +1106,5 @@
+             completedAbruptly = false;
+         } finally {
++            org.wasmandroid.ui.ThreadContext.setExecutor(wt, null, null);
+             processWorkerExit(w, completedAbruptly);
+         }
+@@ -1287,4 +1294,7 @@
+     public void execute(Runnable command) {
+         Objects.requireNonNull(command, "command");
++        if (command instanceof FutureTask<?> task && !task.isDone()) {
++            task.embeddedExecutor = embeddedSelf;
++        }
+         /*
+          * Proceed in 3 steps:

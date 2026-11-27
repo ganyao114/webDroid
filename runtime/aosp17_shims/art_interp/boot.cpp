@@ -1461,19 +1461,9 @@ void InstallReflection(Runtime& vm, Class& cls) {
         const auto arguments = ReflectArguments(vm, method, a[1].ref());
         Method& target = receiver ? vm.linker.VirtualMethod(*receiver->type, method) : method;
         if (method.IsStatic()) vm.linker.Initialize(*method.owner);
-        Value result;
-        try {
-          result = vm.Invoke(target, receiver, arguments);
-        } catch (const ManagedException&) {
-          Object* cause = vm.exception;
-          vm.exception = vm.MakeException("Ljava/lang/reflect/InvocationTargetException;", {});
-          vm.exception->payload = Value::Ref(cause);
-          throw;
-        }
-        const char type = method.shorty.front();
-        if (type == 'V') return Value{};
-        if (type == 'L') return result;
-        return BoxReflectivePrimitive(vm, result, type);
+        return vm.ReflectiveCall(method.shorty.front(), [&] {
+          return vm.Invoke(target, receiver, arguments);
+        });
       });
 }
 
@@ -4156,6 +4146,12 @@ Value StackTraceArray(Runtime& vm, std::span<const Object::TraceFrame> trace) {
     result->elements[i] = Value::Ref(vm.NewObject(element, ctor, args));
   }
   return Value::Ref(result);
+}
+
+Value Runtime::BoxReflectionResult(Value value, char type) {
+  if (type == 'V') return {};
+  if (type == 'L') return value;
+  return BoxReflectivePrimitive(*this, value, type);
 }
 
 void Runtime::InstallBootClasses() {

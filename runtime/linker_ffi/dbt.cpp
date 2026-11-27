@@ -56,11 +56,15 @@ using rt::ir::direct::AccessStatus;
 
 constexpr uint64_t kStackSearchTop = 0xfff00000;
 constexpr uint64_t kTimeSlice = 8192;
+constexpr unsigned kIoBurstSlices = 32;
+constexpr unsigned kConsecutiveBoosts = 8;
+constexpr auto kIoPollInterval = std::chrono::milliseconds(2);
 constexpr uint64_t kCallBudget = 10'000'000;
 constexpr uint64_t kInitializerBudget = 50'000'000;
 // Managed callers can synchronously initialize large native libraries and assets.
 constexpr uint64_t kJniMethodBudget = 500'000'000;
 constexpr unsigned kMaxCallDepth = 64;
+
 
 struct CallDepth {
     explicit CallDepth(unsigned& depth) : depth(depth) { ++depth; }
@@ -1225,24 +1229,44 @@ bool Runnable(const GuestThread& thread) {
            (thread.wait.kind == WaitKind::None || thread.wait.ready);
 }
 
-void ExpireWaits(wa_dbt& dbt) {
+bool ExpireWaits(wa_dbt& dbt) {
     const auto now = Clock::now();
-    const auto expire = [now](GuestThread& thread) {
-        if (!thread.wait.ready && thread.wait.deadline <= now) {
-            thread.wait.ready = true;
-            thread.wait.error = GuestErrno(ETIMEDOUT);
+    bool timed_condition = false;
+    const auto expire = [&](GuestWait& wait) {
+        if (wait.ready || wait.deadline == kNoDeadline) return;
+        if (wait.deadline <= now) {
+            wait.ready = true;
+            wait.error = GuestErrno(ETIMEDOUT);
+        } else if (wait.kind == WaitKind::Cond) {
+            timed_condition = true;
         }
     };
-    expire(dbt.bionic->main);
-    for (auto& [id, thread] : dbt.bionic->threads) expire(thread);
+    expire(dbt.bionic->main.wait);
+    for (auto& [id, thread] : dbt.bionic->threads) expire(thread.wait);
+    return timed_condition;
+}
+
+Deadline NextWaitCheck(const GuestWait& wait, Deadline now) {
+    return wait.kind == WaitKind::Io || wait.kind == WaitKind::Epoll
+        ? std::min(wait.deadline, now + kIoPollInterval) : wait.deadline;
+}
+
+bool IsIoWait(WaitKind kind) {
+    return kind == WaitKind::Io || kind == WaitKind::Epoll || kind == WaitKind::EventRead ||
+           kind == WaitKind::EventWrite;
 }
 
 bool SleepUntilProgress(wa_dbt& dbt) {
-    auto deadline = dbt.bionic->main.wait.ready ? kNoDeadline : dbt.bionic->main.wait.deadline;
-    for (const auto& [id, thread] : dbt.bionic->threads)
-        if (!thread.wait.ready) deadline = std::min(deadline, thread.wait.deadline);
+    const auto now = Clock::now();
+    auto deadline = kNoDeadline;
+    const auto check = [&](const GuestThread& thread) {
+        if (Runnable(thread)) deadline = now;
+        else if (!thread.wait.ready) deadline = std::min(deadline, NextWaitCheck(thread.wait, now));
+    };
+    check(dbt.bionic->main);
+    for (const auto& [id, thread] : dbt.bionic->threads) check(thread);
     if (deadline == kNoDeadline) return false;
-    std::this_thread::sleep_until(deadline);
+    if (deadline > now) std::this_thread::sleep_until(deadline);
     ExpireWaits(dbt);
     return true;
 }
@@ -1503,38 +1527,70 @@ void wa::dbt::ReleaseThread(wa_dbt& dbt, GuestThread& thread) {
     thread.cpu.reset();
 }
 
-bool wa::dbt::RunReadyWorker(wa_dbt& dbt) {
-    ExpireWaits(dbt);
+Deadline wa::dbt::NextWorkerWakeup(const wa_dbt& dbt) {
+    const auto now = Clock::now();
+    auto wakeup = kNoDeadline;
+    for (const auto& [id, thread] : dbt.bionic->threads) {
+        if (!thread.cpu || thread.running || thread.exited) continue;
+        if (Runnable(thread)) return now;
+        wakeup = std::min(wakeup, NextWaitCheck(thread.wait, now));
+    }
+    return wakeup;
+}
+
+bool wa::dbt::RunReadyWorker(wa_dbt& dbt, bool expedite_only) {
+    const bool timed_condition = ExpireWaits(dbt);
+    if (expedite_only && !timed_condition) return false;
     const auto& wait = dbt.running->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
     if (caller_wait && caller_wait->ready) return false;
     auto& state = *dbt.bionic;
-    const auto select = [&](uint64_t after, bool signaled) {
+    const auto select = [&](uint64_t after, auto eligible) {
         auto next = state.threads.upper_bound(after);
         for (size_t count = state.threads.size(); count; --count, ++next) {
             if (next == state.threads.end()) next = state.threads.begin();
             const auto& thread = next->second;
-            if (Runnable(thread) && (!signaled || (thread.wait.ready && !thread.wait.error))) return next;
+            if (Runnable(thread) && eligible(thread)) return next;
         }
         return state.threads.end();
     };
-    // Keep a round-robin turn between expedited wakeups so CPU-bound threads
-    // and waiters that reached their deadlines continue to make progress.
+    // Run signaled workers ahead of an existing I/O burst. They may do the
+    // computation the I/O worker is waiting for on another guest pthread.
     auto next = state.threads.end();
-    if (state.prefer_signaled && state.signaled_pending) {
-        next = select(state.last_signaled, true);
+    const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
+    if (state.expedited_slices < expedited_limit && (state.signaled_pending || timed_condition)) {
+        next = select(state.last_signaled, [](const GuestThread& thread) {
+            return thread.wait.ready && !thread.wait.error;
+        });
+        if (next == state.threads.end() && timed_condition) {
+            const auto previous = state.threads.find(state.last_signaled);
+            if (previous != state.threads.end() && previous->second.io_burst_slices && Runnable(previous->second))
+                next = previous;
+        }
+        if (next == state.threads.end()) {
+            next = select(state.last_signaled, [timed_condition](const GuestThread& thread) {
+                return thread.io_burst_slices ||
+                    (timed_condition && thread.wait.ready && IsIoWait(thread.wait.kind));
+            });
+        }
         if (next == state.threads.end()) state.signaled_pending = false;
     }
-    if (next != state.threads.end()) {
+    const bool expedited = next != state.threads.end();
+    if (expedited) {
         state.last_signaled = next->first;
-        state.prefer_signaled = false;
+        ++state.expedited_slices;
     } else {
-        next = select(state.last_scheduled, false);
+        if (expedite_only) return false;
+        next = select(state.last_scheduled, [](const GuestThread&) { return true; });
         if (next == state.threads.end()) return false;
         state.last_scheduled = next->first;
-        state.prefer_signaled = true;
+        state.expedited_slices = 0;
     }
     auto& thread = next->second;
+    const auto& ready = thread.wait;
+    if (ready.ready && (IsIoWait(ready.kind) || (ready.kind == WaitKind::Cond && !ready.error)))
+        thread.io_burst_slices = kIoBurstSlices;
+    if (thread.io_burst_slices && --thread.io_burst_slices) state.signaled_pending = true;
     {
         ActiveThread active(dbt, thread);
         // A pthread can run across arbitrarily many scheduler slices.
@@ -1548,7 +1604,9 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt) {
         } catch (const std::bad_alloc&) {
             status = WA_ERR_NOMEM;
         }
-        if (status == kThreadParked || status == kThreadYielded) return true;
+        if (status == kThreadYielded) return true;
+        thread.io_burst_slices = 0;
+        if (status == kThreadParked) return true;
         thread.resumable = false;
         thread.wait = {};
         thread.cond_wait = {};
@@ -1574,6 +1632,9 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
     if (wait.kind == WaitKind::None) wait = {kind, address, deadline};
     if (wait.kind != kind || wait.address != address) return GuestErrno(EDEADLK);
     ExpireWaits(dbt);
+    if (!wait.ready) {
+        thread.io_burst_slices = 0;
+    }
     if (!wait.ready && thread.resumable) throw GuestFault{kThreadParked};
     while (!wait.ready) {
         if (!RunReadyWorker(dbt) && !wait.ready && !SleepUntilProgress(dbt)) {

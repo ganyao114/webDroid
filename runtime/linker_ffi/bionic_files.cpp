@@ -237,9 +237,20 @@ bool TransferEvent(wa_host_call_ctx_t& ctx, int descriptor, uint64_t address, ui
                 PosixResult(ctx, -1);
                 return true;
             }
-            // poll and epoll recheck their descriptors on resume. A task posted
-            // through eventfd should wake the polling dispatcher immediately.
+            // Wake poll callers and only the epoll sets watching this event.
             Wake(dbt, WaitKind::Io, 0);
+            for (const auto& [fd, entry] : dbt.bionic->descriptors) {
+                if (!entry.epoll) continue;
+                constexpr uint32_t input = 0x001; // EPOLLIN.
+                for (const auto& [watched_fd, interest] : entry.epoll->interests) {
+                    if (!interest.enabled || !(interest.events & input)) continue;
+                    const auto watched = dbt.bionic->descriptors.find(watched_fd);
+                    if (watched != dbt.bionic->descriptors.end() && watched->second.event == event) {
+                        Wake(dbt, WaitKind::Epoll, entry.epoll->id);
+                        break;
+                    }
+                }
+            }
         }
         event->count += value;
         if (event->count)
@@ -1290,7 +1301,7 @@ int PollEvents(int flags, bool to_host) {
     return result;
 }
 
-int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int millis) {
+int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int millis, uint64_t epoll = 0) {
     using namespace std::chrono;
     auto& dbt = *ctx.dbt;
     auto& thread = *dbt.running;
@@ -1307,7 +1318,7 @@ int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int mill
             return result;
         }
         const auto wake = std::min(thread.io_deadline, now + milliseconds(2));
-        Park(dbt, WaitKind::Io, 0, wake);
+        Park(dbt, epoll ? WaitKind::Epoll : WaitKind::Io, epoll, wake);
     }
 }
 
@@ -1325,6 +1336,7 @@ template<bool Flags> void EpollCreate(wa_host_call_ctx_t& ctx) {
     const auto arg = static_cast<int32_t>(ctx.args[0]);
     if (Flags ? (arg & ~02000000) != 0 : arg <= 0) return Fail(ctx, EINVAL);
     auto epoll = std::make_shared<GuestEpoll>();
+    epoll->id = ctx.dbt->bionic->next_event++;
     const auto host = open("/dev/null", O_RDONLY | (Flags && (arg & 02000000) ? O_CLOEXEC : 0));
     const auto id = AdoptFd(*ctx.dbt, host);
     if (id >= 0) ctx.dbt->bionic->descriptors.at(id).epoll = std::move(epoll);
@@ -1373,7 +1385,7 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
         const auto host = interest.enabled ? HostFd(dbt, fd) : -1;
         descriptors.push_back({host, static_cast<short>(PollEvents(interest.events, true)), 0});
     }
-    const auto result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]));
+    const auto result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]), epoll->id);
     if (result < 0) return PosixResult(ctx, result);
     const GuestMemory memory(ctx);
     int written = 0;
