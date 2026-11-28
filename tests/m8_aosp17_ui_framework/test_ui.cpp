@@ -703,6 +703,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
         for (const auto method : {"verifyScaledPatch", "verifyScrollFooter"}) {
             vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", method, "(Landroid/content/Context;)V", args);
         }
+        vm.CallStatic("Lorg/wasmandroid/uismoke/FontProbe;", "verify", "(Landroid/content/Context;)V", args);
     }
     Require(ReadInt(vm, "verifyAudioFocusRequest") == 1, "AudioFocusRequest preserves and validates its builder settings");
     vm.CallStatic("Lorg/wasmandroid/uismoke/AudioTrackProbe;", "verify", "()V");

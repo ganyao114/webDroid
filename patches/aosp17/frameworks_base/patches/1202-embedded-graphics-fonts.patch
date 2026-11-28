@@ -1,0 +1,794 @@
+--- a/frameworks/base/graphics/java/android/graphics/Typeface.java
++++ b/frameworks/base/graphics/java/android/graphics/Typeface.java
+@@ -404,7 +404,8 @@
+         try {
+             FontFamily.Builder familyBuilder = null;
+             for (final FontFileResourceEntry fontFile : filesEntry.getEntries()) {
+-                final Font.Builder fontBuilder = new Font.Builder(mgr, fontFile.getFileName())
++                final Font.Builder fontBuilder = new Font.Builder(mgr, fontFile.getFileName(),
++                        false /* isAsset */, AssetManager.COOKIE_UNKNOWN)
+                         .setTtcIndex(fontFile.getTtcIndex())
+                         .setFontVariationSettings(fontFile.getVariationSettings());
+                 if (fontFile.getWeight() != Typeface.RESOLVE_BY_FONT_TABLE) {
+@@ -589,7 +590,7 @@
+          */
+         public Builder(@NonNull AssetManager assetManager, @NonNull String path, boolean isAsset,
+                 int cookie) {
+-            mFontBuilder = new Font.Builder(assetManager, path);
++            mFontBuilder = new Font.Builder(assetManager, path, isAsset, cookie);
+             mAssetManager = assetManager;
+             mPath = path;
+         }
+--- a/frameworks/base/graphics/java/android/graphics/fonts/Font.java
++++ b/frameworks/base/graphics/java/android/graphics/fonts/Font.java
+@@ -26,16 +26,9 @@
+ import android.graphics.RectF;
+ import android.os.LocaleList;
+ import android.os.ParcelFileDescriptor;
+-import android.text.TextUtils;
+ import android.util.TypedValue;
+ 
+-import com.android.internal.annotations.GuardedBy;
+ import com.android.internal.util.Preconditions;
+-
+-import dalvik.annotation.optimization.CriticalNative;
+-import dalvik.annotation.optimization.FastNative;
+-
+-import libcore.util.NativeAllocationRegistry;
+ 
+ import java.io.File;
+ import java.io.FileInputStream;
+@@ -44,13 +37,9 @@
+ import java.io.InputStream;
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+-import java.nio.channels.Channels;
+ import java.nio.channels.FileChannel;
+ import java.util.Arrays;
+-import java.util.Collections;
+-import java.util.IdentityHashMap;
+ import java.util.Objects;
+-import java.util.Set;
+ 
+ /**
+  * A font class can be used for creating FontFamily.
+@@ -63,14 +52,10 @@
+     private static final int STYLE_ITALIC = 1;
+     private static final int STYLE_NORMAL = 0;
+ 
+-    private static class NoImagePreloadHolder {
+-        private static final NativeAllocationRegistry BUFFER_REGISTRY =
+-                NativeAllocationRegistry.createMalloced(
+-                        ByteBuffer.class.getClassLoader(), nGetReleaseNativeFont());
+-
+-        private static final NativeAllocationRegistry FONT_REGISTRY =
+-                NativeAllocationRegistry.createMalloced(Font.class.getClassLoader(),
+-                        nGetReleaseNativeFont());
++    private static int sNextSourceIdentifier;
++
++    private static synchronized int nextSourceIdentifier() {
++        return ++sNextSourceIdentifier;
+     }
+ 
+     /**
+@@ -251,6 +236,7 @@
+             mItalic = font.getStyle().getSlant();
+             mAxes = font.getAxes();
+             mFile = font.getFile();
++            mLocaleList = font.getLocaleList().toLanguageTags();
+             mTtcIndex = font.getTtcIndex();
+         }
+ 
+@@ -298,18 +284,13 @@
+                 int capacity = assetStream.available();
+                 ByteBuffer buffer = ByteBuffer.allocateDirect(capacity);
+                 buffer.order(ByteOrder.nativeOrder());
+-                if (buffer.hasArray()) {
+-                    assetStream.read(buffer.array(), buffer.arrayOffset(), assetStream.available());
+-                } else {
+-                    // Direct buffer does not have a backing array on Ravenwood,
+-                    // wrap it with a channel and read from it
+-                    var ch = Channels.newChannel(assetStream);
+-                    ch.read(buffer.duplicate());
++                byte[] chunk = new byte[Math.min(capacity, 8192)];
++                while (buffer.hasRemaining()) {
++                    int read = assetStream.read(chunk, 0, Math.min(chunk.length, buffer.remaining()));
++                    if (read <= 0) throw new IOException("Incomplete font contents: " + path);
++                    buffer.put(chunk, 0, read);
+                 }
+-
+-                if (assetStream.read() != -1) {
+-                    throw new IOException("Unable to access full contents of " + path);
+-                }
++                buffer.rewind();
+ 
+                 return buffer;
+             }
+@@ -461,90 +442,51 @@
+             if (mException != null) {
+                 throw new IOException("Failed to read font contents", mException);
+             }
+-            if (mWeight == NOT_SPECIFIED || mItalic == NOT_SPECIFIED) {
+-                final int packed = FontFileUtil.analyzeStyle(mBuffer, mTtcIndex, mAxes);
+-                if (FontFileUtil.isSuccess(packed)) {
+-                    if (mWeight == NOT_SPECIFIED) {
+-                        mWeight = FontFileUtil.unpackWeight(packed);
+-                    }
+-                    if (mItalic == NOT_SPECIFIED) {
+-                        mItalic = FontFileUtil.unpackItalic(packed) ? STYLE_ITALIC : STYLE_NORMAL;
+-                    }
+-                } else {
+-                    mWeight = 400;
+-                    mItalic = STYLE_NORMAL;
+-                }
+-            }
+-            mWeight = Math.max(FontStyle.FONT_WEIGHT_MIN,
+-                    Math.min(FontStyle.FONT_WEIGHT_MAX, mWeight));
+-            final boolean italic = (mItalic == STYLE_ITALIC);
+-            final int slant = (mItalic == STYLE_ITALIC)
+-                    ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT;
+-            final long builderPtr = nInitBuilder();
+-            if (mAxes != null) {
+-                for (FontVariationAxis axis : mAxes) {
+-                    nAddAxis(builderPtr, axis.getOpenTypeTagValue(), axis.getStyleValue());
+-                }
+-            }
+-            final ByteBuffer readonlyBuffer = mBuffer.asReadOnlyBuffer();
+-            final String filePath = mFile == null ? "" : mFile.getAbsolutePath();
+-
+-            long ptr;
+-            final Font font;
+-            if (mFont == null) {
+-                ptr = nBuild(builderPtr, readonlyBuffer, filePath, mLocaleList, mWeight, italic,
+-                        mTtcIndex);
+-                font = new Font(ptr);
+-            } else {
+-                ptr = nClone(mFont.getNativePtr(), builderPtr, mWeight, italic, mTtcIndex);
+-                font = new Font(ptr);
+-            }
+-            return font;
+-        }
+-
+-        /**
+-         * Native methods for creating Font
+-         */
+-        private static native long nInitBuilder();
+-        @CriticalNative
+-        private static native void nAddAxis(long builderPtr, int tag, float value);
+-        private static native long nBuild(
+-                long builderPtr, @NonNull ByteBuffer buffer, @NonNull String filePath,
+-                @NonNull String localeList, int weight, boolean italic, int ttcIndex);
+-
+-        @FastNative
+-        private static native long nClone(long fontPtr, long builderPtr, int weight,
+-                boolean italic, int ttcIndex);
+-    }
+-
+-    private final long mNativePtr;  // address of the shared ptr of minikin::Font
+-    private final Object mLock = new Object();
+-
+-    @GuardedBy("mLock")
+-    private @NonNull ByteBuffer mBuffer = null;
+-    @GuardedBy("mLock")
+-    private boolean mIsFileInitialized = false;
+-    @GuardedBy("mLock")
+-    private @Nullable File mFile = null;
+-    @GuardedBy("mLock")
+-    private FontStyle mFontStyle = null;
+-    @GuardedBy("mLock")
+-    private @Nullable FontVariationAxis[] mAxes = null;
+-    @GuardedBy("mLock")
+-    private @NonNull LocaleList mLocaleList = null;
+-
+-    /**
+-     * Use Builder instead
+-     *
+-     * Caller must increment underlying minikin::Font ref count.
+-     * This class takes the ownership of the passing native objects.
+-     *
+-     * @hide
+-     */
+-    public Font(long nativePtr) {
+-        mNativePtr = nativePtr;
+-
+-        NoImagePreloadHolder.FONT_REGISTRY.registerNativeAllocation(this, mNativePtr);
++            final ByteBuffer buffer = mBuffer.asReadOnlyBuffer();
++            buffer.clear();
++            if (!FontFileUtil.isValidFace(buffer, mTtcIndex)) {
++                throw new IOException("Invalid OpenType font face " + mTtcIndex);
++            }
++            final int packed;
++            try {
++                packed = mWeight == NOT_SPECIFIED || mItalic == NOT_SPECIFIED
++                        ? FontFileUtil.analyzeStyle(buffer, mTtcIndex, mAxes) : -1;
++            } catch (IndexOutOfBoundsException e) {
++                throw new IOException("Invalid OpenType font tables", e);
++            }
++            final boolean analyzed = FontFileUtil.isSuccess(packed);
++            final int weight = mWeight != NOT_SPECIFIED ? mWeight
++                    : analyzed ? FontFileUtil.unpackWeight(packed) : FontStyle.FONT_WEIGHT_NORMAL;
++            final boolean italic = mItalic != NOT_SPECIFIED ? mItalic == STYLE_ITALIC
++                    : analyzed && FontFileUtil.unpackItalic(packed);
++            final FontStyle style = new FontStyle(Math.max(FontStyle.FONT_WEIGHT_MIN,
++                    Math.min(FontStyle.FONT_WEIGHT_MAX, weight)), italic
++                    ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT);
++            return new Font(buffer, mFile, style, mAxes, mTtcIndex, mLocaleList,
++                    mFont == null ? nextSourceIdentifier() : mFont.getSourceIdentifier());
++        }
++    }
++
++    private final long mNativePtr;
++    private final @NonNull ByteBuffer mBuffer;
++    private final @Nullable File mFile;
++    private final @NonNull FontStyle mFontStyle;
++    private final @Nullable FontVariationAxis[] mAxes;
++    private final @NonNull LocaleList mLocaleList;
++    private final int mTtcIndex;
++    private final int mSourceIdentifier;
++
++    private Font(ByteBuffer buffer, File file, FontStyle style, FontVariationAxis[] axes,
++            int ttcIndex, String languageTags, int sourceIdentifier) {
++        mBuffer = buffer;
++        mFile = file;
++        mFontStyle = style;
++        mAxes = axes == null ? null : axes.clone();
++        mLocaleList = LocaleList.forLanguageTags(languageTags);
++        mTtcIndex = ttcIndex;
++        mSourceIdentifier = sourceIdentifier;
++        mNativePtr = nGetEmbeddedFace(buffer, ttcIndex, style.getWeight(),
++                style.getSlant() == FontStyle.FONT_SLANT_ITALIC);
+     }
+ 
+     /**
+@@ -556,22 +498,7 @@
+      * @return a font buffer
+      */
+     public @NonNull ByteBuffer getBuffer() {
+-        synchronized (mLock) {
+-            if (mBuffer == null) {
+-                // Create new instance of native FontWrapper, i.e. incrementing ref count of
+-                // minikin Font instance for keeping buffer fo ByteBuffer reference which may live
+-                // longer than this object.
+-                long ref = nCloneFont(mNativePtr);
+-                ByteBuffer fromNative = nNewByteBuffer(mNativePtr);
+-
+-                // Bind ByteBuffer's lifecycle with underlying font object.
+-                NoImagePreloadHolder.BUFFER_REGISTRY.registerNativeAllocation(fromNative, ref);
+-
+-                // JNI NewDirectBuffer creates writable ByteBuffer even if it is mmaped readonly.
+-                mBuffer = fromNative.asReadOnlyBuffer();
+-            }
+-            return mBuffer;
+-        }
++        return mBuffer;
+     }
+ 
+     /**
+@@ -582,16 +509,7 @@
+      * @return a file path of the font
+      */
+     public @Nullable File getFile() {
+-        synchronized (mLock) {
+-            if (!mIsFileInitialized) {
+-                String path = nGetFontPath(mNativePtr);
+-                if (!TextUtils.isEmpty(path)) {
+-                    mFile = new File(path);
+-                }
+-                mIsFileInitialized = true;
+-            }
+-            return mFile;
+-        }
++        return mFile;
+     }
+ 
+     /**
+@@ -602,16 +520,7 @@
+      * @return a font style
+      */
+     public @NonNull FontStyle getStyle() {
+-        synchronized (mLock) {
+-            if (mFontStyle == null) {
+-                int packedStyle = nGetPackedStyle(mNativePtr);
+-                mFontStyle = new FontStyle(
+-                        FontFileUtil.unpackWeight(packedStyle),
+-                        FontFileUtil.unpackItalic(packedStyle)
+-                                ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT);
+-            }
+-            return mFontStyle;
+-        }
++        return mFontStyle;
+     }
+ 
+     /**
+@@ -623,7 +532,7 @@
+      * @return a TTC index value
+      */
+     public @IntRange(from = 0) int getTtcIndex() {
+-        return nGetIndex(mNativePtr);
++        return mTtcIndex;
+     }
+ 
+     /**
+@@ -634,23 +543,7 @@
+      * @return font variation settings
+      */
+     public @Nullable FontVariationAxis[] getAxes() {
+-        synchronized (mLock) {
+-            if (mAxes == null) {
+-                int axisCount = nGetAxisCount(mNativePtr);
+-                mAxes = new FontVariationAxis[axisCount];
+-                char[] charBuffer = new char[4];
+-                for (int i = 0; i < axisCount; ++i) {
+-                    long packedAxis = nGetAxisInfo(mNativePtr, i);
+-                    float value = Float.intBitsToFloat((int) (packedAxis & 0x0000_0000_FFFF_FFFFL));
+-                    charBuffer[0] = (char) ((packedAxis & 0xFF00_0000_0000_0000L) >>> 56);
+-                    charBuffer[1] = (char) ((packedAxis & 0x00FF_0000_0000_0000L) >>> 48);
+-                    charBuffer[2] = (char) ((packedAxis & 0x0000_FF00_0000_0000L) >>> 40);
+-                    charBuffer[3] = (char) ((packedAxis & 0x0000_00FF_0000_0000L) >>> 32);
+-                    mAxes[i] = new FontVariationAxis(new String(charBuffer), value);
+-                }
+-            }
+-        }
+-        return mAxes;
++        return mAxes == null ? null : mAxes.clone();
+     }
+ 
+     /**
+@@ -660,17 +553,7 @@
+      * @return a locale list
+      */
+     public @NonNull LocaleList getLocaleList() {
+-        synchronized (mLock) {
+-            if (mLocaleList == null) {
+-                String langTags = nGetLocaleList(mNativePtr);
+-                if (TextUtils.isEmpty(langTags)) {
+-                    mLocaleList = LocaleList.getEmptyLocaleList();
+-                } else {
+-                    mLocaleList = LocaleList.forLanguageTags(langTags);
+-                }
+-            }
+-            return mLocaleList;
+-        }
++        return mLocaleList;
+     }
+ 
+     /**
+@@ -687,7 +570,7 @@
+      */
+     public float getGlyphBounds(@IntRange(from = 0) int glyphId, @NonNull Paint paint,
+             @Nullable RectF outBoundingBox) {
+-        return nGetGlyphBounds(mNativePtr, glyphId, paint.getNativeInstance(), outBoundingBox);
++        return FontFileUtil.glyphBounds(mBuffer, mTtcIndex, glyphId, paint, outBoundingBox);
+     }
+ 
+     /**
+@@ -704,7 +587,7 @@
+      * @see Paint#getFontMetricsInt()
+      */
+     public void getMetrics(@NonNull Paint paint, @Nullable Paint.FontMetrics outMetrics) {
+-        nGetFontMetrics(mNativePtr, paint.getNativeInstance(), outMetrics);
++        FontFileUtil.fontMetrics(mBuffer, mTtcIndex, paint, outMetrics);
+     }
+ 
+     /** @hide */
+@@ -765,7 +648,7 @@
+      * @return an unique identifier for the font source data.
+      */
+     public int getSourceIdentifier() {
+-        return nGetSourceId(mNativePtr);
++        return mSourceIdentifier;
+     }
+ 
+     /**
+@@ -835,12 +718,6 @@
+         }
+ 
+         Font f = (Font) o;
+-
+-        // The underlying minikin::Font object is the source of the truth of font information. Thus,
+-        // Pointer equality is the object equality.
+-        if (nGetMinikinFontPtr(mNativePtr) == nGetMinikinFontPtr(f.mNativePtr)) {
+-            return true;
+-        }
+ 
+         if (!paramEquals(f)) {
+             return false;
+@@ -874,60 +751,6 @@
+             + "}";
+     }
+ 
+-    /** @hide */
+-    public static Set<Font> getAvailableFonts() {
+-        // The font uniqueness is already calculated in the native code. So use IdentityHashMap
+-        // for avoiding hash/equals calculation.
+-        IdentityHashMap<Font, Font> map = new IdentityHashMap<>();
+-        for (long nativePtr : nGetAvailableFontSet()) {
+-            Font font = new Font(nativePtr);
+-            map.put(font, font);
+-        }
+-        return Collections.unmodifiableSet(map.keySet());
+-    }
+-
+-    @CriticalNative
+-    private static native long nGetMinikinFontPtr(long font);
+-
+-    @CriticalNative
+-    private static native long nCloneFont(long font);
+-
+-    @FastNative
+-    private static native ByteBuffer nNewByteBuffer(long font);
+-
+-    @CriticalNative
+-    private static native long nGetBufferAddress(long font);
+-
+-    @CriticalNative
+-    private static native int nGetSourceId(long font);
+-
+-    @CriticalNative
+-    private static native long nGetReleaseNativeFont();
+-
+-    @FastNative
+-    private static native float nGetGlyphBounds(long font, int glyphId, long paint, RectF rect);
+-
+-    @FastNative
+-    private static native float nGetFontMetrics(long font, long paint, Paint.FontMetrics metrics);
+-
+-    @FastNative
+-    private static native String nGetFontPath(long fontPtr);
+-
+-    @FastNative
+-    private static native String nGetLocaleList(long familyPtr);
+-
+-    @CriticalNative
+-    private static native int nGetPackedStyle(long fontPtr);
+-
+-    @CriticalNative
+-    private static native int nGetIndex(long fontPtr);
+-
+-    @CriticalNative
+-    private static native int nGetAxisCount(long fontPtr);
+-
+-    @CriticalNative
+-    private static native long nGetAxisInfo(long fontPtr, int i);
+-
+-    @FastNative
+-    private static native long[] nGetAvailableFontSet();
++    private static native long nGetEmbeddedFace(ByteBuffer buffer, int index, int weight,
++            boolean italic);
+ }
+--- a/frameworks/base/graphics/java/android/graphics/fonts/FontFamily.java
++++ b/frameworks/base/graphics/java/android/graphics/fonts/FontFamily.java
+@@ -16,11 +16,8 @@
+ 
+ package android.graphics.fonts;
+ 
+-import static com.android.text.flags.Flags.FLAG_NEW_FONTS_FALLBACK_XML;
+-
+ import static java.lang.annotation.RetentionPolicy.SOURCE;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.IntDef;
+ import android.annotation.IntRange;
+ import android.annotation.NonNull;
+@@ -31,11 +28,6 @@
+ 
+ import com.android.internal.util.Preconditions;
+ 
+-import dalvik.annotation.optimization.CriticalNative;
+-import dalvik.annotation.optimization.FastNative;
+-
+-import libcore.util.NativeAllocationRegistry;
+-
+ import java.lang.annotation.Retention;
+ import java.util.ArrayList;
+ import java.util.Set;
+@@ -75,12 +67,6 @@
+      * A builder class for creating new FontFamily.
+      */
+     public static final class Builder {
+-        private static class NoImagePreloadHolder {
+-            private static final NativeAllocationRegistry sFamilyRegistry =
+-                    NativeAllocationRegistry.createMalloced(FontFamily.class.getClassLoader(),
+-                            nGetReleaseNativeFamily());
+-        }
+-
+         private final ArrayList<Font> mFonts = new ArrayList<>();
+         // Most FontFamily only has  regular, bold, italic, bold-italic. Thus 4 should be good for
+         // initial capacity.
+@@ -154,7 +140,6 @@
+          *         fonts.
+          */
+         @SuppressLint("BuilderSetStyle")
+-        @FlaggedApi(FLAG_NEW_FONTS_FALLBACK_XML)
+         public @Nullable FontFamily buildVariableFamily() {
+             int variableFamilyType = analyzeAndResolveVariableType(mFonts);
+             if (variableFamilyType == VARIABLE_FONT_FAMILY_TYPE_UNKNOWN) {
+@@ -181,15 +166,7 @@
+         public @NonNull FontFamily build(@NonNull String langTags, int variant,
+                 boolean isCustomFallback, boolean isDefaultFallback, int variableFamilyType) {
+ 
+-            final long builderPtr = nInitBuilder();
+-            for (int i = 0; i < mFonts.size(); ++i) {
+-                nAddFont(builderPtr, mFonts.get(i).getNativePtr());
+-            }
+-            final long ptr = nBuild(builderPtr, langTags, variant, isCustomFallback,
+-                    isDefaultFallback, variableFamilyType);
+-            final FontFamily family = new FontFamily(ptr);
+-            NoImagePreloadHolder.sFamilyRegistry.registerNativeAllocation(family, ptr);
+-            return family;
++            return new FontFamily(mFonts.toArray(new Font[0]), langTags, variant);
+         }
+ 
+         private static int makeStyleIdentifier(@NonNull Font font) {
+@@ -308,21 +285,22 @@
+             }
+         }
+ 
+-        private static native long nInitBuilder();
+-        @CriticalNative
+-        private static native void nAddFont(long builderPtr, long fontPtr);
+-        private static native long nBuild(long builderPtr, String langTags, int variant,
+-                boolean isCustomFallback, boolean isDefaultFallback, int variableFamilyType);
+-        @CriticalNative
+-        private static native long nGetReleaseNativeFamily();
+     }
+ 
+     private final long mNativePtr;
+-
+-    // Use Builder instead.
+-    /** @hide */
+-    public FontFamily(long ptr) {
+-        mNativePtr = ptr;
++    private final Font[] mFonts;
++    private final String mLanguageTags;
++    private final int mVariant;
++
++    private FontFamily(Font[] fonts, String languageTags, int variant) {
++        mFonts = fonts;
++        mLanguageTags = languageTags;
++        mVariant = variant;
++        final long[] faces = new long[fonts.length];
++        for (int i = 0; i < fonts.length; ++i) {
++            faces[i] = fonts[i].getNativePtr();
++        }
++        mNativePtr = nCreateEmbeddedFamily(this, faces);
+     }
+ 
+     /**
+@@ -331,7 +309,7 @@
+      * @return a BCP-47 compliant language tag.
+      */
+     public @Nullable String getLangTags() {
+-        return nGetLangTags(mNativePtr);
++        return mLanguageTags;
+     }
+ 
+     /**
+@@ -339,7 +317,7 @@
+      * @return a family variant
+      */
+     public int getVariant() {
+-        return nGetVariant(mNativePtr);
++        return mVariant;
+     }
+ 
+     /**
+@@ -352,7 +330,7 @@
+         if (index < 0 || getSize() <= index) {
+             throw new IndexOutOfBoundsException();
+         }
+-        return new Font(nGetFont(mNativePtr, index));
++        return mFonts[index];
+     }
+ 
+     /**
+@@ -361,7 +339,7 @@
+      * @return the number of fonts registered in this family.
+      */
+     public @IntRange(from = 1) int getSize() {
+-        return nGetFontSize(mNativePtr);
++        return mFonts.length;
+     }
+ 
+     /** @hide */
+@@ -369,15 +347,5 @@
+         return mNativePtr;
+     }
+ 
+-    @CriticalNative
+-    private static native int nGetFontSize(long family);
+-
+-    @CriticalNative
+-    private static native long nGetFont(long family, int i);
+-
+-    @FastNative
+-    private static native String nGetLangTags(long family);
+-
+-    @CriticalNative
+-    private static native int nGetVariant(long family);
++    private static native long nCreateEmbeddedFamily(FontFamily owner, long[] faces);
+ }
+--- a/frameworks/base/graphics/java/android/graphics/fonts/FontFileUtil.java
++++ b/frameworks/base/graphics/java/android/graphics/fonts/FontFileUtil.java
+@@ -19,9 +19,9 @@
+ import android.annotation.IntRange;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
++import android.graphics.Paint;
++import android.graphics.RectF;
+ import android.util.ArraySet;
+-
+-import dalvik.annotation.optimization.FastNative;
+ 
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+@@ -69,6 +69,95 @@
+     private static final int FVAR_TABLE_TAG = 0x66766172;
+ 
+     private static final int ANALYZE_ERROR = 0xFFFFFFFF;
++
++    static boolean isValidFace(ByteBuffer source, int index) {
++        if (index < 0 || source.capacity() < 12) return false;
++        final ByteBuffer buffer = source.duplicate().order(ByteOrder.BIG_ENDIAN);
++        int offset = 0;
++        int magic = buffer.getInt(0);
++        if (magic == TTC_TAG) {
++            if (index >= buffer.getInt(8) || index >= (buffer.capacity() - 12) / 4) return false;
++            offset = buffer.getInt(12 + index * 4);
++            if (offset < 0 || offset > buffer.capacity() - 12) return false;
++            magic = buffer.getInt(offset);
++        } else if (index != 0) {
++            return false;
++        }
++        if (magic != SFNT_VERSION_1 && magic != SFNT_VERSION_OTTO) return false;
++        final int tables = buffer.getShort(offset + 4) & 0xffff;
++        if (tables == 0 || tables > (buffer.capacity() - offset - 12) / 16) return false;
++        for (int i = 0; i < tables; ++i) {
++            final int record = offset + 12 + 16 * i;
++            final int start = buffer.getInt(record + 8);
++            final int size = buffer.getInt(record + 12);
++            if (start < 0 || size < 0 || start > buffer.capacity() - size) return false;
++        }
++        return true;
++    }
++
++    private static ByteBuffer findTable(ByteBuffer source, int index, int tag) {
++        final ByteBuffer buffer = source.duplicate().order(ByteOrder.BIG_ENDIAN);
++        final int face = buffer.getInt(0) == TTC_TAG ? buffer.getInt(12 + 4 * index) : 0;
++        final int count = getUInt16(buffer, face + 4);
++        for (int i = 0; i < count; ++i) {
++            final int record = face + 12 + 16 * i;
++            if (buffer.getInt(record) != tag) continue;
++            final int start = buffer.getInt(record + 8);
++            final int size = buffer.getInt(record + 12);
++            if (start >= 0 && size >= 0 && start <= buffer.capacity() - size) {
++                buffer.position(start);
++                buffer.limit(start + size);
++                return buffer.slice().order(ByteOrder.BIG_ENDIAN);
++            }
++            break;
++        }
++        return null;
++    }
++
++    private static ByteBuffer table(ByteBuffer source, int index, int tag) {
++        final ByteBuffer result = findTable(source, index, tag);
++        if (result == null) throw new IllegalArgumentException("Missing OpenType table " + tag);
++        return result;
++    }
++
++    static void fontMetrics(ByteBuffer buffer, int index, Paint paint, Paint.FontMetrics out) {
++        if (out == null) return;
++        final ByteBuffer head = table(buffer, index, 0x68656164); // head
++        final ByteBuffer hhea = table(buffer, index, 0x68686561); // hhea
++        final float scale = paint.getTextSize() / getUInt16(head, 18);
++        out.top = -head.getShort(42) * scale;
++        out.bottom = -head.getShort(38) * scale;
++        out.ascent = -hhea.getShort(4) * scale;
++        out.descent = -hhea.getShort(6) * scale;
++        out.leading = hhea.getShort(8) * scale;
++    }
++
++    static float glyphBounds(ByteBuffer buffer, int index, int glyph, Paint paint, RectF out) {
++        final ByteBuffer maxp = table(buffer, index, 0x6d617870); // maxp
++        if (glyph < 0 || glyph >= getUInt16(maxp, 4)) {
++            throw new IllegalArgumentException("Invalid glyph index " + glyph);
++        }
++        final ByteBuffer head = table(buffer, index, 0x68656164); // head
++        final ByteBuffer hhea = table(buffer, index, 0x68686561); // hhea
++        final ByteBuffer hmtx = table(buffer, index, 0x686d7478); // hmtx
++        final float scale = paint.getTextSize() / getUInt16(head, 18);
++        final float scaleX = scale * paint.getTextScaleX();
++        final int metrics = getUInt16(hhea, 34);
++        if (out != null) {
++            final ByteBuffer loca = table(buffer, index, 0x6c6f6361); // loca
++            final ByteBuffer glyf = table(buffer, index, 0x676c7966); // glyf
++            final boolean wide = head.getShort(50) != 0;
++            final int start = wide ? loca.getInt(4 * glyph) : 2 * getUInt16(loca, 2 * glyph);
++            final int end = wide ? loca.getInt(4 * (glyph + 1)) : 2 * getUInt16(loca, 2 * (glyph + 1));
++            if (start == end) {
++                out.setEmpty();
++            } else {
++                out.set(glyf.getShort(start + 2) * scaleX, -glyf.getShort(start + 8) * scale,
++                        glyf.getShort(start + 6) * scaleX, -glyf.getShort(start + 4) * scale);
++            }
++        }
++        return getUInt16(hmtx, 4 * Math.min(glyph, metrics - 1)) * scaleX;
++    }
+ 
+     /**
+      * Analyze the font file returns packed style info
+@@ -153,7 +242,10 @@
+      * @return font revision that shifted 16 bits left.
+      */
+     public static long getRevision(@NonNull ByteBuffer buffer, @IntRange(from = 0) int index) {
+-        return nGetFontRevision(buffer, index);
++        final ByteBuffer data = buffer.slice();
++        if (!isValidFace(data, index)) throw new IllegalArgumentException("Invalid font face");
++        final ByteBuffer head = findTable(data, index, 0x68656164); // head
++        return head == null || head.remaining() < 8 ? -1L : head.getInt(4) & 0xffffffffL;
+     }
+ 
+     /**
+@@ -168,7 +260,31 @@
+      */
+     public static String getPostScriptName(@NonNull ByteBuffer buffer,
+             @IntRange(from = 0) int index) {
+-        return nGetFontPostScriptName(buffer, index);
++        final ByteBuffer data = buffer.slice();
++        if (!isValidFace(data, index)) throw new IllegalArgumentException("Invalid font face");
++        final ByteBuffer name = findTable(data, index, 0x6e616d65);
++        if (name == null || name.remaining() < 6) return null;
++        final int count = getUInt16(name, 2);
++        final int strings = getUInt16(name, 4);
++        if (6 + 12 * count > strings || strings > name.remaining()) return null;
++        for (int i = 0; i < count; ++i) {
++            final int record = 6 + 12 * i;
++            if (getUInt16(name, record + 6) != 6) continue;
++            final int platform = getUInt16(name, record);
++            final int unit = platform == 1 ? 1 : (platform == 0 || platform == 3) ? 2 : 0;
++            final int size = getUInt16(name, record + 8);
++            final int offset = strings + getUInt16(name, record + 10);
++            if (unit == 0 || size == 0 || size % unit != 0 || size / unit > 63
++                    || offset + size > name.remaining()) continue;
++            final StringBuilder result = new StringBuilder(size / unit);
++            for (int j = 0; j < size; j += unit) {
++                final int ch = unit == 1 ? name.get(offset + j) & 255 : getUInt16(name, offset + j);
++                if (ch < 33 || ch > 126 || "[](){}<>/%".indexOf(ch) >= 0) break;
++                result.append((char) ch);
++            }
++            if (result.length() == size / unit) return result.toString();
++        }
++        return null;
+     }
+ 
+     /**
+@@ -185,7 +301,10 @@
+      */
+     public static int isPostScriptType1Font(@NonNull ByteBuffer buffer,
+             @IntRange(from = 0) int index) {
+-        return nIsPostScriptType1Font(buffer, index);
++        final ByteBuffer data = buffer.slice();
++        if (!isValidFace(data, index)) return -1;
++        return findTable(data, index, 0x43464620) != null
++                || findTable(data, index, 0x43464632) != null ? 1 : 0;
+     }
+ 
+     /**
+@@ -272,15 +391,5 @@
+         }
+     }
+ 
+-    @FastNative
+-    private static native long nGetFontRevision(@NonNull ByteBuffer buffer,
+-            @IntRange(from = 0) int index);
+-
+-    @FastNative
+-    private static native String nGetFontPostScriptName(@NonNull ByteBuffer buffer,
+-            @IntRange(from = 0) int index);
+-
+-    @FastNative
+-    private static native int nIsPostScriptType1Font(@NonNull ByteBuffer buffer,
+-            @IntRange(from = 0) int index);
++
+ }

@@ -493,13 +493,9 @@ jint TargetSdkVersion(JNIEnv* env, jclass) {
 }
 
 jobject WrapFont(JNIEnv* env, jclass, jlong handle) {
-    if (!interp::JniBridge::From(env).Vm().linker.HasClass("Landroid/graphics/fonts/Font;"))
-        return nullptr;
-    const auto cls = env->FindClass("android/graphics/fonts/Font");
-    if (!cls) return nullptr;
-    const auto ctor = env->GetMethodID(cls, "<init>", "(J)V");
-    const jvalue argument{.j = handle};
-    return ctor ? env->NewObjectA(cls, ctor, &argument) : nullptr;
+    // The shaping backend's face handles point at browser fonts. They carry
+    // no OpenType buffer to wrap as an Android Font.
+    return nullptr;
 }
 
 #include "glyph_run.inc"

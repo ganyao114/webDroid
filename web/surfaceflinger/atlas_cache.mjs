@@ -15,6 +15,82 @@ const weightsPerFace = 9;
 const advanceWords = 1 + ascii.length + 5;
 const argbCSS = value => '#' + ((value << 8 | value >>> 24) >>> 0).toString(16).padStart(8, '0');
 
+const embeddedFonts = new Map();
+let nextFontFace = families.length;
+let fontMeasure;
+
+// A browser FontFace takes one SFNT face. TTC table records use offsets
+// relative to the collection, so copy the selected directory and its tables.
+function openTypeFace(bytes, index) {
+  const source = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (source.getUint32(0) !== 0x74746366) return index === 0 ? bytes : undefined;
+  if (index >= source.getUint32(8)) return undefined;
+  const start = source.getUint32(12 + 4 * index);
+  const tableCount = source.getUint16(start + 4);
+  const directorySize = 12 + 16 * tableCount;
+  let size = directorySize;
+  const tables = [];
+  for (let i = 0; i < tableCount; ++i) {
+    const record = 12 + 16 * i;
+    const offset = source.getUint32(start + record + 8);
+    const length = source.getUint32(start + record + 12);
+    if (offset + length > bytes.length) return undefined;
+    tables.push({ record, offset, length, dest: size });
+    size += Math.ceil(length / 4) * 4;
+    if (size > bytes.length) return undefined;
+  }
+  const face = new Uint8Array(size);
+  const dest = new DataView(face.buffer);
+  face.set(bytes.subarray(start, start + directorySize));
+  let head;
+  for (const { record, offset, length, dest: at } of tables) {
+    face.set(bytes.subarray(offset, offset + length), at);
+    dest.setUint32(record + 8, at);
+    if (dest.getUint32(record) === 0x68656164 && length >= 12) {
+      head = at;
+      dest.setUint32(at + 8, 0);
+    }
+  }
+  if (head !== undefined) {
+    let checksum = 0;
+    for (let i = 0; i < size; i += 4) checksum = (checksum + dest.getUint32(i)) >>> 0;
+    dest.setUint32(head + 8, (0xb1b0afba - checksum) >>> 0);
+  }
+  return face;
+}
+
+globalThis.waSurfaceFonts = {
+  add(bytes, index, weight, italic) {
+    if (!globalThis.fonts || typeof FontFace !== 'function') return 0;
+    try {
+      const data = openTypeFace(bytes, index);
+      if (!data) return 0;
+      const id = nextFontFace++;
+      const name = `Android Font ${id}`;
+      const style = italic ? 'italic' : 'normal';
+      const font = new FontFace(name, data, { weight: String(weight), style });
+      font.loaded.catch(() => {});
+      if (font.status === 'error') return 0;
+      globalThis.fonts.add(font);
+      embeddedFonts.set(id, { font, name, style });
+      return id;
+    } catch {
+      return 0;
+    }
+  },
+  remove(id) {
+    const entry = embeddedFonts.get(id);
+    if (entry) globalThis.fonts.delete(entry.font);
+    embeddedFonts.delete(id);
+  },
+  measure(id, text, size, weight) {
+    if (embeddedFonts.get(id)?.font.status !== 'loaded') return undefined;
+    fontMeasure ??= canvas2D(1, 1).getContext('2d');
+    fontMeasure.font = canvasFont(size, weight, id);
+    return fontMeasure.measureText(text);
+  },
+};
+
 export async function loadAospRoboto(document) {
   const fonts = document?.fonts;
   const FontFace = document?.defaultView?.FontFace;
@@ -37,6 +113,11 @@ export function canvas2D(width, height) {
 }
 
 export function canvasFont(px, weight, face) {
+  if (face >= families.length) {
+    const embedded = embeddedFonts.get(face);
+    if (embedded?.font.status === 'loaded')
+      return `${embedded.style} ${weight || 400} ${px}px "${embedded.name}", ${sansSerif}`;
+  }
   return `${weight || 400} ${px}px ${families[face] ?? families[0]}`;
 }
 
@@ -115,6 +196,7 @@ export class AtlasCache {
   }
 
   calibrate(memory, face, weight) {
+    if (face >= families.length) return;
     const bucket = Math.max(1, Math.min(9, Math.round((weight || 400) / 100)));
     const id = face * weightsPerFace + bucket - 1;
     if (!this.metricsPointer || this.calibrated.has(id)) return;
@@ -266,6 +348,7 @@ export class AtlasCache {
 
   text(m, p, len, size, weight, color, face, scale) {
     if (!len) return null;
+    if (face >= families.length && embeddedFonts.get(face)?.font.status !== 'loaded') face = 0;
     const end = p + len;
     this.calibrate(m, face, weight);
     const hit = this.lookup(m, p, end, 1, color, weight, face, size, scale);

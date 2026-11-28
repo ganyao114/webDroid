@@ -230,17 +230,18 @@ struct PaintLineMetrics {
     float ascent, descent, top, bottom;
 };
 
-PaintLineMetrics Metrics(JNIEnv* env, jlong id) {
-    const auto* state = GetState(env);
-    const auto* p = Paint(env, id);
+PaintLineMetrics Metrics(const State* state, const PaintData* p) {
     if (!state || !p) return {};
     const auto measured = wa_canvas_measure_text(state->sf, "", 0, p->text_size, p->Weight(), p->Face());
     // Keep the padded line box stable when a browser supplies a taller fallback font.
     return {measured.ascent, measured.descent, -std::max(measured.ascent, p->text_size),
             std::max(measured.descent, p->text_size * 0.25f)};
 }
-jfloat PaintMetrics(JNIEnv* env, jclass, jlong id, jobject out, jboolean) {
-    const auto m = Metrics(env, id);
+PaintLineMetrics Metrics(JNIEnv* env, jlong id) {
+    return Metrics(GetState(env), Paint(env, id));
+}
+
+jfloat WritePaintMetrics(JNIEnv* env, jobject out, PaintLineMetrics m) {
     if (out) {
         const auto cls = env->GetObjectClass(out);
         const auto put = [&](const char* name, float value) {
@@ -253,6 +254,9 @@ jfloat PaintMetrics(JNIEnv* env, jclass, jlong id, jobject out, jboolean) {
         put("leading", 0.f);
     }
     return m.ascent + m.descent;
+}
+jfloat PaintMetrics(JNIEnv* env, jclass, jlong id, jobject out, jboolean) {
+    return WritePaintMetrics(env, out, Metrics(env, id));
 }
 
 jint PixelOutward(float value, bool lower = false) {
@@ -500,7 +504,8 @@ jlong ManagedFinalizer(JNIEnv*, jclass) { return 0; }
 jboolean FontCompatibility(JNIEnv*, jclass, jlong) { return false; }
 
 jlong EncodeTypeface(jint face, jint weight, bool italic) {
-    return 1LL << 16 | jlong(face) << 12 | jlong(std::clamp(weight, 1, 1000)) << 1 | italic;
+    const jlong family = jlong(face) << (face < WA_FONT_FACE_COUNT ? 12 : 17);
+    return 1LL << 16 | family | jlong(std::clamp(weight, 1, 1000)) << 1 | italic;
 }
 jint TypefaceWeight(JNIEnv*, jclass, jlong face) {
     return face ? (face >> 1) & 1023 : 400;
@@ -509,7 +514,7 @@ jint TypefaceStyle(JNIEnv* env, jclass type, jlong face) {
     return (TypefaceWeight(env, type, face) >= 600 ? 1 : 0) | (face & 1 ? 2 : 0);
 }
 jlong TypefaceExact(JNIEnv*, jclass, jlong base, jint weight, jboolean italic) {
-    return EncodeTypeface((base >> 12) & 3, weight, italic);
+    return EncodeTypeface(TypefaceFace(base), weight, italic);
 }
 jlong TypefaceAlias(JNIEnv* env, jclass cls, jlong base, jint weight) {
     return TypefaceExact(env, cls, base, weight, base & 1);
@@ -530,8 +535,17 @@ jlong TypefaceWithFamilies(JNIEnv* env, jclass cls, jlongArray families, jlong f
         env->GetArrayLength(families) > 0) {
         jlong first = 0;
         env->GetLongArrayRegion(families, 0, 1, &first);
-        if (const auto* family = state->font_families->Find(first); family && !family->faces.empty())
+        if (const auto* family = state->font_families->Find(first); family && !family->faces.empty()) {
             fallback = family->faces.front();
+            if (weight >= 0 || italic >= 0) {
+                const auto score = [&](jlong face) {
+                    const int weight_gap = weight < 0 ? 0 : std::abs(TypefaceWeight(env, cls, face) - weight) / 100;
+                    return weight_gap + 2 * (italic >= 0 && bool(italic) != bool(face & 1));
+                };
+                for (const auto face : family->faces)
+                    if (score(face) < score(fallback)) fallback = face;
+            }
+        }
     }
     return TypefaceExact(env, cls, fallback, weight < 0 ? TypefaceWeight(env, cls, fallback) : weight,
                          italic < 0 ? (fallback & 1) : italic != 0);

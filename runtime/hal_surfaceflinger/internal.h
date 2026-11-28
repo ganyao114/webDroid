@@ -33,6 +33,11 @@ struct wa_bitmap_store {
     wa_bitmap_view_t *entries[WA_BITMAP_SLOTS];
 };
 
+struct wa_font_face_ref {
+    uint32_t id;
+    struct wa_font_face_ref *next;
+};
+
 struct wa_sf {
     uint32_t published, frame_locks[2], sequence;
     uint32_t viewport_w, viewport_h, density_dpi;
@@ -49,11 +54,14 @@ struct wa_sf {
     wa_sf_vsync_t vsync;
     wa_font_metric_t fonts[WA_FONT_FACE_COUNT][WA_FONT_WEIGHT_COUNT];
     wa_font_advances_t advances[WA_FONT_FACE_COUNT][WA_FONT_WEIGHT_COUNT];
+    struct wa_font_face_ref *custom_fonts;
     wa_codec_requests_t codec_requests;
     wa_codec_events_t codec_events;
     wa_webview_requests_t webview_requests;
     wa_webview_events_t webview_events;
 };
+
+void wa_canvas_close_fonts(wa_sf_t *sf);
 
 /* Fixed-width wire fields also have a C99/C++ declaration. The atomic
  * builtins work directly on that storage with Clang and GCC. */

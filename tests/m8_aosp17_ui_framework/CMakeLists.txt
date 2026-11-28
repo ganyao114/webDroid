@@ -25,14 +25,15 @@ file(GLOB_RECURSE fixture_files CONFIGURE_DEPENDS LIST_DIRECTORIES false
     "${CMAKE_CURRENT_SOURCE_DIR}/fixture/*")
 set(apk "${CMAKE_CURRENT_BINARY_DIR}/ui_smoke_app.apk")
 set(split_framework "${CMAKE_CURRENT_BINARY_DIR}/ui_smoke_framework.jar")
+set(fixture_font "${AOSP17_SOURCE_DIR}/external/roboto-fonts/RobotoStatic-Regular.ttf")
 add_custom_command(OUTPUT "${apk}" "${split_framework}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/build_smoke_apk.py"
         --out "${apk}" --aapt2 "${WA_AAPT2_EXECUTABLE}" --javac "${WA_JAVAC_EXECUTABLE}"
         --d8 "${WA_D8_EXECUTABLE}" --android-jar "${WA_ANDROID_JAR}" --zipalign "${WA_ZIPALIGN_EXECUTABLE}"
         --framework-jar "${framework_classes}" --framework-dex "${upstream_dex}"
-        --split-framework "${split_framework}"
+        --split-framework "${split_framework}" --font "${fixture_font}"
     DEPENDS aosp17_framework_core "${framework_classes}" "${CMAKE_CURRENT_SOURCE_DIR}/build_smoke_apk.py"
-        "${upstream_dex}" "${WA_AAPT2_EXECUTABLE}" "${WA_ZIPALIGN_EXECUTABLE}" ${fixture_files}
+        "${upstream_dex}" "${WA_AAPT2_EXECUTABLE}" "${WA_ZIPALIGN_EXECUTABLE}" "${fixture_font}" ${fixture_files}
     VERBATIM)
 add_custom_target(aosp17_ui_smoke_apk DEPENDS "${apk}" "${split_framework}")
 add_executable(test_aosp17_ui_framework test_ui.cpp)

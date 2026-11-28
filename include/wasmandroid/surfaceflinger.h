@@ -235,6 +235,8 @@ typedef struct wa_font_metric {
     uint32_t sequence, latin_q16, wide_q16, ascent_q16, descent_q16;
 } wa_font_metric_t;
 typedef struct wa_text_metrics { float advance, ascent, descent; } wa_text_metrics_t;
+uint32_t wa_canvas_register_font(wa_sf_t *sf, const uint8_t *data, uint32_t size, uint32_t index,
+                                 uint32_t weight, int italic);
 wa_font_metric_t *wa_sf_font_metrics(wa_sf_t *sf);
 wa_text_metrics_t wa_canvas_measure_text(const wa_sf_t *sf, const char *utf8, uint32_t len,
                                          float font_size, uint32_t weight, uint32_t font_face);

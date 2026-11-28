@@ -1133,19 +1133,28 @@ void HybridJniBridge::DispatchCalls(Slot slot, wa_host_call_ctx_t& ctx) {
         CALL(8, Double)
 #undef CALL
     case 5: {
+#ifdef __EMSCRIPTEN__
+        const bool can_wait = !is_static && receiver && dbt_.running->resumable &&
+            dbt_.running->depth == 1 && !IsMainThread() && dbt_.bionic->browser_network;
+        const bool input = can_wait && method->name == "dequeueInputBuffer" && method->signature == "(J)I";
+        const bool output = can_wait && method->name == "dequeueOutputBuffer" &&
+            method->signature == "(Landroid/media/MediaCodec$BufferInfo;J)I";
+        const bool direct = method->owner->descriptor == "Landroid/media/MediaCodec;";
+        MediaCodecs::JavaDequeueCapture capture((input || output) && !direct ? MediaCodecs::Find(env) : nullptr, dbt_);
+#endif
         const auto result = is_static ? env->CallStaticIntMethodA(cls, id, args.data()) :
             nonvirtual ? env->CallNonvirtualIntMethodA(receiver, cls, id, args.data()) :
                          env->CallIntMethodA(receiver, id, args.data());
 #ifdef __EMSCRIPTEN__
-        // A direct reverse JNI call to these final methods can be resumed
-        // when a buffer is ready. A failed dequeue has no guest side effects.
-        if (!is_static && receiver && dbt_.running->resumable && dbt_.running->depth == 1 &&
-            !IsMainThread() && dbt_.bionic->browser_network && method->owner->descriptor == "Landroid/media/MediaCodec;") {
-            if (method->name == "dequeueInputBuffer" && method->signature == "(J)I")
-                MediaCodecs::WaitForJavaDequeue(dbt_, env, receiver, true, args[0].j, result);
-            else if (method->name == "dequeueOutputBuffer" &&
-                     method->signature == "(Landroid/media/MediaCodec$BufferInfo;J)I")
-                MediaCodecs::WaitForJavaDequeue(dbt_, env, receiver, false, args[1].j, result);
+        if (input || output) {
+            if (direct) {
+                // A failed call to the final platform method can be retried.
+                MediaCodecs::WaitForJavaDequeue(dbt_, env, receiver, input, args[input ? 0 : 1].j, result);
+            } else if (!env->ExceptionCheck()) {
+                // A delegate may have side effects. Commit the JNI return
+                // before waiting on the codec that it actually polled.
+                capture.WaitAfterCall(input, result);
+            }
         }
 #endif
         return Return(ctx, result);

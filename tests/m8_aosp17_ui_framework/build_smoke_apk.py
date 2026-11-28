@@ -18,7 +18,7 @@ from build_upstream_framework_dex import dex_entries, write_dex_archive
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("out", "aapt2", "javac", "d8", "zipalign", "android-jar", "framework-jar",
-                 "framework-dex", "split-framework"):
+                 "framework-dex", "split-framework", "font"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     fixture = Path(__file__).resolve().parent / "fixture"
@@ -37,7 +37,11 @@ def main():
         generated.mkdir()
         classes.mkdir()
 
-        run(args.aapt2, "compile", "--dir", fixture / "res", "-o", compiled)
+        resources = stage / "res"
+        shutil.copytree(fixture / "res", resources)
+        (resources / "font").mkdir()
+        shutil.copyfile(args.font, resources / "font/roboto_regular.ttf")
+        run(args.aapt2, "compile", "--dir", resources, "-o", compiled)
         run(args.aapt2, "link", "-I", args.android_jar, "--manifest", fixture / "AndroidManifest.xml",
             "--java", generated, "-o", unaligned, compiled)
         java = sorted(generated.rglob("*.java")) + sorted((fixture / "java").rglob("*.java"))

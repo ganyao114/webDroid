@@ -98,11 +98,65 @@ jlong FinalizeFamilyBuilder(JNIEnv* env, jclass, jlong id) {
 }
 jlong FontFamilyFinalizer(JNIEnv*, jclass) { return kFinalizeFontFamily; }
 
+jlong EmbeddedFontFace(JNIEnv* env, jclass, jobject buffer, jint index, jint weight, jboolean italic) {
+    return CallSafely(env, [&]() -> jlong {
+        uint32_t face = WA_FONT_ROBOTO;
+#ifdef __EMSCRIPTEN__
+        const auto* state = GetState(env);
+        if (state && buffer) {
+            const auto type = env->GetObjectClass(buffer);
+            const auto data_field = env->GetFieldID(type, "hb", "[B");
+            const auto offset_field = env->GetFieldID(type, "offset", "I");
+            const auto capacity_method = env->GetMethodID(type, "capacity", "()I");
+            if (!data_field || !offset_field || !capacity_method) return 0;
+            const auto data = static_cast<jbyteArray>(env->GetObjectField(buffer, data_field));
+            const auto start = env->GetIntField(buffer, offset_field);
+            const auto size = env->CallIntMethod(buffer, capacity_method);
+            if (env->ExceptionCheck()) return 0;
+            if (data && start >= 0 && size > 0 && size <= env->GetArrayLength(data) - start) {
+                std::vector<jbyte> bytes(size);
+                env->GetByteArrayRegion(data, start, size, bytes.data());
+                if (env->ExceptionCheck()) return 0;
+                face = wa_canvas_register_font(state->sf, reinterpret_cast<const uint8_t*>(bytes.data()),
+                                              size, index, weight, italic);
+            }
+        }
+#endif
+        return EncodeTypeface(face, weight, italic);
+    });
+}
+
+jlong EmbeddedFontFamily(JNIEnv* env, jclass, jobject owner, jlongArray faces) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !owner || !faces) return 0;
+        FontFamilyData family;
+        family.faces.resize(env->GetArrayLength(faces));
+        env->GetLongArrayRegion(faces, 0, family.faces.size(), family.faces.data());
+        if (env->ExceptionCheck()) return 0;
+        auto& store = Peers<FontFamilyData, &State::font_families>(*state);
+        const auto id = store.Insert(std::move(family));
+        try {
+            store.Retain(env, owner, id);
+        } catch (...) {
+            store.Erase(id);
+            throw;
+        }
+        return id;
+    });
+}
+
 void ReleaseAbsentEffect(JNIEnv*, jclass, jlong) {
     // DrawFilter has no allocating subclasses in this framework build.
 }
 
 void RegisterGraphicsCompatibility(interp::Vm& vm) {
+    if (vm.HasClass("Landroid/graphics/fonts/Font;"))
+        Register(vm, "android/graphics/fonts/Font",
+                 Method<EmbeddedFontFace>(vm, "nGetEmbeddedFace", "(Ljava/nio/ByteBuffer;IIZ)J"));
+    if (vm.HasClass("Landroid/graphics/fonts/FontFamily;"))
+        Register(vm, "android/graphics/fonts/FontFamily",
+                 Method<EmbeddedFontFamily>(vm, "nCreateEmbeddedFamily", "(Landroid/graphics/fonts/FontFamily;[J)J"));
     if (vm.HasClass("Landroid/graphics/CanvasProperty;"))
         Register(vm, "android/graphics/CanvasProperty",
                  Method<NewFloatProperty>(vm, "nCreateFloat", "(F)J"),

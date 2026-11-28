@@ -434,6 +434,10 @@ frameworks/base/graphics/java/android/graphics/SweepGradient.java
 frameworks/base/graphics/java/android/graphics/TemporaryBuffer.java
 frameworks/base/graphics/java/android/graphics/Typeface.java
 frameworks/base/graphics/java/android/graphics/Xfermode.java
+frameworks/base/graphics/java/android/graphics/fonts/Font.java
+frameworks/base/graphics/java/android/graphics/fonts/FontFamily.java
+frameworks/base/graphics/java/android/graphics/fonts/FontFileUtil.java
+frameworks/base/graphics/java/android/graphics/fonts/FontStyle.java
 frameworks/base/graphics/java/android/graphics/fonts/FontVariationAxis.java
 libcore/luni/src/main/java/libcore/util/FP16.java
 libcore/luni/src/main/java/libcore/util/HexEncoding.java
@@ -1904,3 +1908,4 @@ patches/1198-embedded-vibrator-service.patch
 patches/1199-embedded-audio-focus-request.patch
 patches/1200-embedded-render-node.patch
 patches/1201-embedded-zip-directory-fields.patch
+patches/1202-embedded-graphics-fonts.patch

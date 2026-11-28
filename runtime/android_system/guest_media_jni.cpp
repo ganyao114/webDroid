@@ -155,9 +155,12 @@ void SetScalingJava(JNIEnv* env, jobject owner, jint mode) {
     WithCodec(env, owner, [&](auto& media, auto& codec) { Check(env, media.SetScaling(codec, mode)); });
 }
 
-jint DequeueInputJava(JNIEnv* env, jobject owner, jlong) {
+jint DequeueInputJava(JNIEnv* env, jobject owner, [[maybe_unused]] jlong timeout) {
     return WithCodec(env, owner, [&](auto& media, auto& codec) {
         const auto index = media.DequeueInput(codec);
+#ifdef __EMSCRIPTEN__
+        media.NoteJavaDequeue(env, owner, true, timeout, index);
+#endif
         Check(env, index);
         return index;
     });
@@ -218,7 +221,7 @@ void QueueInputJava(JNIEnv* env, jobject owner, jint index, jint offset, jint si
     });
 }
 
-jint DequeueOutputJava(JNIEnv* env, jobject owner, jobject info, jlong) {
+jint DequeueOutputJava(JNIEnv* env, jobject owner, jobject info, [[maybe_unused]] jlong timeout) {
     return WithCodec(env, owner, [&](auto& media, auto& codec) -> jint {
         if (!info) {
             Throw(env, "java/lang/NullPointerException", "MediaCodec.BufferInfo");
@@ -226,6 +229,9 @@ jint DequeueOutputJava(JNIEnv* env, jobject owner, jobject info, jlong) {
         }
         MediaCodecs::BufferInfo buffer;
         const auto index = media.DequeueOutput(codec, buffer);
+#ifdef __EMSCRIPTEN__
+        media.NoteJavaDequeue(env, owner, false, timeout, index);
+#endif
         if (index < 0) {
             Check(env, index);
         } else {
@@ -354,6 +360,38 @@ jint FindByName(JNIEnv* env, jclass, jstring name) {
 } // namespace
 
 #ifdef __EMSCRIPTEN__
+MediaCodecs::JavaDequeueCapture::JavaDequeueCapture(MediaCodecs* media, wa_dbt_t& dbt)
+    : media_(media), dbt_(dbt), thread_(dbt.running->id) {
+    if (media_) previous_ = std::exchange(media_->java_dequeue_, this);
+}
+
+MediaCodecs::JavaDequeueCapture::~JavaDequeueCapture() {
+    if (media_) media_->java_dequeue_ = previous_;
+}
+
+void MediaCodecs::JavaDequeueCapture::WaitAfterCall(bool input, int32_t result) const {
+    if (result != TryAgain || !handle_ || input != input_ || dbt::Clock::now() >= deadline_) return;
+    auto& wait = dbt_.running->wait;
+    if (wait.kind == dbt::WaitKind::None) {
+        wait = {.kind = input ? dbt::WaitKind::MediaCodecInput : dbt::WaitKind::MediaCodecOutput,
+                .address = handle_, .deadline = deadline_, .resume_after_call = true};
+    }
+}
+
+void MediaCodecs::NoteJavaDequeue(JNIEnv* env, jobject owner, bool input, int64_t timeout_us, int32_t result) {
+    auto* capture = java_dequeue_;
+    if (!capture || capture->dbt_.running->id != capture->thread_) return;
+    capture->handle_ = 0;
+    if (result != TryAgain || timeout_us <= 0 || env->ExceptionCheck()) return;
+    const auto handle = env->GetLongField(owner, ContextField(env, owner));
+    if (!handle || env->ExceptionCheck()) return;
+    using namespace std::chrono;
+    const auto now = dbt::Clock::now();
+    capture->deadline_ = now + std::min(microseconds(timeout_us), duration_cast<microseconds>(dbt::kNoDeadline - now));
+    capture->handle_ = static_cast<uint32_t>(handle);
+    capture->input_ = input;
+}
+
 void MediaCodecs::WaitForJavaDequeue(wa_dbt_t& dbt, JNIEnv* env, jobject owner,
                                    bool input, int64_t timeout_us, int32_t result) {
     using namespace std::chrono;

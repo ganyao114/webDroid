@@ -123,8 +123,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE JitHostResult wa_dbt_jit_fast_host(GuestCpu* cpu
     std::array<uint64_t, 4> arm32_args;
     if (arm32)
         std::copy_n(cpu->arm32.r, arm32_args.size(), arm32_args.begin());
-    FastHostCall call{dbt, active.memory, active.tlb,
-                      arm32 ? arm32_args.data() : cpu->arm64.gprs, symbol.user};
+    FastHostCall call{
+        .dbt = dbt,
+        .memory = active.memory,
+        .tlb = active.tlb,
+        .args = arm32 ? arm32_args.data() : cpu->arm64.gprs,
+        .user = symbol.user,
+        .fp_arg = arm32 ? nullptr : cpu->arm64.q[0],
+    };
     BootProfile::HostCall profile(symbol.name);
     profile.counted = false;
     if (!symbol.fast(call)) return JitHostResult::Slow;
@@ -132,8 +138,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE JitHostResult wa_dbt_jit_fast_host(GuestCpu* cpu
     ++dbt.stats.host_calls;
     if (arm32)
         SetJitHostReturn<true>(*cpu, call.result);
-    else
+    else {
         SetJitHostReturn<false>(*cpu, call.result);
+        if (call.fp_result) {
+            std::memset(cpu->arm64.q[0], 0, sizeof(cpu->arm64.q[0]));
+            std::memcpy(cpu->arm64.q[0], &*call.fp_result, sizeof(*call.fp_result));
+        }
+    }
     return active.caller_wait && active.caller_wait->ready ? JitHostResult::CallerReady :
                                                             JitHostResult::Continue;
 } catch (const std::bad_alloc&) {
@@ -153,7 +164,7 @@ constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
 constexpr uint8_t kReactorHot = std::min<unsigned>(16 * kHot, kRejected - 1);
 // Bump when compiled code or its runtime ABI changes.
-constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v3";
+constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v4";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
 
 constexpr uint8_t kUnsharedDispatcher[] = {

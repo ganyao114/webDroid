@@ -28,6 +28,19 @@ template <class T, class... Args, T (*F)(Args...)> struct Math<F> {
     }
 };
 
+#ifdef __EMSCRIPTEN__
+template <float (*Function)(float)> bool FastUnaryFloat(FastHostCall& call) {
+    if (!call.fp_arg) return false;
+    float input;
+    std::memcpy(&input, call.fp_arg, sizeof(input));
+    errno = 0;
+    const float value = Function(input);
+    if (errno) return false; // The full thunk propagates errno to the guest.
+    call.fp_result = std::bit_cast<uint32_t>(value);
+    return true;
+}
+#endif
+
 template <class T, bool Frexp = false> void Split(wa_host_call_ctx_t& ctx) {
     CallReader reader(ctx);
     const auto value = ReadFloat<T>(reader);
@@ -300,6 +313,12 @@ void RegisterMath(wa_dbt& dbt) {
 #undef DOUBLE
 #undef MATH
     Register(dbt, "libm.so", math);
+#ifdef __EMSCRIPTEN__
+    RegisterFastHost(dbt, "sinf", FastUnaryFloat<::sinf>, "libm.so");
+    RegisterFastHost(dbt, "expf", FastUnaryFloat<::expf>, "libm.so");
+    RegisterFastHost(dbt, "logf", FastUnaryFloat<::logf>, "libm.so");
+    RegisterFastHost(dbt, "log10f", FastUnaryFloat<::log10f>, "libm.so");
+#endif
     const Builtin c[] = {{"div", Dispatch<Divide<false>>}, {"lldiv", Dispatch<Divide<true>>}};
     Register(dbt, "libc.so", c);
     const Builtin z[] = {{"crc32", Dispatch<Checksum<true>>},

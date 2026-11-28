@@ -95,6 +95,7 @@ struct GuestWait {
     uint64_t wake_dependency = 0;
     bool short_condition = false;
     bool reactor_condition = false;
+    bool resume_after_call = false;
 #endif
 };
 struct CondWait {
@@ -337,6 +338,8 @@ struct FastHostCall {
     const uint64_t* args; // Core register arguments, four on ARM32 and eight on ARM64.
     void* user = nullptr;
     uint64_t result = 0;
+    const uint8_t* fp_arg = nullptr;
+    std::optional<uint32_t> fp_result;
 
     const uint8_t* ResidentRead(uint64_t address, uint64_t size) const noexcept;
     uint8_t* ResidentWrite(uint64_t address, uint64_t size) const noexcept;

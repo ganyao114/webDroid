@@ -897,6 +897,103 @@ void WarmJitUnit(wa::dbt::WasmJit& jit, uint64_t pc) {
     CHECK(false);
 }
 
+void TestArm64FloatLowering() {
+    using namespace wa::dbt;
+    using swift::runtime::arm64::EvaluateBinaryFP;
+    using swift::runtime::arm64::EvaluateFusedFP;
+    struct Instruction {
+        uint32_t word, lanes, operation;
+        bool fused;
+    };
+    constexpr std::array operations{
+        Instruction{0x1e222820, 1, 2, false}, // fadd s0, s1, s2
+        Instruction{0x1e223820, 1, 3, false}, // fsub s0, s1, s2
+        Instruction{0x1e220820, 1, 0, false}, // fmul s0, s1, s2
+        Instruction{0x0e22d420, 2, 2, false}, // fadd v0.2s, v1.2s, v2.2s
+        Instruction{0x0ea2d420, 2, 3, false}, // fsub v0.2s, v1.2s, v2.2s
+        Instruction{0x2e22dc20, 2, 0, false}, // fmul v0.2s, v1.2s, v2.2s
+        Instruction{0x4e22d420, 4, 2, false}, // fadd v0.4s, v1.4s, v2.4s
+        Instruction{0x4ea2d420, 4, 3, false}, // fsub v0.4s, v1.4s, v2.4s
+        Instruction{0x6e22dc20, 4, 0, false}, // fmul v0.4s, v1.4s, v2.4s
+        Instruction{0x0e22cc20, 2, 0, true}, // fmla v0.2s, v1.2s, v2.2s
+        Instruction{0x0ea2cc20, 2, 1, true}, // fmls v0.2s, v1.2s, v2.2s
+        Instruction{0x4e22cc20, 4, 0, true}, // fmla v0.4s, v1.4s, v2.4s
+        Instruction{0x4ea2cc20, 4, 1, true}, // fmls v0.4s, v1.4s, v2.4s
+        Instruction{0x1f020c20, 1, 0, true}, // fmadd s0, s1, s2, s3
+        Instruction{0x1f028c20, 1, 1, true}, // fmsub s0, s1, s2, s3
+        Instruction{0x1f220c20, 1, 3, true}, // fnmadd s0, s1, s2, s3
+        Instruction{0x1f228c20, 1, 2, true}, // fnmsub s0, s1, s2, s3
+    };
+    constexpr std::array edge_cases{
+        0u, 0x80000000u, 1u, 0x00012345u, 0x007fffffu, 0x00800000u,
+        0x33000000u, 0x33800000u, 0x3eaaaaabu, 0x3f000000u, 0x3f7ff000u, 0x3f800000u,
+        0x3f800800u, 0x40000000u, 0xbf800000u, 0xc0000000u, 0x7f7fffffu, 0xff7fffffu,
+        0x7f800000u, 0xff800000u, 0x7fa12345u, 0x7fc12345u, 0xffc54321u,
+    };
+    constexpr uint64_t entry = 0x200000, exit = 0x300000;
+    std::array<uint32_t, 2 * operations.size()> code;
+    for (size_t i = 0; i < operations.size(); ++i) {
+        code[2 * i] = operations[i].word;
+        code[2 * i + 1] = 0xd65f03c0; // ret
+    }
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), entry, code);
+    auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt));
+    uint32_t seed = 0x2de1a231;
+    const auto random = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    for (size_t i = 0; i < operations.size(); ++i) {
+        const auto& op = operations[i];
+        const auto pc = entry + i * 8;
+        WarmJitUnit(jit, pc);
+        for (const uint32_t fpcr : {0u, 1u << 22, 2u << 22, 3u << 22, 1u << 24, 1u << 25}) {
+            for (const uint32_t fpsr : {0u, 16u, 17u}) {
+                constexpr size_t combinations = edge_cases.size() * edge_cases.size();
+                for (size_t sample = 0; sample <= combinations; ++sample) {
+                    std::array<uint32_t, 4> left, right, addend, expected{};
+                    uint32_t expected_flags = fpsr;
+                    for (size_t lane = 0; lane < left.size(); ++lane) {
+                        left[lane] = edge_cases[(sample + lane) % edge_cases.size()];
+                        right[lane] = edge_cases[(sample / edge_cases.size() + lane) % edge_cases.size()];
+                        addend[lane] = (sample & 1) ? random() : edge_cases[(sample + lane * 3) % edge_cases.size()];
+                        if (sample == combinations) {
+                            // The product lies at a binary32 midpoint. A tiny addend
+                            // selects a side even when it disappears in binary64.
+                            left[lane] = 0x3f800001 + 2 * lane;
+                            right[lane] = 0x3fc00000;
+                            addend[lane] = lane % 2 ? 0x0d800000 : 0x8d800000;
+                        }
+                        if (lane >= op.lanes) continue;
+                        const auto result = op.fused
+                            ? EvaluateFusedFP(left[lane], right[lane], addend[lane], 32, op.operation, fpcr)
+                            : EvaluateBinaryFP(left[lane], right[lane], 32, op.operation, fpcr);
+                        expected[lane] = result.value;
+                        expected_flags |= result.exceptions;
+                    }
+                    GuestCpu cpu;
+                    cpu.arm64.pc = pc;
+                    cpu.arm64.gprs[30] = exit;
+                    cpu.arm64.fpcr = fpcr;
+                    cpu.arm64.fpsr = fpsr;
+                    std::memcpy(cpu.arm64.q[0], addend.data(), sizeof(addend));
+                    std::memcpy(cpu.arm64.q[1], left.data(), sizeof(left));
+                    std::memcpy(cpu.arm64.q[2], right.data(), sizeof(right));
+                    std::memcpy(cpu.arm64.q[3], addend.data(), sizeof(addend));
+                    wa::softmmu::CpuAccess memory(mmu.get());
+                    const auto result = jit.Run(cpu, pc, 8, memory, nullptr);
+                    CHECK(result.status == WA_OK && result.entries == 1 && result.exit == exit);
+                    CHECK(!std::memcmp(cpu.arm64.q[0], expected.data(), sizeof(expected)));
+                    CHECK(cpu.arm64.fpsr == expected_flags && cpu.arm64.fpcr == fpcr);
+                }
+            }
+        }
+    }
+}
+
 void TestUnitChaining(bool indirect) {
     using namespace wa::dbt;
     constexpr uint64_t first = 0x200000, second = 0x220000;
@@ -1579,6 +1676,7 @@ int main(int argc, char** argv) {
     TestPersistentJitCache();
     TestJitRegionDensity();
     TestArm64ConditionalCompare();
+    TestArm64FloatLowering();
     TestArm64ByteScan();
     TestDeadlineJitHeat();
 #endif

@@ -4,6 +4,7 @@
 #include "wasmandroid/surfaceflinger.h"
 
 #include <array>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <memory>
@@ -82,9 +83,28 @@ class MediaCodecs {
     bool HasVideoStreams() const { return !streams_.empty(); }
     void Pump();
 #ifdef __EMSCRIPTEN__
+    class JavaDequeueCapture {
+      public:
+        JavaDequeueCapture(MediaCodecs* media, wa_dbt_t& dbt);
+        ~JavaDequeueCapture();
+        JavaDequeueCapture(const JavaDequeueCapture&) = delete;
+        JavaDequeueCapture& operator=(const JavaDequeueCapture&) = delete;
+        void WaitAfterCall(bool input, int32_t result) const;
+
+      private:
+        friend class MediaCodecs;
+        MediaCodecs* media_;
+        wa_dbt_t& dbt_;
+        uint64_t thread_;
+        JavaDequeueCapture* previous_ = nullptr;
+        std::chrono::steady_clock::time_point deadline_{};
+        uint32_t handle_ = 0;
+        bool input_ = false;
+    };
     void WakeNativeWaiters(wa_dbt_t& dbt);
     static void WaitForJavaDequeue(wa_dbt_t& dbt, _JNIEnv* env, _jobject* owner,
                                    bool input, int64_t timeout_us, int32_t result);
+    void NoteJavaDequeue(_JNIEnv* env, _jobject* owner, bool input, int64_t timeout_us, int32_t result);
 #endif
 
   private:
@@ -109,6 +129,9 @@ class MediaCodecs {
     std::map<uint32_t, std::unique_ptr<Decoder>> decoders_;
     std::map<uint32_t, Decoder*> streams_;
     std::deque<Request> requests_;
+#ifdef __EMSCRIPTEN__
+    JavaDequeueCapture* java_dequeue_ = nullptr;
+#endif
 };
 
 class CodecSurface {

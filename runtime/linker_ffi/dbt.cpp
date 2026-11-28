@@ -918,6 +918,9 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm32State& state) {
     state.pc = Arm32PC(state.r[14], state.fpscr);
     state.reservation_valid = 0;
     if (dbt.running->jump_buffer) SaveJump(dbt, state);
+#ifdef __EMSCRIPTEN__
+    if (dbt.running->wait.resume_after_call) return kThreadParked;
+#endif
     return status;
 }
 
@@ -954,6 +957,9 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state) {
     state.pc = state.gprs[30];
     state.reservation_valid = 0;
     if (dbt.running->jump_buffer) SaveJump(dbt, state);
+#ifdef __EMSCRIPTEN__
+    if (dbt.running->wait.resume_after_call) return kThreadParked;
+#endif
     return status;
 }
 
@@ -2083,7 +2089,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     if (reactor_fallback && next == state.threads.end()) dbt.defer_callbacks = true;
     if (next == state.threads.end() && state.browser_network && !reactor_pending && selection == WorkerSelection::Any &&
         state.media_playing && state.playback_slices < kConsecutivePlaybackSlices) {
-        next = select(state.last_playback_worker, IsPlaybackWorker);
+        next = select(state.last_playback_worker, [](const GuestThread& thread) {
+            // The graph and controller wake decoder and outlet threads.
+            return IsPlaybackWorker(thread) || thread.name.starts_with("AGrap") || thread.name.starts_with("Playe");
+        });
         playback = next != state.threads.end();
     }
 #endif
@@ -2196,6 +2205,9 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     }
     auto& thread = next->second;
     thread.callback_deferred = false;
+#ifdef __EMSCRIPTEN__
+    if (thread.wait.resume_after_call) thread.wait = {};
+#endif
     const auto& ready = thread.wait;
     if (ready.ready && (IsIoWait(ready.kind) ||
         (!ready.error && (ready.kind == WaitKind::Cond || ready.kind == WaitKind::Futex)))) {

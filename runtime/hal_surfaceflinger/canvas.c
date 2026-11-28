@@ -20,6 +20,63 @@ _Static_assert(sizeof(wa_canvas_bitmap_t) == 48, "bitmap ABI");
 _Static_assert(sizeof(wa_canvas_text_t) == 40, "text ABI");
 _Static_assert(sizeof(wa_canvas_video_t) == 32, "video ABI");
 
+#ifdef __EMSCRIPTEN__
+EM_JS(uint32_t, browser_add_font, (const uint8_t *data, uint32_t size, uint32_t index,
+                                 uint32_t weight, int italic), {
+    const start = data >>> 0;
+    return globalThis.waSurfaceFonts?.add(HEAPU8.slice(start, start + size), index, weight, !!italic) ?? 0;
+});
+EM_JS(void, browser_remove_font, (uint32_t face), {
+    globalThis.waSurfaceFonts?.remove(face);
+});
+EM_JS(int, browser_measure_font, (uint32_t face, const char *text, uint32_t len, float size,
+                               uint32_t weight, wa_text_metrics_t *out), {
+    const metrics = globalThis.waSurfaceFonts?.measure(face, len ? UTF8ToString(text >>> 0, len) : "", size, weight);
+    if (!metrics) return 0;
+    HEAPF32[out >>> 2] = metrics.width;
+    HEAPF32[(out >>> 2) + 1] = metrics.fontBoundingBoxAscent;
+    HEAPF32[(out >>> 2) + 2] = metrics.fontBoundingBoxDescent;
+    return 1;
+});
+#endif
+
+uint32_t wa_canvas_register_font(wa_sf_t *sf, const uint8_t *data, uint32_t size, uint32_t index,
+                                 uint32_t weight, int italic) {
+#ifdef __EMSCRIPTEN__
+    if (sf && data && size) {
+        struct wa_font_face_ref *entry = malloc(sizeof(*entry));
+        if (!entry) return WA_FONT_ROBOTO;
+        entry->id = browser_add_font(data, size, index, weight, italic);
+        if (entry->id >= WA_FONT_FACE_COUNT) {
+            entry->next = sf->custom_fonts;
+            sf->custom_fonts = entry;
+            return entry->id;
+        }
+        free(entry);
+    }
+#endif
+    return WA_FONT_ROBOTO;
+}
+
+void wa_canvas_close_fonts(wa_sf_t *sf) {
+    while (sf->custom_fonts) {
+        struct wa_font_face_ref *entry = sf->custom_fonts;
+        sf->custom_fonts = entry->next;
+#ifdef __EMSCRIPTEN__
+        browser_remove_font(entry->id);
+#endif
+        free(entry);
+    }
+}
+
+static int valid_font_face(const wa_sf_t *sf, uint32_t face) {
+    if (face < WA_FONT_FACE_COUNT) return 1;
+    if (sf)
+        for (const struct wa_font_face_ref *entry = sf->custom_fonts; entry; entry = entry->next)
+            if (entry->id == face) return 1;
+    return 0;
+}
+
 wa_canvas_t *wa_canvas_begin(wa_sf_t *sf, uint32_t id) {
     if (!sf || !sf->in_transaction || !id || sf->canvas.data || sf->txn_error)
         return NULL;
@@ -272,7 +329,7 @@ int32_t wa_canvas_draw_bitmap(wa_canvas_t *c, const wa_canvas_bitmap_t *b) {
 int32_t wa_canvas_draw_text(wa_canvas_t *c, const wa_canvas_text_t *t, const char *utf8) {
     if (!t || (!utf8 && t->utf8_len) || !isfinite(t->x) || !isfinite(t->y) ||
         !valid_radius(t->max_width) || !valid_radius(t->font_size) || !t->font_size ||
-        t->weight > 1000 || t->align > WA_TEXT_RIGHT || t->font_face >= WA_FONT_FACE_COUNT)
+        t->weight > 1000 || t->align > WA_TEXT_RIGHT || !valid_font_face(c ? c->sf : NULL, t->font_face))
         return fail(c, WA_SF_INVALID);
     if (t->utf8_len > WA_SF_LAYER_LIST_CAPACITY - sizeof(*t) - sizeof(wa_canvas_record_t))
         return fail(c, WA_SF_FULL);
@@ -442,8 +499,15 @@ static double text_advance(const char *text, uint32_t len, uint32_t face, uint32
 
 wa_text_metrics_t wa_canvas_measure_text(const wa_sf_t *sf, const char *text, uint32_t len,
                                          float px, uint32_t weight, uint32_t face) {
-    if (!text || !isfinite(px) || px <= 0 || face >= WA_FONT_FACE_COUNT)
+    if (!text || !isfinite(px) || px <= 0 || !valid_font_face(sf, face))
         return (wa_text_metrics_t){0};
+#ifdef __EMSCRIPTEN__
+    if (face >= WA_FONT_FACE_COUNT) {
+        wa_text_metrics_t measured;
+        if (browser_measure_font(face, text, len, px, weight, &measured)) return measured;
+        face = WA_FONT_ROBOTO;
+    }
+#endif
     uint32_t bucket = !weight ? 4u : weight >= 900 ? 9u : (weight + 50u) / 100u;
     if (bucket)
         --bucket;

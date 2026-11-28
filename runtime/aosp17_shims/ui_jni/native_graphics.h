@@ -99,6 +99,11 @@ struct DashPathData {
     double phase = 0;
 };
 
+inline uint32_t TypefaceFace(jlong typeface) {
+    const auto custom = static_cast<uint32_t>(uint64_t(typeface) >> 17);
+    return custom ? custom : static_cast<uint32_t>(typeface >> 12) & 3u;
+}
+
 struct PaintData {
     uint32_t color = 0xff000000u;
     jint flags = 0, style = 0, align = 0, cap = 0, join = 0;
@@ -114,7 +119,7 @@ struct PaintData {
     std::string features;
     FontVariation variation;
 
-    uint32_t Face() const { return typeface ? static_cast<uint32_t>(typeface >> 12) & 3u : WA_FONT_SYSTEM; }
+    uint32_t Face() const { return TypefaceFace(typeface); }
     uint32_t Weight() const {
         const uint32_t weight = variation.weight ? variation.weight
             : typeface ? static_cast<uint32_t>(typeface >> 1) & 1023u : 400u;

@@ -18,6 +18,8 @@ const { values } = parseArgs({ options: {
 const width = 480;
 const height = 800;
 const rateSettingsBudget = 45_000;
+const minVideoUploadsPerSecond = 18;
+const minAudioFramesPerSecond = 30_000;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
@@ -545,13 +547,17 @@ async function run() {
       const bitmapUploads = stats.bitmap_uploads - start.stats.bitmap_uploads;
       const fps = (stats.presentedFrames - start.stats.presentedFrames) / elapsed;
       const motion = rgbDifference(firstImage.pixels, image.pixels);
+      const videoUploadsPerSecond = videoUploads / elapsed;
+      const audioFramesPerSecond = audioFrames / elapsed;
       const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
         bitmapUploads, audioFrames, sampleRate: stats.audio_sample_rate,
+        videoUploadsPerSecond, audioFramesPerSecond,
         rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
       // Record what played even when the settings response omits hardware flags.
       // The acceptance checks still require the WebCodecs path for both videos.
       const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
-      if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5) {
+      if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5 &&
+          videoUploadsPerSecond >= minVideoUploadsPerSecond && audioFramesPerSecond >= minAudioFramesPerSecond) {
         delete report.lastPlaybackInterval;
         return { ...image, startMark: start.mark, mark: snapshot.mark, author, metrics: interval };
       }
