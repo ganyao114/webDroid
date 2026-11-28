@@ -30,6 +30,12 @@ EM_JS_DEPS(wa_bionic_net_bridge, "$FS,$UTF8ToString");
 EM_JS(int, BrowserNetworkAvailable, (), { return Module['waNetBridge'] ? 1 : 0; });
 EM_JS(int, BrowserNetworkConnected, (), { return Module['waNetBridge']?.connected ? 1 : 0; });
 
+EM_JS(int32_t, LoadClientSignal, (), { return Module['waNetBridge'].clientSignal(); });
+
+EM_JS(void, WaitOnClientSignal, (int32_t observed, double milliseconds), {
+    Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
+});
+
 EM_JS(int, AttachBrowserSocket, (int fd, int family, const int* errors, int nonblock,
                                   int fionread, int fionbio, int listener), {
     const start = errors >>> 2;
@@ -1427,6 +1433,17 @@ template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
 
 #ifdef __EMSCRIPTEN__
 bool BrowserSocketsEnabled() { return BrowserNetworkAvailable(); }
+
+int32_t BrowserNetworkSignal() { return LoadClientSignal(); }
+
+void WaitForBrowserNetwork(int32_t observed, Deadline until) {
+    using namespace std::chrono;
+    // The bridge's signal belongs to a separate SharedArrayBuffer. Wait on
+    // that word and leave time to revisit guest timers and the codec rings.
+    const auto now = Clock::now();
+    if (until > now)
+        WaitOnClientSignal(observed, duration<double, std::milli>(std::min(until - now, Clock::duration(8ms))).count());
+}
 
 bool BrowserDnsReady(uint32_t request) { return BrowserResolveReady(request); }
 

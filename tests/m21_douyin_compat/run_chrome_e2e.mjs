@@ -213,6 +213,7 @@ async function run() {
     report.coldShutdownCompleted = true;
     await observeRateSettings();
     await stopDecoderTrace();
+    report.coldNativePlayback = { ...report.nativePlayback };
 
     const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
     await startDecoderTrace(report.decoderTrace, 'media,blink.user_timing');
@@ -251,9 +252,10 @@ async function run() {
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
     await swipe(.78, .27);
     const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats }) =>
-      stats.inputEventsProcessed >= inputBeforeSwipe + 3 &&
+      stats.inputEventsProcessed >= inputBeforeSwipe + 3 && stats.configured >= 2 &&
       feedAuthor(labels) !== first.author);
     report.video2 = second.metrics;
+    report.lastMetrics = metrics(last.stats);
     report.swipeInputEvents = last.stats.inputEventsProcessed - inputBeforeSwipe;
     report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
     assert(report.swipeRgbDifference >= 3, 'The swipe did not change the video viewport');
@@ -265,6 +267,7 @@ async function run() {
     assert.equal(candidate.storage, 'keva', 'Cold boot did not persist the decoder settings in Keva');
     assert.equal(report.warmRateSettings?.storage, 'keva', 'Warm boot did not restore the decoder settings from Keva');
     assert.deepEqual(report.warmNetworkErrors, [], 'Warm boot displayed a network error');
+    assert.equal(report.coldNativePlayback.tlsOpenFailures, 0, 'Cold playback reported TLS open failures');
     assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.tlsOpenFailures, 0, 'Warm playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');

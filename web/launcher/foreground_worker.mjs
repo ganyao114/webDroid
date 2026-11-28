@@ -6,13 +6,15 @@ import { loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
 import { bootForegroundActivity } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
+import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
 let abi, compositor, access, bootCache, netBridge, viewport, startedAt, workerTimer;
-let workerMessage, workerMessageId = 0;
+let workerMessage, workerMessageId = 0, pumping = false;
 const workerPumpChannel = new MessageChannel();
 
 function stopWorkerPump() {
+  pumping = false;
   clearTimeout(workerTimer);
   workerTimer = undefined;
   workerMessage = undefined;
@@ -26,6 +28,7 @@ function pumpWorkers() {
     compositor.codec.pump();
     scheduleWorkerPump(delay);
   } catch (error) {
+    stopWorkerPump();
     compositor.stop();
     self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
   }
@@ -38,7 +41,7 @@ workerPumpChannel.port1.onmessage = ({ data }) => {
 };
 
 function scheduleWorkerPump(delay = 0) {
-  if (workerMessage !== undefined || delay === 0x7fffffff) return;
+  if (!pumping || workerMessage !== undefined || delay === 0x7fffffff) return;
   if (delay <= 0) {
     clearTimeout(workerTimer);
     workerTimer = undefined;
@@ -46,6 +49,17 @@ function scheduleWorkerPump(delay = 0) {
     workerPumpChannel.port2.postMessage(workerMessage);
   } else if (workerTimer === undefined) {
     workerTimer = setTimeout(pumpWorkers, delay);
+  }
+}
+
+async function watchNetwork(bridge) {
+  const { signals } = bridge;
+  let observed = Atomics.load(signals, Signal.CLIENT);
+  while (netBridge === bridge && Atomics.load(signals, Signal.STATE) !== BridgeState.CLOSED) {
+    await Atomics.waitAsync(signals, Signal.CLIENT, observed).value;
+    observed = Atomics.load(signals, Signal.CLIENT);
+    // Network completions can arrive between timer checks and display frames.
+    if (netBridge === bridge) scheduleWorkerPump();
   }
 }
 
@@ -154,6 +168,7 @@ serveWorker({
           cache.scheduleFlush(module);
         },
       });
+      void watchNetwork(netBridge);
       return { memory: module.wasmMemory.buffer, networkSignals: netBridge.signals, input: module._wa_sf_input(scene),
         audioRing: module._wa_guest_audio_ring?.() >>> 0,
         webviewRequests: module._wa_sf_webview_requests(scene), webviewEvents: module._wa_sf_webview_events(scene) };
@@ -166,6 +181,7 @@ serveWorker({
   start({ timeOrigin }) {
     startedAt = timeOrigin - performance.timeOrigin;
     compositor.start();
+    pumping = true;
     scheduleWorkerPump();
   },
   resize({ size }) { viewport = size; },

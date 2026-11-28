@@ -340,10 +340,16 @@ class NetBridge {
   get closed() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.CLOSED; }
   get connected() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.OPEN; }
 
+  clientSignal() { return Atomics.load(this.signals, Signal.CLIENT); }
+
+  waitForClientSignal(observed, timeout) {
+    Atomics.wait(this.signals, Signal.CLIENT, observed, timeout);
+  }
+
   async ready(timeout = 3000) {
     const deadline = performance.now() + timeout;
     for (;;) {
-      const observed = Atomics.load(this.signals, Signal.CLIENT);
+      const observed = this.clientSignal();
       const state = Atomics.load(this.signals, Signal.STATE);
       if (state !== BridgeState.STARTING) return state === BridgeState.OPEN;
       const remaining = deadline - performance.now();
@@ -474,14 +480,14 @@ class NetBridge {
   wait(check, timeout, timeoutResult = -Errno.EAGAIN) {
     const deadline = timeout === Infinity ? Infinity : performance.now() + timeout;
     while (true) {
-      const observed = Atomics.load(this.signals, Signal.CLIENT);
+      const observed = this.clientSignal();
       this.pump();
       const result = check();
       if (result !== undefined) return result;
       if (this.closed) return -Errno.ENETDOWN;
       const remaining = deadline - performance.now();
       if (remaining <= 0) return timeoutResult;
-      Atomics.wait(this.signals, Signal.CLIENT, observed, remaining);
+      this.waitForClientSignal(observed, remaining);
     }
   }
 

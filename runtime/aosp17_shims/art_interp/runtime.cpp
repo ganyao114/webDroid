@@ -290,6 +290,7 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
       RunReadyThreads(nullptr, nullptr, &monitor, Clock::now() + kManagedWaitSlice);
       if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
     }
+    const auto network_signal = ObserveBrowserNetwork();
     const auto native_wakeup = RunReadyNativeThreads();
     if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
     const auto next = NextThreadWakeup();
@@ -297,7 +298,7 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
       Fail("Ljava/lang/IllegalStateException;", "No guest thread can release this monitor");
     const auto until = std::min(next.value_or(Clock::time_point::max()),
                                 native_wakeup.value_or(Clock::time_point::max()));
-    if (until > Clock::now()) std::this_thread::sleep_until(until);
+    WaitUntil(until, network_signal);
     if (next && *next <= until)
       RunReadyThreads(nullptr, nullptr, &monitor, loop_dispatch && !active_worker && foreground_message_deadline
           ? Clock::now() + kManagedWaitSlice : Clock::time_point::max());
@@ -347,6 +348,24 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::NextThreadWakeup()
   return next;
 }
 
+std::optional<int32_t> Runtime::ObserveBrowserNetwork() const {
+#ifdef __EMSCRIPTEN__
+  if (guest_native) return guest_native->ObserveBrowserNetwork();
+#endif
+  return std::nullopt;
+}
+
+void Runtime::WaitUntil(std::chrono::steady_clock::time_point until,
+                        [[maybe_unused]] std::optional<int32_t> network_signal) {
+#ifdef __EMSCRIPTEN__
+  if (network_signal) {
+    guest_native->WaitForBrowserNetwork(*network_signal, until);
+    return;
+  }
+#endif
+  if (until > std::chrono::steady_clock::now()) std::this_thread::sleep_until(until);
+}
+
 void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                                Object* acquire, size_t native_frames, bool parked) {
   if (!worker_dispatch) return;
@@ -384,7 +403,9 @@ void Runtime::CheckForegroundBudget() {
     }
   }
   if (options.browser_worker_scheduling && !active_worker && loop_dispatch) {
-    if (auto frames = CaptureSuspendedFrames(*loop_dispatch, true, 0, true)) {
+    // The foreground Looper can resume only after the worker pump returns.
+    // A native callback can enqueue into its MessageQueue during that pump.
+    if (auto frames = CaptureSuspendedFrames(*loop_dispatch, false, 0, true)) {
       frames->back().repeat_instruction = true;
       suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), nullptr,
           current_thread_field->value.ref(), Clock::time_point::min(), 0, true});
@@ -460,13 +481,14 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
   } restore{*this, wait, std::exchange(monitor.monitor_depth, 0), std::exchange(monitor.monitor_owner, nullptr)};
   monitor_wait = &wait;
   while (!wait.ready && Clock::now() < deadline) {
+    const auto network_signal = ObserveBrowserNetwork();
     const auto native_wakeup = RunReadyNativeThreads();
     if (wait.ready) break;
     const auto next = NextThreadWakeup();
     if (!next && !native_wakeup && !timeout)
       Fail("Ljava/lang/IllegalStateException;", "No guest thread can notify this monitor");
     const auto until = std::min({next.value_or(deadline), native_wakeup.value_or(deadline), deadline});
-    if (until > Clock::now()) std::this_thread::sleep_until(until);
+    WaitUntil(until, network_signal);
     if (next && *next <= until && until < deadline)
       RunReadyThreads(nullptr, nullptr, nullptr, std::min(deadline, Clock::now() + kManagedWaitSlice));
   }

@@ -772,9 +772,6 @@ struct Session {
     bool framework_loaded = false, fallback_loaded = false, boot_attempted = false, booted = false;
     bool natives_registered = false;
     bool worker_pump = false;
-#ifdef __EMSCRIPTEN__
-    unsigned native_handoff_turns = 0;
-#endif
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
 
@@ -1240,20 +1237,15 @@ int32_t wa_system_app_pump_workers(void) {
     return Running("Pump foreground guest threads", [](Session& s) -> int32_t {
         using namespace std::chrono;
         s.worker_pump = true;
-#ifdef __EMSCRIPTEN__
-        // Return to the browser between slices. A native callback that wakes
-        // Java, or a producer blocked on I/O, ends the dedicated turn.
-        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(4)) && ++s.native_handoff_turns < 4) {
-            s.media.Pump();
-            return 0;
-        }
-        s.native_handoff_turns = 0;
-#endif
         s.vm.CollectIfNeeded();
         s.media.Pump();
+        bool native_handoff = false;
+#ifdef __EMSCRIPTEN__
+        native_handoff = s.vm.PumpNativeDeadlineWorkers(milliseconds(6));
+#endif
         const auto managed = s.vm.PumpManagedWorkers(milliseconds(6));
         const bool managed_pending = managed && *managed <= Clock::now();
-        const auto native = s.vm.PumpNativeWorkers(milliseconds(managed_pending ? 2 : 4));
+        const auto native = s.vm.PumpNativeWorkers(milliseconds(native_handoff || managed_pending ? 2 : 4));
         // A native callback can wake Java after the managed turn has ended.
         const auto next_managed = s.vm.NextManagedWorkerWakeup();
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),

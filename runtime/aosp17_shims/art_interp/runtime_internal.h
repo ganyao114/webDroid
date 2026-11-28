@@ -450,6 +450,8 @@ struct Runtime {
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
       std::chrono::milliseconds budget = std::chrono::milliseconds(5), bool allow_callbacks = true);
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
+  std::optional<int32_t> ObserveBrowserNetwork() const;
+  void WaitUntil(std::chrono::steady_clock::time_point until, std::optional<int32_t> network_signal);
   [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
                                   Object* monitor = nullptr);
   void Promote(Method& method);

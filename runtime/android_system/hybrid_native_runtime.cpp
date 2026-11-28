@@ -153,6 +153,11 @@ class HybridNativeRuntime {
         if (jni) {
 #ifdef __EMSCRIPTEN__
             managed_ = &jni->Vm();
+            if (dbt_->bionic->browser_network) {
+                dbt_->bionic->pump_wait_media = [env = jni->Env()] {
+                    if (auto* media = MediaCodecs::Find(env)) media->Pump();
+                };
+            }
 #endif
             for (const auto& [name, value] : jni->Vm().environment) {
                 if (GetEnvironment(name) != value) SetEnvironment(name, value, true);
@@ -239,12 +244,14 @@ class HybridNativeRuntime {
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
-        const bool deadline_handoff = browser_network && dbt::HasDeadlineHandoff(*dbt_, start);
-        const auto burst = std::chrono::milliseconds(browser_network
-            ? (deadline_handoff ? 9 : 5) : 20);
+        const bool deadline_handoff = browser_network && (dbt::HasDeadlineHandoff(*dbt_, start) ||
+            dbt::HasReactorDeadline(*dbt_, start));
+        const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         const auto* managed = browser_network ? managed_ : nullptr;
         const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
             managed->monitor_wait || managed->foreground_message_deadline);
+        if (nested_managed_wait && dbt_->bionic->pump_wait_media) dbt_->bionic->pump_wait_media();
+        const auto condition_wakes = dbt_->bionic->condition_wakes;
         constexpr unsigned slice_limit = 256;
 #else
         constexpr bool browser_network = false;
@@ -257,7 +264,6 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
         if (deadline_only && !deadline_handoff) return std::nullopt;
         bool ran_worker = false;
-        bool woke_managed = false;
 #endif
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
@@ -274,29 +280,33 @@ class HybridNativeRuntime {
             const auto managed_wakes = managed ? managed->worker_wake_order : 0;
 #endif
             if (now >= limit) break;
-            auto selection = deadline_only ? dbt::WorkerSelection::Handoff : dbt::WorkerSelection::Any;
+            auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
             if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit)) break;
 #ifdef __EMSCRIPTEN__
             ran_worker = true;
             // An attached pthread can post a Java task while draining native I/O.
-            if (managed && managed->worker_wake_order != managed_wakes) {
-                woke_managed = true;
-                break;
-            }
+            if (managed && managed->worker_wake_order != managed_wakes) break;
+            if (deadline_only && condition_wakes != dbt_->bionic->condition_wakes) break;
 #endif
         }
         if (deadline_only) {
 #ifdef __EMSCRIPTEN__
-            const auto now = dbt::Clock::now();
-            if (ran_worker && !woke_managed && dbt::HasDeadlineHandoff(*dbt_, now)) return now;
+            if (ran_worker) return dbt::Clock::now();
 #endif
             return std::nullopt;
         }
         const auto wakeup = dbt::NextWorkerWakeup(*dbt_, allow_callbacks);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }
+
+#ifdef __EMSCRIPTEN__
+    std::optional<int32_t> ObserveBrowserNetwork() const {
+        if (!dbt_->bionic->browser_network) return std::nullopt;
+        return dbt::BrowserNetworkSignal();
+    }
+#endif
 
     std::vector<interp::GuestNativeImage> Images() const {
         std::vector<interp::GuestNativeImage> images;
@@ -779,6 +789,16 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
                                                  bool allow_callbacks, interp::NativeWorkerMode mode) override {
         return runtime_ ? runtime_->RunReadyThreads(budget, allow_callbacks, mode) : std::nullopt;
     }
+
+#ifdef __EMSCRIPTEN__
+    std::optional<int32_t> ObserveBrowserNetwork() const override {
+        return runtime_ ? runtime_->ObserveBrowserNetwork() : std::nullopt;
+    }
+
+    void WaitForBrowserNetwork(int32_t observed, dbt::Deadline until) override {
+        dbt::WaitForBrowserNetwork(observed, until);
+    }
+#endif
 
     void SyncFiles() noexcept override {
         if (runtime_) runtime_->SyncFiles();

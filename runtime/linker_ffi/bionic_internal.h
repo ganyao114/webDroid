@@ -28,8 +28,15 @@ int FinishHostedStreamSocket(int fd);
 int SetHostedStreamSocketOption(int fd, int level, int option, int value);
 int ShutdownHostedStreamSocket(int fd, int how);
 int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
+
+using Clock = std::chrono::steady_clock;
+using Deadline = Clock::time_point;
+inline constexpr auto kNoDeadline = Deadline::max();
+
 #ifdef __EMSCRIPTEN__
 bool BrowserSocketsEnabled();
+int32_t BrowserNetworkSignal();
+void WaitForBrowserNetwork(int32_t observed, Deadline until);
 bool BrowserDnsReady(uint32_t request);
 void CancelBrowserDns(uint32_t request);
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
@@ -38,9 +45,6 @@ void NoteBrowserSocketRead(wa_dbt& dbt);
 inline bool RetryBrowserSocketIo(wa_dbt&, int, int64_t, bool, unsigned = 0) { return false; }
 #endif
 
-using Clock = std::chrono::steady_clock;
-using Deadline = Clock::time_point;
-inline constexpr auto kNoDeadline = Deadline::max();
 inline constexpr int32_t kThreadParked = 1, kThreadYielded = 2, kThreadExited = 3,
                          kThreadJumped = 4;
 inline constexpr uint64_t kTlsCapacity = 256 * 1024;
@@ -237,6 +241,9 @@ struct BionicState {
 #ifdef __EMSCRIPTEN__
     bool browser_network = false;
     Deadline next_poll_probe{};
+    int32_t poll_signal = 0;
+    uint64_t condition_wakes = 0;
+    std::function<void()> pump_wait_media;
 #endif
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;

@@ -1628,13 +1628,14 @@ const Field& InstallThread(Runtime& vm) {
 #ifdef __EMSCRIPTEN__
         if (vm.options.browser_worker_scheduling) vm.TrySuspendMainDispatch(nullptr, deadline, true, 1);
 #endif
+        const auto network_signal = vm.ObserveBrowserNetwork();
         if (owner) {
           const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);
           if (dependency != vm.workers.end() && dependency->RunnableAt(now)) {
             vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot], nullptr,
                                std::min(deadline, now + Runtime::kManagedWaitSlice), owner);
-            active.fields[park_permit.slot] = {};
-            return Value{};
+            if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i() ||
+                !network_signal || ReadyToAcquireLock(vm, blocker, &active)) return Value{};
           }
         }
         // A native callback may supply the runnable this Java thread is waiting for.
@@ -1648,7 +1649,7 @@ const Field& InstallThread(Runtime& vm) {
           vm.Fail("Ljava/lang/IllegalStateException;", "The cooperative guest cannot park indefinitely");
         }
         const auto until = std::min({wakeup.value_or(deadline), native_wakeup.value_or(deadline), deadline});
-        if (until > Clock::now()) std::this_thread::sleep_until(until);
+        vm.WaitUntil(until, network_signal);
 #ifdef __EMSCRIPTEN__
         const auto managed_deadline = vm.options.browser_worker_scheduling
             ? std::min(deadline, Clock::now() + Runtime::kManagedWaitSlice) : Clock::time_point::max();
@@ -1721,11 +1722,12 @@ const Field& InstallThread(Runtime& vm) {
         const auto delay = std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(nanos));
         const auto deadline = start + std::min(delay, Clock::time_point::max() - start);
         while (Clock::now() < deadline) {
+          const auto network_signal = vm.ObserveBrowserNetwork();
           const auto native = vm.RunReadyNativeThreads();
           if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
           const auto managed = vm.NextThreadWakeup();
           const auto until = std::min({deadline, native.value_or(deadline), managed.value_or(deadline)});
-          if (until > Clock::now()) std::this_thread::sleep_until(until);
+          vm.WaitUntil(until, network_signal);
           if (managed && *managed <= until && Clock::now() < deadline) vm.RunReadyThreads();
           if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
         }
