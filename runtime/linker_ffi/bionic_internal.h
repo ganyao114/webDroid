@@ -169,14 +169,14 @@ struct GuestEpoll {
         uint64_t data;
         uint64_t revision;
         bool enabled = true;
+#ifdef __EMSCRIPTEN__
+        bool local_notification = false;
+#endif
     };
     std::map<int, Interest> interests;
     uint64_t id = 0;
     uint64_t revision = 0;
     int last_ready = -1;
-#ifdef __EMSCRIPTEN__
-    std::optional<std::pair<int, uint64_t>> local_notification;
-#endif
 };
 struct GuestDescriptor {
     int host;
@@ -380,7 +380,7 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
-enum class WorkerSelection { Any, Expedited, Io, Deadline };
+enum class WorkerSelection { Any, Expedited, Io, Deadline, Handoff };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);
@@ -388,6 +388,7 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
 #ifdef __EMSCRIPTEN__
 void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread);
 bool HasReactorDeadline(const wa_dbt& dbt, Deadline now);
+bool HasDeadlineHandoff(const wa_dbt& dbt, Deadline now);
 #endif
 int Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic);

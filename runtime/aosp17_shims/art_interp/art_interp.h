@@ -240,7 +240,7 @@ class Vm {
   void EndForegroundWork();
   bool MainThreadWaiting() const;
   std::optional<std::chrono::steady_clock::time_point> PumpNativeWorkers(std::chrono::milliseconds budget);
-  void PumpNativeDeadlineWorkers(std::chrono::milliseconds budget);
+  bool PumpNativeDeadlineWorkers(std::chrono::milliseconds budget);
   std::optional<std::chrono::steady_clock::time_point> PumpManagedWorkers(std::chrono::milliseconds budget);
   std::optional<std::chrono::steady_clock::time_point> NextManagedWorkerWakeup() const;
 

@@ -74,6 +74,7 @@ constexpr unsigned kBrowserIoBurstSlices = 16;
 constexpr uint64_t kBrowserJitCheckInterval = 4096;
 constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
 constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
+constexpr auto kBrowserDeadlineSliceTime = std::chrono::milliseconds(4);
 constexpr auto kRecentEpollActivity = std::chrono::seconds(1);
 constexpr auto kRecentWorkerWake = std::chrono::milliseconds(250);
 #else
@@ -1513,12 +1514,14 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
                 allow_callbacks = waiting;
                 const auto now = Clock::now();
                 if (now >= next_background_slice) {
-                    const auto limit = now + kBrowserWorkerSliceTime;
                     // A synchronous wait cannot return to the foreground pump.
                     // Give timed handoffs a turn even if this caller is blocked.
-                    const bool expedited = RunReadyWorker(dbt, WorkerSelection::Deadline, allow_callbacks, limit);
+                    const bool handoff = HasDeadlineHandoff(dbt, now);
+                    const auto limit = now + (handoff ? kBrowserIoSliceTime : kBrowserWorkerSliceTime);
+                    const bool expedited = RunReadyWorker(dbt, handoff ? WorkerSelection::Handoff : WorkerSelection::Deadline,
+                                                          allow_callbacks, limit);
                     if (!waiting && !expedited)
-                        RunReadyWorker(dbt, WorkerSelection::Any, false, limit);
+                        RunReadyWorker(dbt, WorkerSelection::Any, false, now + kBrowserWorkerSliceTime);
                     next_background_slice = Clock::now() + kIoPollInterval;
                 }
                 // A runnable JNI caller can continue without entering an
@@ -1771,6 +1774,16 @@ bool wa::dbt::HasReactorDeadline(const wa_dbt& dbt, Deadline now) {
         return pending(entry.second);
     });
 }
+
+bool wa::dbt::HasDeadlineHandoff(const wa_dbt& dbt, Deadline now) {
+    const auto pending = [now](const GuestThread& thread) {
+        const auto& wait = thread.wait;
+        return wait.short_condition && !wait.error && (wait.ready || (wait.wake_dependency && wait.deadline > now));
+    };
+    return pending(dbt.bionic->main) || std::ranges::any_of(dbt.bionic->threads, [&](const auto& entry) {
+        return pending(entry.second);
+    });
+}
 #endif
 
 bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_callbacks,
@@ -1789,12 +1802,14 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     const bool io_only = selection == WorkerSelection::Io;
     const bool timed_condition = ExpireWaits(dbt);
 #ifdef __EMSCRIPTEN__
-    const bool deadline_only = selection == WorkerSelection::Deadline;
+    const bool handoff_only = selection == WorkerSelection::Handoff;
+    const bool deadline_only = handoff_only || selection == WorkerSelection::Deadline;
     if (deadline_only && (!state.browser_network || !timed_condition)) return false;
     if (expedite_only && !io_only && !timed_condition && !(state.browser_network && state.signaled_pending))
         return false;
 #else
-    if (selection == WorkerSelection::Deadline || (expedite_only && !timed_condition)) return false;
+    if (selection == WorkerSelection::Handoff || selection == WorkerSelection::Deadline ||
+        (expedite_only && !timed_condition)) return false;
 #endif
     const auto& wait = dbt.running->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
@@ -1818,6 +1833,29 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
 #endif
 #ifdef __EMSCRIPTEN__
     bool deadline_dependency = false;
+    const auto resolve_worker = [&](uint64_t id) {
+        auto worker = state.threads.find(id);
+        // A waiter can depend on a producer that is itself waiting for a lock
+        // or a joining thread. Stop at the first worker that can make progress.
+        for (auto remaining = state.threads.size(); worker != state.threads.end() && remaining; --remaining) {
+            const auto& thread = worker->second;
+            if (runnable(thread)) return worker;
+            const auto& blocked = thread.wait;
+            if (thread.running || blocked.ready) break;
+            if (blocked.kind == WaitKind::Join) {
+                worker = state.threads.find(blocked.address);
+            } else if (blocked.kind == WaitKind::Cond && blocked.wake_dependency) {
+                worker = state.threads.find(blocked.wake_dependency);
+            } else if (blocked.kind == WaitKind::Mutex) {
+                const auto mutex = state.mutexes.find(blocked.address);
+                if (mutex == state.mutexes.end()) break;
+                worker = state.threads.find(mutex->second.owner);
+            } else {
+                break;
+            }
+        }
+        return state.threads.end();
+    };
     if (state.browser_network && selection == WorkerSelection::Any && caller_wait) {
         uint64_t dependency = 0;
         if (caller_wait->kind == WaitKind::Join) {
@@ -1827,8 +1865,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             if (mutex != state.mutexes.end()) dependency = mutex->second.owner;
         }
         // Finishing a synchronous call lets the waiting Java stack resume.
-        if (const auto worker = state.threads.find(dependency);
-            worker != state.threads.end() && runnable(worker->second)) next = worker;
+        next = resolve_worker(dependency);
     }
     if (next == state.threads.end() && state.browser_network && timed_condition &&
         (deadline_only || state.expedited_slices < expedited_limit)) {
@@ -1839,13 +1876,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             const auto& condition = waiter.wait;
             if (!condition.short_condition || condition.error || condition.deadline >= earliest ||
                 (!condition.ready && condition.deadline <= now)) return;
-            auto worker = state.threads.find(condition.ready ? waiter.id : condition.wake_dependency);
-            if (worker != state.threads.end() && worker->second.wait.kind == WaitKind::Mutex &&
-                !worker->second.wait.ready) {
-                const auto mutex = state.mutexes.find(worker->second.wait.address);
-                if (mutex != state.mutexes.end()) worker = state.threads.find(mutex->second.owner);
-            }
-            if (worker == state.threads.end() || !runnable(worker->second)) return;
+            const auto worker = resolve_worker(condition.ready ? waiter.id : condition.wake_dependency);
+            if (worker == state.threads.end()) return;
             earliest = condition.deadline;
             waiter_ready = condition.ready;
             next = worker;
@@ -1871,6 +1903,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         deadline_dependency = next != state.threads.end();
     }
     if (deadline_only && !deadline_dependency) {
+        if (handoff_only) return false;
         next = select(state.last_signaled, [](const GuestThread& thread) {
             return thread.epoll_notified && (thread.wait.kind == WaitKind::None || ReadyPoll(thread));
         });
@@ -2011,9 +2044,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         const auto slice_start = Clock::now();
         const bool active_io = deadline_dependency || thread.io_burst ||
             (timed_condition && RecentlyPolledEpoll(thread, slice_start));
+        const bool inherited_deadline = thread.notification_deadline != kNoDeadline &&
+            thread.notification_deadline > slice_start;
+        const auto slice_time = inherited_deadline ? kBrowserDeadlineSliceTime : kBrowserIoSliceTime;
         const auto slice_deadline = state.browser_network
             ? std::min(deadline, slice_start + (expedited && active_io
-                ? kBrowserIoSliceTime : kBrowserWorkerSliceTime))
+                ? slice_time : kBrowserWorkerSliceTime))
             : kNoDeadline;
 #else
         const auto slice_deadline = kNoDeadline;

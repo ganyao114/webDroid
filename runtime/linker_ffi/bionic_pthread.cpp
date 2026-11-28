@@ -750,7 +750,9 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
         wait.ready = true;
         dbt.bionic->signaled_pending = true;
 #ifdef __EMSCRIPTEN__
-        if (kind == WaitKind::Cond || kind == WaitKind::Sem || kind == WaitKind::EventRead)
+        const auto deadline = dbt.running->notification_deadline;
+        if (kind == WaitKind::Cond || kind == WaitKind::Sem || kind == WaitKind::EventRead ||
+            (deadline != kNoDeadline && deadline > Clock::now() && kind != WaitKind::Epoll))
             NoteWorkerWake(dbt, thread);
 #endif
         return true;

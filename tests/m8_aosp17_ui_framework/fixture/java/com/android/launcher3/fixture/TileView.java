@@ -93,6 +93,9 @@ public final class TileView extends View {
         motionEvents++;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (event.getDeviceId() != 0 || event.getDevice() != null) {
+                    throw new AssertionError("Host touch uses the default keymap with no registered device");
+                }
                 scroller.forceFinished(true);
                 startX = event.getX();
                 startScroll = getScrollX();

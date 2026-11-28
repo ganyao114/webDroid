@@ -666,7 +666,18 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
 
 std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads(
     std::chrono::milliseconds budget, bool allow_callbacks) {
-  return guest_native ? guest_native->RunReadyThreads(budget, allow_callbacks, NativeWorkerMode::All) : std::nullopt;
+  if (!guest_native) return std::nullopt;
+#ifdef __EMSCRIPTEN__
+  if (options.browser_worker_scheduling && active_worker && allow_callbacks) {
+    // A synchronous Java wait can otherwise enter another blocking JNI
+    // callback while a native producer is ready to release the waiter.
+    const auto wakes = worker_wake_order;
+    const auto wakeup = guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline);
+    if (wakeup || worker_wake_order != wakes)
+      return wakeup.value_or(std::chrono::steady_clock::now());
+  }
+#endif
+  return guest_native->RunReadyThreads(budget, allow_callbacks, NativeWorkerMode::All);
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
@@ -1157,9 +1168,9 @@ bool Vm::MainThreadWaiting() const { return runtime_->suspended_main_dispatch.ha
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
   return runtime_->RunReadyNativeThreads(budget);
 }
-void Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
-  if (runtime_->guest_native)
-    runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline);
+bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
+  return runtime_->guest_native &&
+      runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline).has_value();
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
   runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);

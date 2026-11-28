@@ -250,12 +250,12 @@ bool TransferEvent(wa_host_call_ctx_t& ctx, int descriptor, uint64_t address, ui
                 for (const auto& [fd, entry] : dbt.bionic->descriptors) {
                     if (!entry.epoll) continue;
                     constexpr uint32_t input = 0x001; // EPOLLIN.
-                    for (const auto& [watched_fd, interest] : entry.epoll->interests) {
+                    for (auto& [watched_fd, interest] : entry.epoll->interests) {
                         if (!interest.enabled || !(interest.events & input)) continue;
                         const auto watched = dbt.bionic->descriptors.find(watched_fd);
                         if (watched != dbt.bionic->descriptors.end() && watched->second.event == event) {
 #ifdef __EMSCRIPTEN__
-                            entry.epoll->local_notification = {watched_fd, interest.revision};
+                            interest.local_notification = true;
 #endif
                             Wake(dbt, WaitKind::Epoll, entry.epoll->id);
                             break;
@@ -1441,15 +1441,20 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
     if (result < 0) return PosixResult(ctx, result);
     const GuestMemory memory(ctx);
     int written = 0;
-    const auto deliver = [&](size_t i) {
+    int limit = maximum;
+    const auto deliver = [&](size_t i, [[maybe_unused]] bool local_only = false) {
         const auto [fd, revision] = guest_fds[i];
         const auto found = epoll->interests.find(fd);
         if (found == epoll->interests.end() || found->second.revision != revision) return;
         auto& interest = found->second;
+#ifdef __EMSCRIPTEN__
+        if (local_only && !std::exchange(interest.local_notification, false)) return;
+#endif
         const auto ready = uint32_t(PollEvents(descriptors[i].revents, false)) &
                            (interest.events | kEpollAlways);
         if (!ready) return;
         memory.Write(ctx.args[1] + written * sizeof(EpollEvent), EpollEvent{ready, 0, interest.data});
+        descriptors[i].revents = 0;
         ++written;
         epoll->last_ready = fd;
         if (interest.events & kEpollOneShot) {
@@ -1458,27 +1463,16 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
         }
     };
 #ifdef __EMSCRIPTEN__
-    auto skip = descriptors.size();
-    auto limit = maximum;
     if (dbt.bionic->browser_network) {
         const auto deadline = dbt.running->notification_deadline;
-        // A local wake pipe can carry a task for a timed waiter. Let the event
-        // loop dispatch that task before it drains another batch of sockets.
+        // Let a timed producer handle one ready event before it polls again.
+        // Local wakes can carry its task, so return them before socket events.
         if (deadline != kNoDeadline && deadline > Clock::now()) limit = 1;
-        if (const auto notification = std::exchange(epoll->local_notification, std::nullopt)) {
-            const auto it = std::ranges::find(guest_fds, *notification);
-            if (it != guest_fds.end()) {
-                skip = it - guest_fds.begin();
-                deliver(skip);
-            }
-        }
+        for (size_t i = 0; i < descriptors.size() && written < limit; ++i) deliver(i, true);
     }
-    for (size_t i = 0; i < descriptors.size() && written < limit; ++i) {
-        if (i != skip) deliver(i);
-    }
-#else
-    for (size_t i = 0; i < descriptors.size() && written < maximum; ++i) deliver(i);
 #endif
+    for (size_t i = 0; i < descriptors.size() && written < limit; ++i)
+        if (descriptors[i].revents) deliver(i);
     ctx.ret0 = written;
 }
 

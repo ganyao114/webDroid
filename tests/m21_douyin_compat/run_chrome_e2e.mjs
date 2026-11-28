@@ -29,6 +29,10 @@ const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 const hasUpdateDialog = labels => labels.some(({ text }) => text === '检测到更新');
+const hasGuestLoginSheet = labels => labels.some(({ text }) => text === '登录后，体验完整功能') ||
+  labels.some(({ text }) => text === '一键登录') && labels.some(({ text }) => text === '其他方式登录');
+const hasRecommendationFeed = labels => labels.some(({ text, y }) => text === '推荐' && y < height * .15) &&
+  labels.some(({ text, y }) => text === '首页' && y > height * .9);
 
 function feedText(labels) {
   return labels.filter(({ text, x, y }) => {
@@ -63,6 +67,8 @@ async function run() {
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
   let lastUpdateTap = -Infinity;
+  let guestLoginInput;
+  let guestLoginSeenMs;
   const playbackMarks = new Map();
   const videoToolboxFrames = [];
   const captureError = message => {
@@ -171,11 +177,13 @@ async function run() {
     await touch('touchEnd');
     report.privacyConsentTapped = true;
     let lastConsentMs = last.time;
-    const dismissConsent = async ({ labels, time }) => {
+    let consentInput = inputBeforeTap + 2;
+    const dismissConsent = async ({ labels, stats, time }) => {
       if (!hasPrivacyDialog(labels)) return false;
       const consent = labels.findLast(({ text }) => text === '同意');
-      if (consent && time - lastConsentMs >= 2000) {
+      if (consent && stats?.inputEventsProcessed >= consentInput && time - lastConsentMs >= 2000) {
         lastConsentMs = time;
+        consentInput = stats.inputEventsProcessed + 2;
         await touch('touchStart', consent);
         await touch('touchEnd');
       }
@@ -202,6 +210,7 @@ async function run() {
     }, dismissConsent, { budget: Math.min(timeout, rateSettingsBudget), allowTimeout: true });
     report.coldAfterConsent = metrics(last.stats);
     await evaluate('douyinTest.app.close()');
+    report.coldShutdownCompleted = true;
     await observeRateSettings();
     await stopDecoderTrace();
 
@@ -215,30 +224,28 @@ async function run() {
       assert.equal(warmSettings?.name, candidate.name, 'Warm boot missed the saved decoder settings file');
       assert.deepEqual(warmSettings.decoder, candidate.decoder, 'Warm boot changed the saved decoder flags');
     }
-    const tab = await waitFor('returning user recommendation tab', ({ labels }) => {
+    await waitFor('returning user recommendation feed', ({ labels }) => {
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
-      return !hasUpdateDialog(labels) && labels.find(({ text, y }) => text === '推荐' && y < height * .25);
-    }, dismissUpdate);
-    // The user's first gesture allows the page's AudioContext to start.
-    await touch('touchStart', tab);
-    await touch('touchEnd');
+      return !hasGuestLoginSheet(labels) && !hasUpdateDialog(labels) && hasRecommendationFeed(labels);
+    }, dismissBlockingDialog);
+    // An unmapped key gives the web audio context a trusted gesture without tapping the guest UI.
+    await pressKey('F2', 113);
+    await waitFor('running warm-boot audio context', ({ stats }) => stats?.audio_state === 'running',
+      dismissBlockingDialog);
     let lastRefreshMs = last.time;
+    let refreshInput = last.stats.inputEventsProcessed;
     const first = await playback('video 1', hardwareEnabled, undefined, async snapshot => {
       const { labels, stats, time } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const retry = labels.some(({ text }) => networkErrors.has(text)) &&
         labels.find(({ text }) => text === '重试');
-      if (time - lastRefreshMs < 20_000 || stats?.decoded > 0 || (!retry && feedText(labels).length) ||
-          !labels.some(({ text }) => text === '推荐') || !labels.some(({ text }) => text === '首页')) return;
-      const refresh = retry || labels.find(({ text }) => text === '刷新');
+      if (!retry || time - lastRefreshMs < 20_000 || stats?.inputEventsProcessed < refreshInput ||
+          stats?.decoded > 0 || !hasRecommendationFeed(labels)) return;
       lastRefreshMs = time;
+      refreshInput = stats.inputEventsProcessed + 2;
       report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
-      if (refresh) {
-        await touch('touchStart', refresh);
-        await touch('touchEnd');
-      } else {
-        await swipe(.38, .75);
-      }
+      await touch('touchStart', retry);
+      await touch('touchEnd');
     });
     report.video1 = first.metrics;
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
@@ -272,7 +279,7 @@ async function run() {
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));
   } catch (error) {
-    const failure = { error: error.message, lastPhase: last?.phase,
+    const failure = { error: error.message, lastPhase: last?.phase, lastActivity: last?.stats?.activity,
       lastLabels: last?.labels.map(label => label.text), lastMetrics: last?.stats && metrics(last.stats) };
     await stopDecoderTrace?.().catch(traceError => { report.decoderTraceError = traceError.message; });
     if (report.cold && !report.warm && report.errors.length === 0 &&
@@ -310,6 +317,11 @@ async function run() {
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
       last.errors.forEach(captureError);
       if (warmBoot) {
+        if (guestLoginSeenMs !== undefined && !hasGuestLoginSheet(last.labels) && hasRecommendationFeed(last.labels)) {
+          if (guestLoginInput !== undefined && last.stats?.inputEventsProcessed >= guestLoginInput)
+            report.guestLoginDismissals = (report.guestLoginDismissals ?? 0) + 1;
+          guestLoginSeenMs = guestLoginInput = undefined;
+        }
         for (const { text } of last.labels) {
           if (networkErrors.has(text) && !report.warmNetworkErrors.includes(text)) report.warmNetworkErrors.push(text);
         }
@@ -367,6 +379,71 @@ async function run() {
     return send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x: point.x, y: point.y, id: 0 }] : [] });
   }
 
+  async function pressKey(key, windowsVirtualKeyCode) {
+    for (const type of ['rawKeyDown', 'keyUp'])
+      await send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
+  }
+
+  async function guestLoginCloseControl() {
+    const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    return evaluate(`(async () => {
+      const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
+      const width = Math.floor(image.width * .15), height = Math.floor(image.height * .11);
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      image.close();
+      const pixels = context.getImageData(0, 0, width, height).data;
+      const dark = (x, y) => {
+        const offset = (y * width + x) * 4;
+        return Math.max(pixels[offset], pixels[offset + 1], pixels[offset + 2]) < 110;
+      };
+      let left = width, top = height, right = 0, bottom = 0;
+      for (let y = 4; y < height; ++y) {
+        for (let x = 4; x < width; ++x) {
+          if (!dark(x, y)) continue;
+          left = Math.min(left, x);
+          top = Math.min(top, y);
+          right = Math.max(right, x);
+          bottom = Math.max(bottom, y);
+        }
+      }
+      const spanX = right - left, spanY = bottom - top;
+      if (spanX < 7 || spanY < 7 || spanX > 30 || spanY > 30 || spanX > spanY * 1.4 || spanY > spanX * 1.4)
+        return null;
+      const x = Math.round((left + right) / 2), y = Math.round((top + bottom) / 2);
+      const dx = Math.round(spanX * .3), dy = Math.round(spanY * .3);
+      const diagonals = dark(x, y) && dark(x - dx, y - dy) && dark(x - dx, y + dy) &&
+        dark(x + dx, y - dy) && dark(x + dx, y + dy);
+      const axes = dark(x - dx, y) || dark(x + dx, y) || dark(x, y - dy) || dark(x, y + dy);
+      return diagonals && !axes ? { x, y } : null;
+    })()`);
+  }
+
+  async function dismissBlockingDialog(snapshot) {
+    const { labels, stats, time } = snapshot;
+    if (hasGuestLoginSheet(labels)) {
+      guestLoginSeenMs ??= time;
+      const visibleMs = time - guestLoginSeenMs;
+      if (guestLoginInput === undefined && visibleMs >= 250) {
+        // Locate the rendered X and confirm the sheet is still visible before sending input.
+        const close = await guestLoginCloseControl();
+        if (!close && visibleMs < 750) return true;
+        if (!hasGuestLoginSheet(await evaluate('douyinTest.app.labels()'))) return true;
+        guestLoginInput = stats.inputEventsProcessed + 2;
+        (report.guestLoginActions ??= []).push(close ? 'close' : 'back');
+        if (close) {
+          await touch('touchStart', close);
+          await touch('touchEnd');
+        } else {
+          await pressKey('Escape', 27);
+        }
+      }
+      return true;
+    }
+    return dismissUpdate(snapshot);
+  }
+
   async function dismissUpdate({ labels, time }) {
     if (!hasUpdateDialog(labels)) return false;
     const later = labels.findLast(({ text }) => text === '以后再说');
@@ -420,9 +497,8 @@ async function run() {
       const { stats, labels } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
-      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) ||
-          !labels.some(({ text }) => text === '推荐') ||
-          hasPrivacyDialog(labels) || labels.some(({ text }) => networkErrors.has(text))) {
+      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) || hasGuestLoginSheet(labels) ||
+          !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
         start = undefined;
         return;
       }
@@ -461,7 +537,7 @@ async function run() {
       start = snapshot;
       firstImage = image;
     }, async snapshot => {
-      if (!await dismissUpdate(snapshot)) await onPending?.(snapshot);
+      if (!await dismissBlockingDialog(snapshot)) await onPending?.(snapshot);
     }, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000) });
   }
 
@@ -477,7 +553,7 @@ function metrics(stats) {
   const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
-    'backend', 'avg_fps', 'presentedFrames', 'configured', 'decoded', 'videoUploads', 'bitmap_uploads',
+    'backend', 'avg_fps', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads', 'bitmap_uploads',
     'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];
   return Object.fromEntries(keys.map(key => [key, stats[key]]));
 }

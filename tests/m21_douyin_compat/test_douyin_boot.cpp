@@ -39,7 +39,7 @@ constexpr auto kMainActivity = "Lcom/ss/android/ugc/aweme/main/MainActivity;";
 constexpr auto kFactory = "Lcom/ss/android/ugc/aweme/app/host/AwemeAppComponentFactory;";
 constexpr auto kPrivacyDialog = "Lcom/ss/android/ugc/aweme/compliance/business/privacydialog/dialog/PrivacyPolicyDialogNew;";
 constexpr int64_t kFrameNanos = 16'666'667;
-constexpr int kObservationFrames = 731;
+constexpr int kStableFeedFrames = 3;
 constexpr auto kCronetContext = "Lcom/ttnet/org/chromium/net/impl/CronetUrlRequestContext;";
 
 uint64_t Metric(const std::string& state, std::string_view name) {
@@ -414,7 +414,6 @@ int main(int argc, char** argv) try {
     std::cout << "Hosted connectivity " << connectivity.data() << '\n';
 
     bool consent_tapped = false;
-    bool feed_tapped = false;
     int stable_feed_frames = 0;
     const bool observe_live = std::getenv("WA_DOUYIN_LIVE") != nullptr;
     using Clock = std::chrono::steady_clock;
@@ -424,7 +423,7 @@ int main(int argc, char** argv) try {
         return observe_live ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()
                             : tick * kFrameNanos;
     };
-    auto deadline = start + std::chrono::seconds(190);
+    auto deadline = start + std::chrono::seconds(observe_live ? 190 : 45);
     auto next_refresh = Clock::time_point::min();
     unsigned live_refreshes = 0;
     std::string first_author;
@@ -433,7 +432,7 @@ int main(int argc, char** argv) try {
     uint64_t pcm_frames = 0, initial_pcm_frames = 0;
     bool second_video = false;
     Frame frame;
-    for (int tick = 0; observe_live ? Clock::now() < deadline : tick < kObservationFrames; ++tick) {
+    for (int tick = 0; Clock::now() < deadline; ++tick) {
         auto next = ReadFrame(observe_live);
         if (next.sequence != frame.sequence) {
             const bool labels_changed = !std::ranges::equal(frame.labels | std::views::keys,
@@ -453,22 +452,20 @@ int main(int argc, char** argv) try {
                         next_refresh = now + std::chrono::seconds(6);
                         live_refreshes = 0;
                         std::cout << "Accepted the privacy prompt" << std::endl;
+                    } else {
+                        deadline = Clock::now() + std::chrono::seconds(5);
                     }
                 }
                 stable_feed_frames = 0;
-            } else if (agree == frame.labels.end() && feed != frame.labels.end() && frame.labels.contains("首页")) {
-                if ((!consent_tapped && !feed_tapped && tick >= 180) || (feed_tapped && tick == 400)) {
-                    Tap(feed->second, frame_time(tick));
-                    feed_tapped = true;
-                }
+            } else if (consent_tapped && agree == frame.labels.end() && feed != frame.labels.end() &&
+                       frame.labels.contains("首页")) {
                 ++stable_feed_frames;
+                if (!observe_live && stable_feed_frames >= kStableFeedFrames) break;
             } else {
                 stable_feed_frames = 0;
             }
         }
-        if (!observe_live && tick == 500 && !frame.labels.contains("同意") && frame.labels.contains("推荐"))
-            PullToRefresh(frame_time(tick));
-        if (observe_live && tick % 50 == 0 && observed_author.empty() && live_refreshes < 5 &&
+        if (observe_live && consent_tapped && tick % 50 == 0 && observed_author.empty() && live_refreshes < 5 &&
             std::ranges::none_of(frame.labels, [](const auto& label) { return label.first.starts_with('@'); }) &&
             Clock::now() >= next_refresh && frame.labels.contains("推荐") &&
             !frame.labels.contains("同意")) {
@@ -486,7 +483,7 @@ int main(int argc, char** argv) try {
                 next_refresh = Clock::now() + std::chrono::seconds(28);
             }
         }
-        if (observe_live) {
+        if (observe_live && consent_tapped) {
             std::array<float, 8192> pcm;
             pcm_frames += wa_audio_ring_read(wa::audio::Ring(), pcm.data(), pcm.size() / 2);
             const auto author = std::ranges::find_if(frame.labels, [](const auto& label) {
@@ -534,14 +531,14 @@ int main(int argc, char** argv) try {
     }
     frame = ReadFrame();
     PrintFrame(frame);
-    std::cout << "Privacy prompt tapped=" << consent_tapped << ", recommendation tab tapped=" << feed_tapped << '\n';
+    std::cout << "Privacy prompt tapped=" << consent_tapped << ", stable feed frames=" << stable_feed_frames << '\n';
     state = hybrid_test::State();
     std::cout << "Final foreground state " << state << '\n';
     Check(wa::system::RunForegroundVmProbe(PrintStartup), "Inspect completed startup and native images");
-    Require(stable_feed_frames >= 3 && frame.labels.contains("推荐") && Metric(state, "inputEventsProcessed") >= 2 &&
+    Require(consent_tapped, "Display the privacy dialog on a fresh install");
+    Require(stable_feed_frames >= kStableFeedFrames && frame.labels.contains("推荐") && Metric(state, "inputEventsProcessed") >= 2 &&
             state.contains("\"finishing\":false"),
-            consent_tapped ? "Dismiss the privacy dialog with a tap and render the recommendation feed"
-                           : "Render the recommendation feed and process touch down/up");
+            "Dismiss the privacy dialog with a tap and render the recommendation feed");
     if (observe_live) {
         std::cout << "Host live longest tick ms="
                   << std::chrono::duration<double, std::milli>(longest_tick).count() << '\n';

@@ -239,8 +239,9 @@ class HybridNativeRuntime {
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
+        const bool deadline_handoff = browser_network && dbt::HasDeadlineHandoff(*dbt_, start);
         const auto burst = std::chrono::milliseconds(browser_network
-            ? (dbt::HasReactorDeadline(*dbt_, start) ? 9 : 5) : 20);
+            ? (deadline_handoff ? 9 : 5) : 20);
         const auto* managed = browser_network ? managed_ : nullptr;
         const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
             managed->monitor_wait || managed->foreground_message_deadline);
@@ -251,7 +252,13 @@ class HybridNativeRuntime {
         constexpr unsigned slice_limit = 64;
 #endif
         const bool deadline_only = mode == interp::NativeWorkerMode::Deadline;
+        if (deadline_only && !browser_network) return std::nullopt;
         const auto burst_deadline = allow_callbacks && !deadline_only ? start + std::max(budget, burst) : deadline;
+#ifdef __EMSCRIPTEN__
+        if (deadline_only && !deadline_handoff) return std::nullopt;
+        bool ran_worker = false;
+        bool woke_managed = false;
+#endif
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
         for (unsigned slice = 0; slice < slice_limit; ++slice) {
@@ -259,22 +266,34 @@ class HybridNativeRuntime {
             auto limit = burst_deadline;
 #ifdef __EMSCRIPTEN__
             if (managed && managed->NextThreadWakeup().value_or(dbt::kNoDeadline) <= now) {
-                limit = nested_managed_wait
+                // A timed native producer can unblock a synchronous Java wait.
+                // Give it the regular budget while that Java stack is blocked.
+                limit = nested_managed_wait && !deadline_handoff
                     ? std::min(deadline, start + interp::Runtime::kManagedWaitSlice / 2) : deadline;
             }
             const auto managed_wakes = managed ? managed->worker_wake_order : 0;
 #endif
             if (now >= limit) break;
-            auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
+            auto selection = deadline_only ? dbt::WorkerSelection::Handoff : dbt::WorkerSelection::Any;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
             if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit)) break;
 #ifdef __EMSCRIPTEN__
+            ran_worker = true;
             // An attached pthread can post a Java task while draining native I/O.
-            if (managed && managed->worker_wake_order != managed_wakes) break;
+            if (managed && managed->worker_wake_order != managed_wakes) {
+                woke_managed = true;
+                break;
+            }
 #endif
         }
-        if (deadline_only) return std::nullopt;
+        if (deadline_only) {
+#ifdef __EMSCRIPTEN__
+            const auto now = dbt::Clock::now();
+            if (ran_worker && !woke_managed && dbt::HasDeadlineHandoff(*dbt_, now)) return now;
+#endif
+            return std::nullopt;
+        }
         const auto wakeup = dbt::NextWorkerWakeup(*dbt_, allow_callbacks);
         return wakeup == dbt::kNoDeadline ? std::nullopt : std::optional{wakeup};
     }

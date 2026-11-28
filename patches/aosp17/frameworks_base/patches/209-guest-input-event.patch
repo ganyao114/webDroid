@@ -19,7 +19,12 @@
  
      /**
       * Gets the device that this event came from.
-@@ -76,7 +79,7 @@
+@@ -70 +73,3 @@
+-        return InputDevice.getDevice(getDeviceId());
++        final int deviceId = getDeviceId();
++        // Embedded host input uses the default keymap without a registered physical device.
++        return deviceId == 0 ? null : InputDevice.getDevice(deviceId);
+@@ -76,7 +81,7 @@
       * @return The event source or {@link InputDevice#SOURCE_UNKNOWN} if unknown.
       * @see InputDevice#getSources
       */
@@ -28,7 +33,7 @@
  
      /**
       * Modifies the source of the event.
-@@ -84,7 +87,7 @@
+@@ -84,7 +89,7 @@
       * @param source The new source.
       * @hide
       */
@@ -37,7 +42,7 @@
  
      /**
       * Determines whether the event is from the given source.
-@@ -104,7 +107,7 @@
+@@ -104,7 +109,7 @@
       * @hide
       */
      @TestApi
@@ -46,7 +51,7 @@
  
      /**
       * Modifies the display id associated with the event
-@@ -112,7 +115,7 @@
+@@ -112,7 +117,7 @@
       * @hide
       */
      @TestApi
@@ -55,7 +60,7 @@
      /**
       * Copies the event.
       *
-@@ -176,7 +179,7 @@
+@@ -176,7 +181,7 @@
       * @return True if this event is tainted.
       * @hide
       */
@@ -64,7 +69,7 @@
  
      /**
       * Sets a private flag that indicates when the system has detected that this input event
-@@ -187,7 +190,7 @@
+@@ -187,7 +192,7 @@
       * @param tainted True if this event is tainted.
       * @hide
       */
@@ -73,7 +78,7 @@
  
      /**
       * Retrieve the time this event occurred,
-@@ -212,7 +215,7 @@
+@@ -212,7 +217,7 @@
       *
       * @hide
       */
@@ -82,7 +87,7 @@
  
      /**
       * Marks the input event as being canceled.
-@@ -251,7 +254,7 @@
+@@ -251,7 +256,7 @@
       * @return The ID of this event.
       * @hide
       */

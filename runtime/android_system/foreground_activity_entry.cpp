@@ -772,6 +772,9 @@ struct Session {
     bool framework_loaded = false, fallback_loaded = false, boot_attempted = false, booted = false;
     bool natives_registered = false;
     bool worker_pump = false;
+#ifdef __EMSCRIPTEN__
+    unsigned native_handoff_turns = 0;
+#endif
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
 
@@ -1238,8 +1241,13 @@ int32_t wa_system_app_pump_workers(void) {
         using namespace std::chrono;
         s.worker_pump = true;
 #ifdef __EMSCRIPTEN__
-        // Service native timed handoffs before another Java turn or collection.
-        s.vm.PumpNativeDeadlineWorkers(milliseconds(2));
+        // Return to the browser between slices. A native callback that wakes
+        // Java, or a producer blocked on I/O, ends the dedicated turn.
+        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(4)) && ++s.native_handoff_turns < 4) {
+            s.media.Pump();
+            return 0;
+        }
+        s.native_handoff_turns = 0;
 #endif
         s.vm.CollectIfNeeded();
         s.media.Pump();

@@ -104,12 +104,12 @@ void WakeLocalReaders(wa_dbt& dbt, int descriptor) {
     constexpr uint32_t input = 0x001; // EPOLLIN.
     for (const auto& [fd, entry] : descriptors) {
         if (!entry.epoll) continue;
-        for (const auto& [watched, interest] : entry.epoll->interests) {
+        for (auto& [watched, interest] : entry.epoll->interests) {
             if (!interest.enabled || !(interest.events & input)) continue;
             const auto peer = descriptors.find(watched);
             if (peer != descriptors.end() && peer->second.pipe_id == source->second.pipe_id &&
                 peer->second.second_endpoint != source->second.second_endpoint) {
-                entry.epoll->local_notification = {watched, interest.revision};
+                interest.local_notification = true;
                 Wake(dbt, WaitKind::Epoll, entry.epoll->id);
                 break;
             }
