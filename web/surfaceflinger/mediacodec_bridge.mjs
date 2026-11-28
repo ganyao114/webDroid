@@ -148,13 +148,17 @@ function normalizeAccessUnit(stream, bytes, key) {
   return { bytes: !missing.length && annex.length ? bytes : writeUnits([...missing, ...units]), key };
 }
 
-const outputCapacity = 32;
+const guestOutputBuffers = 12; // MediaCodecs::OutputBufferCount
+const decoderQueueCapacity = 8;
 
 export class MediaCodecBridge {
   constructor(memory, requests, events, platform = globalThis) {
     this.memory = memory;
     this.requests = new Ring(memory, requests, 8, 88 + CODEC_AU_SIZE);
     this.events = new Ring(memory, events, 64, 32);
+    // The guest can hold a full set of output leases and pending outputs
+    // while access units are still in the guest, shared, and decoder queues.
+    this.outputCapacity = 2 * guestOutputBuffers + 2 * this.requests.capacity + decoderQueueCapacity;
     this.platform = platform;
     this.decoders = new Map();
     this.inBandConfigs = new Map();
@@ -265,7 +269,7 @@ export class MediaCodecBridge {
             frame.close();
             return;
           }
-          if (managed && entry.outputs.size + entry.scheduled.length >= outputCapacity) {
+          if (managed && entry.outputs.size + entry.scheduled.length >= this.outputCapacity) {
             frame.close();
             this.fail(id, 5);
             return;
@@ -319,7 +323,7 @@ export class MediaCodecBridge {
     for (let p; (p = this.requests.peek());) {
       const action = m.u32(p), id = m.u32(p + 4), flags = m.u32(p + 12);
       const entry = this.decoders.get(id);
-      if (action === CodecAction.AU && entry?.decoder.decodeQueueSize >= 8) return;
+      if (action === CodecAction.AU && entry?.decoder.decodeQueueSize >= decoderQueueCapacity) return;
       let consume = true;
       try {
         switch (action) {

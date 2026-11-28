@@ -77,9 +77,9 @@ constexpr auto kBrowserWorkerSliceTime = std::chrono::microseconds(350);
 constexpr auto kBrowserPlaybackSliceTime = std::chrono::milliseconds(1);
 constexpr auto kBrowserIoSliceTime = std::chrono::milliseconds(2);
 constexpr auto kBrowserDeadlineSliceTime = std::chrono::milliseconds(4);
+constexpr auto kBrowserDeadlineTurn = std::chrono::milliseconds(12);
 constexpr auto kRecentEpollActivity = std::chrono::seconds(1);
 constexpr auto kRecentWorkerWake = std::chrono::milliseconds(250);
-constexpr auto kRecentSocketRead = std::chrono::seconds(4);
 constexpr unsigned kConsecutivePlaybackSlices = 4;
 #else
 constexpr uint64_t kWakeTimeSlice = kTimeSlice;
@@ -394,6 +394,15 @@ bool ExecuteArm64Vector(uint32_t word, Arm64State& state, ExecutionMemory& memor
     const unsigned dest = word & 31, source = (word >> 5) & 31;
     const unsigned operand = (word >> 16) & 31;
     switch (word & 0xffe0fc00u) {
+    case 0x0ee0e000u: // PMULL Vd.1Q, Vn.1D, Vm.1D
+    case 0x4ee0e000u: { // PMULL2 Vd.1Q, Vn.2D, Vm.2D
+        using namespace rt::x86::crypto;
+        const auto a = std::bit_cast<Block128>(wasm_v128_load(state.q[source]));
+        const auto b = std::bit_cast<Block128>(wasm_v128_load(state.q[operand]));
+        const auto product = Execute(Operation::PolynomialMultiply, a, b, {}, word & (1u << 30) ? 0x11 : 0);
+        wasm_v128_store(state.q[dest], std::bit_cast<v128_t>(product));
+        return true;
+    }
     case 0x4ea01c00u: // ORR Vd.16B, Vn.16B, Vm.16B
         wasm_v128_store(state.q[dest],
                         wasm_v128_or(wasm_v128_load(state.q[source]), wasm_v128_load(state.q[operand])));
@@ -411,6 +420,16 @@ bool ExecuteArm64Vector(uint32_t word, Arm64State& state, ExecutionMemory& memor
     }
     default:
         break;
+    }
+
+    if ((word & 0xffe08400u) == 0x6e000000u) { // EXT Vd.16B, Vn.16B, Vm.16B, #index
+        const auto lanes = wasm_i8x16_const(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const auto indices = wasm_i8x16_add(lanes, wasm_i8x16_splat((word >> 11) & 15));
+        const auto upper = wasm_i8x16_sub(indices, wasm_i8x16_splat(16));
+        const auto left = wasm_i8x16_swizzle(wasm_v128_load(state.q[source]), indices);
+        const auto right = wasm_i8x16_swizzle(wasm_v128_load(state.q[operand]), upper);
+        wasm_v128_store(state.q[dest], wasm_v128_or(left, right));
+        return true;
     }
 
     // LD1/ST1 for a single 16-byte vector with an immediate post-increment.
@@ -1549,14 +1568,23 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
                 if (Clock::now() >= next_background_slice) {
                     YieldToBrowserIfNeeded();
                     if (waiting && dbt.bionic->pump_wait_media) dbt.bionic->pump_wait_media();
-                    // A synchronous wait cannot return to the foreground pump.
-                    // Give timed handoffs a turn even if this caller is blocked.
+                    // A synchronous call can span the entire network deadline.
+                    // A runnable JNI caller can still hold a Java monitor, so
+                    // defer callbacks until the caller parks or returns.
                     const auto now = Clock::now();
-                    const bool timed_reactor = HasDeadlineHandoff(dbt, now) || HasReactorDeadline(dbt, now);
-                    const auto limit = now + (timed_reactor ? kBrowserDeadlineSliceTime : kBrowserIoSliceTime);
-                    const bool expedited = RunReadyWorker(dbt, WorkerSelection::Deadline, allow_callbacks, limit);
-                    if (!waiting && !expedited) {
-                        if (!RunReadyWorker(dbt, WorkerSelection::Io, false, limit))
+                    const bool reactor_deadline = HasReactorDeadline(dbt, now);
+                    bool serviced_deadline = false;
+                    if (waiting || reactor_deadline || HasDeadlineHandoff(dbt, now)) {
+                        const auto limit = now + (waiting && reactor_deadline ? kBrowserDeadlineTurn : kBrowserDeadlineSliceTime);
+                        const auto wakes = dbt.bionic->condition_wakes;
+                        while (Clock::now() < limit &&
+                               RunReadyWorker(dbt, WorkerSelection::Deadline, allow_callbacks, limit)) {
+                            serviced_deadline = true;
+                            if (wakes != dbt.bionic->condition_wakes) break;
+                        }
+                    }
+                    if (!waiting && !serviced_deadline) {
+                        if (!RunReadyWorker(dbt, WorkerSelection::Io, false, now + kBrowserIoSliceTime))
                             RunReadyWorker(dbt, WorkerSelection::Any, false, now + kBrowserWorkerSliceTime);
                     }
                     next_background_slice = Clock::now() + kIoPollInterval;
@@ -1635,6 +1663,7 @@ int32_t CompileUnit(wa_dbt& dbt, const WasmCodeRegion& code, wasm::CompileOption
     options.vector_stride = 16;
     const auto region = code.Windows();
     auto target = wasm::KnownTargetInfo();
+    if (dbt.arch == WA_ARCH_ARM64) target.features |= uint64_t(ir::TargetFeature::VectorByteTableLookup);
     if (foreground) {
         target.features |= uint64_t(ir::TargetFeature::FaultLocations);
         options.check_slice_ticks = true;
@@ -1869,8 +1898,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     // A socket loop can be waiting for a thread it just signaled to run.
     auto next = state.threads.end();
     bool playback = false;
-    bool deadline_dependency = false;
 #ifdef __EMSCRIPTEN__
+    bool deadline_dependency = false;
     const unsigned expedited_limit = state.browser_network || timed_condition ? kConsecutiveBoosts : 1;
 #else
     const unsigned expedited_limit = timed_condition ? kConsecutiveBoosts : 1;
@@ -1911,8 +1940,9 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         next = resolve_worker(dependency);
     }
     // Service runnable network deadline dependencies before the playback and
-    // ordinary I/O queues, even when the ordinary boost budget is exhausted.
-    if (next == state.threads.end() && state.browser_network && timed_condition) {
+    // ordinary I/O queues. The dedicated deadline pump has its own time limit.
+    if (next == state.threads.end() && state.browser_network && timed_condition &&
+        (deadline_only || state.expedited_slices < expedited_limit)) {
         const auto now = Clock::now();
         auto earliest = kNoDeadline;
         bool waiter_ready = false;
@@ -1942,14 +1972,19 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         if (next == state.threads.end()) {
             earliest = NextReactorDeadline(dbt, now);
             if (earliest != kNoDeadline) {
-                next = select(state.last_signaled, [](const GuestThread& thread) {
-                    return thread.epoll_wait_set && (ReadyPoll(thread) || thread.epoll_notified);
+                // Resume an eligible callback at the point where a native-only
+                // turn parked it, before accepting another reactor event.
+                next = select(state.last_signaled, [&](const GuestThread& thread) {
+                    return thread.callback_deferred && thread.notification_deadline == earliest;
                 });
             }
             if (next == state.threads.end() && earliest != kNoDeadline) {
-                // A notified worker can finish the handoff while the reactor is parked.
+                // A reactor may be draining a batch when the waiter posts work.
+                // Keep it eligible alongside the workers that inherited the deadline.
                 next = select(state.last_signaled, [&](const GuestThread& thread) {
-                    return thread.notification_deadline == earliest;
+                    return thread.notification_deadline == earliest || (thread.epoll_wait_set &&
+                        (ReadyPoll(thread) || thread.epoll_notified ||
+                            (thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now))));
                 });
             }
             if (next == state.threads.end() && earliest != kNoDeadline) {
@@ -1965,6 +2000,13 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         }
     }
     if (deadline_only && !deadline_dependency) return false;
+    if (next == state.threads.end() && state.browser_network && state.expedited_slices < expedited_limit) {
+        // Deliver completed connect and socket waits before giving a busy
+        // reactor or the playback queue another burst.
+        next = select(state.last_signaled, [](const GuestThread& thread) {
+            return ReadyPoll(thread) && (thread.wait.kind == WaitKind::Connect || thread.wait.kind == WaitKind::Io);
+        });
+    }
     if (next == state.threads.end() && state.browser_network && selection == WorkerSelection::Any &&
         state.media_playing && state.playback_slices < kConsecutivePlaybackSlices) {
         next = select(state.last_playback_worker, IsPlaybackWorker);
@@ -2048,7 +2090,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     if (expedited) {
         if (!playback) {
             state.last_signaled = next->first;
-            if (!deadline_dependency && state.expedited_slices < expedited_limit) ++state.expedited_slices;
+            // The deadline pass has its own wall-clock limit. Preserve the
+            // regular pump's fairness budget for its subsequent worker turns.
+            if (selection != WorkerSelection::Deadline && state.expedited_slices < expedited_limit)
+                ++state.expedited_slices;
         }
     } else {
 #ifdef __EMSCRIPTEN__
@@ -2147,7 +2192,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
 #ifdef __EMSCRIPTEN__
 void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
     auto& thread = *dbt.running;
-    thread.last_socket_read = Clock::now();
+    thread.socket_read_since_condition = true;
     // An event loop can read immediately from a continuously readable socket.
     // Reward progress even when the preceding poll did not need to park.
     if (thread.running && thread.cpu) {
@@ -2166,16 +2211,24 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
 #ifdef __EMSCRIPTEN__
         if (dbt.bionic->browser_network && kind == WaitKind::Cond && deadline != kNoDeadline) {
             const auto now = Clock::now();
-            // A short timer alone is common in background queues. The
-            // network handoff needs a previous producer or recent socket data.
+            // A short timer alone is common in background queues. A socket
+            // read can precede the handoff by several busy guest turns.
+            // Spend the read only on a reactor wait. Brief condition waits
+            // between receiving data and posting a handoff can use the same
+            // evidence for scheduling without consuming it.
             const bool known_producer = thread.network_condition == address && thread.network_wait_producer;
-            const bool recent_read = thread.last_socket_read != Deadline{} &&
-                now - thread.last_socket_read < kRecentSocketRead;
-            wait.short_condition = (known_producer || recent_read) && deadline > now &&
-                                   deadline - now <= kShortConditionWait;
+            const bool short_wait = deadline > now && deadline - now <= kShortConditionWait;
+            const bool notified_reactor = short_wait && std::ranges::any_of(thread.worker_notifications,
+                [&](const GuestThread::Notification& notice) {
+                    if (!notice.worker || now - notice.time >= kRecentWorkerWake) return false;
+                    const auto* worker = FindThread(dbt, notice.worker);
+                    return worker && !worker->exited && worker->epoll_wait_set;
+                });
+            wait.short_condition = short_wait && (known_producer || thread.socket_read_since_condition || notified_reactor);
             wait.reactor_condition = wait.short_condition && deadline - now >= std::chrono::milliseconds(250);
-            if (wait.short_condition) {
-                if (known_producer) wait.wake_dependency = thread.network_wait_producer;
+            if (wait.short_condition && known_producer) wait.wake_dependency = thread.network_wait_producer;
+            if (wait.reactor_condition) {
+                thread.socket_read_since_condition = false;
                 // The reactor may have dispatched work before the producer parked.
                 const auto promote = [&](auto&& self, const GuestThread& source, Deadline since, unsigned depth) -> void {
                     for (const auto& notice : source.worker_notifications) {
@@ -2190,7 +2243,7 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
                 promote(promote, thread, now - kRecentWorkerWake, 2);
                 thread.worker_notifications = {};
             }
-            if (wait.reactor_condition && thread.resumable) {
+            if (wait.reactor_condition && thread.resumable && !dbt.defer_callbacks) {
                 // The producer may already be runnable when the waiter parks.
                 const auto limit = now + kBrowserDeadlineSliceTime;
                 while (!wait.ready && Clock::now() < limit &&

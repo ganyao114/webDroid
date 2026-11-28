@@ -11,6 +11,7 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageInfo;
@@ -23,6 +24,7 @@ import android.content.res.TypedArray;
 import android.content.res.XmlResourceParser;
 import android.hardware.display.DisplayManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -610,17 +612,20 @@ public final class UiRuntime {
         String activity;
         String activityClass;
         int theme;
+        int activityPrivateFlags;
     }
 
     private static final class ManifestActivity {
         final String name;
         final String className;
         final int theme;
+        final int privateFlags;
 
-        ManifestActivity(String name, String className, int theme) {
+        ManifestActivity(String name, String className, int theme, int privateFlags) {
             this.name = name;
             this.className = className;
             this.theme = theme;
+            this.privateFlags = privateFlags;
         }
     }
 
@@ -658,7 +663,7 @@ public final class UiRuntime {
             ComponentName component = new ComponentName(manifest.info.packageName, manifest.activity);
             Intent intent = Intent.makeMainActivity(component);
             Activity activity = createActivity(app, manifest, intent);
-            activity.attachEmbedded(app, intent, manifest.theme);
+            activity.attachEmbedded(app, intent, manifest.theme, manifest.activityPrivateFlags);
             PhoneWindow window = activity.attachEmbeddedWindow();
             try (TypedArray attrs = activity.obtainStyledAttributes(
                     new int[] {android.R.attr.windowBackground})) {
@@ -719,7 +724,8 @@ public final class UiRuntime {
             result.info.setVersionCode(result.packageInfo.getLongVersionCode());
             result.info.sourceDir = result.info.publicSourceDir = path;
             String desired = requested == null || requested.length() == 0 ? null : fullName(result.info.packageName, requested);
-            ArrayMap<String, Integer> activityThemes = new ArrayMap<>();
+            ArrayMap<String, ManifestActivity> activities = new ArrayMap<>();
+            Boolean backCallbackEnabled = null;
             ManifestActivity selected = null;
             ManifestActivity fallback = null;
             for (int event = xml.next(); event != XmlPullParser.END_DOCUMENT; event = xml.next()) {
@@ -740,6 +746,10 @@ public final class UiRuntime {
                         result.info.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
                     }
                     result.info.theme = xml.getAttributeResourceValue(XmlValues.ANDROID, "theme", 0);
+                    if (xml.getAttributeValue(XmlValues.ANDROID, "enableOnBackInvokedCallback") != null) {
+                        backCallbackEnabled = xml.getAttributeBooleanValue(
+                                XmlValues.ANDROID, "enableOnBackInvokedCallback", false);
+                    }
                     result.info.labelRes = xml.getAttributeResourceValue(XmlValues.ANDROID, "label", 0);
                     if (result.info.labelRes == 0) result.info.nonLocalizedLabel = xml.getAttributeValue(XmlValues.ANDROID, "label");
                 } else if (xml.getDepth() == 2 && "uses-sdk".equals(xml.getName())) {
@@ -751,20 +761,27 @@ public final class UiRuntime {
                     boolean enabled = xml.getAttributeBooleanValue(XmlValues.ANDROID, "enabled", true);
                     if ("activity".equals(tag) || "activity-alias".equals(tag)) {
                         name = fullName(result.info.packageName, name);
-                        String className = name;
                         int theme = xml.getAttributeResourceValue(XmlValues.ANDROID, "theme", 0);
+                        ManifestActivity activity;
                         if ("activity".equals(tag)) {
-                            activityThemes.put(name, theme);
+                            int flags = 0;
+                            if (xml.getAttributeValue(XmlValues.ANDROID, "enableOnBackInvokedCallback") != null) {
+                                flags = xml.getAttributeBooleanValue(
+                                        XmlValues.ANDROID, "enableOnBackInvokedCallback", false)
+                                        ? ActivityInfo.PRIVATE_FLAG_ENABLE_ON_BACK_INVOKED_CALLBACK
+                                        : ActivityInfo.PRIVATE_FLAG_DISABLE_ON_BACK_INVOKED_CALLBACK;
+                            }
+                            activity = new ManifestActivity(name, name, theme, flags);
+                            activities.put(name, activity);
                         } else {
                             String target = xml.getAttributeValue(XmlValues.ANDROID, "targetActivity");
                             if (target == null) continue;
-                            className = fullName(result.info.packageName, target);
-                            Integer targetTheme = activityThemes.get(className);
-                            if (targetTheme == null) continue;
-                            if (theme == 0) theme = targetTheme;
+                            ManifestActivity original = activities.get(fullName(result.info.packageName, target));
+                            if (original == null) continue;
+                            activity = new ManifestActivity(name, original.className,
+                                    theme == 0 ? original.theme : theme, original.privateFlags);
                         }
                         if (!enabled) continue;
-                        ManifestActivity activity = new ManifestActivity(name, className, theme);
                         if (fallback == null) fallback = activity;
                         if (name.equals(desired) || (desired == null && selected == null && isLauncherActivity(xml))) {
                             selected = activity;
@@ -781,9 +798,12 @@ public final class UiRuntime {
             }
             if (selected == null && desired == null) selected = fallback;
             if (selected == null) throw new IllegalArgumentException("Activity absent from manifest " + requested);
+            result.info.setEnableOnBackInvokedCallback(backCallbackEnabled != null
+                    ? backCallbackEnabled : result.info.targetSdkVersion > Build.VERSION_CODES.VANILLA_ICE_CREAM);
             result.activity = selected.name;
             result.activityClass = selected.className;
             result.theme = selected.theme;
+            result.activityPrivateFlags = selected.privateFlags;
         }
         return result;
     }
@@ -858,14 +878,9 @@ public final class UiRuntime {
     }
     public static void sendBack() {
         if (current == null) return;
-        PhoneWindow window = (PhoneWindow) current.getWindow();
         long now = SystemClock.uptimeMillis();
-        if (window.dispatchEmbeddedKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))) {
-            window.dispatchEmbeddedKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
-        } else {
-            current.performBackPressed();
-        }
-        finishIfRequested();
+        dispatchSystemKey(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0));
+        dispatchSystemKey(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
     }
     public static void sendAllApps() {
         if (current != null) current.onNewIntent(new Intent(Intent.ACTION_ALL_APPS)

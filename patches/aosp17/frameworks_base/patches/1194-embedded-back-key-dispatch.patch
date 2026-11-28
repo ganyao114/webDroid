@@ -1,0 +1,72 @@
+--- a/frameworks/base/core/java/android/app/Activity.java
++++ b/frameworks/base/core/java/android/app/Activity.java
+@@ -3649,2 +3649,9 @@
+-        return keyCode == KeyEvent.KEYCODE_BACK
+-                || keyCode == KeyEvent.KEYCODE_SEARCH
++        if (keyCode == KeyEvent.KEYCODE_BACK) {
++            if (getApplicationInfo().targetSdkVersion >= Build.VERSION_CODES.ECLAIR) {
++                event.startTracking();
++            } else {
++                performBackPressed();
++            }
++            return true;
++        }
++        return keyCode == KeyEvent.KEYCODE_SEARCH
+@@ -3685 +3692,3 @@
+-        if (keyCode != KeyEvent.KEYCODE_BACK || event.isCanceled()) return false;
++        if (keyCode != KeyEvent.KEYCODE_BACK || !event.isTracking() || event.isCanceled()) {
++            return false;
++        }
+@@ -3968 +3977,3 @@
+-        return getWindow().superDispatchKeyEvent(event) || event.dispatch(this);
++        Window window = getWindow();
++        if (window.superDispatchKeyEvent(event)) return true;
++        return event.dispatch(this, window.getDecorView().getKeyDispatcherState(), this);
+@@ -8601 +8612 @@
+-            boolean hasParent) {
++            boolean hasParent, int activityPrivateFlags) {
+@@ -8603 +8614 @@
+-        attachEmbedded(context, intent, theme);
++        attachEmbedded(context, intent, theme, activityPrivateFlags);
+@@ -8617 +8628 @@
+-    final void attachEmbedded(Context context, Intent intent, int theme) {
++    final void attachEmbedded(Context context, Intent intent, int theme, int activityPrivateFlags) {
+@@ -8625,0 +8637 @@
++        mActivityInfo.privateFlags = activityPrivateFlags;
+@@ -8644 +8656,2 @@
+-        OnBackInvokedCallback callback = mEmbeddedBack.getTopCallback();
++        OnBackInvokedCallback callback = WindowOnBackInvokedDispatcher.isOnBackInvokedCallbackEnabled(this)
++                ? mEmbeddedBack.getTopCallback() : null;
+--- a/frameworks/base/core/java/android/app/Dialog.java
++++ b/frameworks/base/core/java/android/app/Dialog.java
+@@ -689 +689,3 @@
+-                    ((WindowOnBackInvokedDispatcher) getOnBackInvokedDispatcher()).getTopCallback();
++                    WindowOnBackInvokedDispatcher.isOnBackInvokedCallbackEnabled(mContext)
++                            ? ((WindowOnBackInvokedDispatcher) getOnBackInvokedDispatcher()).getTopCallback()
++                            : null;
+--- a/frameworks/base/core/java/android/view/ViewRootImpl.java
++++ b/frameworks/base/core/java/android/view/ViewRootImpl.java
+@@ -455,0 +456 @@
++        mAttachInfo.mKeyDispatchState.reset();
+--- a/frameworks/base/core/java/android/window/WindowOnBackInvokedDispatcher.java
++++ b/frameworks/base/core/java/android/window/WindowOnBackInvokedDispatcher.java
+@@ -19,0 +20,4 @@
++import android.app.Activity;
++import android.content.Context;
++import android.content.ContextWrapper;
++import android.content.pm.ActivityInfo;
+@@ -73,0 +78,14 @@
++    /** Returns whether this window's context opts into platform Back callbacks. */
++    public static boolean isOnBackInvokedCallbackEnabled(@NonNull Context context) {
++        while (context instanceof ContextWrapper wrapper && !(context instanceof Activity)) {
++            context = wrapper.getBaseContext();
++        }
++        if (context instanceof Activity activity) {
++            ActivityInfo info = activity.getActivityInfo();
++            if (info != null && info.hasOnBackInvokedCallbackEnabled()) {
++                return info.isOnBackInvokedCallbackEnabled();
++            }
++        }
++        return context.getApplicationInfo().isOnBackInvokedCallbackEnabled();
++    }
++

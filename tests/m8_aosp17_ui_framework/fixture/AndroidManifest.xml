@@ -12,7 +12,8 @@
             android:process="org.wasmandroid.uismoke" android:exported="false"/>
         <service android:name=".SmokeActivity$MainService" android:exported="false"/>
         <service android:name=".SmokeActivity$RemoteService" android:process=":remote" android:exported="false"/>
-        <activity android:name=".SmokeActivity" android:exported="true">
+        <activity android:name=".SmokeActivity" android:exported="true"
+            android:enableOnBackInvokedCallback="false">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

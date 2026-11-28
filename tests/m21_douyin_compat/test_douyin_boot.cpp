@@ -419,9 +419,8 @@ int main(int argc, char** argv) try {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     Clock::duration longest_tick{};
-    const auto frame_time = [&](int tick) {
-        return observe_live ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()
-                            : tick * kFrameNanos;
+    const auto frame_time = [&] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     };
     auto deadline = start + std::chrono::seconds(observe_live ? 190 : 45);
     auto next_refresh = Clock::time_point::min();
@@ -444,7 +443,7 @@ int main(int argc, char** argv) try {
             if (agree != frame.labels.end() && (frame.labels.contains("个人信息保护指引") ||
                                                frame.labels.contains("用户协议及隐私保护"))) {
                 if (!consent_tapped) {
-                    Tap(agree->second, frame_time(tick));
+                    Tap(agree->second, frame_time());
                     consent_tapped = true;
                     if (observe_live) {
                         const auto now = Clock::now();
@@ -476,8 +475,8 @@ int main(int argc, char** argv) try {
             }, readiness.data(), readiness.size()), "Inspect Cronet context initialization");
             if (std::string_view(readiness.data()) == "initialized") {
                 const auto refresh = frame.labels.find("刷新");
-                if (refresh != frame.labels.end()) Tap(refresh->second, frame_time(tick));
-                else PullToRefresh(frame_time(tick));
+                if (refresh != frame.labels.end()) Tap(refresh->second, frame_time());
+                else PullToRefresh(frame_time());
                 std::cout << "Refreshed the recommendation tab after Cronet initialization\n";
                 ++live_refreshes;
                 next_refresh = Clock::now() + std::chrono::seconds(28);
@@ -508,25 +507,23 @@ int main(int argc, char** argv) try {
                     first_author = observed_author;
                     initial_pixels.reset();
                     deadline = std::max(deadline, Clock::now() + std::chrono::seconds(120));
-                    Swipe(frame_time(tick), 645.f, 245.f);
+                    Swipe(frame_time(), 645.f, 245.f);
                 }
             }
         }
-        if (observe_live) {
-            const auto next_frame = Clock::now() + std::chrono::nanoseconds(kFrameNanos);
-            while (Clock::now() < next_frame) {
-                const auto wakeup_ms = wa_system_app_pump_workers();
-                Check(wakeup_ms >= 0, "Pump live Douyin guest workers");
-                if (wakeup_ms > 0) {
-                    std::this_thread::sleep_until(
-                        std::min(next_frame, Clock::now() + std::chrono::milliseconds(wakeup_ms)));
-                }
+        // Cold consent depends on asynchronous guest work even in the UI-only
+        // check. Pump it independently of rendering, on the same clock as input.
+        const auto next_frame = Clock::now() + std::chrono::nanoseconds(kFrameNanos);
+        while (Clock::now() < next_frame) {
+            const auto wakeup_ms = wa_system_app_pump_workers();
+            Check(wakeup_ms >= 0, "Pump Douyin guest workers");
+            if (wakeup_ms > 0) {
+                std::this_thread::sleep_until(
+                    std::min(next_frame, Clock::now() + std::chrono::milliseconds(wakeup_ms)));
             }
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(12));
         }
         const auto tick_start = Clock::now();
-        Check(wa_system_app_tick(frame_time(tick + 1)), "Advance Douyin foreground frame");
+        Check(wa_system_app_tick(frame_time()), "Advance Douyin foreground frame");
         longest_tick = std::max(longest_tick, Clock::now() - tick_start);
     }
     frame = ReadFrame();

@@ -1,0 +1,20 @@
+--- a/semantics_crypto.inc
++++ b/semantics_crypto.inc
+@@ -113,0 +114,17 @@
++    } else if (op == kAesmcOp && target.Has(TargetFeature::VectorByteTableLookup)) {
++        // Compute MixColumns with byte permutations and packed field arithmetic.
++        // On Wasm the pair of AES rounds below calls out to software twice.
++        auto next_rows = this->VecLoadConst(Imm{u64{0x0407060500030201}}, Imm{u64{0x0c0f0e0d080b0a09}})
++                             .WithView(Type::V128);
++        auto opposite_rows = this->VecLoadConst(Imm{u64{0x0504070601000302}}, Imm{u64{0x0d0c0f0e09080b0a}})
++                                 .WithView(Type::V128);
++        auto next = this->VecTableLookup8(source, next_rows).WithView(Type::V128);
++        auto pairs = this->VecXor(source, next).WithView(Type::V128);
++        auto opposite = this->VecTableLookup8(pairs, opposite_rows).WithView(Type::V128);
++        auto polynomial = this->VecLoadConst(Imm{u64{0x1b1b1b1b1b1b1b1b}}, Imm{u64{0x1b1b1b1b1b1b1b1b}})
++                              .WithView(Type::V128);
++        auto reduction = this->VecAnd(this->VecCmpGt(zero, pairs, Imm{8u}), polynomial).WithView(Type::V128);
++        auto doubled = this->VecAdd(pairs, pairs, Imm{8u}).WithView(Type::V128);
++        auto product = this->VecXor(doubled, reduction).WithView(Type::V128);
++        auto remaining_rows = this->VecXor(next, opposite).WithView(Type::V128);
++        result = this->VecXor(remaining_rows, product).WithView(Type::V128);

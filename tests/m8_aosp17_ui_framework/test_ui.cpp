@@ -584,7 +584,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
             "Long.rotateLeft wraps negative rotation distances");
     Require(ReadInt(vm, "verifyTlsTrustProvider") == 1, "JSSE loads the CA store and initializes a BoringSSL client socket");
     Require(ReadInt(vm, "verifyWebp") == 1, "BitmapFactory decodes WebP bounds, color and transparency");
-    Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO paths and directory operations share the guest file system");
+    Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO directory and attribute operations share the guest file system");
     Require(ReadInt(vm, "verifyOsStat") == 1, "Android stat reports guest file metadata and typed path errors");
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
@@ -833,6 +833,9 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "lifecycle") == 12345, "Activity paused and stopped");
     bridge.ResumeActivity(vm);
     Require(ReadInt(vm, "lifecycle") == 12345723, "Activity restarted and resumed");
+    Key(sf.get(), WA_ACTION_UP, 1204, 4);
+    Require(bridge.DispatchInputEvents(vm, sf.get()) == 1 && ReadInt(vm, "lifecycle") == 12345723,
+            "An untracked Back release does not finish the Activity");
     Key(sf.get(), WA_ACTION_DOWN, 1205, 4);
     Key(sf.get(), WA_ACTION_UP, 1206, 4);
     Require(bridge.DispatchInputEvents(vm, sf.get()) == 2 && ReadInt(vm, "lifecycle") == 345723456,

@@ -1,0 +1,47 @@
+--- a/libcore/ojluni/src/main/java/java/nio/file/Files.java
++++ b/libcore/ojluni/src/main/java/java/nio/file/Files.java
+@@ -26,0 +27,6 @@
++
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++import android.system.StructStat;
++import android.system.StructTimespec;
+@@ -1772,0 +1779,3 @@
++        if (path.getFileSystem() == FileSystems.getDefault() && type == BasicFileAttributes.class) {
++            return type.cast(embeddedBasicAttributes(path, options));
++        }
+@@ -1773,0 +1783,33 @@
++    }
++
++    private static BasicFileAttributes embeddedBasicAttributes(Path path, LinkOption... options)
++            throws IOException {
++        boolean followLinks = true;
++        for (LinkOption option : options) {
++            if (Objects.requireNonNull(option) == LinkOption.NOFOLLOW_LINKS) followLinks = false;
++        }
++        String name = path.toAbsolutePath().toString();
++        final StructStat stat;
++        try {
++            stat = followLinks ? Os.stat(name) : Os.lstat(name);
++        } catch (ErrnoException failure) {
++            if (failure.errno == OsConstants.ENOENT || failure.errno == OsConstants.ENOTDIR) {
++                throw new NoSuchFileException(path.toString());
++            }
++            throw new FileSystemException(path.toString(), null, failure.getMessage());
++        }
++        return new BasicFileAttributes() {
++            @Override public FileTime lastModifiedTime() { return fileTime(stat.st_mtim); }
++            @Override public FileTime lastAccessTime() { return fileTime(stat.st_atim); }
++            @Override public FileTime creationTime() { return lastModifiedTime(); }
++            @Override public boolean isRegularFile() { return OsConstants.S_ISREG(stat.st_mode); }
++            @Override public boolean isDirectory() { return OsConstants.S_ISDIR(stat.st_mode); }
++            @Override public boolean isSymbolicLink() { return OsConstants.S_ISLNK(stat.st_mode); }
++            @Override public boolean isOther() { return !isRegularFile() && !isDirectory() && !isSymbolicLink(); }
++            @Override public long size() { return stat.st_size; }
++            @Override public Object fileKey() { return null; }
++        };
++    }
++
++    private static FileTime fileTime(StructTimespec time) {
++        return FileTime.fromMillis(time.tv_sec * 1000 + time.tv_nsec / 1_000_000);

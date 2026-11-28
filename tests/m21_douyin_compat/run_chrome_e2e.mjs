@@ -33,6 +33,11 @@ const hasGuestLoginSheet = labels => labels.some(({ text }) => text === '登录�
   labels.some(({ text }) => text === '一键登录') && labels.some(({ text }) => text === '其他方式登录');
 const hasRecommendationFeed = labels => labels.some(({ text, y }) => text === '推荐' && y < height * .15) &&
   labels.some(({ text, y }) => text === '首页' && y > height * .9);
+const nativePlaybackLogs = {
+  tlsVerifierCalls: /<tls_openssl\.c verify_custom_callbak \d+> try do verify call/g,
+  tlsOpenFailures: /<tls_openssl\.c vcn_tls_open \d+> open fail/g,
+  softwareDecoderCreations: /ByteVC1 decoder[^\r\n]*?is created/g,
+};
 
 function feedText(labels) {
   return labels.filter(({ text, x, y }) => {
@@ -62,7 +67,7 @@ async function run() {
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
   const newNativePlayback = () => ({ tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 });
   const report = { errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
-    nativePlayback: newNativePlayback(), warmNetworkErrors: [] };
+    nativePlayback: newNativePlayback(), tlsDiagnostics: [], warmNetworkErrors: [] };
   let warmBoot = false;
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
@@ -109,13 +114,14 @@ async function run() {
         const label = 'Android stderr: Uncaught guest worker exception: ';
         for (const { value } of args) {
           if (typeof value !== 'string') continue;
-          let key;
-          if (value.includes('verify_custom_callbak') && value.includes('try do verify call')) key = 'tlsVerifierCalls';
-          if (value.includes('vcn_tls_open') && value.includes('open fail')) key = 'tlsOpenFailures';
-          if (value.includes('ByteVC1 decoder') && value.includes('is created')) key = 'softwareDecoderCreations';
-          if (key) {
-            ++report.nativePlayback[key];
-            if (warmBoot) ++report.warmNativePlayback[key];
+          if (value.includes('vcn_print_tls_error') || value.includes('Unable to negotiate TLS/SSL session') ||
+              value.includes('vcn_tls_open') && value.includes('error ret:')) {
+            report.tlsDiagnostics.push({ boot: warmBoot ? 'warm' : 'cold', message: value });
+          }
+          for (const [key, pattern] of Object.entries(nativePlaybackLogs)) {
+            const count = value.match(pattern)?.length ?? 0;
+            report.nativePlayback[key] += count;
+            if (warmBoot) report.warmNativePlayback[key] += count;
           }
           if (!value.startsWith(label)) continue;
           const exception = value.slice(label.length).trim();
@@ -270,6 +276,7 @@ async function run() {
     assert.equal(report.coldNativePlayback.tlsOpenFailures, 0, 'Cold playback reported TLS open failures');
     assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.tlsOpenFailures, 0, 'Warm playback reported TLS open failures');
+    assert.deepEqual(report.tlsDiagnostics, [], 'Cold or warm playback reported TLS negotiation errors');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
     for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
       assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,
@@ -397,14 +404,18 @@ async function run() {
       context.drawImage(image, 0, 0);
       image.close();
       const pixels = context.getImageData(0, 0, width, height).data;
-      const dark = (x, y) => {
+      const brightness = (x, y) => {
         const offset = (y * width + x) * 4;
-        return Math.max(pixels[offset], pixels[offset + 1], pixels[offset + 2]) < 110;
+        return Math.max(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
       };
+      const corners = [brightness(4, 4), brightness(width - 5, 4),
+        brightness(4, height - 5), brightness(width - 5, height - 5)].sort((a, b) => a - b);
+      const background = (corners[1] + corners[2]) / 2;
+      const contrast = (x, y) => Math.abs(brightness(x, y) - background) >= 22;
       let left = width, top = height, right = 0, bottom = 0;
       for (let y = 4; y < height; ++y) {
         for (let x = 4; x < width; ++x) {
-          if (!dark(x, y)) continue;
+          if (!contrast(x, y)) continue;
           left = Math.min(left, x);
           top = Math.min(top, y);
           right = Math.max(right, x);
@@ -416,9 +427,9 @@ async function run() {
         return null;
       const x = Math.round((left + right) / 2), y = Math.round((top + bottom) / 2);
       const dx = Math.round(spanX * .3), dy = Math.round(spanY * .3);
-      const diagonals = dark(x, y) && dark(x - dx, y - dy) && dark(x - dx, y + dy) &&
-        dark(x + dx, y - dy) && dark(x + dx, y + dy);
-      const axes = dark(x - dx, y) || dark(x + dx, y) || dark(x, y - dy) || dark(x, y + dy);
+      const diagonals = contrast(x, y) && contrast(x - dx, y - dy) && contrast(x - dx, y + dy) &&
+        contrast(x + dx, y - dy) && contrast(x + dx, y + dy);
+      const axes = contrast(x - dx, y) || contrast(x + dx, y) || contrast(x, y - dy) || contrast(x, y + dy);
       return diagonals && !axes ? { x, y } : null;
     })()`);
   }
@@ -505,10 +516,10 @@ async function run() {
         start = undefined;
         return;
       }
-      assert.equal(stats.audio_error, undefined);
-      assert.equal(stats.errors, 0);
-      assert.equal(stats.unsupported, 0);
-      assert.equal(stats.input_dropped, 0);
+      assert.equal(stats.audio_error, undefined, 'Warm playback reported an audio error');
+      assert.equal(stats.errors, 0, 'Warm playback reported a codec error');
+      assert.equal(stats.unsupported, 0, 'Warm playback attempted an unsupported codec');
+      assert.equal(stats.input_dropped, 0, 'The foreground input queue dropped events');
       if (stats.audio_state !== 'running' || stats.audio_frames === 0) return;
       assert.equal(stats.audio_sample_rate, 48_000);
       if (!start || author !== currentAuthor) {
@@ -556,7 +567,8 @@ function metrics(stats) {
   const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
-    'backend', 'avg_fps', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads', 'bitmap_uploads',
+    'backend', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
+    'bitmap_uploads', 'errors', 'unsupported', 'input_dropped', 'audio_error',
     'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];
   return Object.fromEntries(keys.map(key => [key, stats[key]]));
 }

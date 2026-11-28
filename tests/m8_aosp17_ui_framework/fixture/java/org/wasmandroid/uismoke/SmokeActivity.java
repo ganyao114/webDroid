@@ -60,6 +60,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.StrictMode;
 import android.os.SystemClock;
 import android.util.AtomicFile;
 import android.os.Parcel;
@@ -156,6 +157,11 @@ public final class SmokeActivity extends Activity {
         }
 
         @Override public void onCreate() {
+            StrictMode.VmPolicy policy = StrictMode.getVmPolicy();
+            StrictMode.setVmPolicy(StrictMode.VmPolicy.LAX);
+            verify(StrictMode.getVmPolicy() == StrictMode.VmPolicy.LAX,
+                    "StrictMode supplies the process VM policy");
+            StrictMode.setVmPolicy(policy);
             if (Boolean.getBoolean("org.wasmandroid.foreground") && providerOrder != 3) {
                 throw new IllegalStateException("Main-process providers must finish before Application.onCreate");
             }
@@ -219,6 +225,9 @@ public final class SmokeActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         active = this;
         record(1);
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, () -> {
+            throw new AssertionError("Platform Back callback invoked for an opted-out Activity");
+        });
         setContentView(R.layout.activity_ui_smoke);
         headline = findViewById(R.id.headline);
         tile = findViewById(R.id.tile);
@@ -1401,6 +1410,22 @@ public final class SmokeActivity extends Activity {
         if (created != dir || !java.nio.file.Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)
                 || !dir.toFile().isDirectory() || !java.nio.file.Files.createDirectories(dir).equals(dir)) {
             return 0;
+        }
+        var attributes = java.nio.file.attribute.BasicFileAttributes.class;
+        if (!java.nio.file.Files.readAttributes(dir, attributes).isDirectory()) return 0;
+        var file = dir.resolve("data");
+        try (var stream = new FileOutputStream(file.toFile())) {
+            stream.write(new byte[]{1, 2, 3});
+        }
+        var metadata = java.nio.file.Files.readAttributes(file, attributes, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!metadata.isRegularFile() || metadata.size() != 3
+                || metadata.lastModifiedTime().toMillis() != file.toFile().lastModified()) return 0;
+        if (!file.toFile().delete()) return 0;
+        try {
+            java.nio.file.Files.readAttributes(file, attributes);
+            return 0;
+        } catch (java.nio.file.NoSuchFileException expected) {
+            // A missing entry must be distinguishable from an empty file.
         }
         return dir.toFile().delete() && dir.getParent().toFile().delete() ? 1 : 0;
     }

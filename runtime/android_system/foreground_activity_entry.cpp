@@ -459,14 +459,15 @@ struct Session {
                 "(Landroid/content/res/Resources;Ljava/lang/String;Ljava/lang/String;I)Landroid/app/UiRuntime$Manifest;",
                 std::array{Value::Ref(resources), Value::Ref(path), Value::Ref(name), Value::Int(1)}).ref());
             const auto theme = Member(manifest, "theme", "I");
+            const auto activity_flags = Member(manifest, "activityPrivateFlags", "I");
             auto* next = roots.Hold(vm.CallStatic(kUiRuntime, "createActivity",
                 "(Landroid/app/UiRuntime$AppContext;Landroid/app/UiRuntime$Manifest;Landroid/content/Intent;)"
                 "Landroid/app/Activity;",
                 std::array{Value::Ref(context), Value::Ref(manifest), Value::Ref(intent)}).ref());
             const bool has_parent = (!cleared_current && !finish) || !activity_stack.empty();
             auto* root = roots.Hold(vm.CallVirtual(next, "attachEmbeddedRoot",
-                "(Landroid/content/Context;Landroid/content/Intent;IZ)Landroid/view/ViewRootImpl;",
-                std::array{Value::Ref(context), Value::Ref(intent), theme, Value::Int(has_parent)}).ref());
+                "(Landroid/content/Context;Landroid/content/Intent;IZI)Landroid/view/ViewRootImpl;",
+                std::array{Value::Ref(context), Value::Ref(intent), theme, Value::Int(has_parent), activity_flags}).ref());
 
             if (!cleared_current) {
                 ui.StopActivity(vm);
@@ -1240,13 +1241,29 @@ int32_t wa_system_app_pump_workers(void) {
     return Running("Pump foreground guest threads", [](Session& s) -> int32_t {
         using namespace std::chrono;
         s.worker_pump = true;
-        s.vm.CollectIfNeeded();
         s.media.Pump();
         const bool playing = s.media.HasVideoStreams();
 #ifdef __EMSCRIPTEN__
-        s.vm.PumpNativeDeadlineWorkers(milliseconds(playing ? 8 : 6));
+        const auto deadline_budget = milliseconds(playing ? 8 : 6);
+        const auto service_deadlines = [&] {
+            const auto until = Clock::now() + milliseconds(72);
+            bool ran = false;
+            while (Clock::now() < until && s.vm.PumpNativeDeadlineWorkers(deadline_budget)) {
+                ran = true;
+                // A native callback can wake a Java producer. Give it a turn
+                // between native slices before starting another guest frame.
+                s.vm.PumpManagedWorkers(milliseconds(2));
+            }
+            return ran;
+        };
+        if (service_deadlines()) return 0;
 #endif
+        s.vm.CollectIfNeeded();
         s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
+#ifdef __EMSCRIPTEN__
+        // A managed worker can start a native wait during its turn.
+        if (service_deadlines()) return 0;
+#endif
         const auto native = s.vm.PumpNativeWorkers(milliseconds(playing ? 9 : 4));
         // A native callback can wake Java after the managed turn has ended.
         const auto next_managed = s.vm.NextManagedWorkerWakeup();

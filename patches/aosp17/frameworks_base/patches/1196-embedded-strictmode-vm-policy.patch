@@ -1,0 +1,23 @@
+--- a/frameworks/base/core/java/android/os/StrictMode.java
++++ b/frameworks/base/core/java/android/os/StrictMode.java
+@@ -404,0 +405,9 @@
++    /** Policy applied to all threads in the virtual machine's process. */
++    public static final class VmPolicy {
++        /** The lax policy which doesn't catch anything. */
++        public static final VmPolicy LAX = new VmPolicy();
++
++        private VmPolicy() {}
++    }
++
++    private static volatile VmPolicy sVmPolicy = VmPolicy.LAX;
+@@ -407,0 +417,10 @@
++
++    /** Gets the current VM policy. */
++    public static VmPolicy getVmPolicy() {
++        return sVmPolicy;
++    }
++
++    /** Sets the policy for all threads in the process. */
++    public static void setVmPolicy(VmPolicy policy) {
++        sVmPolicy = Objects.requireNonNull(policy);
++    }

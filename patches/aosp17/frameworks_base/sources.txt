@@ -1173,6 +1173,7 @@ libcore/ojluni/src/main/java/java/nio/file/Paths.java
 libcore/ojluni/src/main/java/java/nio/file/ProviderMismatchException.java
 libcore/ojluni/src/main/java/java/nio/file/StandardOpenOption.java
 libcore/ojluni/src/main/java/java/nio/file/Watchable.java
+libcore/ojluni/src/main/java/java/nio/file/attribute/BasicFileAttributes.java
 libcore/ojluni/src/main/java/java/nio/file/attribute/FileAttribute.java
 libcore/ojluni/src/main/java/sun/nio/fs/Globs.java
 libcore/ojluni/src/main/java/sun/nio/fs/UnixFileSystem.java
@@ -1886,3 +1887,6 @@ patches/1190-bulk-json-string-output.patch
 patches/1191-embedded-offscreen-egl.patch
 patches/1192-embedded-break-iterator.patch
 patches/1193-embedded-concurrent-map-entries.patch
+patches/1194-embedded-back-key-dispatch.patch
+patches/1196-embedded-strictmode-vm-policy.patch
+patches/1197-embedded-basic-file-attributes.patch

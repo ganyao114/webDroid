@@ -132,8 +132,8 @@ struct GuestThread {
     std::vector<pollfd> poll_wait;
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
-    Deadline last_socket_read{};
     Deadline last_epoll_activity{};
+    bool socket_read_since_condition = false;
     uint64_t epoll_wait_set = 0;
     bool epoll_notified = false;
     struct Notification {

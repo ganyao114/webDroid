@@ -55,6 +55,20 @@ static jstring native_abi(JNIEnv* env, jclass unused) {
         : [column] "r"(column) : "v0", "v1", "v2");
     if (mixed != UINT64_C(0xbca14d8e) || restored != column)
         return ENV(env, NewStringUTF, "ARM64 AES column transform failed");
+    const uint64_t operands[] = {UINT64_C(0xe1af23b4155ab89d), UINT64_C(0xfedcba9876543210),
+        UINT64_C(0xfedcba9876543210), UINT64_C(0xf00f00f00f00f00f)};
+    const uint64_t expected[] = {UINT64_C(0x36746a6c2ea4c3d0), UINT64_C(0x5f999d8f030d7077),
+        UINT64_C(0x3533bc14d1e20ef0), UINT64_C(0x50ea21b2b43b9356)};
+    uint64_t products[4];
+    __asm__ volatile(
+        ".arch_extension crypto\n\t"
+        "ld1 {v0.2d, v1.2d}, [%[operands]]\n\t"
+        "pmull v2.1q, v0.1d, v1.1d\n\t"
+        "pmull2 v3.1q, v0.2d, v1.2d\n\t"
+        "st1 {v2.2d, v3.2d}, [%[products]]"
+        : : [operands] "r"(operands), [products] "r"(products) : "v0", "v1", "v2", "v3", "memory");
+    if (memcmp(products, expected, sizeof(products)) != 0)
+        return ENV(env, NewStringUTF, "ARM64 polynomial multiply failed");
     return ENV(env, NewStringUTF, "arm64-v8a");
 #else
     return ENV(env, NewStringUTF, "armeabi-v7a");

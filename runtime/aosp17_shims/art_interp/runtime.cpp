@@ -1203,7 +1203,7 @@ std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::
 }
 bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
   return runtime_->guest_native &&
-      runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline).has_value();
+      runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::ForegroundDeadline).has_value();
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
   runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);

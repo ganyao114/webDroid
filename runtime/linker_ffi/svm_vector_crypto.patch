@@ -56,7 +56,36 @@
 +        value[col + 1] = b ^ sum ^ DoubleInField(b ^ c);
 +        value[col + 2] = c ^ sum ^ DoubleInField(c ^ d);
 +        value[col + 3] = d ^ sum ^ DoubleInField(d ^ a);
-@@ -104,4 +125,8 @@
+@@ -87,0 +109,28 @@
++#if !defined(__aarch64__) || !defined(__ARM_FEATURE_AES)
++std::uint64_t PolynomialMultiply32(Word a, Word b) {
++    constexpr std::uint64_t bits = 0x1111111111111111;
++    // Each integer product counts at most eight terms at each coefficient.
++    // Four bits per coefficient prevent carries into the next coefficient.
++    std::uint64_t product = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        for (unsigned j = 0; j < 4; ++j) {
++            const auto partial = (a & (bits << i)) * (b & (bits << j));
++            product ^= partial & (bits << ((i + j) % 4));
++        }
++    }
++    return product;
++}
++#endif
++
++Block128 PolynomialMultiply64(std::uint64_t a, std::uint64_t b) {
++#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
++    return std::bit_cast<Block128>(vmull_p64(a, b));
++#else
++    const auto lo = PolynomialMultiply32(Word(a), Word(b));
++    const auto hi = PolynomialMultiply32(Word(a >> 32), Word(b >> 32));
++    // Karatsuba combines the two 32-bit halves with one cross product.
++    const auto cross = PolynomialMultiply32(Word(a ^ (a >> 32)), Word(b ^ (b >> 32))) ^ lo ^ hi;
++    return {lo ^ (cross << 32), hi ^ (cross >> 32)};
++#endif
++}
++
+@@ -104,4 +153,8 @@
 -            auto data = Unpack(left);
 -            const auto key = Unpack(right);
 -            for (auto& byte : data) byte = inverse ? InverseSubstitution[byte] : Substitution[byte];
@@ -69,15 +98,21 @@
 +            return std::bit_cast<Block128>(veorq_u8(round, std::bit_cast<uint8x16_t>(right)));
 +#else
 +            auto data = SubstituteRows(Unpack(left), inverse);
-@@ -109,2 +134,3 @@
+@@ -109,2 +162,3 @@
 -            for (unsigned i = 0; i < data.size(); ++i) data[i] ^= key[i];
 -            return Pack(data);
 +            const auto block = Pack(data);
 +            return {block.low ^ right.low, block.high ^ right.high};
 +#endif
-@@ -112,0 +139,3 @@
+@@ -112,0 +167,3 @@
 +#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
 +            return std::bit_cast<Block128>(vaesimcq_u8(std::bit_cast<uint8x16_t>(left)));
 +#else
-@@ -115,0 +145 @@
+@@ -115,0 +173 @@
 +#endif
+@@ -133,4 +191 @@
+-            unsigned __int128 product{};
+-            for (unsigned bit = 0; bit < 64; ++bit)
+-                if ((b >> bit) & 1) product ^= static_cast<unsigned __int128>(a) << bit;
+-            return {static_cast<std::uint64_t>(product), static_cast<std::uint64_t>(product >> 64)};
++            return PolynomialMultiply64(a, b);
