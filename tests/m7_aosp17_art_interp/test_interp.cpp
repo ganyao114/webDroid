@@ -129,6 +129,11 @@ void CheckRuntime(Vm& vm) {
   const auto result = vm.CallStatic(kProbe, "exercise", "(ID)J", std::array{Value::Int(2), Value::Double(2.25)});
   Equal(result.j(), std::bit_cast<int64_t>(uint64_t{0xfedcba9876543210}) + 39, "DEX and JNI arithmetic probe");
 
+  for (const auto [input, expected] : {std::pair{0, 0}, {24, 8}, {-12, 4}, {INT32_MIN, INT32_MIN}}) {
+    Equal(vm.CallStatic("Ljava/lang/Integer;", "lowestOneBit", "(I)I", std::array{Value::Int(input)}).i(),
+          expected, "Integer.lowestOneBit");
+  }
+
   Equal(env->PushLocalFrame(8), JNI_OK, "Suppressed throwable frame");
   const auto throwable = env->FindClass("java/lang/Throwable");
   const auto throwable_init = env->GetMethodID(throwable, "<init>", "()V");

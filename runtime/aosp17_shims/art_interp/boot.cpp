@@ -3785,6 +3785,10 @@ void InstallNumbers(Runtime& vm) {
   cl.AddMethod(integer, "highestOneBit", "(I)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
     return Value::Int(std::bit_cast<int32_t>(std::bit_floor(static_cast<uint32_t>(a[0].i()))));
   });
+  cl.AddMethod(integer, "lowestOneBit", "(I)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
+    const auto bits = static_cast<uint32_t>(a[0].i());
+    return Value::Int(std::bit_cast<int32_t>(bits & (0u - bits)));
+  });
   cl.AddMethod(integer, "numberOfLeadingZeros", "(I)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
     return Value::Int(std::countl_zero(static_cast<uint32_t>(a[0].i())));
   });

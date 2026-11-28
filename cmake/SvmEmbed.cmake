@@ -73,6 +73,8 @@ function(_wa_swiftvm_arm64_overlay source binary)
         endif()
     endforeach()
     _wa_apply_swiftvm_patch("${staging}" "${patch}")
+    _wa_apply_swiftvm_patch("${staging}"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_flags.patch")
     foreach(file IN LISTS files)
         configure_file("${staging}/${file}" "${overlay}/${file}" COPYONLY)
     endforeach()

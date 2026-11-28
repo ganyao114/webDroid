@@ -29,8 +29,10 @@ const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 const hasUpdateDialog = labels => labels.some(({ text }) => text === '检测到更新');
+const guestLoginActivity = 'com.ss.android.ugc.aweme.account.business.login.DYLoginActivity';
 const hasGuestLoginSheet = labels => labels.some(({ text }) => text === '登录后，体验完整功能') ||
   labels.some(({ text }) => text === '一键登录') && labels.some(({ text }) => text === '其他方式登录');
+const hasGuestLogin = ({ labels, stats }) => stats?.activity === guestLoginActivity || hasGuestLoginSheet(labels);
 const hasRecommendationFeed = labels => labels.some(({ text, y }) => text === '推荐' && y < height * .15) &&
   labels.some(({ text, y }) => text === '首页' && y > height * .9);
 const nativePlaybackLogs = {
@@ -72,8 +74,7 @@ async function run() {
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
   let lastUpdateTap = -Infinity;
-  let guestLoginInput;
-  let guestLoginSeenMs;
+  let guestLoginAttempt;
   const playbackMarks = new Map();
   const videoToolboxFrames = [];
   const captureError = message => {
@@ -231,9 +232,9 @@ async function run() {
       assert.equal(warmSettings?.name, candidate.name, 'Warm boot missed the saved decoder settings file');
       assert.deepEqual(warmSettings.decoder, candidate.decoder, 'Warm boot changed the saved decoder flags');
     }
-    await waitFor('returning user recommendation feed', ({ labels }) => {
-      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
-      return !hasGuestLoginSheet(labels) && !hasUpdateDialog(labels) && hasRecommendationFeed(labels);
+    await waitFor('returning user recommendation feed', snapshot => {
+      assert(!hasPrivacyDialog(snapshot.labels), 'Warm boot requested privacy consent again');
+      return !hasGuestLogin(snapshot) && !hasUpdateDialog(snapshot.labels) && hasRecommendationFeed(snapshot.labels);
     }, dismissBlockingDialog);
     // An unmapped key gives the web audio context a trusted gesture without tapping the guest UI.
     await pressKey('F2', 113);
@@ -318,19 +319,25 @@ async function run() {
     return result.value;
   }
 
-  async function waitFor(description, predicate, onPending, { budget = timeout, allowTimeout = false } = {}) {
+  async function waitFor(description, predicate, onPending,
+    { budget = timeout, allowTimeout = false, tracePlaybackSamples = false } = {}) {
     const deadline = performance.now() + budget;
     while (performance.now() < deadline) {
-      last = await evaluate(`({ time: performance.now(), url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
+      const mark = tracePlaybackSamples ? playbackMarkPrefix + ++playbackSamples : undefined;
+      // Trace the same interval as the counters. Screenshot capture and pixel
+      // readback can wait for the compositor after this snapshot.
+      const clock = mark ? `performance.mark(${JSON.stringify(mark)}).startTime` : 'performance.now()';
+      last = await evaluate(`({ time: ${clock}, url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
         phase: globalThis.douyinTest?.phase,
         isolated: crossOriginIsolated, stats: globalThis.douyinTest?.app?.stats(),
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
+      last.mark = mark;
       last.errors.forEach(captureError);
       if (warmBoot) {
-        if (guestLoginSeenMs !== undefined && !hasGuestLoginSheet(last.labels) && hasRecommendationFeed(last.labels)) {
-          if (guestLoginInput !== undefined && last.stats?.inputEventsProcessed >= guestLoginInput)
+        if (guestLoginAttempt && !hasGuestLogin(last) && hasRecommendationFeed(last.labels)) {
+          if (last.stats?.inputEventsProcessed >= guestLoginAttempt.input)
             report.guestLoginDismissals = (report.guestLoginDismissals ?? 0) + 1;
-          guestLoginSeenMs = guestLoginInput = undefined;
+          guestLoginAttempt = undefined;
         }
         for (const { text } of last.labels) {
           if (networkErrors.has(text) && !report.warmNetworkErrors.includes(text)) report.warmNetworkErrors.push(text);
@@ -435,27 +442,30 @@ async function run() {
   }
 
   async function dismissBlockingDialog(snapshot) {
-    const { labels, stats, time } = snapshot;
-    if (hasGuestLoginSheet(labels)) {
-      guestLoginSeenMs ??= time;
-      const visibleMs = time - guestLoginSeenMs;
-      if (guestLoginInput === undefined && visibleMs >= 250) {
-        // Locate the rendered X and confirm the sheet is still visible before sending input.
-        const close = await guestLoginCloseControl();
-        if (!close && visibleMs < 750) return true;
-        if (!hasGuestLoginSheet(await evaluate('douyinTest.app.labels()'))) return true;
-        guestLoginInput = stats.inputEventsProcessed + 2;
-        (report.guestLoginActions ??= []).push(close ? 'close' : 'back');
-        if (close) {
-          await touch('touchStart', close);
-          await touch('touchEnd');
-        } else {
-          await pressKey('Escape', 27);
-        }
-      }
+    if (!hasGuestLogin(snapshot)) return dismissUpdate(snapshot);
+    const { stats, time } = snapshot;
+    if (!stats) return true;
+    const activity = stats.activity;
+    const previous = guestLoginAttempt?.activity === activity ? guestLoginAttempt : undefined;
+    if (previous && time - previous.time <
+        (stats.inputEventsProcessed >= previous.input ? 750 : 2000)) return true;
+
+    // The full-screen activity can handle Back as soon as it is active.
+    // For a sheet, use the rendered close control when it can be located.
+    const tryClose = previous ? previous.action === 'back' : activity !== guestLoginActivity;
+    const close = tryClose ? await guestLoginCloseControl() : null;
+    const current = await evaluate('({ stats: douyinTest.app.stats(), labels: douyinTest.app.labels(), time: performance.now() })');
+    if (current.stats?.activity !== activity || !hasGuestLogin(current)) return true;
+    const action = close ? 'close' : 'back';
+    if (close) {
+      await touch('touchStart', close);
+      await touch('touchEnd');
+    } else if (!await evaluate('douyinTest.app.sendBack()')) {
       return true;
     }
-    return dismissUpdate(snapshot);
+    guestLoginAttempt = { activity, action, time: current.time, input: current.stats.inputEventsProcessed + 2 };
+    (report.guestLoginActions ??= []).push(action);
+    return true;
   }
 
   async function dismissUpdate({ labels, time }) {
@@ -480,10 +490,8 @@ async function run() {
   }
 
   async function capture() {
-    const mark = playbackMarkPrefix + ++playbackSamples;
     const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     const pixels = await evaluate(`(async () => {
-      performance.mark(${JSON.stringify(mark)});
       const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
       const canvas = new OffscreenCanvas(48, 48);
       const context = canvas.getContext('2d');
@@ -492,7 +500,7 @@ async function run() {
       image.close();
       return Array.from(context.getImageData(0, 0, canvas.width, canvas.height).data);
     })()`);
-    return { screenshot: Buffer.from(data, 'base64'), pixels, mark };
+    return { screenshot: Buffer.from(data, 'base64'), pixels };
   }
 
   function tracePlayback({ startMark, mark }) {
@@ -511,7 +519,7 @@ async function run() {
       const { stats, labels } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
-      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) || hasGuestLoginSheet(labels) ||
+      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) || hasGuestLogin(snapshot) ||
           !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
         start = undefined;
         return;
@@ -545,14 +553,14 @@ async function run() {
       const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
       if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5) {
         delete report.lastPlaybackInterval;
-        return { ...image, startMark: firstImage.mark, author, metrics: interval };
+        return { ...image, startMark: start.mark, mark: snapshot.mark, author, metrics: interval };
       }
       report.lastPlaybackInterval = interval;
       start = snapshot;
       firstImage = image;
     }, async snapshot => {
       if (!await dismissBlockingDialog(snapshot)) await onPending?.(snapshot);
-    }, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000) });
+    }, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000), tracePlaybackSamples: true });
   }
 
   async function save(number, screenshot) {

@@ -400,16 +400,16 @@ void Runtime::CheckForegroundBudget() {
 #ifdef __EMSCRIPTEN__
   const auto deadline = active_worker ? worker_deadline
       : foreground_message_deadline.value_or(Clock::time_point::max());
-  if (deadline == Clock::time_point::min() || now < deadline) return;
+  const bool budget_expired = deadline != Clock::time_point::min() && now >= deadline;
   // A worker that can unwind can keep the monitors in its saved frames.
-  if (worker_dispatch && current_thread_field->value.ref() == active_worker->thread) {
+  if (budget_expired && worker_dispatch && current_thread_field->value.ref() == active_worker->thread) {
     if (auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 0, true)) {
       frames->back().repeat_instruction = true;
       active_worker->unwinding_for_suspend = true;
       throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
     }
   }
-  if (options.browser_worker_scheduling && !active_worker && loop_dispatch) {
+  if (budget_expired && options.browser_worker_scheduling && !active_worker && loop_dispatch) {
     // The foreground Looper can resume only after the worker pump returns.
     // A native callback can enqueue into its MessageQueue during that pump.
     if (auto frames = CaptureSuspendedFrames(*loop_dispatch, false, 0, true)) {
@@ -420,18 +420,17 @@ void Runtime::CheckForegroundBudget() {
       throw ForegroundDispatchPaused{};
     }
   }
-  // A worker in an initializer or synchronous JNI callback cannot unwind to
-  // the browser. Give native event loops a turn while that Java stack is live.
-  if (guest_native && now >= next_native_checkpoint) {
+  // Layout and attached JNI callbacks can run before there is a Looper
+  // budget. Service pending deadlines at their interpreter checkpoints too.
+  if (guest_native && now >= next_native_checkpoint && (budget_expired || options.browser_worker_scheduling)) {
     next_native_checkpoint = Clock::time_point::max();
     struct ResetCheckpoint {
       Clock::time_point& due;
       ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(4); }
     } reset{next_native_checkpoint};
-    if (!options.browser_worker_scheduling ||
-        !guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Deadline)) {
-      RunReadyNativeThreads(std::chrono::milliseconds(1), false);
-    }
+    const bool serviced = options.browser_worker_scheduling &&
+        guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Deadline);
+    if (!serviced && budget_expired) RunReadyNativeThreads(std::chrono::milliseconds(1), false);
   }
 #else
   if (now < worker_deadline) return;

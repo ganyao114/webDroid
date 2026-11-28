@@ -725,6 +725,7 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
   bool bounded = worker_deadline != std::chrono::steady_clock::time_point::max();
 #ifdef __EMSCRIPTEN__
   bounded |= !active_worker && foreground_message_deadline.has_value();
+  bounded |= options.browser_worker_scheduling && attached_native_callbacks;
 #endif
   const auto checkpoint = [&] {
     if (bounded && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();

@@ -1178,6 +1178,141 @@ void TestJitRegionDensity() {
     CHECK(hot.dbt_stats.tier0_insns < 4'000 && hot.dbt_stats.jit_entries > 0);
 }
 
+void TestArm64ConditionalCompare() {
+    constexpr uint64_t code = 0x200000;
+    constexpr std::array<std::pair<uint64_t, uint64_t>, 9> operands{{
+        {0, 0}, {0, 1}, {7, 7}, {UINT64_MAX, 1},
+        {0x80000000, 1}, {0x7fffffff, 1}, {0x8000000000000000, 1}, {0x7fffffffffffffff, 1},
+        {0x100000007, 0x200000001},
+    }};
+    const auto condition_passed = [](unsigned flags, unsigned condition) {
+        const bool n = flags & 8, z = flags & 4, c = flags & 2, v = flags & 1;
+        const std::array conditions{z, !z, c, !c, n, !n, v, !v, c && !z, !c || z,
+                                     n == v, n != v, !z && n == v, z || n != v, true, true};
+        return conditions[condition];
+    };
+    const auto arithmetic_flags = [](uint64_t left, uint64_t right, bool wide, bool subtract) {
+        const auto mask = wide ? UINT64_MAX : uint64_t{UINT32_MAX};
+        const uint64_t sign = wide ? uint64_t{1} << 63 : uint64_t{1} << 31;
+        left &= mask;
+        right &= mask;
+        const auto result = (subtract ? left - right : left + right) & mask;
+        const bool carry = subtract ? left >= right : result < left;
+        const auto opposite_sign = left ^ right;
+        const auto overflow = (subtract ? opposite_sign : ~opposite_sign) & (left ^ result) & sign;
+        return ((result & sign) ? 8u : 0u) | (result == 0 ? 4u : 0u) |
+               (carry ? 2u : 0u) | (overflow ? 1u : 0u);
+    };
+    struct Case {
+        unsigned condition, fallback;
+        bool wide, subtract, immediate;
+    };
+    std::array<Case, 8 * 16> cases;
+    using Function = std::array<uint32_t, 4>;
+    std::array<Function, cases.size()> instructions;
+    size_t index = 0;
+    for (bool wide : {false, true}) {
+        for (bool subtract : {false, true}) {
+            for (bool immediate : {false, true}) {
+                for (unsigned condition = 0; condition < 16; ++condition) {
+                    const unsigned fallback = condition ^ 0xb;
+                    const auto instruction = 0x3a400000u | (uint32_t(wide) << 31) |
+                        (uint32_t(subtract) << 30) | (immediate ? 0x70800u : 0x10000u) |
+                        (condition << 12) | fallback;
+                    // msr nzcv, x2; ccmp/ccmn; mrs x0, nzcv; ret
+                    instructions[index] = {0xd51b4202u, instruction, 0xd53b4200u, 0xd65f03c0u};
+                    cases[index++] = {condition, fallback, wide, subtract, immediate};
+                }
+            }
+        }
+    }
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), code, instructions);
+    auto& jit = *(dbt->wasm_jit = std::make_unique<wa::dbt::WasmJit>(*dbt));
+    for (size_t i = 0; i < cases.size(); ++i)
+        WarmJitUnit(jit, code + i * sizeof(Function));
+    const auto before = DbtStats(dbt.get());
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& test = cases[i];
+        for (unsigned flags = 0; flags < 16; ++flags) {
+            for (const auto& [left, right] : operands) {
+                const auto expected = condition_passed(flags, test.condition)
+                    ? arithmetic_flags(left, test.immediate ? 7 : right, test.wide, test.subtract)
+                    : test.fallback;
+                CHECK(Call(dbt.get(), code + i * sizeof(Function), {left, right, uint64_t(flags) << 28}) ==
+                      uint64_t(expected) << 28);
+            }
+        }
+    }
+    const auto after = DbtStats(dbt.get());
+    CHECK(after.jit_entries - before.jit_entries == cases.size() * 16 * operands.size());
+    CHECK(after.tier0_insns == before.tier0_insns);
+    std::cout << "ARM64 CCMP/CCMN " << after.jit_entries - before.jit_entries
+              << " NZCV vectors executed entirely in Wasm JIT\n";
+}
+
+void TestArm64ByteScan() {
+    constexpr uint64_t code = 0x200000, data = 0x400000, start = data + WA_PAGE_SIZE - 128;
+    constexpr std::array instructions{
+        0xaa1f03e2u, // mov x2, xzr
+        0xeb01005fu, // cmp x2, x1
+        0x540000e2u, // b.hs done
+        0x38626803u, // ldrb w3, [x0, x2]
+        0x7100347fu, // cmp w3, #13
+        0x7a4a9860u, // ccmp w3, #10, #0, ls
+        0x54000060u, // b.eq done
+        0x91000442u, // add x2, x2, #1
+        0x17fffff9u, // b back to loop
+        0xaa0203e0u, // mov x0, x2
+        0xd65f03c0u, // ret
+    };
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), code, instructions);
+    OK(wa_softmmu_map_anon(mmu.get(), data, 2 * WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
+    std::array<uint8_t, 512> bytes;
+    bytes.fill('A');
+    bytes[11] = '\r';
+    bytes[383] = '\n';
+    Write(mmu.get(), start, bytes);
+    auto& jit = *(dbt->wasm_jit = std::make_unique<wa::dbt::WasmJit>(*dbt));
+    WarmJitUnit(jit, code);
+    const auto before = DbtStats(dbt.get());
+    CHECK(Call(dbt.get(), code, {start, bytes.size()}) == 383);
+    CHECK(Call(dbt.get(), code, {start, 333}) == 333);
+    const auto after = DbtStats(dbt.get());
+    CHECK(after.jit_entries - before.jit_entries == 2);
+    CHECK(after.tier0_insns == before.tier0_insns);
+}
+
+void TestDeadlineJitHeat() {
+    constexpr uint64_t code = 0x200000;
+    constexpr uint32_t ret = 0xd65f03c0u;
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), code, std::array{ret, ret, ret});
+    auto& jit = *(dbt->wasm_jit = std::make_unique<wa::dbt::WasmJit>(*dbt));
+    const auto heat = [&](uint64_t pc, bool deadline_worker) {
+        for (unsigned hit = 1; hit <= 253; ++hit)
+            if (jit.Observe(pc, deadline_worker)) return hit;
+        CHECK(false);
+        return 0u;
+    };
+    const auto normal = heat(code, false);
+    const auto urgent = heat(code + 4, true);
+    CHECK(urgent == std::min(4 * normal, 253u));
+    CHECK(jit.Prepare(code + 4));
+    CHECK(jit.Observe(code + 4, true) && jit.Ready(code + 4));
+    for (unsigned i = 0; i < normal; ++i)
+        CHECK(jit.Observe(code + 8, true) == (i + 1 == urgent));
+    CHECK(jit.Observe(code + 8));
+    CHECK(jit.Prepare(code + 8));
+}
+
 void TestForegroundLse() {
     constexpr uint64_t code = 0x200000, data = 0x400000;
     constexpr uint64_t load = code + 0x400, cas_pair = code + 0x420, exclusive = code + 0x440;
@@ -1423,6 +1558,9 @@ int main(int argc, char** argv) {
     TestUnitEvictionAndInvalidation();
     TestPersistentJitCache();
     TestJitRegionDensity();
+    TestArm64ConditionalCompare();
+    TestArm64ByteScan();
+    TestDeadlineJitHeat();
 #endif
     TestSoftMMU();
     TestGuestHeap(WA_ARCH_ARM32);

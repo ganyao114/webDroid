@@ -1,0 +1,65 @@
+--- a/semantics_registers.inc
++++ b/semantics_registers.inc
+@@ -190,10 +190,14 @@
+     return Value{this->template Xor<Type::U8>(a, SingleOperand(b)).WithView(Type::U8)};
+ }
+
++bool HasWasmTarget() const {
++    return target.mode == TargetMode::Known && target.target == 0x7761736du;
++}
++
+ Value CondPassed(vixl::aarch64::Condition cond) {
+-    if (target.mode == TargetMode::Known &&
+-        (target.target == 0x8664 || target.target == 0x64 || target.target == 0x1a64) &&
+-        unsigned(cond) < 14)
++    if (unsigned(cond) < 14 &&
++        (HasWasmTarget() || (target.mode == TargetMode::Known &&
++         (target.target == 0x8664 || target.target == 0x64 || target.target == 0x1a64))))
+         return this->CondSet(static_cast<runtime::ir::Condition>(cond)).WithView(Type::U8);
+     auto boolean = [](Value value) { return Value{value.WithView(Type::U8)}; };
+     auto n = [&] { return boolean(this->TestFlags(Flag::Negate)); };
+--- a/semantics_scalar.inc
++++ b/semantics_scalar.inc
+@@ -551,21 +551,34 @@
+     const bool is64 = instr->GetSixtyFourBits();
+     const auto type = GPRType(is64);
+     auto rn = ReadRegister(instr->GetRn(), type);
++    const auto passed = CondPassed(static_cast<vixl::aarch64::Condition>(instr->GetCondition()));
++    const auto immediate_flags = u64(instr->GetNzcv()) << 28;
++    const auto compare = [&] {
++        const bool is_ccmp = instr->Mask(ConditionalCompareMask) == CCMP;
++        const auto result = is_ccmp ? EmitGPR<OpCode::Sub>(is64, rn, SingleOperand(op2))
++                                    : EmitGPR<OpCode::Add>(is64, rn, SingleOperand(op2));
++        this->SaveFlags(result, Flag::NZCV);
++    };
+
+-    auto compare =
+-            this->Goto(CondPassed(static_cast<vixl::aarch64::Condition>(instr->GetCondition())));
++    if (HasWasmTarget()) {
++        // Capture the predicate before changing NZCV and write the default.
++        // The comparison then needs just one structured forward branch.
++        Emit<OpCode::RestoreFlags>(ImmValue(immediate_flags, Type::U64), Flag::NZCV);
++        const auto done = this->Goto(this->TestZero(passed));
++        compare();
++        this->BindLabel(done);
++        return;
++    }
+
++    const auto do_compare = this->Goto(passed);
+     if (target.mode == TargetMode::Known &&
+         (target.target == 0x8664 || target.target == 0x64 || target.target == 0x1a64))
+-        Emit<OpCode::RestoreFlags>(ImmValue(u64(instr->GetNzcv()) << 28, Type::U64), Flag::NZCV);
++        Emit<OpCode::RestoreFlags>(ImmValue(immediate_flags, Type::U64), Flag::NZCV);
+     else
+         EmitImmediateNzcvFallback(is64, instr->GetNzcv());
+     auto done = this->Goto(Value{ImmValue(1, Type::U8)});
+
+-    this->BindLabel(compare);
+-    const bool is_ccmp = instr->Mask(ConditionalCompareMask) == CCMP;
+-    auto result = is_ccmp ? EmitGPR<OpCode::Sub>(is64, rn, SingleOperand(op2))
+-                          : EmitGPR<OpCode::Add>(is64, rn, SingleOperand(op2));
+-    this->SaveFlags(result, Flag::NZCV);
++    this->BindLabel(do_compare);
++    compare();
+     this->BindLabel(done);
+ }

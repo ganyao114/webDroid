@@ -240,9 +240,9 @@ class HybridNativeRuntime {
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
                                                  interp::NativeWorkerMode mode) {
         std::lock_guard lock(dbt_->mutex);
+        const bool deadline_only = mode != interp::NativeWorkerMode::All;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
-        if (browser_network) dbt::YieldToBrowserIfNeeded();
 #endif
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
@@ -250,14 +250,13 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
         const bool reactor_deadline = browser_network && dbt::HasReactorDeadline(*dbt_, start);
         const bool deadline_handoff = reactor_deadline || (browser_network && dbt::HasDeadlineHandoff(*dbt_, start));
+        if (deadline_only && !deadline_handoff) return std::nullopt;
+        if (browser_network) dbt::YieldToBrowserIfNeeded();
         // The foreground pump can run JNI callbacks after the suspended Java
         // call has unwound. A pending reactor deadline can use several native
         // slices before the next Java frame starts.
         const bool foreground_reactor = mode == interp::NativeWorkerMode::ForegroundDeadline;
-        if (foreground_reactor) {
-            if (!reactor_deadline) return std::nullopt;
-            budget = std::max(budget, std::chrono::milliseconds(24));
-        }
+        if (foreground_reactor && !reactor_deadline) return std::nullopt;
         const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         const auto* managed = browser_network ? managed_ : nullptr;
         const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
@@ -267,20 +266,19 @@ class HybridNativeRuntime {
         constexpr unsigned slice_limit = 256;
 #else
         constexpr bool browser_network = false;
+        constexpr bool foreground_reactor = false;
         constexpr auto burst = std::chrono::milliseconds(10);
         constexpr unsigned slice_limit = 64;
 #endif
         const auto deadline = start + budget;
-        const bool deadline_only = mode != interp::NativeWorkerMode::All;
         if (deadline_only && !browser_network) return std::nullopt;
         const auto burst_deadline = allow_callbacks && !deadline_only ? start + std::max(budget, burst) : deadline;
 #ifdef __EMSCRIPTEN__
-        if (deadline_only && !deadline_handoff) return std::nullopt;
         bool ran_worker = false;
 #endif
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
-        for (unsigned slice = 0; slice < slice_limit; ++slice) {
+        for (unsigned slice = 0; foreground_reactor || slice < slice_limit; ++slice) {
 #ifdef __EMSCRIPTEN__
             // Let the browser present the last committed frame during the
             // native turn. The foreground worker serializes new guest frames.

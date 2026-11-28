@@ -85,7 +85,7 @@ class WasmJit {
     explicit WasmJit(wa_dbt& dbt, unsigned capacity = kMaxUnits);
     ~WasmJit();
 
-    bool Observe(uint64_t pc) noexcept;
+    bool Observe(uint64_t pc, bool deadline_worker = false) noexcept;
     bool Prepare(uint64_t pc);
     bool Ready(uint64_t pc) const noexcept;
     void WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_t size) noexcept;
