@@ -496,6 +496,30 @@ void VerifyVmRuntime(Vm& vm) {
     vm.CallVirtual(runtime, "setHiddenApiExemptions", "([Ljava/lang/String;)V", std::array{Value::Ref(prefixes)});
 }
 
+#ifdef __EMSCRIPTEN__
+void VerifyManagedInitialization(const char* upstream, const char* framework, const char* apk) {
+    constexpr auto probe = "Lorg/wasmandroid/uismoke/ManagedInitializationProbe;";
+    Vm vm({.gc_interval = 137, .browser_worker_scheduling = true});
+    vm.LoadDexFile(upstream);
+    vm.LoadFallbackDexFile(framework);
+    vm.LoadDexFile(std::string(apk) + "!classes.dex", ExtractDex(apk));
+    vm.CallStatic(probe, "start", "()V");
+    vm.PumpManagedWorkers(std::chrono::milliseconds(10));
+    vm.CallStatic(probe, "startReader", "()V");
+    for (int i = 0; i < 20 && vm.CallStatic(probe, "entered", "()I").i() < 2; ++i)
+        vm.PumpManagedWorkers(std::chrono::milliseconds(10));
+    Require(vm.CallStatic(probe, "entered", "()I").i() == 2 &&
+                vm.CallStatic(probe, "result", "()I").i() == 0,
+            "A proxy caller can park inside a superclass initializer while a second reader waits");
+    vm.Collect();
+    vm.CallStatic(probe, "release", "()V");
+    for (int i = 0; i < 20 && vm.CallStatic(probe, "result", "()I").i() == 0; ++i)
+        vm.PumpManagedWorkers(std::chrono::milliseconds(10));
+    Require(vm.CallStatic(probe, "result", "()I").i() == 1,
+            "Resuming a superclass initializer publishes its result once and resumes both readers");
+}
+#endif
+
 void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, const char* system_resources) {
     vm.LoadDexFile(upstream);
     vm.LoadFallbackDexFile(framework);
@@ -587,6 +611,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO directory and attribute operations share the guest file system");
     Require(ReadInt(vm, "verifyOsStat") == 1, "Android stat reports guest file metadata and typed path errors");
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
+    Require(ReadInt(vm, "verifyRenderNode") == 1, "RenderNode records, transforms, clips, composites, and discards drawing");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
     Require(ReadInt(vm, "verifyFieldReflection") == 1, "Field reflection reads DEX metadata and respects final fields");
     Require(ReadInt(vm, "verifyClassAnnotations") == 1, "Class reflection reads declared and inherited DEX annotations");
@@ -679,6 +704,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
             vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", method, "(Landroid/content/Context;)V", args);
         }
     }
+    Require(ReadInt(vm, "verifyAudioFocusRequest") == 1, "AudioFocusRequest preserves and validates its builder settings");
     vm.CallStatic("Lorg/wasmandroid/uismoke/AudioTrackProbe;", "verify", "()V");
     const auto* pcm = wa_guest_audio_ring();
     Require(pcm->sample_rate == 48000 && pcm->channels == 2 && pcm->write_pos == 482,
@@ -896,6 +922,9 @@ int main(int argc, char** argv) {
     }
     Vm vm({.gc_interval = 137, .capture_exception_stack = true});
     try {
+#ifdef __EMSCRIPTEN__
+        VerifyManagedInitialization(argv[1], argv[2], argv[3]);
+#endif
         Run(vm, argv[1], argv[2], argv[3], argv[4]);
         return 0;
     } catch (const wa::interp::ManagedException&) {

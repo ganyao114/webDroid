@@ -1,0 +1,93 @@
+--- a/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
+@@ -732,6 +732,10 @@
+     private static native void readEmbeddedCentralDirectory(RandomAccessFile file, long offset,
+             ByteBuffer destination) throws IOException;
+ 
++    // Packs flags, method, name length and extra length into a single read.
++    private static native long readEmbeddedDirectoryHeader(ByteBuffer cen, int pos)
++            throws ZipException;
++
+     private static native boolean readEmbeddedEntryHeader(ZipEntry entry, ByteBuffer cen, int pos);
+ 
+     /**
+@@ -1258,14 +1262,10 @@
+ 
+         // Checks the entry at offset pos in the CEN, calculates the Entry values as per above,
+         // then returns the decoded entry name.
+-        private String checkAndAddEntry(ByteBuffer cen, int pos, int index, byte[] entryName)
+-            throws ZipException
+-        {
+-            if (get32(cen, pos) != CENSIG) {
+-                zerror("invalid CEN header (bad signature)");
+-            }
+-            int method = CENHOW(cen, pos);
+-            int flag   = CENFLG(cen, pos);
++        private String checkAndAddEntry(ByteBuffer cen, int pos, int index, byte[] entryName,
++                                        long header) throws ZipException {
++            int flag = (int) header & 0xffff;
++            int method = (int) (header >>> 16) & 0xffff;
+             if ((flag & 1) != 0) {
+                 zerror("invalid CEN header (encrypted entry)");
+             }
+@@ -1273,12 +1273,12 @@
+                 zerror("invalid CEN header (bad compression method: " + method + ")");
+             }
+             int entryPos = pos + CENHDR;
+-            int nlen = CENNAM(cen, pos);
++            int nlen = (int) (header >>> 32) & 0xffff;
+             if (entryPos + nlen > cen.limit() - ENDHDR) {
+                 zerror("invalid CEN header (bad header size)");
+             }
+ 
+-            int elen = CENEXT(cen, pos);
++            int elen = (int) (header >>> 48);
+             if (elen > 0 && !DISABLE_ZIP64_EXTRA_VALIDATION) {
+                 long extraStartingOffset = pos + CENHDR + nlen;
+                 if ((int)extraStartingOffset != extraStartingOffset) {
+@@ -1287,7 +1287,7 @@
+                 checkExtraFields(pos, (int)extraStartingOffset, elen);
+             }
+ 
+-            ZipCoder zcp = zipCoderForPos(pos);
++            ZipCoder zcp = zipCoderForFlags(flag);
+             String name;
+             try {
+                 cen.get(entryPos, entryName, 0, nlen);
+@@ -1699,8 +1699,9 @@
+                 }
+ 
+                 // Checks the entry and adds values to entries[idx ... idx+2]
+-                String name = checkAndAddEntry(cen, pos, idx, entryName);
+-                int nlen = CENNAM(cen, pos);
++                long header = readEmbeddedDirectoryHeader(cen, pos);
++                String name = checkAndAddEntry(cen, pos, idx, entryName, header);
++                int nlen = (int) (header >>> 32) & 0xffff;
+                 if (!entriesNames.add(name)) zerror("Duplicate entry name: " + name);
+ 
+                 // BEGIN Android-changed: validation of zip entry names.
+@@ -1735,7 +1736,7 @@
+                     }
+                 }
+                 // skip to the start of the next entry
+-                pos = nextEntryPos(cen, pos, entryPos, nlen);
++                pos = entryPos + nlen + CENCOM(cen, pos) + (int) (header >>> 48);
+                 entryPos = pos + CENHDR;
+             }
+ 
+@@ -1825,10 +1826,11 @@
+             if (zc.isUTF8()) {
+                 return zc;
+             }
+-            if ((CENFLG(cen, pos) & USE_UTF8) != 0) {
+-                return ZipCoder.UTF8;
+-            }
+-            return zc;
++            return zipCoderForFlags(CENFLG(cen, pos));
++        }
++
++        private ZipCoder zipCoderForFlags(int flags) {
++            return !zc.isUTF8() && (flags & USE_UTF8) != 0 ? ZipCoder.UTF8 : zc;
+         }
+ 
+         /**

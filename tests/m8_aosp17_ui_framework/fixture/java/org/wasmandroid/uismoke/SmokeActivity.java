@@ -42,12 +42,18 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteCursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Outline;
 import android.graphics.Path;
 import android.graphics.PathMeasure;
+import android.graphics.RenderNode;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.VectorDrawable;
 import android.hardware.Camera;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -1491,6 +1497,60 @@ public final class SmokeActivity extends Activity {
         return copy.getWidth() == 4 && copy.getHeight() == 3
                 && bitmap.getPixel(1, 1) == 0xff00ff00
                 && bitmap.getPixel(8, 5) == 0xffff0000 && bitmap.getPixel(11, 8) == 0 ? 1 : 0;
+    }
+    public static int verifyAudioFocusRequest() {
+        var attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
+        AudioManager.OnAudioFocusChangeListener listener = change -> { };
+        var handler = new Handler(Looper.getMainLooper());
+        var request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener(listener, handler)
+                .setWillPauseWhenDucked(true)
+                .setAcceptsDelayedFocusGain(true)
+                .build();
+        var copy = new AudioFocusRequest.Builder(request).build();
+        if (copy.getAudioAttributes() != attributes || copy.getOnAudioFocusChangeListener() != listener
+                || copy.getOnAudioFocusChangeListenerHandler() != handler || !copy.willPauseWhenDucked()
+                || !copy.acceptsDelayedFocusGain()
+                || copy.getFocusGain() != AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) return 0;
+        try {
+            new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAcceptsDelayedFocusGain(true).build();
+            return 0;
+        } catch (IllegalStateException expected) {
+            var audio = (AudioManager) active.getSystemService(Context.AUDIO_SERVICE);
+            return audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_FAILED
+                    && audio.abandonAudioFocusRequest(request) == AudioManager.AUDIOFOCUS_REQUEST_FAILED ? 1 : 0;
+        }
+    }
+    public static int verifyRenderNode() {
+        var node = new RenderNode("smoke");
+        node.setPosition(1, 2, 5, 6);
+        var recording = node.beginRecording(6, 4);
+        if (!recording.isHardwareAccelerated() || recording.getWidth() != 6 || node.hasDisplayList()) return 0;
+        recording.drawColor(0xffff0000);
+        node.endRecording();
+        if (!node.hasDisplayList() || !node.setAlpha(0.5f) || node.setAlpha(0.5f)) return 0;
+        node.setPivotX(0);
+        node.setPivotY(0);
+        node.setScaleX(2);
+        node.setTranslationX(1);
+        var outline = new Outline();
+        outline.setRect(0, 0, 2, 3);
+        node.setOutline(outline);
+        outline.setEmpty();
+        node.setClipToOutline(true);
+        var bitmap = android.graphics.Bitmap.createBitmap(12, 9, android.graphics.Bitmap.Config.ARGB_8888);
+        var canvas = new Canvas(bitmap);
+        canvas.drawRenderNode(node);
+        int pixel = bitmap.getPixel(2, 3);
+        int alpha = pixel >>> 24;
+        if ((pixel & 0xffffff) != 0xff0000 || alpha < 127 || alpha > 128
+                || bitmap.getPixel(6, 3) != 0 || bitmap.getPixel(2, 6) != 0) return 0;
+        node.discardDisplayList();
+        bitmap.eraseColor(0);
+        canvas.drawRenderNode(node);
+        return !node.hasDisplayList() && bitmap.getPixel(2, 3) == 0 ? 1 : 0;
     }
     public static int verifyVirtualKeyboard() {
         var map = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);

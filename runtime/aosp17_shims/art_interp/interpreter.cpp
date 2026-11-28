@@ -745,8 +745,10 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
         const auto caller = std::exchange(suspended, {});
         if (caller.size() > 1 || !caller.front().repeat_instruction) {
           const auto result = ResumeSuspendedLoop(caller.subspan(1));
-          pc += widths[pc];
-          if (move_result_at(pc)) f.Result() = result;
+          if (!caller.front().repeat_after_child) {
+            pc += widths[pc];
+            if (move_result_at(pc)) f.Result() = result;
+          }
         }
       }
       checkpoint();

@@ -151,6 +151,7 @@ constexpr uint8_t kRejected = 254, kReady = 255;
 static_assert(WA_JIT_HOT_THRESHOLD > 0 && WA_JIT_HOT_THRESHOLD < kRejected);
 constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
+constexpr uint8_t kReactorHot = std::min<unsigned>(16 * kHot, kRejected - 1);
 // Bump when compiled code or its runtime ABI changes.
 constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v3";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
@@ -582,13 +583,13 @@ std::span<WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) noexcept {
     return std::span<Heat, 4>{const_cast<Heat*>(std::as_const(*this).Bucket(pc).data()), 4};
 }
 
-bool WasmJit::Observe(uint64_t pc, bool deadline_worker) noexcept {
+bool WasmJit::Observe(uint64_t pc, bool deadline_worker, bool reactor_worker) noexcept {
     if (disabled_) return false;
     const auto address = dbt_.arch == WA_ARCH_ARM32 ? uint64_t(uint32_t(pc)) : pc;
     if (address < kMinJitCodeAddress || address >= WA_HOST_STUB_BASE) return false;
     // A burst can heat many short-lived entries. Spend synchronous compilation
-    // time on the most frequently executed ones while a producer has a deadline.
-    const auto threshold = deadline_worker ? kDeadlineHot : kHot;
+    // time on tight loops, especially when a TLS reactor needs to make progress.
+    const auto threshold = reactor_worker ? kReactorHot : deadline_worker ? kDeadlineHot : kHot;
     Heat* coolest = nullptr;
     for (auto& entry : Bucket(pc)) {
         if (entry.pc == pc) {

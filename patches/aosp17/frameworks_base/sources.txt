@@ -233,6 +233,11 @@ frameworks/base/core/java/android/view/HandlerActionQueue.java
 frameworks/base/core/java/android/view/RoundScrollbarRenderer.java
 frameworks/base/core/java/android/view/TouchDelegate.java
 frameworks/base/core/java/android/view/View.java
+frameworks/base/core/java/android/view/translation/TranslationRequestValue.java
+frameworks/base/core/java/android/view/translation/TranslationResponseValue.java
+frameworks/base/core/java/android/view/translation/ViewTranslationCallback.java
+frameworks/base/core/java/android/view/translation/ViewTranslationRequest.java
+frameworks/base/core/java/android/view/translation/ViewTranslationResponse.java
 frameworks/base/core/java/android/view/autofill/AutofillValue.java
 frameworks/base/core/java/android/view/autofill/Helper.java
 frameworks/base/core/java/android/view/PointerIcon.java
@@ -392,6 +397,9 @@ frameworks/base/graphics/java/android/graphics/BlendModeColorFilter.java
 frameworks/base/graphics/java/android/graphics/BlurMaskFilter.java
 frameworks/base/graphics/java/android/graphics/Canvas.java
 frameworks/base/graphics/java/android/graphics/Picture.java
+frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
+frameworks/base/graphics/java/android/graphics/RenderEffect.java
+frameworks/base/graphics/java/android/graphics/RenderNode.java
 frameworks/base/graphics/java/android/graphics/Color.java
 frameworks/base/graphics/java/android/graphics/ColorFilter.java
 frameworks/base/graphics/java/android/graphics/ColorSpace.java
@@ -607,6 +615,7 @@ frameworks/base/core/java/android/service/notification/StatusBarNotification.jav
 frameworks/base/core/java/android/view/textclassifier/EntityConfidence.java
 frameworks/base/core/java/android/view/textclassifier/TextLinks.java
 frameworks/base/media/java/android/media/AudioAttributes.java
+frameworks/base/media/java/android/media/AudioFocusRequest.java
 frameworks/base/media/java/android/media/AudioDeviceCallback.java
 frameworks/base/media/java/android/media/AudioDeviceInfo.java
 frameworks/base/media/java/android/media/AudioFormat.java
@@ -1892,3 +1901,6 @@ patches/1194-embedded-back-key-dispatch.patch
 patches/1196-embedded-strictmode-vm-policy.patch
 patches/1197-embedded-basic-file-attributes.patch
 patches/1198-embedded-vibrator-service.patch
+patches/1199-embedded-audio-focus-request.patch
+patches/1200-embedded-render-node.patch
+patches/1201-embedded-zip-directory-fields.patch

@@ -156,6 +156,7 @@ struct Class {
   std::vector<Class*> interfaces;
   LinkState link_state = LinkState::Unlinked;
   InitState init_state = InitState::Uninitialized;
+  Object* initialization_lock = nullptr;
   size_t instance_slots = 0;
   uint64_t native_calls = 0;
   std::map<std::string, Field> fields;
@@ -256,6 +257,7 @@ class ClassLinker {
   const Class* FindLinkedClass(std::string_view descriptor) const;
   bool HasClass(std::string_view descriptor) const;
   void Initialize(Class& cls);
+  void ResumeInitialization(std::span<Class* const> chain, const std::function<void()>& resume);
   Method& FindMethod(Class& cls, std::string_view name, std::string_view signature, bool is_static,
                      bool dex_direct_invoke = false);
   Method& VirtualMethod(Class& receiver, Method& method);
@@ -264,6 +266,8 @@ class ClassLinker {
   void VisitRoots(const std::function<void(Object*)>& mark) const;
 
  private:
+  void RunInitializer(Class& cls, std::span<Class* const> dependencies,
+                      const std::function<void()>& resume);
   struct DexClass {
     uint32_t offset;
     uint32_t length;
@@ -376,14 +380,29 @@ struct Runtime {
     Object* method_monitor = nullptr;
     bool repeat_instruction = false;
     char reflected_return = 0;
+    const Method* proxy_return = nullptr;
+    bool repeat_after_child = false;
+    std::vector<Class*> initializers;
   };
   struct ReflectionCall {
     const ReflectionCall* caller;
     size_t depth;
     char return_type;
+    const Method* proxy_method = nullptr;
   };
   const ReflectionCall* reflection_call = nullptr;
   Value BoxReflectionResult(Value value, char type);
+  Value UnboxProxyResult(Value value, const Method& method);
+
+  template<class InvokeTarget> Value ProxyCall(const Method& method, const InvokeTarget& invoke_target) {
+    const ReflectionCall frame{reflection_call, call_depth, 0, &method};
+    struct Restore {
+      const ReflectionCall*& active;
+      const ReflectionCall* caller;
+      ~Restore() { active = caller; }
+    } restore{reflection_call, std::exchange(reflection_call, &frame)};
+    return UnboxProxyResult(invoke_target(), method);
+  }
 
   template<class InvokeTarget> Value ReflectiveCall(char type, const InvokeTarget& invoke_target) {
     const ReflectionCall frame{reflection_call, call_depth, type};
@@ -406,12 +425,11 @@ struct Runtime {
       Fail("Ljava/lang/VerifyError;", "Wrong argument count for " + method.QualifiedName());
     if (call_depth >= 384) Fail("Ljava/lang/StackOverflowError;");
     if (!method.IsStatic()) NonNull(receiver);
-    CallDepth depth(call_depth);
-
     constexpr auto monitor = art::kAccSynchronized | art::kAccDeclaredSynchronized;
     if (method.code && !method.compiled && !(method.flags & monitor) &&
         (!method.IsStatic() || method.owner->init_state == InitState::Initialized) &&
         (method.stats.invocations + 1 != options.hotness_threshold || !options.install_wasm)) {
+      CallDepth depth(call_depth);
       ++method.stats.invocations;
       ++method.stats.interpreted;
       const Value result = Interpret(method, receiver, args);
@@ -568,6 +586,13 @@ struct Runtime {
     const MethodMonitor* caller;
   };
   const MethodMonitor* method_monitor = nullptr;
+  struct ClassInitialization {
+    Class* type;
+    size_t depth;
+    const ClassInitialization* caller;
+  };
+  const ClassInitialization* class_initialization = nullptr;
+  bool UnwindingSuspendedDispatch() const;
   struct LoopDispatch {
     ActiveTraceFrame* boundary;
     size_t depth;
@@ -581,6 +606,9 @@ struct Runtime {
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
+#ifdef __EMSCRIPTEN__
+  void CheckpointNativeProgress();
+#endif
   struct MonitorWait {
     Object& monitor;
     Object* thread;

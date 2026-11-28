@@ -133,6 +133,7 @@ struct GuestThread {
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
     Deadline last_epoll_activity{};
+    Deadline last_socket_read{};
     bool socket_read_since_condition = false;
     uint64_t epoll_wait_set = 0;
     bool epoll_notified = false;
@@ -412,6 +413,7 @@ Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);
 void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
 #ifdef __EMSCRIPTEN__
 void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread);
+bool PumpBrowserCriticalWorkers(wa_dbt& dbt, bool allow_callbacks, Deadline limit);
 bool HasReactorDeadline(const wa_dbt& dbt, Deadline now);
 bool HasDeadlineHandoff(const wa_dbt& dbt, Deadline now);
 #endif

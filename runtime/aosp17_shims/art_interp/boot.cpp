@@ -637,22 +637,10 @@ Value InvokeProxy(Runtime& vm, Object* proxy, Method& method, Values args) {
   auto& base = vm.linker.Resolve("Ljava/lang/reflect/Proxy;");
   auto& dispatch = vm.linker.FindMethod(base, "invoke",
       "(Ljava/lang/reflect/Proxy;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;", true);
-  const auto result = vm.Invoke(dispatch, nullptr,
-      std::array{Value::Ref(proxy), Value::Ref(reflected), Value::Ref(boxed)});
-  const auto type = method.shorty.front();
-  if (type == 'V') return {};
-  if (type == 'L') {
-    const auto descriptor = std::string_view(method.signature).substr(method.signature.find(')') + 1);
-    if (result.ref() && !vm.linker.IsAssignable(vm.linker.Resolve(descriptor), *result.ref()->type)) {
-      vm.Fail("Ljava/lang/ClassCastException;", descriptor);
-    }
-    return result;
-  }
-  Object& value = vm.NonNull(result.ref());
-  if (value.type->descriptor != kBoxedTypes[kBoxedPrimitives.find(type)]) {
-    vm.Fail("Ljava/lang/ClassCastException;", value.type->descriptor);
-  }
-  return value.payload;
+  return vm.ProxyCall(method, [&] {
+    return vm.Invoke(dispatch, nullptr,
+        std::array{Value::Ref(proxy), Value::Ref(reflected), Value::Ref(boxed)});
+  });
 }
 
 Value ProxyClass(Runtime& vm, Object*, Values args) {
@@ -4209,6 +4197,23 @@ Value StackTraceArray(Runtime& vm, std::span<const Object::TraceFrame> trace) {
     result->elements[i] = Value::Ref(vm.NewObject(element, ctor, args));
   }
   return Value::Ref(result);
+}
+
+Value Runtime::UnboxProxyResult(Value result, const Method& method) {
+  const auto type = method.shorty.front();
+  if (type == 'V') return {};
+  if (type == 'L') {
+    const auto descriptor = std::string_view(method.signature).substr(method.signature.find(')') + 1);
+    if (result.ref() && !linker.IsAssignable(linker.Resolve(descriptor), *result.ref()->type)) {
+      Fail("Ljava/lang/ClassCastException;", descriptor);
+    }
+    return result;
+  }
+  Object& value = NonNull(result.ref());
+  if (value.type->descriptor != kBoxedTypes[kBoxedPrimitives.find(type)]) {
+    Fail("Ljava/lang/ClassCastException;", value.type->descriptor);
+  }
+  return value.payload;
 }
 
 Value Runtime::BoxReflectionResult(Value value, char type) {

@@ -1,0 +1,29 @@
+--- a/frameworks/base/media/java/android/media/AudioManager.java
++++ b/frameworks/base/media/java/android/media/AudioManager.java
+@@ -237,6 +237,26 @@
+     public static final int AUDIOFOCUS_REQUEST_GRANTED = 1;
+     public static final int AUDIOFOCUS_REQUEST_DELAYED = 2;
+ 
++    /** @hide */
++    public static final int AUDIOFOCUS_FLAG_DELAY_OK = 1;
++    /** @hide */
++    public static final int AUDIOFOCUS_FLAG_PAUSES_ON_DUCKABLE_LOSS = 1 << 1;
++    /** @hide */
++    public static final int AUDIOFOCUS_FLAG_LOCK = 1 << 2;
++
++    /** Requests focus using the playback and listener configuration in the request. */
++    public int requestAudioFocus(AudioFocusRequest request) {
++        if (request == null) throw new IllegalArgumentException("Illegal null AudioFocusRequest");
++        return requestAudioFocus(request.getOnAudioFocusChangeListener(),
++                AudioAttributes.toLegacyStreamType(request.getAudioAttributes()), request.getFocusGain());
++    }
++
++    /** Abandons the focus associated with the request's listener. */
++    public int abandonAudioFocusRequest(AudioFocusRequest request) {
++        if (request == null) throw new IllegalArgumentException("Illegal null AudioFocusRequest");
++        return abandonAudioFocus(request.getOnAudioFocusChangeListener());
++    }
++
+     // Audio focus arbitration requires a platform audio policy service.
+     @Deprecated
+     public int requestAudioFocus(OnAudioFocusChangeListener listener, int streamType, int durationHint) {

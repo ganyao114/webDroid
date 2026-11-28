@@ -240,7 +240,8 @@ class HybridNativeRuntime {
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
                                                  interp::NativeWorkerMode mode) {
         std::lock_guard lock(dbt_->mutex);
-        const bool deadline_only = mode != interp::NativeWorkerMode::All;
+        const bool deadline_only = mode == interp::NativeWorkerMode::Deadline ||
+                                   mode == interp::NativeWorkerMode::ForegroundDeadline;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
 #endif
@@ -248,6 +249,11 @@ class HybridNativeRuntime {
         // network, decoder, and audio workers time to meet their deadlines.
         const auto start = dbt::Clock::now();
 #ifdef __EMSCRIPTEN__
+        if (mode == interp::NativeWorkerMode::Checkpoint) {
+            if (browser_network && dbt::PumpBrowserCriticalWorkers(*dbt_, allow_callbacks, start + budget))
+                return dbt::Clock::now();
+            return std::nullopt;
+        }
         const bool reactor_deadline = browser_network && dbt::HasReactorDeadline(*dbt_, start);
         const bool deadline_handoff = reactor_deadline || (browser_network && dbt::HasDeadlineHandoff(*dbt_, start));
         const bool foreground_deadline = mode == interp::NativeWorkerMode::ForegroundDeadline;
@@ -265,6 +271,7 @@ class HybridNativeRuntime {
         const auto condition_wakes = dbt_->bionic->condition_wakes;
         constexpr unsigned slice_limit = 256;
 #else
+        if (mode == interp::NativeWorkerMode::Checkpoint) return std::nullopt;
         constexpr bool browser_network = false;
         constexpr auto burst = std::chrono::milliseconds(10);
         constexpr unsigned slice_limit = 64;
@@ -274,6 +281,7 @@ class HybridNativeRuntime {
         const auto burst_deadline = allow_callbacks && !deadline_only ? start + std::max(budget, burst) : deadline;
 #ifdef __EMSCRIPTEN__
         bool ran_worker = false;
+        auto next_socket_turn = start;
 #endif
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
@@ -308,7 +316,15 @@ class HybridNativeRuntime {
             if (now >= limit) break;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
-            const bool ran_slice = dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit);
+            bool ran_slice = false;
+#ifdef __EMSCRIPTEN__
+            if (reactor_pending && now >= next_socket_turn) {
+                next_socket_turn = now + std::chrono::milliseconds(8);
+                ran_slice = dbt::RunReadyWorker(*dbt_, dbt::WorkerSelection::Io, allow_callbacks,
+                                               std::min(limit, now + std::chrono::milliseconds(2)));
+            }
+#endif
+            if (!ran_slice) ran_slice = dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit);
 #ifdef __EMSCRIPTEN__
             if (!ran_slice && reactor_pending && ran_worker) {
                 // A reactor that just parked can be waiting on the independent

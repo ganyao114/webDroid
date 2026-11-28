@@ -124,6 +124,7 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   const bool synchronized = (method.flags & (art::kAccSynchronized | art::kAccDeclaredSynchronized)) != 0;
   RootScope pinned(*this, args, receiver);
   if (initializing) linker.Initialize(*method.owner);
+  CallDepth depth(call_depth);
   Object* monitor = nullptr;
   if (synchronized) {
     monitor = pinned.Hold(method.IsStatic() ? ClassObject(*method.owner) : receiver);
@@ -163,6 +164,8 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     const ActiveTraceFrame* frame;
     Object* monitor;
     char reflected_return = 0;
+    const Method* proxy_return = nullptr;
+    const ClassInitialization* initializer = nullptr;
   };
   // Validate the stack before copying registers. A JNI caller may attempt to
   // park repeatedly with an unsuspendable native frame below its Java callback.
@@ -171,8 +174,10 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   size_t depth = call_depth - native_frames + 1;
   auto* held = method_monitor;
   auto* reflection = reflection_call;
+  auto* initializer = class_initialization;
   for (auto* frame = active_trace; frame != dispatch.boundary; frame = frame->caller) {
-    if (!frame || frame->depth != --depth || frame->method->name == "<clinit>") return std::nullopt;
+    if (!frame || frame->depth != --depth) return std::nullopt;
+    if (initializer && initializer->depth >= depth) return std::nullopt;
     if (budget_preemption) {
       const std::string_view type = frame->method->owner->descriptor;
       // Let the queue publish its handoff and the synchronizer publish its
@@ -184,10 +189,22 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     auto* monitor = held && held->depth == depth ? held->object : nullptr;
     if (!allow_monitors && (monitor || !frame->frame_roots.values.empty())) return std::nullopt;
     captures.push_back({frame, monitor});
+    if (frame->method->name == "<clinit>") {
+      // A class initializer returns to the instruction that triggered it.
+      // Capture only when that instruction has a managed continuation.
+      if (&dispatch != worker_dispatch || !initializer || initializer->type != frame->method->owner ||
+          initializer->depth != depth - 1 || !frame->caller || frame->caller == dispatch.boundary ||
+          frame->caller->depth != depth - 1) return std::nullopt;
+      captures.back().initializer = initializer;
+      do {
+        if (!initializer->type->initialization_lock) return std::nullopt;
+        initializer = initializer->caller;
+      } while (initializer && initializer->depth == depth - 1);
+    }
     while (reflection && reflection->depth >= depth) reflection = reflection->caller;
     if (reflection && reflection->depth > dispatch.depth && reflection->depth == depth - 1) {
-      // Method.invoke only needs to box the target result or wrap its exception.
       captures.back().reflected_return = reflection->return_type;
+      captures.back().proxy_return = reflection->proxy_method;
       --depth;
     }
   }
@@ -195,12 +212,23 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   std::vector<SuspendedFrame> frames;
   frames.reserve(captures.size());
   for (auto it = captures.rbegin(); it != captures.rend(); ++it) {
-    const auto& [frame, monitor, reflected_return] = *it;
+    const auto& [frame, monitor, reflected_return, proxy_return, init] = *it;
     const auto slots = frame->frame_roots.borrowed;
     frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, frame->frame_roots.values,
-                      monitor, false, reflected_return});
+                      monitor, false, reflected_return, proxy_return});
+    if (init) {
+      frames[frames.size() - 2].repeat_after_child = true;
+      auto& chain = frames.back().initializers;
+      for (auto* current = init; current && current->depth == init->depth; current = current->caller)
+        chain.push_back(current->type);
+      std::ranges::reverse(chain);
+    }
   }
   return frames;
+}
+
+bool Runtime::UnwindingSuspendedDispatch() const {
+  return unwinding_main_wait || (active_worker && active_worker->unwinding_for_suspend);
 }
 
 [[noreturn]] void Runtime::SuspendMainLooper() {
@@ -225,9 +253,17 @@ Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames) {
     ++frame.method->stats.returned;
     return result;
   };
+  if (!frame.initializers.empty()) {
+    linker.ResumeInitialization(frame.initializers, [&] { resume(); });
+    return {};
+  }
   if (frame.reflected_return) {
     CallDepth depth(call_depth);
     return ReflectiveCall(frame.reflected_return, resume);
+  }
+  if (frame.proxy_return) {
+    CallDepth depth(call_depth);
+    return ProxyCall(*frame.proxy_return, resume);
   }
   return resume();
 }
@@ -424,18 +460,8 @@ void Runtime::CheckForegroundBudget() {
       throw ForegroundDispatchPaused{};
     }
   }
-  // Layout and attached JNI callbacks can run before there is a Looper
-  // budget. Service pending deadlines at their interpreter checkpoints too.
-  if (guest_native && now >= next_native_checkpoint && (budget_expired || options.browser_worker_scheduling)) {
-    next_native_checkpoint = Clock::time_point::max();
-    struct ResetCheckpoint {
-      Clock::time_point& due;
-      ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(4); }
-    } reset{next_native_checkpoint};
-    const bool serviced = options.browser_worker_scheduling &&
-        guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Deadline);
-    if (!serviced && budget_expired) RunReadyNativeThreads(std::chrono::milliseconds(1), false);
-  }
+  // Native and locked frames can stay on the stack after a managed budget expires.
+  CheckpointNativeProgress();
 #else
   if (now < worker_deadline) return;
   if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0, true)) {
@@ -445,6 +471,19 @@ void Runtime::CheckForegroundBudget() {
   }
 #endif
 }
+
+#ifdef __EMSCRIPTEN__
+void Runtime::CheckpointNativeProgress() {
+  using Clock = std::chrono::steady_clock;
+  if (!guest_native || !options.browser_worker_scheduling || Clock::now() < next_native_checkpoint) return;
+  next_native_checkpoint = Clock::time_point::max();
+  struct ResetCheckpoint {
+    Clock::time_point& due;
+    ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(8); }
+  } reset{next_native_checkpoint};
+  guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Checkpoint);
+}
+#endif
 
 [[noreturn]] void Runtime::SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
   TrySuspendWorker(delay_ns, interruptible, monitor);

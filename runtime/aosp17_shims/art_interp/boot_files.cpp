@@ -583,6 +583,23 @@ void MountCpuFiles(Runtime& vm) {
   mount("/sys/devices/system/cpu/online", "0-3\n");
 }
 
+struct ZipDirectoryHeader {
+  std::array<uint8_t, 46> bytes;
+
+  uint32_t Read16(size_t offset) const {
+    return uint32_t{bytes[offset]} | (uint32_t{bytes[offset + 1]} << 8);
+  }
+  uint32_t Read32(size_t offset) const { return Read16(offset) | (Read16(offset + 2) << 16); }
+};
+
+std::optional<ZipDirectoryHeader> ReadZipDirectoryHeader(Runtime& vm, Object* buffer, size_t position) {
+  const auto directory = vm.DirectBuffer(buffer);
+  ZipDirectoryHeader header;
+  if (!directory || position > directory->capacity || header.bytes.size() > directory->capacity - position ||
+      !(*directory->backing)->Read(directory->offset + position, header.bytes)) return std::nullopt;
+  return header;
+}
+
 }  // namespace
 
 Runtime::FileHandle::HostFile::~HostFile() {
@@ -677,29 +694,29 @@ void InstallFiles(Runtime& vm) {
         if (count != buffer->capacity) vm.Fail("Ljava/io/EOFException;", "Truncated ZIP directory");
         return Value{};
       });
+  cl.AddBootNative("Ljava/util/zip/ZipFile;", "readEmbeddedDirectoryHeader",
+      "(Ljava/nio/ByteBuffer;I)J", [](Runtime& vm, Object*, Values args) {
+        const auto header = ReadZipDirectoryHeader(vm, args[0].ref(), static_cast<uint32_t>(args[1].i()));
+        if (!header || header->Read32(0) != 0x02014b50)
+          vm.Fail("Ljava/util/zip/ZipException;", "invalid CEN header (bad signature)");
+        return Value::Bits(header->Read32(8) | (uint64_t{header->Read32(28)} << 32));
+      });
   cl.AddBootNative("Ljava/util/zip/ZipFile;", "readEmbeddedEntryHeader",
       "(Ljava/util/zip/ZipEntry;Ljava/nio/ByteBuffer;I)Z", [](Runtime& vm, Object*, Values args) {
-        const auto directory = vm.DirectBuffer(args[1].ref());
-        const auto position = size_t(static_cast<uint32_t>(args[2].i()));
-        std::array<uint8_t, 46> header;
-        if (!directory || position > directory->capacity || header.size() > directory->capacity - position ||
-            !(*directory->backing)->Read(directory->offset + position, header)) return Value{};
-        const auto u16 = [&](size_t offset) {
-          return uint32_t{header[offset]} | (uint32_t{header[offset + 1]} << 8);
-        };
-        const auto u32 = [&](size_t offset) { return u16(offset) | (u16(offset + 2) << 16); };
+        const auto header = ReadZipDirectoryHeader(vm, args[1].ref(), static_cast<uint32_t>(args[2].i()));
+        if (!header) return Value{};
         auto& entry = vm.NonNull(args[0].ref());
         const auto write = [&](const char* name, const char* signature, Value value) {
           entry.fields[vm.linker.FindField(*entry.type, name, signature, false).slot] = value;
         };
-        write("flag", "I", Value::Int(u16(8)));
-        write("method", "I", Value::Int(u16(10)));
-        write("xdostime", "J", Value::Long(u32(12)));
-        write("crc", "J", Value::Long(u32(16)));
-        write("csize", "J", Value::Long(u32(20)));
-        write("size", "J", Value::Long(u32(24)));
+        write("flag", "I", Value::Int(header->Read16(8)));
+        write("method", "I", Value::Int(header->Read16(10)));
+        write("xdostime", "J", Value::Long(header->Read32(12)));
+        write("crc", "J", Value::Long(header->Read32(16)));
+        write("csize", "J", Value::Long(header->Read32(20)));
+        write("size", "J", Value::Long(header->Read32(24)));
         constexpr uint8_t unix_attributes = 3;
-        if (header[5] == unix_attributes) write("extraAttributes", "I", Value::Int(u16(40)));
+        if (header->bytes[5] == unix_attributes) write("extraAttributes", "I", Value::Int(header->Read16(40)));
         return Value::Int(true);
       });
   for (std::string_view operation : {"stat", "lstat"}) {

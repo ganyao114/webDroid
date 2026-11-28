@@ -1,0 +1,2336 @@
+--- a/frameworks/base/graphics/java/android/graphics/Picture.java
++++ b/frameworks/base/graphics/java/android/graphics/Picture.java
+@@ -98,6 +98,10 @@
+      */
+     @NonNull
+     public Canvas beginRecording(int width, int height) {
++        return beginRecording(width, height, null);
++    }
++
++    Canvas beginRecording(int width, int height, RenderNode node) {
+         verifyValid();
+         if (mRecordingCanvas != null) {
+             throw new IllegalStateException("Picture already recording, must call #endRecording()");
+@@ -105,7 +109,8 @@
+         Bitmap bitmap = width > 0 && height > 0
+                 ? Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) : null;
+         if (bitmap != null) bitmap.setDensity(Bitmap.DENSITY_NONE);
+-        mRecordingCanvas = new PictureCanvas(this, bitmap);
++        mRecordingCanvas = node == null ? new PictureCanvas(this, bitmap)
++                : new RecordingCanvas(node, this, bitmap, width, height);
+         mBitmap = bitmap;
+         mWidth = Math.max(0, width);
+         mHeight = Math.max(0, height);
+@@ -186,7 +191,11 @@
+                     + " require hardware acceleration");
+         }
+         java.util.Objects.requireNonNull(canvas);
+-        if (mBitmap != null) canvas.drawBitmap(mBitmap, 0.0f, 0.0f, null);
++        drawBitmap(canvas, null);
++    }
++
++    void drawBitmap(Canvas canvas, Paint paint) {
++        if (mBitmap != null) canvas.drawBitmap(mBitmap, 0.0f, 0.0f, paint);
+     }
+ 
+     /**
+@@ -226,7 +235,7 @@
+         throw new UnsupportedOperationException("Picture stream format is unavailable");
+     }
+ 
+-    private static class PictureCanvas extends Canvas {
++    static class PictureCanvas extends Canvas {
+         private final Picture mPicture;
+         boolean mUsesHwFeature;
+ 
+--- a/frameworks/base/graphics/java/android/graphics/Canvas.java
++++ b/frameworks/base/graphics/java/android/graphics/Canvas.java
+@@ -2440,15 +2440,13 @@
+     }
+ 
+     /**
+-     * Draws the given RenderNode. This is only supported in hardware rendering, which can be
+-     * verified by asserting that {@link #isHardwareAccelerated()} is true. If
+-     * {@link #isHardwareAccelerated()} is false then this throws an exception.
++     * Draws the recorded contents of the given RenderNode.
+      *
+      * See {@link RenderNode} for more information on what a RenderNode is and how to use it.
+      *
+      * @param renderNode The RenderNode to draw, must be non-null.
+      */
+     public void drawRenderNode(@NonNull RenderNode renderNode) {
+-        throw new IllegalArgumentException("Software rendering doesn't support drawRenderNode");
++        java.util.Objects.requireNonNull(renderNode).draw(this);
+     }
+ }
+--- a/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
++++ b/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
+@@ -16,98 +16,37 @@
+ 
+ package android.graphics;
+ 
+-import android.annotation.ColorInt;
+-import android.annotation.NonNull;
+-import android.os.SystemProperties;
+-import android.util.Pools.SynchronizedPool;
++/**
++ * A Canvas that records a RenderNode's drawing into an embedded Picture.
++ * Its recording ends when the node publishes the new display list.
++ */
++public final class RecordingCanvas extends Picture.PictureCanvas {
++    private RenderNode mNode;
++    private final int mWidth;
++    private final int mHeight;
+ 
+-import dalvik.annotation.optimization.CriticalNative;
+-
+-/**
+- * A Canvas implementation that records view system drawing operations for deferred rendering.
+- * This is used in combination with RenderNode. This class keeps a list of all the Paint and
+- * Bitmap objects that it draws, preventing the backing memory of Bitmaps from being released while
+- * the RecordingCanvas is still holding a native reference to the memory.
+- *
+- * This is obtained by calling {@link RenderNode#beginRecording()} and is valid until the matching
+- * {@link RenderNode#endRecording()} is called. It must not be retained beyond that as it is
+- * internally reused.
+- */
+-@android.ravenwood.annotation.RavenwoodKeepWholeClass
+-public final class RecordingCanvas extends BaseRecordingCanvas {
+-    // The recording canvas pool should be large enough to handle a deeply nested
+-    // view hierarchy because display lists are generated recursively.
+-    private static final int POOL_LIMIT = 25;
+-
+-    /** @hide */
+-    private static int getPanelFrameSize() {
+-        final int DefaultSize = 150 * 1024 * 1024; // 150 MB;
+-        return Math.max(SystemProperties.getInt("ro.hwui.max_texture_allocation_size", DefaultSize),
+-                DefaultSize);
++    RecordingCanvas(RenderNode node, Picture picture, Bitmap bitmap, int width, int height) {
++        super(picture, bitmap);
++        mNode = node;
++        mWidth = Math.max(0, width);
++        mHeight = Math.max(0, height);
+     }
+ 
+-    /** @hide */
+-    public static final int MAX_BITMAP_SIZE = getPanelFrameSize();
+-
+-    private static final SynchronizedPool<RecordingCanvas> sPool =
+-            new SynchronizedPool<>(POOL_LIMIT);
+-
+-    /**
+-     * TODO: Temporarily exposed for RenderNodeAnimator(Set)
+-     * @hide */
+-    public RenderNode mNode;
+-    private int mWidth;
+-    private int mHeight;
+-
+-    /*package*/
+-    static RecordingCanvas obtain(@NonNull RenderNode node, int width, int height) {
+-        if (node == null) throw new IllegalArgumentException("node cannot be null");
+-        RecordingCanvas canvas = sPool.acquire();
+-        if (canvas == null) {
+-            canvas = new RecordingCanvas(node, width, height);
+-        } else {
+-            nResetDisplayListCanvas(canvas.mNativeCanvasWrapper, node.mNativeRenderNode,
+-                    width, height);
+-        }
+-        canvas.mNode = node;
+-        canvas.mWidth = width;
+-        canvas.mHeight = height;
+-        return canvas;
+-    }
+-
+-    /*package*/
+-    void recycle() {
++    @Override
++    void detach() {
++        restoreToCount(1);
+         mNode = null;
+-        sPool.release(this);
+-    }
+-
+-    /*package*/
+-    void finishRecording(RenderNode node) {
+-        nFinishRecording(mNativeCanvasWrapper, node.mNativeRenderNode);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Constructors
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    private RecordingCanvas(@NonNull RenderNode node, int width, int height) {
+-        super(nCreateDisplayListCanvas(node.mNativeRenderNode, width, height));
+-        mDensity = 0; // disable bitmap density scaling
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Canvas management
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-
+-    @Override
+-    public void setDensity(int density) {
+-        // drop silently, since RecordingCanvas doesn't perform density scaling
++        super.detach();
+     }
+ 
+     @Override
+     public boolean isHardwareAccelerated() {
+-        return true;
++        return mNode != null;
++    }
++
++    @Override
++    public void setDensity(int density) {
++        // Recording uses pixel coordinates without density scaling.
+     }
+ 
+     @Override
+@@ -131,171 +70,10 @@
+     }
+ 
+     @Override
+-    public int getMaximumBitmapWidth() {
+-        return nGetMaximumTextureWidth();
++    public void drawRenderNode(RenderNode node) {
++        if (mNode == node) {
++            throw new IllegalArgumentException("Cannot draw a RenderNode into its recording canvas");
++        }
++        super.drawRenderNode(node);
+     }
+-
+-    @Override
+-    public int getMaximumBitmapHeight() {
+-        return nGetMaximumTextureHeight();
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Setup
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    @Override
+-    public void enableZ() {
+-        nEnableZ(mNativeCanvasWrapper, true);
+-    }
+-
+-    @Override
+-    public void disableZ() {
+-        nEnableZ(mNativeCanvasWrapper, false);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // WebView
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    /**
+-     * Calls the provided functor that was created via WebViewFunctor_create()
+-     * @hide
+-     */
+-    public void drawWebViewFunctor(int functor) {
+-        nDrawWebViewFunctor(mNativeCanvasWrapper, functor);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Display list
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    /**
+-     * Draws the specified display list onto this canvas.
+-     *
+-     * @param renderNode The RenderNode to draw.
+-     */
+-    @Override
+-    public void drawRenderNode(@NonNull RenderNode renderNode) {
+-        nDrawRenderNode(mNativeCanvasWrapper, renderNode.mNativeRenderNode);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Hardware layer
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    /**
+-     * Draws the specified layer onto this canvas.
+-     *
+-     * @param layer The layer to composite on this canvas
+-     * @hide TODO: Make this a SystemApi for b/155905258
+-     */
+-    public void drawTextureLayer(@NonNull TextureLayer layer) {
+-        nDrawTextureLayer(mNativeCanvasWrapper, layer.getLayerHandle());
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Drawing
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    /**
+-     * Draws a circle
+-     *
+-     * @param cx
+-     * @param cy
+-     * @param radius
+-     * @param paint
+-     *
+-     * @hide
+-     */
+-    public void drawCircle(CanvasProperty<Float> cx, CanvasProperty<Float> cy,
+-            CanvasProperty<Float> radius, CanvasProperty<Paint> paint) {
+-        nDrawCircle(mNativeCanvasWrapper, cx.getNativeContainer(), cy.getNativeContainer(),
+-                radius.getNativeContainer(), paint.getNativeContainer());
+-    }
+-
+-    /**
+-     * Draws a ripple
+-     *
+-     * @param cx
+-     * @param cy
+-     * @param radius
+-     * @param paint
+-     * @param progress
+-     * @param shader
+-     *
+-     * @hide
+-     */
+-    public void drawRipple(CanvasProperty<Float> cx, CanvasProperty<Float> cy,
+-            CanvasProperty<Float> radius, CanvasProperty<Paint> paint,
+-            CanvasProperty<Float> progress, CanvasProperty<Float> turbulencePhase,
+-            @ColorInt int color, RuntimeShader shader) {
+-        nDrawRipple(mNativeCanvasWrapper, cx.getNativeContainer(), cy.getNativeContainer(),
+-                radius.getNativeContainer(), paint.getNativeContainer(),
+-                progress.getNativeContainer(), turbulencePhase.getNativeContainer(),
+-                color, shader.getNativeShaderBuilder());
+-    }
+-
+-    /**
+-     * Draws a round rect
+-     *
+-     * @param left
+-     * @param top
+-     * @param right
+-     * @param bottom
+-     * @param rx
+-     * @param ry
+-     * @param paint
+-     *
+-     * @hide
+-     */
+-    public void drawRoundRect(CanvasProperty<Float> left, CanvasProperty<Float> top,
+-            CanvasProperty<Float> right, CanvasProperty<Float> bottom, CanvasProperty<Float> rx,
+-            CanvasProperty<Float> ry, CanvasProperty<Paint> paint) {
+-        nDrawRoundRect(mNativeCanvasWrapper, left.getNativeContainer(), top.getNativeContainer(),
+-                right.getNativeContainer(), bottom.getNativeContainer(),
+-                rx.getNativeContainer(), ry.getNativeContainer(),
+-                paint.getNativeContainer());
+-    }
+-
+-    /** @hide */
+-    @Override
+-    protected void throwIfCannotDraw(Bitmap bitmap) {
+-        super.throwIfCannotDraw(bitmap);
+-        int bitmapSize = bitmap.getByteCount();
+-        if (bitmap.getConfig() != Bitmap.Config.HARDWARE && bitmapSize > MAX_BITMAP_SIZE) {
+-            throw new RuntimeException(
+-                    "Canvas: trying to draw too large(" + bitmapSize + "bytes) bitmap.");
+-        }
+-    }
+-
+-
+-    // ------------------ Critical JNI ------------------------
+-
+-    @CriticalNative
+-    private static native long nCreateDisplayListCanvas(long node, int width, int height);
+-    @CriticalNative
+-    private static native void nResetDisplayListCanvas(long canvas, long node,
+-            int width, int height);
+-    private static native int nGetMaximumTextureWidth();
+-    private static native int nGetMaximumTextureHeight();
+-    @CriticalNative
+-    private static native void nEnableZ(long renderer, boolean enableZ);
+-    @CriticalNative
+-    private static native void nFinishRecording(long renderer, long renderNode);
+-    @CriticalNative
+-    private static native void nDrawRenderNode(long renderer, long renderNode);
+-    @CriticalNative
+-    private static native void nDrawTextureLayer(long renderer, long layer);
+-    @CriticalNative
+-    private static native void nDrawCircle(long renderer, long propCx,
+-            long propCy, long propRadius, long propPaint);
+-    @CriticalNative
+-    private static native void nDrawRipple(long renderer, long propCx, long propCy, long propRadius,
+-            long propPaint, long propProgress, long turbulencePhase, int color, long runtimeEffect);
+-    @CriticalNative
+-    private static native void nDrawRoundRect(long renderer, long propLeft, long propTop,
+-            long propRight, long propBottom, long propRx, long propRy, long propPaint);
+-    @CriticalNative
+-    private static native void nDrawWebViewFunctor(long canvas, int functor);
+ }
+--- a/frameworks/base/graphics/java/android/graphics/RenderNode.java
++++ b/frameworks/base/graphics/java/android/graphics/RenderNode.java
+@@ -16,27 +16,17 @@
+ 
+ package android.graphics;
+ 
+-import android.animation.Animator;
+ import android.annotation.BytesLong;
+ import android.annotation.ColorInt;
+ import android.annotation.FloatRange;
+ import android.annotation.IntDef;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+-import android.graphics.animation.RenderNodeAnimator;
+-import android.view.NativeVectorDrawableAnimator;
+ import android.view.Surface;
+ import android.view.View;
+ 
+-import com.android.internal.util.ArrayUtils;
+-
+-import dalvik.annotation.optimization.CriticalNative;
+-
+-import libcore.util.NativeAllocationRegistry;
+-
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+-import java.lang.ref.WeakReference;
+ 
+ /**
+  * <p>RenderNode is used to build hardware accelerated rendering hierarchies. Each RenderNode
+@@ -195,273 +185,52 @@
+ @android.ravenwood.annotation.RavenwoodKeepWholeClass
+ public final class RenderNode {
+ 
+-    // Use a Holder to allow static initialization in the boot image.
+-    private static class NoImagePreloadHolder {
+-        public static final NativeAllocationRegistry sRegistry =
+-                NativeAllocationRegistry.createMalloced(
+-                RenderNode.class.getClassLoader(), nGetNativeFinalizer());
+-    }
+-
+-    /**
+-     * Not for general use; use only if you are ThreadedRenderer or RecordingCanvas.
+-     *
+-     * @hide
+-     */
+-    public final long mNativeRenderNode;
+-    private final AnimationHost mAnimationHost;
++    private static long sNextId = 1;
++
++    private static synchronized long nextId() {
++        return sNextId++;
++    }
++
++    private final long mId = nextId();
++    private final String mName;
++    private final Rect mBounds = new Rect();
++    private Picture mDisplayList;
++    private Picture mRecording;
+     private RecordingCanvas mCurrentRecordingCanvas;
+-
+-    // Will be null if not currently registered
+-    @Nullable
+-    private CompositePositionUpdateListener mCompositePositionUpdateListener;
+-
+-    /**
+-     * Creates a new RenderNode that can be used to record batches of
+-     * drawing operations, and store / apply render properties when drawn.
+-     *
+-     * @param name The name of the RenderNode, used for debugging purpose. May be null.
++    private Rect mClip;
++    private Outline mOutline;
++    private Matrix mStaticMatrix;
++    private Matrix mAnimationMatrix;
++    private Paint mLayerPaint;
++    private boolean mUseCompositingLayer;
++    private boolean mClipToBounds = true;
++    private boolean mClipToOutline;
++    private boolean mHasOverlappingRendering;
++    private boolean mForceDarkAllowed = true;
++    private boolean mPivotExplicitlySet;
++    private float mAlpha = 1.0f;
++    private float mElevation;
++    private float mTranslationX;
++    private float mTranslationY;
++    private float mTranslationZ;
++    private float mRotationX;
++    private float mRotationY;
++    private float mRotationZ;
++    private float mScaleX = 1.0f;
++    private float mScaleY = 1.0f;
++    private float mPivotX;
++    private float mPivotY;
++    private float mCameraDistance = 8.0f * 72.0f;
++    private int mSpotShadowColor = Color.BLACK;
++    private int mAmbientShadowColor = Color.BLACK;
++
++    /**
++     * Creates a node that records drawing operations and applies properties when drawn.
++     *
++     * @param name A name for debugging. May be null.
+      */
+     public RenderNode(@Nullable String name) {
+-        this(name, null);
+-    }
+-
+-    private RenderNode(String name, AnimationHost animationHost) {
+-        mNativeRenderNode = nCreate(name);
+-        NoImagePreloadHolder.sRegistry.registerNativeAllocation(this, mNativeRenderNode);
+-        mAnimationHost = animationHost;
+-    }
+-
+-    /**
+-     * @see RenderNode#adopt(long)
+-     */
+-    private RenderNode(long nativePtr) {
+-        mNativeRenderNode = nativePtr;
+-        NoImagePreloadHolder.sRegistry.registerNativeAllocation(this, mNativeRenderNode);
+-        mAnimationHost = null;
+-    }
+-
+-    /** @hide */
+-    public static RenderNode create(String name, @Nullable AnimationHost animationHost) {
+-        return new RenderNode(name, animationHost);
+-    }
+-
+-    /**
+-     * Adopts an existing native render node.
+-     *
+-     * Note: This will *NOT* incRef() on the native object, however it will
+-     * decRef() when it is destroyed. The caller should have already incRef'd it
+-     *
+-     * @hide
+-     */
+-    public static RenderNode adopt(long nativePtr) {
+-        return new RenderNode(nativePtr);
+-    }
+-
+-    /**
+-     * Listens for RenderNode position updates for synchronous window movement.
+-     *
+-     * This is not suitable for generic position listening, it is only designed & intended
+-     * for use by things which require external position events like SurfaceView, PopupWindow, etc..
+-     *
+-     * @hide
+-     */
+-    public interface PositionUpdateListener {
+-        /**
+-         * Called by native by a Rendering Worker thread to update window position
+-         *
+-         * @hide
+-         */
+-        void positionChanged(long frameNumber, int left, int top, int right, int bottom);
+-
+-        /**
+-         * Called by native by a Rendering Worker thread to update window position; includes
+-         * the local rect that represents the clipped area of the RenderNode's bounds.
+-         *
+-         * @hide
+-         */
+-        default void positionChanged(long frameNumber, int left, int top, int right, int bottom,
+-                int clipLeft, int clipTop, int clipRight, int clipBottom,
+-                int nodeWidth, int nodeHeight, boolean shouldDisableClip) {
+-            positionChanged(frameNumber, left, top, right, bottom);
+-        }
+-
+-        /**
+-         * Called by JNI
+-         *
+-         * @hide */
+-        static boolean callPositionChanged(WeakReference<PositionUpdateListener> weakListener,
+-                long frameNumber, int left, int top, int right, int bottom) {
+-            final PositionUpdateListener listener = weakListener.get();
+-            if (listener != null) {
+-                listener.positionChanged(frameNumber, left, top, right, bottom);
+-                return true;
+-            } else {
+-                return false;
+-            }
+-        }
+-
+-        /**
+-         * Called by JNI
+-         *
+-         * @hide */
+-        static boolean callPositionChanged2(WeakReference<PositionUpdateListener> weakListener,
+-                long frameNumber, int left, int top, int right, int bottom,
+-                int clipLeft, int clipTop, int clipRight, int clipBottom,
+-                int nodeWidth, int nodeHeight, boolean shouldDisableClip) {
+-            final PositionUpdateListener listener = weakListener.get();
+-            if (listener != null) {
+-                listener.positionChanged(frameNumber, left, top, right, bottom, clipLeft,
+-                        clipTop, clipRight, clipBottom, nodeWidth, nodeHeight, shouldDisableClip);
+-                return true;
+-            } else {
+-                return false;
+-            }
+-        }
+-
+-        /**
+-         * Call to apply a stretch effect to any child SurfaceControl layers
+-         *
+-         * TODO: Fold this into positionChanged & have HWUI do the ASurfaceControl calls?
+-         *   (njawad) update to consume different stretch parameters for horizontal/vertical stretch
+-         *   to ensure SkiaGLRenderEngine can also apply the same stretch to a surface
+-         *
+-         * @hide
+-         */
+-        default void applyStretch(long frameNumber, float width, float height,
+-                float vecX, float vecY,
+-                float maxStretchX, float maxStretchY, float childRelativeLeft,
+-                float childRelativeTop, float childRelativeRight, float childRelativeBottom) { }
+-
+-        /**
+-         * Called by JNI
+-         *
+-         * @hide */
+-        static boolean callApplyStretch(WeakReference<PositionUpdateListener> weakListener,
+-                long frameNumber, float width, float height,
+-                float vecX, float vecY,
+-                float maxStretchX, float maxStretchY, float childRelativeLeft,
+-                float childRelativeTop, float childRelativeRight, float childRelativeBottom) {
+-            final PositionUpdateListener listener = weakListener.get();
+-            if (listener != null) {
+-                listener.applyStretch(frameNumber, width, height, vecX, vecY, maxStretchX,
+-                        maxStretchY, childRelativeLeft, childRelativeTop, childRelativeRight,
+-                        childRelativeBottom);
+-                return true;
+-            } else {
+-                return false;
+-            }
+-        }
+-
+-        /**
+-         * Called by native on RenderThread to notify that the view is no longer in the
+-         * draw tree. UI thread is blocked at this point.
+-         *
+-         * @hide
+-         */
+-        void positionLost(long frameNumber);
+-
+-        /**
+-         * Called by JNI
+-         *
+-         * @hide */
+-        static boolean callPositionLost(WeakReference<PositionUpdateListener> weakListener,
+-                long frameNumber) {
+-            final PositionUpdateListener listener = weakListener.get();
+-            if (listener != null) {
+-                listener.positionLost(frameNumber);
+-                return true;
+-            } else {
+-                return false;
+-            }
+-        }
+-
+-    }
+-
+-    private static final class CompositePositionUpdateListener implements PositionUpdateListener {
+-        private final PositionUpdateListener[] mListeners;
+-        private static final PositionUpdateListener[] sEmpty = new PositionUpdateListener[0];
+-
+-        CompositePositionUpdateListener(PositionUpdateListener... listeners) {
+-            mListeners = listeners != null ? listeners : sEmpty;
+-        }
+-
+-        public CompositePositionUpdateListener with(PositionUpdateListener listener) {
+-            return new CompositePositionUpdateListener(
+-                    ArrayUtils.appendElement(PositionUpdateListener.class, mListeners, listener));
+-        }
+-
+-        public CompositePositionUpdateListener without(PositionUpdateListener listener) {
+-            return new CompositePositionUpdateListener(
+-                    ArrayUtils.removeElement(PositionUpdateListener.class, mListeners, listener));
+-        }
+-
+-        @Override
+-        public void positionChanged(long frameNumber, int left, int top, int right, int bottom) {
+-            for (PositionUpdateListener pul : mListeners) {
+-                pul.positionChanged(frameNumber, left, top, right, bottom);
+-            }
+-        }
+-
+-        @Override
+-        public void positionChanged(long frameNumber, int left, int top, int right, int bottom,
+-                int clipLeft, int clipTop, int clipRight, int clipBottom,
+-                int nodeWidth, int nodeHeight, boolean shouldDisableClip) {
+-            for (PositionUpdateListener pul : mListeners) {
+-                pul.positionChanged(frameNumber, left, top, right, bottom, clipLeft, clipTop,
+-                        clipRight, clipBottom, nodeWidth, nodeHeight, shouldDisableClip);
+-            }
+-        }
+-
+-        @Override
+-        public void positionLost(long frameNumber) {
+-            for (PositionUpdateListener pul : mListeners) {
+-                pul.positionLost(frameNumber);
+-            }
+-        }
+-
+-        @Override
+-        public void applyStretch(long frameNumber, float width, float height,
+-                float vecX, float vecY, float maxStretchX, float maxStretchY, float childRelativeLeft,
+-                float childRelativeTop, float childRelativeRight, float childRelativeBottom) {
+-            for (PositionUpdateListener pul : mListeners) {
+-                pul.applyStretch(frameNumber, width, height, vecX, vecY, maxStretchX,
+-                        maxStretchY, childRelativeLeft, childRelativeTop, childRelativeRight,
+-                        childRelativeBottom);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * Enable callbacks for position changes. Call only from the UI thread or with
+-     * external synchronization.
+-     *
+-     * @hide
+-     */
+-    public void addPositionUpdateListener(@NonNull PositionUpdateListener listener) {
+-        CompositePositionUpdateListener comp = mCompositePositionUpdateListener;
+-        if (comp == null) {
+-            comp = new CompositePositionUpdateListener(listener);
+-        } else {
+-            comp = comp.with(listener);
+-        }
+-        mCompositePositionUpdateListener = comp;
+-        nRequestPositionUpdates(mNativeRenderNode, new WeakReference<>(comp));
+-    }
+-
+-    /**
+-     * Disable a callback for position changes. Call only from the UI thread or with
+-     * external synchronization.
+-     *
+-     * @param listener Callback to remove
+-     * @hide
+-     */
+-    public void removePositionUpdateListener(@NonNull PositionUpdateListener listener) {
+-        CompositePositionUpdateListener comp = mCompositePositionUpdateListener;
+-        if (comp != null) {
+-            comp = comp.without(listener);
+-            mCompositePositionUpdateListener = comp;
+-            nRequestPositionUpdates(mNativeRenderNode, new WeakReference<>(comp));
+-        }
++        mName = name;
+     }
+ 
+     /**
+@@ -488,7 +257,9 @@
+             throw new IllegalStateException(
+                     "Recording currently in progress - missing #endRecording() call?");
+         }
+-        mCurrentRecordingCanvas = RecordingCanvas.obtain(this, width, height);
++        Picture picture = new Picture();
++        mCurrentRecordingCanvas = (RecordingCanvas) picture.beginRecording(width, height, this);
++        mRecording = picture;
+         return mCurrentRecordingCanvas;
+     }
+ 
+@@ -504,7 +275,7 @@
+      * @see #hasDisplayList()
+      */
+     public @NonNull RecordingCanvas beginRecording() {
+-        return beginRecording(nGetWidth(mNativeRenderNode), nGetHeight(mNativeRenderNode));
++        return beginRecording(getWidth(), getHeight());
+     }
+ 
+     /**
+@@ -517,13 +288,12 @@
+      */
+     public void endRecording() {
+         if (mCurrentRecordingCanvas == null) {
+-            throw new IllegalStateException(
+-                    "No recording in progress, forgot to call #beginRecording()?");
++            throw new IllegalStateException("No recording in progress");
+         }
+-        RecordingCanvas canvas = mCurrentRecordingCanvas;
++        mRecording.endRecording();
++        mDisplayList = mRecording;
++        mRecording = null;
+         mCurrentRecordingCanvas = null;
+-        canvas.finishRecording(this);
+-        canvas.recycle();
+     }
+ 
+     /**
+@@ -553,7 +323,7 @@
+      * obsolete resources after related resources are gone.
+      */
+     public void discardDisplayList() {
+-        nDiscardDisplayList(mNativeRenderNode);
++        mDisplayList = null;
+     }
+ 
+     /**
+@@ -572,7 +342,7 @@
+      * @return boolean true if this RenderNode has a display list, false otherwise.
+      */
+     public boolean hasDisplayList() {
+-        return nIsValid(mNativeRenderNode);
++        return mDisplayList != null;
+     }
+ 
+     ///////////////////////////////////////////////////////////////////////////
+@@ -587,7 +357,8 @@
+      * @return true if the RenderNode has an identity transform, false otherwise
+      */
+     public boolean hasIdentityMatrix() {
+-        return nHasIdentityMatrix(mNativeRenderNode);
++        return mTranslationX == 0 && mTranslationY == 0 && mRotationX == 0
++                && mRotationY == 0 && mRotationZ == 0 && mScaleX == 1 && mScaleY == 1;
+     }
+ 
+     /**
+@@ -596,7 +367,30 @@
+      * @param outMatrix The matrix to store the transform of the RenderNode
+      */
+     public void getMatrix(@NonNull Matrix outMatrix) {
+-        nGetTransformMatrix(mNativeRenderNode, outMatrix.ni());
++        outMatrix.reset();
++        if (hasIdentityMatrix()) return;
++        final float pivotX = getPivotX();
++        final float pivotY = getPivotY();
++        if (mRotationX == 0 && mRotationY == 0) {
++            outMatrix.setScale(mScaleX, mScaleY, pivotX, pivotY);
++            outMatrix.postRotate(mRotationZ, pivotX, pivotY);
++        } else {
++            // Project the transformed XY plane onto the canvas.
++            final double x = Math.toRadians(mRotationX);
++            final double y = Math.toRadians(mRotationY);
++            final double z = Math.toRadians(mRotationZ);
++            final double sx = Math.sin(x), sy = Math.sin(y), sz = Math.sin(z);
++            final double cx = Math.cos(x), cy = Math.cos(y), cz = Math.cos(z);
++            final double distance = Math.max(mCameraDistance, Float.MIN_NORMAL);
++            outMatrix.setValues(new float[] {
++                (float) (cz * cy * mScaleX), (float) ((cz * sy * sx - sz * cx) * mScaleY), 0,
++                (float) (sz * cy * mScaleX), (float) ((sz * sy * sx + cz * cx) * mScaleY), 0,
++                (float) (sy * mScaleX / distance), (float) (-cy * sx * mScaleY / distance), 1
++            });
++            outMatrix.preTranslate(-pivotX, -pivotY);
++            outMatrix.postTranslate(pivotX, pivotY);
++        }
++        outMatrix.postTranslate(mTranslationX, mTranslationY);
+     }
+ 
+     /**
+@@ -606,7 +400,8 @@
+      * @param outMatrix The matrix to store the inverse transform of the RenderNode
+      */
+     public void getInverseMatrix(@NonNull Matrix outMatrix) {
+-        nGetInverseTransformMatrix(mNativeRenderNode, outMatrix.ni());
++        getMatrix(outMatrix);
++        if (!outMatrix.invert(outMatrix)) outMatrix.reset();
+     }
+ 
+     ///////////////////////////////////////////////////////////////////////////
+@@ -619,7 +414,7 @@
+      */
+     @Deprecated
+     public boolean setLayerType(int layerType) {
+-        return nSetLayerType(mNativeRenderNode, layerType);
++        return setUseCompositingLayer(layerType != 0, mLayerPaint);
+     }
+ 
+     /**
+@@ -628,7 +423,7 @@
+      */
+     @Deprecated
+     public boolean setLayerPaint(@Nullable Paint paint) {
+-        return nSetLayerPaint(mNativeRenderNode, paint != null ? paint.getNativeInstance() : 0);
++        return setUseCompositingLayer(mUseCompositingLayer, paint);
+     }
+ 
+     /**
+@@ -654,10 +449,12 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setUseCompositingLayer(boolean forceToLayer, @Nullable Paint paint) {
+-        boolean didChange = nSetLayerType(mNativeRenderNode, forceToLayer ? 2 : 0);
+-        didChange |= nSetLayerPaint(mNativeRenderNode,
+-                paint != null ? paint.getNativeInstance() : 0);
+-        return didChange;
++        if (mUseCompositingLayer == forceToLayer && mLayerPaint == null && paint == null) {
++            return false;
++        }
++        mUseCompositingLayer = forceToLayer;
++        mLayerPaint = paint == null ? null : new Paint(paint);
++        return true;
+     }
+ 
+     /**
+@@ -668,7 +465,7 @@
+      * @return true if a compositing layer is forced, false otherwise
+      */
+     public boolean getUseCompositingLayer() {
+-        return nGetLayerType(mNativeRenderNode) != 0;
++        return mUseCompositingLayer;
+     }
+ 
+     /**
+@@ -688,11 +485,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setClipRect(@Nullable Rect rect) {
+-        if (rect == null) {
+-            return nSetClipBoundsEmpty(mNativeRenderNode);
+-        } else {
+-            return nSetClipBounds(mNativeRenderNode, rect.left, rect.top, rect.right, rect.bottom);
+-        }
++        if (java.util.Objects.equals(mClip, rect)) return false;
++        mClip = rect == null ? null : new Rect(rect);
++        return true;
+     }
+ 
+     /**
+@@ -707,7 +502,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setClipToBounds(boolean clipToBounds) {
+-        return nSetClipToBounds(mNativeRenderNode, clipToBounds);
++        if (mClipToBounds == clipToBounds) return false;
++        mClipToBounds = clipToBounds;
++        return true;
+     }
+ 
+     /**
+@@ -717,65 +514,7 @@
+      * @return true if the render node clips to its bounds, false otherwise.
+      */
+     public boolean getClipToBounds() {
+-        return nGetClipToBounds(mNativeRenderNode);
+-    }
+-
+-    /**
+-     * <p>Sets whether the RenderNode should be drawn immediately after the
+-     * closest ancestor RenderNode containing a projection receiver.
+-     *
+-     * <p>The default is false, and the rendering of this node happens in the typical draw order.
+-     *
+-     * <p>If true, then at rendering time this rendernode will not be drawn in order with the
+-     * {@link Canvas#drawRenderNode(RenderNode)} command that drew this RenderNode, but instead
+-     * it will be re-positioned in the RenderNode tree to be drawn on the closet ancestor with a
+-     * child rendernode that has {@link #setProjectionReceiver(boolean)} as true.
+-     *
+-     * <p>The typical usage of this is to allow a child RenderNode to draw on a parent's background,
+-     * such as the platform's usage with {@link android.graphics.drawable.RippleDrawable}. Consider
+-     * the following structure, built out of which RenderNode called drawRenderNode on a different
+-     * RenderNode:
+-     *
+-     * <pre>
+-     *        +-------------+
+-     *        |RenderNode: P|
+-     *        +-+----------++
+-     *          |          |
+-     *          v          v
+-     *  +-------+-----+  +-+--------------+
+-     *  |RenderNode: C|  |RenderNode: P'BG|
+-     *  +-------+-----+  +----------------+
+-     *          |
+-     *          |
+-     * +--------+-------+
+-     * |RenderNode: C'BG|
+-     * +----------------+
+-     * </pre>
+-     *
+-     * If P'BG is a projection receiver, and C'BG is set to project backwards then C'BG will
+-     * behave as if it was drawn directly by P'BG instead of by C. This includes inheriting P'BG's
+-     * clip instead of C's clip.
+-     *
+-     * @param shouldProject true if the display list should be projected onto a
+-     *                      containing volume. Default is false.
+-     * @return True if the value changed, false if the new value was the same as the previous value.
+-     */
+-    public boolean setProjectBackwards(boolean shouldProject) {
+-        return nSetProjectBackwards(mNativeRenderNode, shouldProject);
+-    }
+-
+-    /**
+-     * Sets whether the RenderNode is a projection receiver. If true then this RenderNode's parent
+-     * should draw any descendant RenderNodes with ProjectBackwards=true directly on top of it.
+-     * Default value is false. See
+-     * {@link #setProjectBackwards(boolean)} for a description of what this entails.
+-     *
+-     * @param shouldReceive True if this RenderNode is a projection receiver, false otherwise.
+-     *                      Default is false.
+-     * @return True if the value changed, false if the new value was the same as the previous value.
+-     */
+-    public boolean setProjectionReceiver(boolean shouldReceive) {
+-        return nSetProjectionReceiver(mNativeRenderNode, shouldReceive);
++        return mClipToBounds;
+     }
+ 
+     /**
+@@ -790,56 +529,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setOutline(@Nullable Outline outline) {
+-        if (outline == null) {
+-            return nSetOutlineNone(mNativeRenderNode);
+-        }
+-
+-        switch (outline.mMode) {
+-            case Outline.MODE_EMPTY:
+-                return nSetOutlineEmpty(mNativeRenderNode);
+-            case Outline.MODE_ROUND_RECT:
+-                return nSetOutlineRoundRect(mNativeRenderNode,
+-                        outline.mRect.left, outline.mRect.top,
+-                        outline.mRect.right, outline.mRect.bottom,
+-                        outline.mRadius, outline.mAlpha);
+-            case Outline.MODE_PATH:
+-                return nSetOutlinePath(mNativeRenderNode, outline.mPath.mNativePath,
+-                        outline.mAlpha);
+-        }
+-
+-        throw new IllegalArgumentException("Unrecognized outline?");
+-    }
+-
+-    /** @hide */
+-    public boolean clearStretch() {
+-        return nClearStretch(mNativeRenderNode);
+-    }
+-
+-    /** @hide */
+-    public boolean stretch(float vecX, float vecY,
+-        float maxStretchAmountX, float maxStretchAmountY) {
+-        if (Float.isInfinite(vecX) || Float.isNaN(vecX)) {
+-            throw new IllegalArgumentException("vecX must be a finite, non-NaN value " + vecX);
+-        }
+-        if (Float.isInfinite(vecY) || Float.isNaN(vecY)) {
+-            throw new IllegalArgumentException("vecY must be a finite, non-NaN value " + vecY);
+-        }
+-
+-        if (maxStretchAmountX <= 0.0f) {
+-            throw new IllegalArgumentException(
+-                    "The max horizontal stretch amount must be >0, got " + maxStretchAmountX);
+-        }
+-        if (maxStretchAmountY <= 0.0f) {
+-            throw new IllegalArgumentException(
+-                    "The max vertical stretch amount must be >0, got " + maxStretchAmountY);
+-        }
+-        return nStretch(
+-                mNativeRenderNode,
+-                vecX,
+-                vecY,
+-                maxStretchAmountX,
+-                maxStretchAmountY
+-        );
++        if (outline == null && mOutline == null) return false;
++        mOutline = outline == null ? null : new Outline(outline);
++        return true;
+     }
+ 
+     /**
+@@ -851,7 +543,8 @@
+      * @return True if this RenderNode has a shadow, false otherwise
+      */
+     public boolean hasShadow() {
+-        return nHasShadow(mNativeRenderNode);
++        return mElevation + mTranslationZ > 0 && mAlpha > 0
++                && mOutline != null && !mOutline.isEmpty() && mOutline.getAlpha() > 0;
+     }
+ 
+     /**
+@@ -869,7 +562,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setSpotShadowColor(@ColorInt int color) {
+-        return nSetSpotShadowColor(mNativeRenderNode, color);
++        if (mSpotShadowColor == color) return false;
++        mSpotShadowColor = color;
++        return true;
+     }
+ 
+     /**
+@@ -877,7 +572,7 @@
+      * was set
+      */
+     public @ColorInt int getSpotShadowColor() {
+-        return nGetSpotShadowColor(mNativeRenderNode);
++        return mSpotShadowColor;
+     }
+ 
+     /**
+@@ -895,7 +590,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setAmbientShadowColor(@ColorInt int color) {
+-        return nSetAmbientShadowColor(mNativeRenderNode, color);
++        if (mAmbientShadowColor == color) return false;
++        mAmbientShadowColor = color;
++        return true;
+     }
+ 
+     /**
+@@ -903,7 +600,7 @@
+      * nothing was set
+      */
+     public @ColorInt int getAmbientShadowColor() {
+-        return nGetAmbientShadowColor(mNativeRenderNode);
++        return mAmbientShadowColor;
+     }
+ 
+     /**
+@@ -914,7 +611,9 @@
+      *         value.
+      */
+     public boolean setClipToOutline(boolean clipToOutline) {
+-        return nSetClipToOutline(mNativeRenderNode, clipToOutline);
++        if (mClipToOutline == clipToOutline) return false;
++        mClipToOutline = clipToOutline;
++        return true;
+     }
+ 
+     /**
+@@ -923,17 +622,7 @@
+      * @return True if this RenderNode clips to its outline, false otherwise
+      */
+     public boolean getClipToOutline() {
+-        return nGetClipToOutline(mNativeRenderNode);
+-    }
+-
+-    /**
+-     * Controls the RenderNode's circular reveal clip.
+-     *
+-     * @hide
+-     */
+-    public boolean setRevealClip(boolean shouldClip,
+-            float x, float y, float radius) {
+-        return nSetRevealClip(mNativeRenderNode, shouldClip, x, y, radius);
++        return mClipToOutline;
+     }
+ 
+     /**
+@@ -944,7 +633,9 @@
+      * @hide TODO Do we want this?
+      */
+     public boolean setStaticMatrix(Matrix matrix) {
+-        return nSetStaticMatrix(mNativeRenderNode, matrix.ni());
++        if (java.util.Objects.equals(mStaticMatrix, matrix)) return false;
++        mStaticMatrix = matrix == null ? null : new Matrix(matrix);
++        return true;
+     }
+ 
+     /**
+@@ -959,8 +650,9 @@
+      * @hide TODO Do we want this?
+      */
+     public boolean setAnimationMatrix(@Nullable Matrix matrix) {
+-        return nSetAnimationMatrix(mNativeRenderNode,
+-                (matrix != null) ? matrix.ni() : 0);
++        if (java.util.Objects.equals(mAnimationMatrix, matrix)) return false;
++        mAnimationMatrix = matrix == null ? null : new Matrix(matrix);
++        return true;
+     }
+ 
+     /**
+@@ -976,12 +668,7 @@
+      */
+     @Nullable
+     public Matrix getAnimationMatrix() {
+-        Matrix output = new Matrix();
+-        if (nGetAnimationMatrix(mNativeRenderNode, output.ni())) {
+-            return output;
+-        } else {
+-            return null;
+-        }
++        return mAnimationMatrix == null ? null : new Matrix(mAnimationMatrix);
+     }
+ 
+     /**
+@@ -993,7 +680,10 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setAlpha(float alpha) {
+-        return nSetAlpha(mNativeRenderNode, alpha);
++        alpha = Math.max(0.0f, Math.min(1.0f, alpha));
++        if (mAlpha == alpha) return false;
++        mAlpha = alpha;
++        return true;
+     }
+ 
+     /**
+@@ -1008,8 +698,8 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setRenderEffect(@Nullable RenderEffect renderEffect) {
+-        return nSetRenderEffect(mNativeRenderNode,
+-                renderEffect != null ? renderEffect.getNativeInstance() : 0);
++        if (renderEffect != null) throw new UnsupportedOperationException("RenderEffect");
++        return false;
+     }
+ 
+     /**
+@@ -1025,8 +715,8 @@
+      * @hide
+      */
+     public boolean setBackdropRenderEffect(@Nullable RenderEffect renderEffect) {
+-        return nSetBackdropRenderEffect(mNativeRenderNode,
+-                renderEffect != null ? renderEffect.getNativeInstance() : 0);
++        if (renderEffect != null) throw new UnsupportedOperationException("Backdrop RenderEffect");
++        return false;
+     }
+ 
+     /**
+@@ -1036,7 +726,7 @@
+      * @see #setAlpha(float)
+      */
+     public float getAlpha() {
+-        return nGetAlpha(mNativeRenderNode);
++        return mAlpha;
+     }
+ 
+     /**
+@@ -1050,49 +740,9 @@
+      * @see #hasOverlappingRendering()
+      */
+     public boolean setHasOverlappingRendering(boolean hasOverlappingRendering) {
+-        return nSetHasOverlappingRendering(mNativeRenderNode, hasOverlappingRendering);
+-    }
+-
+-    /**
+-     * Note: Constant values should match CanvasTransform.h UsageHint.
+-     * @hide
+-     */
+-    // LINT.IfChange(UsageHint)
+-    @IntDef({USAGE_UNKNOWN, USAGE_BACKGROUND, USAGE_NAVIGATION_BAR_BACKGROUND})
+-    // LINT.ThenChange(/libs/hwui/CanvasTransform.h:UsageHint)
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface UsageHint {
+-    }
+-
+-    /**
+-     * The default usage hint
+-     *
+-     * @hide
+-     */
+-    public static final int USAGE_UNKNOWN = 0;
+-
+-    /**
+-     * Usage is background content
+-     *
+-     * @hide
+-     */
+-    public static final int USAGE_BACKGROUND = 1;
+-
+-    /**
+-     * Usage is the navigation bar background
+-     *
+-     * @hide
+-     */
+-    public static final int USAGE_NAVIGATION_BAR_BACKGROUND = 4;
+-
+-    /**
+-     * Provides a hint on what this RenderNode's display list content contains. This hint is used
+-     * for automatic content transforms to improve accessibility or similar.
+-     *
+-     * @hide
+-     */
+-    public void setUsageHint(@UsageHint int usageHint) {
+-        nSetUsageHint(mNativeRenderNode, usageHint);
++        if (mHasOverlappingRendering == hasOverlappingRendering) return false;
++        mHasOverlappingRendering = hasOverlappingRendering;
++        return true;
+     }
+ 
+     /**
+@@ -1102,7 +752,7 @@
+      * @see #setHasOverlappingRendering(boolean)
+      */
+     public boolean hasOverlappingRendering() {
+-        return nHasOverlappingRendering(mNativeRenderNode);
++        return mHasOverlappingRendering;
+     }
+ 
+     /**
+@@ -1112,7 +762,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setElevation(float lift) {
+-        return nSetElevation(mNativeRenderNode, lift);
++        if (mElevation == lift) return false;
++        mElevation = lift;
++        return true;
+     }
+ 
+     /**
+@@ -1121,7 +773,7 @@
+      * @return The RenderNode's current elevation
+      */
+     public float getElevation() {
+-        return nGetElevation(mNativeRenderNode);
++        return mElevation;
+     }
+ 
+     /**
+@@ -1133,7 +785,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setTranslationX(float translationX) {
+-        return nSetTranslationX(mNativeRenderNode, translationX);
++        if (mTranslationX == translationX) return false;
++        mTranslationX = translationX;
++        return true;
+     }
+ 
+     /**
+@@ -1142,7 +796,7 @@
+      * @see #setTranslationX(float)
+      */
+     public float getTranslationX() {
+-        return nGetTranslationX(mNativeRenderNode);
++        return mTranslationX;
+     }
+ 
+     /**
+@@ -1154,7 +808,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setTranslationY(float translationY) {
+-        return nSetTranslationY(mNativeRenderNode, translationY);
++        if (mTranslationY == translationY) return false;
++        mTranslationY = translationY;
++        return true;
+     }
+ 
+     /**
+@@ -1163,7 +819,7 @@
+      * @see #setTranslationY(float)
+      */
+     public float getTranslationY() {
+-        return nGetTranslationY(mNativeRenderNode);
++        return mTranslationY;
+     }
+ 
+     /**
+@@ -1174,7 +830,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setTranslationZ(float translationZ) {
+-        return nSetTranslationZ(mNativeRenderNode, translationZ);
++        if (mTranslationZ == translationZ) return false;
++        mTranslationZ = translationZ;
++        return true;
+     }
+ 
+     /**
+@@ -1183,7 +841,7 @@
+      * @see #setTranslationZ(float)
+      */
+     public float getTranslationZ() {
+-        return nGetTranslationZ(mNativeRenderNode);
++        return mTranslationZ;
+     }
+ 
+     /**
+@@ -1195,7 +853,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setRotationZ(float rotation) {
+-        return nSetRotation(mNativeRenderNode, rotation);
++        if (mRotationZ == rotation) return false;
++        mRotationZ = rotation;
++        return true;
+     }
+ 
+     /**
+@@ -1204,7 +864,7 @@
+      * @see #setRotationZ(float)
+      */
+     public float getRotationZ() {
+-        return nGetRotation(mNativeRenderNode);
++        return mRotationZ;
+     }
+ 
+     /**
+@@ -1216,7 +876,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setRotationX(float rotationX) {
+-        return nSetRotationX(mNativeRenderNode, rotationX);
++        if (mRotationX == rotationX) return false;
++        mRotationX = rotationX;
++        return true;
+     }
+ 
+     /**
+@@ -1225,7 +887,7 @@
+      * @see #setRotationX(float)
+      */
+     public float getRotationX() {
+-        return nGetRotationX(mNativeRenderNode);
++        return mRotationX;
+     }
+ 
+     /**
+@@ -1237,7 +899,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setRotationY(float rotationY) {
+-        return nSetRotationY(mNativeRenderNode, rotationY);
++        if (mRotationY == rotationY) return false;
++        mRotationY = rotationY;
++        return true;
+     }
+ 
+     /**
+@@ -1246,7 +910,7 @@
+      * @see #setRotationY(float)
+      */
+     public float getRotationY() {
+-        return nGetRotationY(mNativeRenderNode);
++        return mRotationY;
+     }
+ 
+     /**
+@@ -1258,7 +922,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setScaleX(float scaleX) {
+-        return nSetScaleX(mNativeRenderNode, scaleX);
++        if (mScaleX == scaleX) return false;
++        mScaleX = scaleX;
++        return true;
+     }
+ 
+     /**
+@@ -1267,7 +933,7 @@
+      * @see #setScaleX(float)
+      */
+     public float getScaleX() {
+-        return nGetScaleX(mNativeRenderNode);
++        return mScaleX;
+     }
+ 
+     /**
+@@ -1279,7 +945,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setScaleY(float scaleY) {
+-        return nSetScaleY(mNativeRenderNode, scaleY);
++        if (mScaleY == scaleY) return false;
++        mScaleY = scaleY;
++        return true;
+     }
+ 
+     /**
+@@ -1288,7 +956,7 @@
+      * @see #setScaleY(float)
+      */
+     public float getScaleY() {
+-        return nGetScaleY(mNativeRenderNode);
++        return mScaleY;
+     }
+ 
+     /**
+@@ -1300,7 +968,11 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setPivotX(float pivotX) {
+-        return nSetPivotX(mNativeRenderNode, pivotX);
++        if (mPivotExplicitlySet && mPivotX == pivotX) return false;
++        mPivotY = getPivotY();
++        mPivotX = pivotX;
++        mPivotExplicitlySet = true;
++        return true;
+     }
+ 
+     /**
+@@ -1309,7 +981,7 @@
+      * @see #setPivotX(float)
+      */
+     public float getPivotX() {
+-        return nGetPivotX(mNativeRenderNode);
++        return mPivotExplicitlySet ? mPivotX : getWidth() * 0.5f;
+     }
+ 
+     /**
+@@ -1321,7 +993,11 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setPivotY(float pivotY) {
+-        return nSetPivotY(mNativeRenderNode, pivotY);
++        if (mPivotExplicitlySet && mPivotY == pivotY) return false;
++        mPivotX = getPivotX();
++        mPivotY = pivotY;
++        mPivotExplicitlySet = true;
++        return true;
+     }
+ 
+     /**
+@@ -1330,7 +1006,7 @@
+      * @see #setPivotY(float)
+      */
+     public float getPivotY() {
+-        return nGetPivotY(mNativeRenderNode);
++        return mPivotExplicitlySet ? mPivotY : getHeight() * 0.5f;
+     }
+ 
+     /**
+@@ -1339,7 +1015,7 @@
+      * of the RenderNode.
+      */
+     public boolean isPivotExplicitlySet() {
+-        return nIsPivotExplicitlySet(mNativeRenderNode);
++        return mPivotExplicitlySet;
+     }
+ 
+     /**
+@@ -1350,7 +1026,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean resetPivot() {
+-        return nResetPivot(mNativeRenderNode);
++        if (!mPivotExplicitlySet) return false;
++        mPivotExplicitlySet = false;
++        return true;
+     }
+ 
+     /**
+@@ -1381,11 +1059,11 @@
+     public boolean setCameraDistance(
+             @FloatRange(from = 0.0f, to = Float.MAX_VALUE) float distance) {
+         if (!Float.isFinite(distance) || distance < 0.0f) {
+-            throw new IllegalArgumentException("distance must be finite & positive, given="
+-                    + distance);
++            throw new IllegalArgumentException("distance must be finite and positive: " + distance);
+         }
+-        // Native actually wants this to be negative not positive, so we flip it.
+-        return nSetCameraDistance(mNativeRenderNode, -distance);
++        if (mCameraDistance == distance) return false;
++        mCameraDistance = distance;
++        return true;
+     }
+ 
+     /**
+@@ -1395,7 +1073,7 @@
+      * @see #setCameraDistance(float)
+      */
+     public @FloatRange(from = 0.0f, to = Float.MAX_VALUE) float getCameraDistance() {
+-        return -nGetCameraDistance(mNativeRenderNode);
++        return mCameraDistance;
+     }
+ 
+     /**
+@@ -1406,7 +1084,9 @@
+      * @hide
+      */
+     public boolean setLeft(int left) {
+-        return nSetLeft(mNativeRenderNode, left);
++        if (mBounds.left == left) return false;
++        mBounds.left = left;
++        return true;
+     }
+ 
+     /**
+@@ -1417,7 +1097,9 @@
+      * @hide
+      */
+     public boolean setTop(int top) {
+-        return nSetTop(mNativeRenderNode, top);
++        if (mBounds.top == top) return false;
++        mBounds.top = top;
++        return true;
+     }
+ 
+     /**
+@@ -1428,7 +1110,9 @@
+      * @hide
+      */
+     public boolean setRight(int right) {
+-        return nSetRight(mNativeRenderNode, right);
++        if (mBounds.right == right) return false;
++        mBounds.right = right;
++        return true;
+     }
+ 
+     /**
+@@ -1439,7 +1123,9 @@
+      * @hide
+      */
+     public boolean setBottom(int bottom) {
+-        return nSetBottom(mNativeRenderNode, bottom);
++        if (mBounds.bottom == bottom) return false;
++        mBounds.bottom = bottom;
++        return true;
+     }
+ 
+     /**
+@@ -1448,7 +1134,7 @@
+      * @return the left position in pixels
+      */
+     public int getLeft() {
+-        return nGetLeft(mNativeRenderNode);
++        return mBounds.left;
+     }
+ 
+     /**
+@@ -1457,7 +1143,7 @@
+      * @return the top position in pixels
+      */
+     public int getTop() {
+-        return nGetTop(mNativeRenderNode);
++        return mBounds.top;
+     }
+ 
+     /**
+@@ -1466,7 +1152,7 @@
+      * @return the right position in pixels
+      */
+     public int getRight() {
+-        return nGetRight(mNativeRenderNode);
++        return mBounds.right;
+     }
+ 
+     /**
+@@ -1475,7 +1161,7 @@
+      * @return the bottom position in pixels
+      */
+     public int getBottom() {
+-        return nGetBottom(mNativeRenderNode);
++        return mBounds.bottom;
+     }
+ 
+     /**
+@@ -1484,7 +1170,7 @@
+      * @return the width of the RenderNode
+      */
+     public int getWidth() {
+-        return nGetWidth(mNativeRenderNode);
++        return mBounds.width();
+     }
+ 
+     /**
+@@ -1493,7 +1179,7 @@
+      * @return the height of the RenderNode
+      */
+     public int getHeight() {
+-        return nGetHeight(mNativeRenderNode);
++        return mBounds.height();
+     }
+ 
+     /**
+@@ -1507,7 +1193,7 @@
+      * @hide
+      */
+     public boolean setLeftTopRightBottom(int left, int top, int right, int bottom) {
+-        return nSetLeftTopRightBottom(mNativeRenderNode, left, top, right, bottom);
++        return setPosition(left, top, right, bottom);
+     }
+ 
+     /**
+@@ -1520,7 +1206,10 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setPosition(int left, int top, int right, int bottom) {
+-        return nSetLeftTopRightBottom(mNativeRenderNode, left, top, right, bottom);
++        if (mBounds.left == left && mBounds.top == top
++                && mBounds.right == right && mBounds.bottom == bottom) return false;
++        mBounds.set(left, top, right, bottom);
++        return true;
+     }
+ 
+     /**
+@@ -1530,8 +1219,7 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setPosition(@NonNull Rect position) {
+-        return nSetLeftTopRightBottom(mNativeRenderNode,
+-                position.left, position.top, position.right, position.bottom);
++        return setPosition(position.left, position.top, position.right, position.bottom);
+     }
+ 
+     /**
+@@ -1541,7 +1229,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean offsetLeftAndRight(int offset) {
+-        return nOffsetLeftAndRight(mNativeRenderNode, offset);
++        if (offset == 0) return false;
++        mBounds.offset(offset, 0);
++        return true;
+     }
+ 
+     /**
+@@ -1551,7 +1241,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean offsetTopAndBottom(int offset) {
+-        return nOffsetTopAndBottom(mNativeRenderNode, offset);
++        if (offset == 0) return false;
++        mBounds.offset(0, offset);
++        return true;
+     }
+ 
+     /**
+@@ -1561,7 +1253,7 @@
+      * @hide TODO: Expose? Should the shape of this be different than forced dump to logcat?
+      */
+     public void output() {
+-        nOutput(mNativeRenderNode);
++        android.util.Log.d("RenderNode", mName + " " + mBounds);
+     }
+ 
+     /**
+@@ -1572,7 +1264,8 @@
+      * @return Approximate memory usage in bytes.
+      */
+     public @BytesLong long computeApproximateMemoryUsage() {
+-        return nGetUsageSize(mNativeRenderNode);
++        return mDisplayList == null ? 0
++                : (long) mDisplayList.getWidth() * mDisplayList.getHeight() * 4;
+     }
+ 
+     /**
+@@ -1587,7 +1280,7 @@
+      *
+      * @hide */
+     public @BytesLong long computeApproximateMemoryAllocated() {
+-        return nGetAllocatedSize(mNativeRenderNode);
++        return computeApproximateMemoryUsage();
+     }
+ 
+     /**
+@@ -1604,7 +1297,9 @@
+      * @return True if the value changed, false if the new value was the same as the previous value.
+      */
+     public boolean setForceDarkAllowed(boolean allow) {
+-        return nSetAllowForceDark(mNativeRenderNode, allow);
++        if (mForceDarkAllowed == allow) return false;
++        mForceDarkAllowed = allow;
++        return true;
+     }
+ 
+     /**
+@@ -1613,7 +1308,7 @@
+      * @return true if force dark is allowed (default), false if it is disabled
+      */
+     public boolean isForceDarkAllowed() {
+-        return nGetAllowForceDark(mNativeRenderNode);
++        return mForceDarkAllowed;
+     }
+ 
+     /**
+@@ -1629,353 +1324,39 @@
+      * @return the unique ID for this RenderNode
+      */
+     public long getUniqueId() {
+-        return nGetUniqueId(mNativeRenderNode);
+-    }
+-
+-    /**
+-     * Captures whether this RenderNote represents a TextureView
+-     * TODO(b/281695725): Clean this up once TextureView use setFrameRate API
+-     *
+-     * @hide
+-     */
+-    public void setIsTextureView() {
+-        nSetIsTextureView(mNativeRenderNode);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Animations
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    /**
+-     * TODO: Figure out if this can be eliminated/refactored away
+-     *
+-     * For now this interface exists to de-couple RenderNode from anything View-specific in a
+-     * bit of a kludge.
+-     *
+-     * @hide
+-     */
+-    public interface AnimationHost {
+-        /** @hide */
+-        void registerAnimatingRenderNode(RenderNode renderNode, Animator animator);
+-
+-        /** @hide */
+-        void registerVectorDrawableAnimator(NativeVectorDrawableAnimator animator);
+-
+-        /** @hide */
+-        boolean isAttached();
+-    }
+-
+-    /** @hide */
+-    public void addAnimator(RenderNodeAnimator animator) {
+-        if (!isAttached()) {
+-            throw new IllegalStateException("Cannot start this animator on a detached view!");
++        return mId;
++    }
++
++    void draw(Canvas canvas) {
++        Picture displayList = mDisplayList;
++        if (displayList == null || mAlpha <= 0) return;
++        int save = canvas.save();
++        try {
++            canvas.translate(mBounds.left, mBounds.top);
++            if (mStaticMatrix != null) canvas.concat(mStaticMatrix);
++            if (mAnimationMatrix != null) canvas.concat(mAnimationMatrix);
++            if (!hasIdentityMatrix()) {
++                Matrix transform = new Matrix();
++                getMatrix(transform);
++                canvas.concat(transform);
++            }
++            if (mClipToBounds || mUseCompositingLayer) {
++                canvas.clipRect(0, 0, getWidth(), getHeight());
++            }
++            if (mClip != null) canvas.clipRect(mClip);
++            if (mClipToOutline && mOutline != null) {
++                if (mOutline.mMode == Outline.MODE_PATH) {
++                    canvas.clipPath(mOutline.mPath);
++                } else if (mOutline.mMode == Outline.MODE_ROUND_RECT) {
++                    Rect rect = mOutline.mRect;
++                    float radius = mOutline.mRadius;
++                    canvas.clipRoundRect(rect.left, rect.top, rect.right, rect.bottom, radius, radius);
++                }
++            }
++            canvas.multiplyAlpha(mAlpha);
++            displayList.drawBitmap(canvas, mUseCompositingLayer ? mLayerPaint : null);
++        } finally {
++            canvas.restoreToCount(save);
+         }
+-        nAddAnimator(mNativeRenderNode, animator.getNativeAnimator());
+-        mAnimationHost.registerAnimatingRenderNode(this, animator);
+-    }
+-
+-    /** @hide */
+-    public boolean isAttached() {
+-        return mAnimationHost != null && mAnimationHost.isAttached();
+-    }
+-
+-    /** @hide */
+-    public void registerVectorDrawableAnimator(NativeVectorDrawableAnimator animatorSet) {
+-        if (!isAttached()) {
+-            throw new IllegalStateException("Cannot start this animator on a detached view!");
+-        }
+-        mAnimationHost.registerVectorDrawableAnimator(animatorSet);
+-    }
+-
+-    /** @hide */
+-    public void endAllAnimators() {
+-        nEndAllAnimators(mNativeRenderNode);
+-    }
+-
+-    /** @hide */
+-    public void forceEndAnimators() {
+-        nForceEndAnimators(mNativeRenderNode);
+-    }
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // Regular JNI methods
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    private static native long nCreate(String name);
+-
+-    private static native long nGetNativeFinalizer();
+-
+-    private static native void nOutput(long renderNode);
+-
+-    private static native int nGetUsageSize(long renderNode);
+-    private static native int nGetAllocatedSize(long renderNode);
+-
+-    private static native void nRequestPositionUpdates(long renderNode,
+-            WeakReference<PositionUpdateListener> callback);
+-
+-    // Animations
+-
+-    private static native void nAddAnimator(long renderNode, long animatorPtr);
+-
+-    private static native void nEndAllAnimators(long renderNode);
+-
+-    private static native void nForceEndAnimators(long renderNode);
+-
+-    ///////////////////////////////////////////////////////////////////////////
+-    // @CriticalNative methods
+-    ///////////////////////////////////////////////////////////////////////////
+-
+-    @CriticalNative
+-    private static native void nDiscardDisplayList(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nIsValid(long renderNode);
+-
+-    // Matrix
+-
+-    @CriticalNative
+-    private static native void nGetTransformMatrix(long renderNode, long nativeMatrix);
+-
+-    @CriticalNative
+-    private static native void nGetInverseTransformMatrix(long renderNode, long nativeMatrix);
+-
+-    @CriticalNative
+-    private static native boolean nHasIdentityMatrix(long renderNode);
+-
+-    // Properties
+-
+-    @CriticalNative
+-    private static native boolean nOffsetTopAndBottom(long renderNode, int offset);
+-
+-    @CriticalNative
+-    private static native boolean nOffsetLeftAndRight(long renderNode, int offset);
+-
+-    @CriticalNative
+-    private static native boolean nSetLeftTopRightBottom(long renderNode, int left, int top,
+-            int right, int bottom);
+-
+-    @CriticalNative
+-    private static native boolean nSetLeft(long renderNode, int left);
+-
+-    @CriticalNative
+-    private static native boolean nSetTop(long renderNode, int top);
+-
+-    @CriticalNative
+-    private static native boolean nSetRight(long renderNode, int right);
+-
+-    @CriticalNative
+-    private static native boolean nSetBottom(long renderNode, int bottom);
+-
+-    @CriticalNative
+-    private static native int nGetLeft(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetTop(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetRight(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetBottom(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetCameraDistance(long renderNode, float distance);
+-
+-    @CriticalNative
+-    private static native boolean nSetPivotY(long renderNode, float pivotY);
+-
+-    @CriticalNative
+-    private static native boolean nSetPivotX(long renderNode, float pivotX);
+-
+-    @CriticalNative
+-    private static native boolean nResetPivot(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetLayerType(long renderNode, int layerType);
+-
+-    @CriticalNative
+-    private static native int nGetLayerType(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetLayerPaint(long renderNode, long paint);
+-
+-    @CriticalNative
+-    private static native boolean nSetClipToBounds(long renderNode, boolean clipToBounds);
+-
+-    @CriticalNative
+-    private static native boolean nGetClipToBounds(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetClipBounds(long renderNode, int left, int top,
+-            int right, int bottom);
+-
+-    @CriticalNative
+-    private static native boolean nSetClipBoundsEmpty(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetProjectBackwards(long renderNode, boolean shouldProject);
+-
+-    @CriticalNative
+-    private static native boolean nSetProjectionReceiver(long renderNode, boolean shouldReceive);
+-
+-    @CriticalNative
+-    private static native boolean nSetOutlineRoundRect(long renderNode, int left, int top,
+-            int right, int bottom, float radius, float alpha);
+-
+-    @CriticalNative
+-    private static native boolean nSetOutlinePath(long renderNode, long nativePath,
+-            float alpha);
+-
+-    @CriticalNative
+-    private static native boolean nSetOutlineEmpty(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetOutlineNone(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nClearStretch(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nStretch(long renderNode, float vecX, float vecY,
+-            float maxStretchX, float maxStretchY);
+-
+-    @CriticalNative
+-    private static native boolean nHasShadow(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetSpotShadowColor(long renderNode, int color);
+-
+-    @CriticalNative
+-    private static native boolean nSetAmbientShadowColor(long renderNode, int color);
+-
+-    @CriticalNative
+-    private static native int nGetSpotShadowColor(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetAmbientShadowColor(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetClipToOutline(long renderNode, boolean clipToOutline);
+-
+-    @CriticalNative
+-    private static native boolean nSetRevealClip(long renderNode,
+-            boolean shouldClip, float x, float y, float radius);
+-
+-    @CriticalNative
+-    private static native boolean nSetAlpha(long renderNode, float alpha);
+-
+-    @CriticalNative
+-    private static native boolean nSetRenderEffect(long renderNode, long renderEffect);
+-
+-    @CriticalNative
+-    private static native boolean nSetBackdropRenderEffect(long renderNode, long renderEffect);
+-
+-    @CriticalNative
+-    private static native boolean nSetHasOverlappingRendering(long renderNode,
+-            boolean hasOverlappingRendering);
+-
+-    @CriticalNative
+-    private static native void nSetUsageHint(long renderNode, int usageHint);
+-
+-    @CriticalNative
+-    private static native boolean nSetElevation(long renderNode, float lift);
+-
+-    @CriticalNative
+-    private static native boolean nSetTranslationX(long renderNode, float translationX);
+-
+-    @CriticalNative
+-    private static native boolean nSetTranslationY(long renderNode, float translationY);
+-
+-    @CriticalNative
+-    private static native boolean nSetTranslationZ(long renderNode, float translationZ);
+-
+-    @CriticalNative
+-    private static native boolean nSetRotation(long renderNode, float rotation);
+-
+-    @CriticalNative
+-    private static native boolean nSetRotationX(long renderNode, float rotationX);
+-
+-    @CriticalNative
+-    private static native boolean nSetRotationY(long renderNode, float rotationY);
+-
+-    @CriticalNative
+-    private static native boolean nSetScaleX(long renderNode, float scaleX);
+-
+-    @CriticalNative
+-    private static native boolean nSetScaleY(long renderNode, float scaleY);
+-
+-    @CriticalNative
+-    private static native boolean nSetStaticMatrix(long renderNode, long nativeMatrix);
+-
+-    @CriticalNative
+-    private static native boolean nSetAnimationMatrix(long renderNode, long animationMatrix);
+-
+-    @CriticalNative
+-    private static native boolean nHasOverlappingRendering(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nGetAnimationMatrix(long renderNode, long animationMatrix);
+-
+-    @CriticalNative
+-    private static native boolean nGetClipToOutline(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetAlpha(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetCameraDistance(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetScaleX(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetScaleY(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetElevation(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetTranslationX(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetTranslationY(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetTranslationZ(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetRotation(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetRotationX(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetRotationY(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nIsPivotExplicitlySet(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetPivotX(long renderNode);
+-
+-    @CriticalNative
+-    private static native float nGetPivotY(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetWidth(long renderNode);
+-
+-    @CriticalNative
+-    private static native int nGetHeight(long renderNode);
+-
+-    @CriticalNative
+-    private static native boolean nSetAllowForceDark(long renderNode, boolean allowForceDark);
+-
+-    @CriticalNative
+-    private static native boolean nGetAllowForceDark(long renderNode);
+-
+-    @CriticalNative
+-    private static native long nGetUniqueId(long renderNode);
+-
+-    @CriticalNative
+-    private static native void nSetIsTextureView(long renderNode);
++    }
+ }
+--- a/frameworks/base/graphics/java/android/graphics/RenderEffect.java
++++ b/frameworks/base/graphics/java/android/graphics/RenderEffect.java
+@@ -20,8 +20,6 @@
+ import android.annotation.Nullable;
+ import android.graphics.Shader.TileMode;
+ 
+-import libcore.util.NativeAllocationRegistry;
+-
+ /**
+  * Intermediate rendering step used to render drawing commands with a corresponding
+  * visual effect. A {@link RenderEffect} can be configured on a {@link RenderNode} through
+@@ -33,12 +31,6 @@
+ @android.ravenwood.annotation.RavenwoodKeepWholeClass
+ public final class RenderEffect {
+ 
+-    private static class RenderEffectHolder {
+-        public static final NativeAllocationRegistry RENDER_EFFECT_REGISTRY =
+-                NativeAllocationRegistry.createMalloced(
+-                        RenderEffect.class.getClassLoader(), nativeGetFinalizer());
+-    }
+-
+     /**
+      * Create a {@link RenderEffect} instance that will offset the drawing content
+      * by the provided x and y offset.
+@@ -47,7 +39,7 @@
+      */
+     @NonNull
+     public static RenderEffect createOffsetEffect(float offsetX, float offsetY) {
+-        return new RenderEffect(nativeCreateOffsetEffect(offsetX, offsetY, 0));
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -62,12 +54,7 @@
+             float offsetY,
+             @NonNull RenderEffect input
+     ) {
+-        return new RenderEffect(nativeCreateOffsetEffect(
+-                    offsetX,
+-                    offsetY,
+-                    input.getNativeInstance()
+-                )
+-        );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -89,15 +76,7 @@
+             @NonNull RenderEffect inputEffect,
+             @NonNull TileMode edgeTreatment
+     ) {
+-        long nativeInputEffect = inputEffect != null ? inputEffect.mNativeRenderEffect : 0;
+-        return new RenderEffect(
+-                nativeCreateBlurEffect(
+-                        radiusX,
+-                        radiusY,
+-                        nativeInputEffect,
+-                        edgeTreatment.nativeInt
+-                )
+-            );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -114,14 +93,7 @@
+             float radiusY,
+             @NonNull TileMode edgeTreatment
+     ) {
+-        return new RenderEffect(
+-                nativeCreateBlurEffect(
+-                        radiusX,
+-                        radiusY,
+-                        0,
+-                        edgeTreatment.nativeInt
+-                )
+-            );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -134,21 +106,7 @@
+      */
+     @NonNull
+     public static RenderEffect createBitmapEffect(@NonNull Bitmap bitmap) {
+-        float right = bitmap.getWidth();
+-        float bottom = bitmap.getHeight();
+-        return new RenderEffect(
+-                nativeCreateBitmapEffect(
+-                        bitmap.getNativeInstance(),
+-                        0f,
+-                        0f,
+-                        right,
+-                        bottom,
+-                        0f,
+-                        0f,
+-                        right,
+-                        bottom
+-                )
+-        );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -170,24 +128,7 @@
+             @Nullable Rect src,
+             @NonNull Rect dst
+     ) {
+-        long bitmapHandle = bitmap.getNativeInstance();
+-        int left = src == null ? 0 : src.left;
+-        int top = src == null ? 0 : src.top;
+-        int right = src == null ? bitmap.getWidth() : src.right;
+-        int bottom = src == null ? bitmap.getHeight() : src.bottom;
+-        return new RenderEffect(
+-                nativeCreateBitmapEffect(
+-                        bitmapHandle,
+-                        left,
+-                        top,
+-                        right,
+-                        bottom,
+-                        dst.left,
+-                        dst.top,
+-                        dst.right,
+-                        dst.bottom
+-                )
+-        );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -201,12 +142,7 @@
+             @NonNull ColorFilter colorFilter,
+             @NonNull RenderEffect renderEffect
+     ) {
+-        return new RenderEffect(
+-                nativeCreateColorFilterEffect(
+-                    colorFilter.getNativeInstance(),
+-                    renderEffect.getNativeInstance()
+-                )
+-            );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -216,12 +152,7 @@
+      */
+     @NonNull
+     public static RenderEffect createColorFilterEffect(@NonNull ColorFilter colorFilter) {
+-        return new RenderEffect(
+-                nativeCreateColorFilterEffect(
+-                        colorFilter.getNativeInstance(),
+-                        0
+-                )
+-        );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -239,13 +170,7 @@
+             @NonNull RenderEffect src,
+             @NonNull BlendMode blendMode
+     ) {
+-        return new RenderEffect(
+-                nativeCreateBlendModeEffect(
+-                        dst.getNativeInstance(),
+-                        src.getNativeInstance(),
+-                        blendMode.getXfermode().porterDuffMode
+-                )
+-        );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -271,12 +196,7 @@
+             @NonNull RenderEffect outer,
+             @NonNull RenderEffect inner
+     ) {
+-        return new RenderEffect(
+-                nativeCreateChainEffect(
+-                    outer.getNativeInstance(),
+-                    inner.getNativeInstance()
+-                )
+-            );
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -288,7 +208,7 @@
+      */
+     @NonNull
+     public static RenderEffect createShaderEffect(@NonNull Shader shader) {
+-        return new RenderEffect(nativeCreateShaderEffect(shader.getNativeInstance()));
++        throw new UnsupportedOperationException("Render effects require HWUI");
+     }
+ 
+     /**
+@@ -302,40 +222,8 @@
+     @NonNull
+     public static RenderEffect createRuntimeShaderEffect(
+             @NonNull RuntimeShader shader, @NonNull String uniformShaderName) {
+-        return new RenderEffect(
+-                nativeCreateRuntimeShaderEffect(shader.getNativeShaderBuilder(),
+-                        uniformShaderName));
+-    }
+-
+-    private final long mNativeRenderEffect;
+-
+-    /* only constructed from static factory methods */
+-    private RenderEffect(long nativeRenderEffect) {
+-        mNativeRenderEffect = nativeRenderEffect;
+-        RenderEffectHolder.RENDER_EFFECT_REGISTRY.registerNativeAllocation(
+-                this, mNativeRenderEffect);
+-    }
+-
+-    /**
+-     * Obtain the pointer to the underlying RenderEffect to be configured
+-     * on a RenderNode object via {@link RenderNode#setRenderEffect(RenderEffect)}
+-     */
+-    /* package */ long getNativeInstance() {
+-        return mNativeRenderEffect;
+-    }
+-
+-    private static native long nativeCreateOffsetEffect(
+-            float offsetX, float offsetY, long nativeInput);
+-    private static native long nativeCreateBlurEffect(
+-            float radiusX, float radiusY, long nativeInput, int edgeTreatment);
+-    private static native long nativeCreateBitmapEffect(
+-            long bitmapHandle, float srcLeft, float srcTop, float srcRight, float srcBottom,
+-            float dstLeft, float dstTop, float dstRight, float dstBottom);
+-    private static native long nativeCreateColorFilterEffect(long colorFilter, long nativeInput);
+-    private static native long nativeCreateBlendModeEffect(long dst, long src, int blendmode);
+-    private static native long nativeCreateChainEffect(long outer, long inner);
+-    private static native long nativeCreateShaderEffect(long shader);
+-    private static native long nativeCreateRuntimeShaderEffect(
+-            long shaderBuilder, String inputShaderName);
+-    private static native long nativeGetFinalizer();
++        throw new UnsupportedOperationException("Render effects require HWUI");
++    }
++
++    private RenderEffect() {}
+ }

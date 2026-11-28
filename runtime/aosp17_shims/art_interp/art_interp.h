@@ -87,7 +87,7 @@ struct GuestNativeHeapStats {
   uint64_t allocated = 0;
 };
 
-enum class NativeWorkerMode { All, Deadline, ForegroundDeadline };
+enum class NativeWorkerMode { All, Deadline, ForegroundDeadline, Checkpoint };
 
 struct PlatformMemoryStats {
   int64_t total = 0;

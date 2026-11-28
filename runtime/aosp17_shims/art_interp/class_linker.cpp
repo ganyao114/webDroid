@@ -859,6 +859,15 @@ void ClassLinker::InitializeConstants(Class& cls) {
 }
 
 void ClassLinker::Initialize(Class& cls) {
+  if (cls.init_state == InitState::Initializing && cls.initialization_lock &&
+      !runtime_.HoldsMonitor(*cls.initialization_lock)) {
+    // Class initialization holds a private lock across managed scheduler turns.
+    // The owner can read its own static fields while the initializer is running.
+    RootScope roots(runtime_, {}, cls.initialization_lock);
+    auto& lock = *cls.initialization_lock;
+    runtime_.EnterMonitor(lock, 0);
+    runtime_.ExitMonitor(lock);
+  }
   switch (cls.init_state) {
     case InitState::Initialized:
     case InitState::Initializing: return;
@@ -866,23 +875,56 @@ void ClassLinker::Initialize(Class& cls) {
     case InitState::Uninitialized: break;
   }
   Link(cls);
+#ifdef __EMSCRIPTEN__
+  if (runtime_.options.browser_worker_scheduling && runtime_.current_thread_field &&
+      runtime_.current_thread_field->value.ref()) {
+    cls.initialization_lock = runtime_.heap.Allocate(runtime_, Resolve("Ljava/lang/Object;"));
+    runtime_.EnterMonitor(*cls.initialization_lock, std::nullopt);
+  }
+#endif
   cls.init_state = InitState::Initializing;
-  try {
-    InitializeConstants(cls);
-    if (!cls.IsInterface()) {
-      if (cls.super) Initialize(*cls.super);
-      const auto init_defaults = [&](auto&& self, Class& current) -> void {
-        for (Class* iface : current.interfaces) self(self, *iface);
-        if (std::ranges::any_of(current.methods, [](const auto& entry) {
-              return entry.second.IsVirtual() && !entry.second.IsAbstract();
-            })) {
-          Initialize(current);
-        }
-      };
-      for (Class* iface : cls.interfaces) init_defaults(init_defaults, *iface);
+  RunInitializer(cls, {}, {});
+}
+
+void ClassLinker::ResumeInitialization(std::span<Class* const> chain,
+                                       const std::function<void()>& resume) {
+  RunInitializer(*chain.front(), chain.subspan(1), resume);
+}
+
+void ClassLinker::RunInitializer(Class& cls, std::span<Class* const> dependencies,
+                                 const std::function<void()>& resume) {
+  const Runtime::ClassInitialization current{&cls, runtime_.call_depth, runtime_.class_initialization};
+  struct RestoreInitialization {
+    Runtime& runtime;
+    Class& cls;
+    const Runtime::ClassInitialization* previous;
+    ~RestoreInitialization() {
+      runtime.class_initialization = previous;
+      if (cls.initialization_lock && cls.init_state != InitState::Initializing)
+        runtime.ExitMonitor(*std::exchange(cls.initialization_lock, nullptr));
     }
-    auto method = cls.methods.find(MemberKey("<clinit>", "()V"));
-    if (method != cls.methods.end()) runtime_.Invoke(method->second, nullptr, {});
+  } restore{runtime_, cls, std::exchange(runtime_.class_initialization, &current)};
+  try {
+    if (resume && dependencies.empty()) {
+      resume();
+    } else {
+      if (resume) ResumeInitialization(dependencies, resume);
+      else InitializeConstants(cls);
+      if (!cls.IsInterface()) {
+        if (cls.super) Initialize(*cls.super);
+        const auto init_defaults = [&](auto&& self, Class& type) -> void {
+          for (Class* iface : type.interfaces) self(self, *iface);
+          if (std::ranges::any_of(type.methods, [](const auto& entry) {
+                return entry.second.IsVirtual() && !entry.second.IsAbstract();
+              })) {
+            Initialize(type);
+          }
+        };
+        for (Class* iface : cls.interfaces) init_defaults(init_defaults, *iface);
+      }
+      auto method = cls.methods.find(MemberKey("<clinit>", "()V"));
+      if (method != cls.methods.end()) runtime_.Invoke(method->second, nullptr, {});
+    }
     cls.init_state = InitState::Initialized;
   } catch (const ManagedException&) {
     cls.init_state = InitState::Failed;
@@ -894,7 +936,7 @@ void ClassLinker::Initialize(Class& cls) {
     cls.failure = runtime_.exception;
     throw;
   } catch (...) {
-    cls.init_state = InitState::Failed;
+    if (!runtime_.UnwindingSuspendedDispatch()) cls.init_state = InitState::Failed;
     throw;
   }
 }
@@ -983,6 +1025,7 @@ void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark) const {
   for (const auto& [name, cls] : classes_) {
     mark(cls.mirror);
     mark(cls.failure);
+    mark(cls.initialization_lock);
     for (const Field* field : cls.field_order) {
       if (field->is_static) mark(field->value.ref());
     }
