@@ -554,6 +554,34 @@ void EmitWasm(wa_dbt_t* dbt, uint64_t entry, const char* path) {
           stats.wasm_bytes_emitted - before.wasm_bytes_emitted == length);
 }
 
+void EmitArm64CryptoWasm(const char* path) {
+    constexpr uint64_t entry = 0x1000;
+    constexpr std::array<uint32_t, 15> code{
+        0x4e284820, // aese v0.16b, v1.16b
+        0x4e285862, // aesd v2.16b, v3.16b
+        0x4e2868a4, // aesmc v4.16b, v5.16b
+        0x4e2878e6, // aesimc v6.16b, v7.16b
+        0x0ee9e108, // pmull v8.1q, v8.1d, v9.1d
+        0x4eebe14b, // pmull2 v11.1q, v10.2d, v11.2d
+        0x4e28498c, // aese v12.16b, v12.16b
+        0x4e2859ad, // aesd v13.16b, v13.16b
+        0x4e2869ce, // aesmc v14.16b, v14.16b
+        0x4e2879ef, // aesimc v15.16b, v15.16b
+        0x5e124230, // sha256h q16, q17, v18.4s
+        0x5e125293, // sha256h2 q19, q20, v18.4s
+        0x5e282ad5, // sha256su0 v21.4s, v22.4s
+        0x5e196317, // sha256su1 v23.4s, v24.4s, v25.4s
+        0xd65f03c0, // ret
+    };
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    CHECK(mmu != nullptr);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(dbt != nullptr);
+    OK(wa_softmmu_map_anon(mmu.get(), entry, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC));
+    Write(mmu.get(), entry, code);
+    EmitWasm(dbt.get(), entry, path);
+}
+
 void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output) {
     const auto arch_name = arch == WA_ARCH_ARM32 ? "armeabi-v7a" : "arm64-v8a";
     std::cout << "Testing " << arch_name << std::endl;
@@ -1385,7 +1413,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
-    CHECK(argc == 5);
+    CHECK(argc == 5 || argc == 6);
 #ifdef __EMSCRIPTEN__
     TestDispatcherEntry(false);
     TestDispatcherEntry(true);
@@ -1401,6 +1429,7 @@ int main(int argc, char** argv) {
     TestGuestHeap(WA_ARCH_ARM64);
     TestELF(WA_ARCH_ARM32, argv[1], argv[3]);
     TestELF(WA_ARCH_ARM64, argv[2], argv[4]);
+    if (argc == 6) EmitArm64CryptoWasm(argv[5]);
 #ifdef __EMSCRIPTEN__
     TestForegroundJitMemory();
     TestForegroundLse();

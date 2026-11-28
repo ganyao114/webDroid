@@ -181,7 +181,7 @@ class StreamSocket {
         if (!waitAll || peek || cooperative || done === wanted) return done;
       }
       if (this.#state === State.FAILED && !this.#received)
-        return done || -this.#takeError(0);
+        return done || -this.#takeError(this.#failure);
       if (ended) return done;
       return undefined;
     }, immediate || cooperative ? 0 : this.#timeout(0) || Infinity);

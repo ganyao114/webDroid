@@ -1659,11 +1659,18 @@ void InstallThrowable(Runtime& vm) {
         const std::string name = ClassName(*self->type);
         return StringValue(vm, self->text.empty() ? DecodeUtf8(name) : DecodeUtf8(name + ": ") + self->text);
       });
-  cl.AddMethod(base, "addSuppressed", "(Ljava/lang/Throwable;)V", 0,
+  constexpr auto suppression_flags = art::kAccPublic | art::kAccFinal | art::kAccSynchronized;
+  cl.AddMethod(base, "addSuppressed", "(Ljava/lang/Throwable;)V", suppression_flags,
       [](Runtime& vm, Object* self, Values args) {
         if (&vm.NonNull(args[0].ref()) == self) vm.Fail("Ljava/lang/IllegalArgumentException;", "Self-suppression");
         self->elements.push_back(args[0]);
         return Value{};
+      });
+  cl.AddMethod(base, "getSuppressed", "()[Ljava/lang/Throwable;", suppression_flags,
+      [](Runtime& vm, Object* self, Values) {
+        auto* array = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Throwable;"), self->elements.size());
+        array->elements = self->elements;
+        return Value::Ref(array);
       });
   const Builtin print_stack = [&stack](Runtime& vm, Object* self, Values a) {
     Object* stream = nullptr;

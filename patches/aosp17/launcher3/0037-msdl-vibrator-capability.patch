@@ -1,0 +1,12 @@
+--- a/packages/apps/Launcher3/src/com/android/launcher3/util/MSDLPlayerWrapper.java
++++ b/packages/apps/Launcher3/src/com/android/launcher3/util/MSDLPlayerWrapper.java
+@@ -52,6 +52,9 @@
+     public MSDLPlayerWrapper(@ApplicationContext Context context,
+             DumpManager dumpManager, DaggerSingletonTracker lifeCycle) {
+         Vibrator vibrator = context.getSystemService(Vibrator.class);
++        if (vibrator != null && !vibrator.hasVibrator()) {
++            vibrator = null;
++        }
+         mMSDLPlayer = MSDLPlayer.Companion.createPlayer(vibrator,
+                 java.util.concurrent.Executors.newSingleThreadExecutor(),
+                 null /* useHapticFeedbackForToken */);

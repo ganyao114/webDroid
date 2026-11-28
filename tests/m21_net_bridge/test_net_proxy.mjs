@@ -5,8 +5,9 @@ import { createServer } from 'node:net';
 import { test } from 'node:test';
 
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
-import { FrameRing, Net, maxFrameBytes, netFrame, readEndpoints, readFrame, targetBody,
-  wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+import { createNetBridge } from '../../web/launcher/net_bridge.mjs';
+import { BridgeState, Errno, FrameRing, Net, Signal, maxFrameBytes, netFrame, readEndpoints, readFrame,
+  targetBody, uintBody, wireText } from '../../web/launcher/net_bridge_protocol.mjs';
 
 test('shared frames wrap over the end of the ring and survive index overflow', () => {
   const ring = new FrameRing(FrameRing.allocate(128 * 1024));
@@ -20,6 +21,24 @@ test('shared frames wrap over the end of the ring and survive index overflow', (
   assert.deepEqual(ring.read(), first);
   assert.deepEqual(ring.read(), second);
   assert.equal(ring.read(), undefined);
+});
+
+test('reading a failed stream after SO_ERROR still reports the transport error', () => {
+  const worker = { postMessage() {}, terminate() {} };
+  const bridge = createNetBridge({ url: 'ws://localhost/ws-net', worker });
+  try {
+    Atomics.store(bridge.signals, Signal.STATE, BridgeState.OPEN);
+    const stream = {};
+    assert.equal(bridge.attach(stream, 2, {}), 0);
+    const socket = stream.waNetSocket;
+    assert.equal(socket.connect(2, '127.0.0.1', 443), -Errno.EINPROGRESS);
+    assert(bridge.incoming.write(netFrame(Net.ERROR, socket.id, uintBody(Errno.ECONNRESET))));
+    assert.deepEqual(socket.option(1, 4), [Errno.ECONNRESET]);
+    assert.deepEqual(socket.option(1, 4), [0]);
+    assert.equal(socket.receive(new Uint8Array(1), 0, true), -Errno.ECONNRESET);
+  } finally {
+    bridge.close();
+  }
 });
 
 function upgrade(origin, headers = {}) {

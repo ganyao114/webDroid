@@ -317,6 +317,7 @@ frameworks/base/core/java/android/os/strictmode/Violation.java
 frameworks/base/core/java/android/os/strictmode/CustomViolation.java
 frameworks/base/core/java/android/os/strictmode/DiskReadViolation.java
 frameworks/base/core/java/android/os/strictmode/DiskWriteViolation.java
+frameworks/base/core/java/android/os/NullVibrator.java
 frameworks/base/core/java/android/os/Vibrator.java
 frameworks/base/core/java/android/provider/Settings.java
 frameworks/base/core/java/android/webkit/ConsoleMessage.java
@@ -1890,3 +1891,4 @@ patches/1193-embedded-concurrent-map-entries.patch
 patches/1194-embedded-back-key-dispatch.patch
 patches/1196-embedded-strictmode-vm-policy.patch
 patches/1197-embedded-basic-file-attributes.patch
+patches/1198-embedded-vibrator-service.patch

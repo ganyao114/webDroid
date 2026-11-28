@@ -1000,3 +1000,32 @@
      B(0x0b);
  }
  }  // namespace swift::runtime::backend::wasm::detail
+--- a/emit_vector.cpp
++++ b/emit_vector.cpp
+@@ -111,6 +111,26 @@
+             Result();
+             return true;
+         }
++        case OpCode::VecShiftLeftImm:
++        case OpCode::VecShiftRightImm: {
++            if (Op().type != Type::V128) Reject(CompileError::UnsupportedType);
++            const auto width = Imm(2);
++            if (width != 8 && width != 16 && width != 32 && width != 64)
++                Reject(CompileError::UnsupportedOperand);
++            const auto count = Imm(1);
++            if (count >= width) {
++                // Wasm masks the shift count, whereas the IR zeroes out the lane.
++                ZeroVector();
++            } else {
++                ReadVector(0);
++                I32(static_cast<u32>(count));
++                // The unsigned right shift is two opcodes after the left shift at every width.
++                const auto shl = width == 8 ? 0x6b : width == 16 ? 0x8b : width == 32 ? 0xab : 0xcb;
++                Simd(shl + (op == OpCode::VecShiftRightImm ? 2 : 0));
++            }
++            VectorResult();
++            return true;
++        }
+         case OpCode::VecTableLookup8:
+             ReadVector(0);
+             ReadVector(1);

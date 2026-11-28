@@ -129,6 +129,24 @@ void CheckRuntime(Vm& vm) {
   const auto result = vm.CallStatic(kProbe, "exercise", "(ID)J", std::array{Value::Int(2), Value::Double(2.25)});
   Equal(result.j(), std::bit_cast<int64_t>(uint64_t{0xfedcba9876543210}) + 39, "DEX and JNI arithmetic probe");
 
+  Equal(env->PushLocalFrame(8), JNI_OK, "Suppressed throwable frame");
+  const auto throwable = env->FindClass("java/lang/Throwable");
+  const auto throwable_init = env->GetMethodID(throwable, "<init>", "()V");
+  auto primary = env->NewObject(throwable, throwable_init);
+  auto suppressed = env->NewObject(throwable, throwable_init);
+  const auto get = env->GetMethodID(throwable, "getSuppressed", "()[Ljava/lang/Throwable;");
+  const auto add = env->GetMethodID(throwable, "addSuppressed", "(Ljava/lang/Throwable;)V");
+  Expect(primary && suppressed && get && add, vm.ExceptionSummary());
+  auto empty = static_cast<jobjectArray>(env->CallObjectMethod(primary, get));
+  Equal(env->GetArrayLength(empty), 0, "New Throwable has no suppressed exceptions");
+  env->CallVoidMethod(primary, add, suppressed);
+  auto copy = static_cast<jobjectArray>(env->CallObjectMethod(primary, get));
+  Equal(env->GetArrayLength(copy), 1, "Suppressed Throwable count");
+  env->SetObjectArrayElement(copy, 0, nullptr);
+  auto reread = static_cast<jobjectArray>(env->CallObjectMethod(primary, get));
+  Expect(env->IsSameObject(env->GetObjectArrayElement(reread, 0), suppressed), "Suppressed Throwable is preserved");
+  env->PopLocalFrame(nullptr);
+
   const auto saved_id = env->GetStaticFieldID(probe, "saved", "Ljava/lang/Object;");
   auto saved = env->GetStaticObjectField(probe, saved_id);
   auto saved_class = env->GetObjectClass(saved);

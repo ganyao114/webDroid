@@ -2218,17 +2218,22 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
             // evidence for scheduling without consuming it.
             const bool known_producer = thread.network_condition == address && thread.network_wait_producer;
             const bool short_wait = deadline > now && deadline - now <= kShortConditionWait;
-            const bool notified_reactor = short_wait && std::ranges::any_of(thread.worker_notifications,
+            const auto notified_reactor = std::ranges::find_if(thread.worker_notifications,
                 [&](const GuestThread::Notification& notice) {
-                    if (!notice.worker || now - notice.time >= kRecentWorkerWake) return false;
+                    if (!short_wait || !notice.worker || now - notice.time >= kRecentWorkerWake) return false;
                     const auto* worker = FindThread(dbt, notice.worker);
                     return worker && !worker->exited && worker->epoll_wait_set;
                 });
-            wait.short_condition = short_wait && (known_producer || thread.socket_read_since_condition || notified_reactor);
+            const bool has_notified_reactor = notified_reactor != thread.worker_notifications.end();
+            wait.short_condition = short_wait &&
+                (known_producer || thread.socket_read_since_condition || has_notified_reactor);
             wait.reactor_condition = wait.short_condition && deadline - now >= std::chrono::milliseconds(250);
             if (wait.short_condition && known_producer) wait.wake_dependency = thread.network_wait_producer;
             if (wait.reactor_condition) {
                 thread.socket_read_since_condition = false;
+                // The waiter may have just posted work to its reactor for the first time.
+                if (!wait.wake_dependency && has_notified_reactor)
+                    wait.wake_dependency = notified_reactor->worker;
                 // The reactor may have dispatched work before the producer parked.
                 const auto promote = [&](auto&& self, const GuestThread& source, Deadline since, unsigned depth) -> void {
                     for (const auto& notice : source.worker_notifications) {

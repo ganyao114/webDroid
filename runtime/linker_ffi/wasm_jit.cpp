@@ -151,7 +151,7 @@ constexpr uint8_t kRejected = 254, kReady = 255;
 static_assert(WA_JIT_HOT_THRESHOLD > 0 && WA_JIT_HOT_THRESHOLD < kRejected);
 constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 // Bump when compiled code or its runtime ABI changes.
-constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v1";
+constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v2";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
 
 constexpr uint8_t kUnsharedDispatcher[] = {

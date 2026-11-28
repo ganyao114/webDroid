@@ -426,6 +426,13 @@ public final class SmokeActivity extends Activity {
         verify(action[0] == EditorInfo.IME_ACTION_DONE && "a\nb".contentEquals(editor.getText()),
                 "Single-line Enter dispatches the configured IME action");
 
+        var vibrator = getSystemService(android.os.Vibrator.class);
+        verify(vibrator != null && vibrator == getSystemService(Context.VIBRATOR_SERVICE)
+                && vibrator == getBaseContext().getSystemService(android.os.Vibrator.class),
+                "Vibrator service is available by type and name");
+        verify(!vibrator.hasVibrator() && !vibrator.areAllPrimitivesSupported(1, 7, 8),
+                "Vibrator reports the absent vibration hardware");
+
         InputMethodManager ime = getSystemService(InputMethodManager.class);
         verify(!ime.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT), "Detached editor has no IME");
         LinearLayout root = findViewById(R.id.root);

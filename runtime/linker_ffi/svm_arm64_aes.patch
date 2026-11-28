@@ -1,20 +1,297 @@
 --- a/semantics_crypto.inc
 +++ b/semantics_crypto.inc
-@@ -113,0 +114,17 @@
-+    } else if (op == kAesmcOp && target.Has(TargetFeature::VectorByteTableLookup)) {
-+        // Compute MixColumns with byte permutations and packed field arithmetic.
-+        // On Wasm the pair of AES rounds below calls out to software twice.
-+        auto next_rows = this->VecLoadConst(Imm{u64{0x0407060500030201}}, Imm{u64{0x0c0f0e0d080b0a09}})
+@@ -89,6 +89,80 @@
+     return true;
+ }
+-
++
++bool UseWasmCryptoLowering() const {
++    // Match the known target ID used by the Wasm backend.
++    return target.mode == TargetMode::Known && target.target == 0x7761736du;
++}
++
++Value CryptoVectorConstant(u64 low, u64 high) {
++    return this->VecLoadConst(Imm{low}, Imm{high}).WithView(Type::V128);
++}
++
++Value EmitAesSubstitution(Value state, bool inverse) {
++    // Mike Hamburg's public-domain vpaes (https://crypto.stanford.edu/vpaes/).
++    // The input transform moves each byte to a composite field over GF(16).
++    // For AESD its tables also absorb the inverse affine transform's XOR with 0x63.
++    const auto input_low = inverse ? CryptoVectorConstant(0x045b500f005f540b, 0x1e414a151a454e11)
++                                   : CryptoVectorConstant(0xc2b2e8985a2a7000, 0xcabae09052227808);
++    const auto input_high = inverse ? CryptoVectorConstant(0x6500600583e686e3, 0xf194f49117721277)
++                                    : CryptoVectorConstant(0x4c01307d317c4d00, 0xcd80b1fcb0fdcc81);
++    const auto output_low = inverse ? CryptoVectorConstant(0x1387ea537ef94000, 0xc7aa6db9d4943e2d)
++                                    : CryptoVectorConstant(0xd0d26d176fbdc700, 0x15aabf7ac502a878);
++    const auto output_high = inverse ? CryptoVectorConstant(0x12d7560f93441d00, 0xca4b8159d8c58e9c)
++                                     : CryptoVectorConstant(0xcfe474a55fbb6a00, 0x8e1e90d1412b35fa);
++    const auto reciprocal = CryptoVectorConstant(0x0e05060f0d080180, 0x040703090a0b0c02);
++    const auto scaled_reciprocal = CryptoVectorConstant(0x01040a060f0b0780, 0x030d0e0c02050809);
++    const auto nibble_mask = CryptoVectorConstant(0x0f0f0f0f0f0f0f0f, 0x0f0f0f0f0f0f0f0f);
++    const auto low_nibble = [&](Value value) {
++        return this->VecAnd(value, nibble_mask).WithView(Type::V128);
++    };
++    const auto high_nibble = [&](Value value) {
++        return this->VecShiftRightImm(value, Imm{4u}, Imm{8u}).WithView(Type::V128);
++    };
++    const auto lookup = [&](Value table, Value indices) {
++        return this->VecTableLookup8(table, indices).WithView(Type::V128);
++    };
++    const auto vxor = [&](Value a, Value b) { return this->VecXor(a, b).WithView(Type::V128); };
++    const auto field = vxor(lookup(input_low, low_nibble(state)), lookup(input_high, high_nibble(state)));
++    const auto i = high_nibble(field);
++    const auto k = low_nibble(field);
++    const auto j = vxor(i, k);
++    const auto scale = lookup(scaled_reciprocal, k);
++    // Invert in the composite field. The 0x80 entry marks a zero divisor
++    // for the next swizzle, whose out-of-range lane is zero.
++    const auto out_i = vxor(lookup(reciprocal, vxor(lookup(reciprocal, i), scale)), j);
++    const auto out_j = vxor(lookup(reciprocal, vxor(lookup(reciprocal, j), scale)), i);
++    auto result = vxor(lookup(output_low, out_i), lookup(output_high, out_j));
++    if (!inverse)
++        result = vxor(result, CryptoVectorConstant(0x6363636363636363, 0x6363636363636363));
++    return result;
++}
++
++Value EmitAesMixColumns(Value source, bool inverse) {
++    const auto next_rows = CryptoVectorConstant(0x0407060500030201, 0x0c0f0e0d080b0a09);
++    const auto opposite_rows = CryptoVectorConstant(0x0504070601000302, 0x0d0c0f0e09080b0a);
++    const auto polynomial = CryptoVectorConstant(0x1b1b1b1b1b1b1b1b, 0x1b1b1b1b1b1b1b1b);
++    const auto zero = this->VecSharedZero().WithView(Type::V128);
++    const auto vxor = [&](Value a, Value b) { return this->VecXor(a, b).WithView(Type::V128); };
++    const auto permute = [&](Value value, Value rows) {
++        return this->VecTableLookup8(value, rows).WithView(Type::V128);
++    };
++    const auto double_in_field = [&](Value value) {
++        auto doubled = this->VecAdd(value, value, Imm{8u}).WithView(Type::V128);
++        auto negative = this->VecCmpGt(zero, value, Imm{8u}).WithView(Type::V128);
++        auto reduction = this->VecAnd(negative, polynomial).WithView(Type::V128);
++        return vxor(doubled, reduction);
++    };
++    if (inverse) {
++        // Precondition each row with four times its XOR with the opposite row.
++        const auto pairs = vxor(source, permute(source, opposite_rows));
++        source = vxor(source, double_in_field(double_in_field(pairs)));
++    }
++    const auto next = permute(source, next_rows);
++    const auto pairs = vxor(source, next);
++    return vxor(vxor(next, permute(pairs, opposite_rows)), double_in_field(pairs));
++}
++
+ void VisitCryptoAES(const vixl::aarch64::Instruction* instr) override {
+     // VIXL's AES visitor does not validate the opcode or size field. All four
+     // allocated encodings operate on exactly sixteen bytes.
+@@ -101,22 +175,34 @@
+         return;
+     }
+     auto source = ReadVRegister(instr->GetRn(), Type::V128);
+-    auto zero = this->VecSharedZero().WithView(Type::V128);
+     Value result;
+     if (op == kAeseOp || op == kAesdOp) {
+         // ARM adds the key before substitution; shared AES IR follows x86 and
+         // adds it afterward. Snapshot both operands before an aliased write.
+         auto old = ReadVRegister(instr->GetRd(), Type::V128);
+         auto keyed = this->VecXor(old, source).WithView(Type::V128);
+-        result = (op == kAeseOp ? this->VecAesEncLast(keyed, zero)
+-                                : this->VecAesDecLast(keyed, zero))
+-                         .WithView(Type::V128);
++        if (UseWasmCryptoLowering() && target.Has(TargetFeature::VectorByteTableLookup)) {
++            const bool inverse = op == kAesdOp;
++            const auto rows = inverse ? CryptoVectorConstant(0x0b0e0104070a0d00, 0x0306090c0f020508)
++                                      : CryptoVectorConstant(0x030e09040f0a0500, 0x0b06010c07020d08);
++            result = this->VecTableLookup8(EmitAesSubstitution(keyed, inverse), rows).WithView(Type::V128);
++        } else {
++            auto zero = this->VecSharedZero().WithView(Type::V128);
++            result = (op == kAeseOp ? this->VecAesEncLast(keyed, zero)
++                                   : this->VecAesDecLast(keyed, zero))
 +                             .WithView(Type::V128);
-+        auto opposite_rows = this->VecLoadConst(Imm{u64{0x0504070601000302}}, Imm{u64{0x0d0c0f0e09080b0a}})
-+                                 .WithView(Type::V128);
-+        auto next = this->VecTableLookup8(source, next_rows).WithView(Type::V128);
-+        auto pairs = this->VecXor(source, next).WithView(Type::V128);
-+        auto opposite = this->VecTableLookup8(pairs, opposite_rows).WithView(Type::V128);
-+        auto polynomial = this->VecLoadConst(Imm{u64{0x1b1b1b1b1b1b1b1b}}, Imm{u64{0x1b1b1b1b1b1b1b1b}})
-+                              .WithView(Type::V128);
-+        auto reduction = this->VecAnd(this->VecCmpGt(zero, pairs, Imm{8u}), polynomial).WithView(Type::V128);
-+        auto doubled = this->VecAdd(pairs, pairs, Imm{8u}).WithView(Type::V128);
-+        auto product = this->VecXor(doubled, reduction).WithView(Type::V128);
-+        auto remaining_rows = this->VecXor(next, opposite).WithView(Type::V128);
-+        result = this->VecXor(remaining_rows, product).WithView(Type::V128);
++        }
++    } else if (target.Has(TargetFeature::VectorByteTableLookup) &&
++               (op == kAesmcOp || UseWasmCryptoLowering())) {
++        result = EmitAesMixColumns(source, op == kAesimcOp);
+     } else if (op == kAesmcOp) {
++        auto zero = this->VecSharedZero().WithView(Type::V128);
+         // Inverse ShiftRows/SubBytes followed by the forward transforms cancel,
+         // leaving MixColumns. This keeps AES-capable hosts on native vector IR.
+         auto inverse = this->VecAesDecLast(source, zero).WithView(Type::V128);
+         result = this->VecAesEnc(inverse, zero).WithView(Type::V128);
+     } else {
++        auto zero = this->VecSharedZero().WithView(Type::V128);
+         auto forward = this->VecAesEncLast(source, zero).WithView(Type::V128);
+         result = this->VecAesDec(forward, zero).WithView(Type::V128);
+     }
+@@ -131,6 +217,18 @@
+                 .WithView(Type::U64);
+     };
+     WriteVHalves(rd, pair(0), pair(2));
++}
++
++Value EmitSha256ScheduleSigma(Value input, bool second) {
++    const auto shift_right = [&](u32 bits) {
++        return this->VecShiftRightImm(input, Imm{bits}, Imm{32u}).WithView(Type::V128);
++    };
++    const auto rotate = [&](u32 bits) {
++        auto upper = this->VecShiftLeftImm(input, Imm{32u - bits}, Imm{32u}).WithView(Type::V128);
++        return this->VecOr(upper, shift_right(bits)).WithView(Type::V128);
++    };
++    auto rotations = this->VecXor(rotate(second ? 17u : 7u), rotate(second ? 19u : 18u));
++    return this->VecXor(rotations, shift_right(second ? 10u : 3u)).WithView(Type::V128);
+ }
+-
++
+ void VisitCrypto2RegSHA(const vixl::aarch64::Instruction* instr) override {
+@@ -145,7 +243,13 @@
+     if (op == kSha256su0Op) {
+         auto old = ReadVRegister(instr->GetRd(), Type::V128);
+         auto source = ReadVRegister(instr->GetRn(), Type::V128);
+-        WriteVRegister(instr->GetRd(), this->VecSha256Msg1(old, source).WithView(Type::V128));
++        if (UseWasmCryptoLowering()) {
++            const auto next = this->VecExtractBytes(old, source, Imm{4u}).WithView(Type::V128);
++            auto sigma = EmitSha256ScheduleSigma(next, false);
++            WriteVRegister(instr->GetRd(), this->VecAdd(old, sigma, Imm{32u}).WithView(Type::V128));
++        } else {
++            WriteVRegister(instr->GetRd(), this->VecSha256Msg1(old, source).WithView(Type::V128));
++        }
+         return;
+     }
+     auto words = [&](u32 reg) {
+@@ -176,6 +280,43 @@
+                 31);
+     }
+     WritePackedWords32(instr->GetRd(), result);
++}
++
++void EmitWasmSha256Rounds(u8 rd, bool high_half, Value old, Value source, Value message) {
++    const auto extract = [&](Value vector, u32 lane) {
++        return Emit<OpCode::VecExtract32, Type::U32>(vector, Imm{lane});
++    };
++    const auto add = [&](Value a, Value b) {
++        return this->template Add<Type::U32>(a, SingleOperand(b)).WithView(Type::U32);
++    };
++    const auto vxor = [&](Value a, Value b) {
++        return this->template Xor<Type::U32>(a, SingleOperand(b)).WithView(Type::U32);
++    };
++    const auto vand = [&](Value a, Value b) {
++        return this->template And<Type::U32>(a, SingleOperand(b)).WithView(Type::U32);
++    };
++    const auto rotate = [&](Value value, u32 bits) {
++        return this->template RorImm<Type::U32>(value, Imm{bits}).WithView(Type::U32);
++    };
++    const auto sigma = [&](Value value, u32 r0, u32 r1, u32 r2) {
++        return vxor(vxor(rotate(value, r0), rotate(value, r1)), rotate(value, r2));
++    };
++    const auto abcd = high_half ? source : old;
++    const auto efgh = high_half ? old : source;
++    std::array<Value, 4> a, e;
++    for (u32 lane = 0; lane < 4; ++lane) {
++        a[lane] = extract(abcd, lane);
++        e[lane] = extract(efgh, lane);
++    }
++    for (u32 round = 0; round < 4; ++round) {
++        const auto choose = vxor(e[2], vand(e[0], vxor(e[1], e[2])));
++        const auto majority = vxor(vand(a[0], a[1]), vand(a[2], vxor(a[0], a[1])));
++        const auto t1 = add(add(e[3], extract(message, round)), add(sigma(e[0], 6, 11, 25), choose));
++        const auto t2 = add(sigma(a[0], 2, 13, 22), majority);
++        e = {add(a[3], t1), e[0], e[1], e[2]};
++        a = {add(t1, t2), a[0], a[1], a[2]};
++    }
++    WritePackedWords32(rd, high_half ? e : a);
+ }
+-
++
+ Value EmitSha256Rounds(bool high_half, Value old, Value source, Value message) {
+@@ -213,11 +354,25 @@
+     if (op == kSha256su1Op) {
+         auto addend = this->VecExtractBytes(source, message, Imm{4u}).WithView(Type::V128);
+         auto partial = this->VecAdd(old, addend, Imm{32u}).WithView(Type::V128);
+-        WriteVRegister(instr->GetRd(), this->VecSha256Msg2(partial, message).WithView(Type::V128));
++        if (UseWasmCryptoLowering()) {
++            const auto zero = this->VecSharedZero().WithView(Type::V128);
++            const auto upper = this->VecExtractBytes(message, zero, Imm{8u}).WithView(Type::V128);
++            const auto first = this->VecAdd(partial, EmitSha256ScheduleSigma(upper, true), Imm{32u})
++                                       .WithView(Type::V128);
++            // The last two words depend on the first pair just computed.
++            const auto prior = this->VecExtractBytes(zero, first, Imm{8u}).WithView(Type::V128);
++            auto result = this->VecAdd(first, EmitSha256ScheduleSigma(prior, true), Imm{32u});
++            WriteVRegister(instr->GetRd(), result.WithView(Type::V128));
++        } else {
++            WriteVRegister(instr->GetRd(), this->VecSha256Msg2(partial, message).WithView(Type::V128));
++        }
+         return;
+     }
+     if (op == kSha256hOp || op == kSha256h2Op) {
+-        WriteVRegister(instr->GetRd(), EmitSha256Rounds(op == kSha256h2Op, old, source, message));
++        if (UseWasmCryptoLowering())
++            EmitWasmSha256Rounds(instr->GetRd(), op == kSha256h2Op, old, source, message);
++        else
++            WriteVRegister(instr->GetRd(), EmitSha256Rounds(op == kSha256h2Op, old, source, message));
+         return;
+     }
+     (void)kSha1mOp;
+--- a/semantics_lanes.inc
++++ b/semantics_lanes.inc
+@@ -422,6 +422,49 @@
+     WriteVRegister(instr->GetRd(), result);
+ }
+-
++
++void EmitPolynomialMultiply64(u8 rd, Value left, Value right) {
++    const auto xor64 = [&](Value a, Value b) {
++        return this->template Xor<Type::U64>(a, SingleOperand(b)).WithView(Type::U64);
++    };
++    const auto mask = [&](Value value, u64 bits) {
++        return this->template And<Type::U64>(value, SingleOperand(Imm{bits})).WithView(Type::U64);
++    };
++    const auto shift_right_32 = [&](Value value) {
++        return this->template LsrImm<Type::U64>(value, Imm{32u}).WithView(Type::U64);
++    };
++    const auto multiply32 = [&](Value a, Value b) {
++        constexpr u64 bits = 0x1111111111111111;
++        std::array<Value, 4> x, y;
++        // Each stripe has at most eight terms in a coefficient. Four bits
++        // per coefficient contain integer carries until the parity is extracted.
++        for (u32 i = 0; i < 4; ++i) {
++            const u64 stripe = (bits << i) & 0xffffffffu;
++            x[i] = mask(a, stripe);
++            y[i] = mask(b, stripe);
++        }
++        const auto multiply = [&](Value lhs, Value rhs) {
++            return this->template Mul<Type::U64>(lhs, SingleOperand(rhs)).WithView(Type::U64);
++        };
++        auto packed = ImmValue(0, Type::U64);
++        for (u32 digit = 0; digit < 4; ++digit) {
++            auto sum = multiply(x[0], y[digit]);
++            for (u32 i = 1; i < 4; ++i)
++                sum = xor64(sum, multiply(x[i], y[(digit + 4 - i) & 3]));
++            packed = xor64(packed, mask(sum, bits << digit));
++        }
++        return packed;
++    };
++    const auto left_high = shift_right_32(left);
++    const auto right_high = shift_right_32(right);
++    const auto low = multiply32(left, right);
++    const auto high = multiply32(left_high, right_high);
++    // Karatsuba gives the two cross products using one more 32-bit multiply.
++    const auto both = multiply32(xor64(left, left_high), xor64(right, right_high));
++    const auto cross = xor64(both, xor64(low, high));
++    const auto cross_low = this->template LslImm<Type::U64>(cross, Imm{32u}).WithView(Type::U64);
++    WriteVHalves(rd, xor64(low, cross_low), xor64(high, shift_right_32(cross)));
++}
++
+ bool TryNEONPolynomial(const vixl::aarch64::Instruction* instr, bool widening) {
+     const u32 op =
+             instr->Mask(widening ? u32(NEON3DifferentMask) : u32(NEON3SameMask)) & ~u32(NEON_Q);
+@@ -430,6 +473,12 @@
+     const bool q = instr->GetNEONQ();
+     if (widening ? size != 0 && size != 3 : size != 0) {
+         Interrupt(InterruptReason::ILL_CODE, current_pc);
++        return true;
++    }
++    if (widening && size == 3 && UseWasmCryptoLowering()) {
++        const auto left = ReadVHalf(instr->GetRn(), q);
++        const auto right = ReadVHalf(instr->GetRm(), q);
++        EmitPolynomialMultiply64(instr->GetRd(), left, right);
+         return true;
+     }
+     auto left = ReadVRegister(instr->GetRn(), Type::V128);

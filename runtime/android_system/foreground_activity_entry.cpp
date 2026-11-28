@@ -1250,10 +1250,10 @@ int32_t wa_system_app_pump_workers(void) {
             bool ran = false;
             while (Clock::now() < until && s.vm.PumpNativeDeadlineWorkers(deadline_budget)) {
                 ran = true;
-                // A native callback can wake a Java producer. Give it a turn
-                // between native slices before starting another guest frame.
-                s.vm.PumpManagedWorkers(milliseconds(2));
             }
+            // A native callback can wake a Java producer. Give it a turn when
+            // the ready network work has drained or used its wall-clock budget.
+            if (ran) s.vm.PumpManagedWorkers(milliseconds(2));
             return ran;
         };
         if (service_deadlines()) return 0;

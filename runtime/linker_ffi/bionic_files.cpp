@@ -1439,6 +1439,14 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
         result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]), epoll.get());
     } while (result == kPollSetChanged);
     if (result < 0) return PosixResult(ctx, result);
+#ifdef __EMSCRIPTEN__
+    // A large ready batch can keep a cooperative reactor inside socket
+    // callbacks after a local wake arrives. Return a few at a time and let
+    // last_ready rotate through the remaining descriptors on the next call.
+    const int batch = dbt.bionic->browser_network ? std::min(maximum, 4) : maximum;
+#else
+    const int batch = maximum;
+#endif
     const GuestMemory memory(ctx);
     int written = 0;
     const auto deliver = [&](size_t i, [[maybe_unused]] bool local_only = false) {
@@ -1464,7 +1472,7 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
 #ifdef __EMSCRIPTEN__
     if (dbt.bionic->browser_network) {
         const auto deadline = dbt.running->notification_deadline;
-        for (size_t i = 0; i < descriptors.size() && written < maximum; ++i) deliver(i, true);
+        for (size_t i = 0; i < descriptors.size() && written < batch; ++i) deliver(i, true);
         // Local wakes can carry a timed handoff. Let the reactor dispatch them
         // before processing a socket batch, and drain normal readiness in batches.
         if (written && deadline != kNoDeadline && deadline > Clock::now()) {
@@ -1473,7 +1481,7 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
         }
     }
 #endif
-    for (size_t i = 0; i < descriptors.size() && written < maximum; ++i)
+    for (size_t i = 0; i < descriptors.size() && written < batch; ++i)
         if (descriptors[i].revents) deliver(i);
     ctx.ret0 = written;
 }

@@ -69,7 +69,8 @@ if(EMSCRIPTEN)
         "$<TARGET_FILE:test_m1_dbt_elf_shared>" ${fixtures})
 endif()
 
-set(units "${CMAKE_CURRENT_BINARY_DIR}/arm32-unit.wasm" "${CMAKE_CURRENT_BINARY_DIR}/arm64-unit.wasm")
+set(units "${CMAKE_CURRENT_BINARY_DIR}/arm32-unit.wasm" "${CMAKE_CURRENT_BINARY_DIR}/arm64-unit.wasm"
+          "${CMAKE_CURRENT_BINARY_DIR}/arm64-crypto.wasm")
 add_test(NAME test_m1_dbt_elf COMMAND test_m1_dbt_elf ${fixtures} ${units})
 set_tests_properties(test_m1_dbt_elf PROPERTIES FIXTURES_SETUP wa_wasm_units)
 add_test(NAME test_m1_dbt_elf_wasm
