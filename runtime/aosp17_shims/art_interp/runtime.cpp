@@ -265,7 +265,13 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
   if (worker == workers.end() || worker->running || worker->finished || worker->frames.empty() ||
       (worker->acquire && !worker->interruptible) || (worker->interruptible && !interrupt)) return false;
 #ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && !interrupt && !worker->parked) return false;
+  if (options.browser_worker_scheduling && !interrupt && !worker->parked) {
+    // A native callback can publish work after the reader was preempted.
+    // Prioritize the reader and keep its permit for the next park.
+    if (attached_native_callbacks && worker->RunnableAt(std::chrono::steady_clock::now()))
+      worker->wake_order = ++worker_wake_order;
+    return false;
+  }
 #endif
   worker->due = std::chrono::steady_clock::time_point::min();
   worker->wake_order = ++worker_wake_order;

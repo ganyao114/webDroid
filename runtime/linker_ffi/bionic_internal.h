@@ -259,6 +259,7 @@ struct BionicState {
     uint64_t condition_wakes = 0;
     std::function<void()> pump_wait_media;
     uint64_t last_playback_worker = 1;
+    uint64_t last_deadline_relay = 1;
     unsigned playback_slices = 0;
     bool media_playing = false;
 #endif
@@ -404,7 +405,7 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
-enum class WorkerSelection { Any, Expedited, Io, Deadline, Handoff };
+enum class WorkerSelection { Any, Expedited, Io, Deadline };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);

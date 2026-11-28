@@ -50,9 +50,6 @@ struct Signal {
 thread_local std::unique_ptr<RingStorage> output;
 thread_local std::array<Signal, 2> signals;
 thread_local std::vector<std::weak_ptr<WorkerPump>> worker_pumps;
-#ifdef __EMSCRIPTEN__
-thread_local Clock::time_point last_pcm_write{};
-#endif
 
 float ReadSample(const uint8_t* bytes, Encoding encoding) {
     switch (encoding) {
@@ -81,10 +78,6 @@ wa_audio_ring_header* Ring() {
 Metrics ReadMetrics(Backend backend) { return signals[static_cast<size_t>(backend)].metrics; }
 
 void ResetMetrics() { signals = {}; }
-
-#ifdef __EMSCRIPTEN__
-Clock::time_point LastPcmWrite() { return last_pcm_write; }
-#endif
 
 void RegisterWorkerPump(const std::shared_ptr<WorkerPump>& pump) { worker_pumps.emplace_back(pump); }
 
@@ -155,9 +148,6 @@ uint32_t PcmStream::Write(std::span<const uint8_t> pcm) {
         signal.Include(batch.data(), WriteRing(ring, batch.data(), filled));
     }
     written_ += accepted;
-#ifdef __EMSCRIPTEN__
-    if (accepted) last_pcm_write = updated_;
-#endif
     return accepted;
 }
 

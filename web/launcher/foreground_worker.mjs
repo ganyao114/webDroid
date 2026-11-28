@@ -44,12 +44,24 @@ function runGuest(work) {
     self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
   }).finally(() => {
     guestWork = undefined;
-    const tick = pendingTick, delay = pendingPump;
-    pendingTick = undefined;
+    const delay = pendingPump;
     pendingPump = noWorkerWakeup;
-    if (tick && pumping) runGuest(tick);
+    // A slow tick can leave another tick queued every turn. Give due worker
+    // work a turn between ticks so network and managed callbacks can progress.
+    if (pendingTick && pumping && (work === pumpGuestWorkers || delay !== 0)) {
+      const tick = pendingTick;
+      pendingTick = undefined;
+      runGuest(tick);
+    }
     scheduleWorkerPump(delay);
   });
+}
+
+async function pumpGuestWorkers() {
+  compositor.codec.pump();
+  const delay = await abi.pumpWorkersAsync();
+  compositor.codec.pump();
+  scheduleWorkerPump(delay);
 }
 
 function pumpWorkers() {
@@ -59,12 +71,7 @@ function pumpWorkers() {
     pendingPump = 0;
     return;
   }
-  runGuest(async () => {
-    compositor.codec.pump();
-    const delay = await abi.pumpWorkersAsync();
-    compositor.codec.pump();
-    scheduleWorkerPump(delay);
-  });
+  runGuest(pumpGuestWorkers);
 }
 
 workerPumpChannel.port1.onmessage = ({ data }) => {
@@ -186,7 +193,7 @@ serveWorker({
             if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) state = abi.state();
             scheduleWorkerPump();
           };
-          if (guestWork) pendingTick = tick;
+          if (guestWork || pendingTick) pendingTick = tick;
           else runGuest(tick);
         },
         onPresented(packet, planeOrder, output, usedOutputs) {

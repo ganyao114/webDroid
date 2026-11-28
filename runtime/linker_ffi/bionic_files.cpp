@@ -1441,7 +1441,6 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
     if (result < 0) return PosixResult(ctx, result);
     const GuestMemory memory(ctx);
     int written = 0;
-    int limit = maximum;
     const auto deliver = [&](size_t i, [[maybe_unused]] bool local_only = false) {
         const auto [fd, revision] = guest_fds[i];
         const auto found = epoll->interests.find(fd);
@@ -1465,13 +1464,16 @@ void EpollWait(wa_host_call_ctx_t& ctx) {
 #ifdef __EMSCRIPTEN__
     if (dbt.bionic->browser_network) {
         const auto deadline = dbt.running->notification_deadline;
-        // Let a timed producer handle one ready event before it polls again.
-        // Local wakes can carry its task, so return them before socket events.
-        if (deadline != kNoDeadline && deadline > Clock::now()) limit = 1;
-        for (size_t i = 0; i < descriptors.size() && written < limit; ++i) deliver(i, true);
+        for (size_t i = 0; i < descriptors.size() && written < maximum; ++i) deliver(i, true);
+        // Local wakes can carry a timed handoff. Let the reactor dispatch them
+        // before processing a socket batch, and drain normal readiness in batches.
+        if (written && deadline != kNoDeadline && deadline > Clock::now()) {
+            ctx.ret0 = written;
+            return;
+        }
     }
 #endif
-    for (size_t i = 0; i < descriptors.size() && written < limit; ++i)
+    for (size_t i = 0; i < descriptors.size() && written < maximum; ++i)
         if (descriptors[i].revents) deliver(i);
     ctx.ret0 = written;
 }

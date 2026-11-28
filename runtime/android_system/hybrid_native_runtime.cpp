@@ -5,7 +5,6 @@
 #include "bionic_internal.h"
 #include "dbt_internal.h"
 #include "elf_image.h"
-#include "guest_audio.h"
 #include "guest_media.h"
 #include "guest_zlib.h"
 #include "hybrid_jni_bridge.h"
@@ -158,9 +157,7 @@ class HybridNativeRuntime {
                 dbt_->bionic->pump_wait_media = [env = jni->Env(), state = dbt_->bionic.get()] {
                     auto* media = MediaCodecs::Find(env);
                     if (media) media->Pump();
-                    const auto pcm = audio::LastPcmWrite();
-                    state->media_playing = (media && media->HasVideoStreams()) ||
-                        (pcm != audio::Clock::time_point{} && audio::Clock::now() - pcm < std::chrono::seconds(1));
+                    state->media_playing = media && media->HasVideoStreams();
                 };
             }
 #endif
@@ -278,17 +275,23 @@ class HybridNativeRuntime {
         for (unsigned slice = 0; slice < slice_limit; ++slice) {
             const auto now = dbt::Clock::now();
             auto limit = burst_deadline;
+            auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
 #ifdef __EMSCRIPTEN__
             if (managed && managed->NextThreadWakeup().value_or(dbt::kNoDeadline) <= now) {
                 // A timed native producer can unblock a synchronous Java wait.
                 // Give it the regular budget while that Java stack is blocked.
-                limit = nested_managed_wait && !deadline_handoff
-                    ? std::min(deadline, start + interp::Runtime::kManagedWaitSlice / 2) : deadline;
+                limit = deadline;
+                if (nested_managed_wait && !deadline_handoff) {
+                    // Pending socket I/O can keep a managed wait from finishing.
+                    // Limit ordinary work and reserve the rest of the turn for I/O.
+                    const auto managed_limit = start + interp::Runtime::kManagedWaitSlice / 2;
+                    if (now < managed_limit) limit = std::min(limit, managed_limit);
+                    else selection = dbt::WorkerSelection::Io;
+                }
             }
             const auto managed_wakes = managed ? managed->worker_wake_order : 0;
 #endif
             if (now >= limit) break;
-            auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
             if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit)) break;

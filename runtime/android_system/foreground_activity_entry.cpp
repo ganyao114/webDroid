@@ -1242,15 +1242,12 @@ int32_t wa_system_app_pump_workers(void) {
         s.worker_pump = true;
         s.vm.CollectIfNeeded();
         s.media.Pump();
-        bool native_handoff = false;
-#ifdef __EMSCRIPTEN__
-        native_handoff = s.vm.PumpNativeDeadlineWorkers(milliseconds(8));
-#endif
         const bool playing = s.media.HasVideoStreams();
-        const auto managed = s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
-        const bool managed_pending = managed && *managed <= Clock::now();
-        const auto native = s.vm.PumpNativeWorkers(milliseconds(
-            playing ? 9 : native_handoff && managed_pending ? 3 : 5));
+#ifdef __EMSCRIPTEN__
+        s.vm.PumpNativeDeadlineWorkers(milliseconds(playing ? 8 : 6));
+#endif
+        s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
+        const auto native = s.vm.PumpNativeWorkers(milliseconds(playing ? 9 : 4));
         // A native callback can wake Java after the managed turn has ended.
         const auto next_managed = s.vm.NextManagedWorkerWakeup();
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
