@@ -154,10 +154,13 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
             managed_ = &jni->Vm();
             if (dbt_->bionic->browser_network) {
-                dbt_->bionic->pump_wait_media = [env = jni->Env(), state = dbt_->bionic.get()] {
+                dbt_->bionic->pump_wait_media = [env = jni->Env(), dbt = dbt_.get()] {
                     auto* media = MediaCodecs::Find(env);
-                    if (media) media->Pump();
-                    state->media_playing = media && media->HasVideoStreams();
+                    if (media) {
+                        media->Pump();
+                        media->WakeNativeWaiters(*dbt);
+                    }
+                    dbt->bionic->media_playing = media && media->HasVideoStreams();
                 };
             }
 #endif

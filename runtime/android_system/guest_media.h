@@ -81,6 +81,11 @@ class MediaCodecs {
     const VideoFormat* Format(const Decoder& codec, bool input) const;
     bool HasVideoStreams() const { return !streams_.empty(); }
     void Pump();
+#ifdef __EMSCRIPTEN__
+    void WakeNativeWaiters(wa_dbt_t& dbt);
+    static void WaitForJavaDequeue(wa_dbt_t& dbt, _JNIEnv* env, _jobject* owner,
+                                   bool input, int64_t timeout_us, int32_t result);
+#endif
 
   private:
     struct Request {
@@ -93,6 +98,8 @@ class MediaCodecs {
     void OpenStream(Decoder& codec);
     void CloseStream(Decoder& codec);
     void SendRequests();
+    bool CanDequeueInput(const Decoder& codec) const;
+    static bool CanDequeueOutput(const Decoder& codec);
     void BindSurface(Decoder& codec);
     void BindEnvironment(_JNIEnv* env);
 

@@ -80,7 +80,7 @@ export async function startServer({ port = 0, root = WORKTREE, buildDir = DEFAUL
       } else {
         const name = path.slice(1) + (path.endsWith('/') ? 'index.html' : '');
         file = await fileIn(base, name);
-        if (!file && path === '/' && base === await realpath(WORKTREE)) {
+        if (!file && path === '/' && await fileIn(base, 'web/shell/index.html')) {
           response.writeHead(302, { Location: '/web/shell/' });
           return response.end();
         }

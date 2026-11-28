@@ -74,7 +74,16 @@ function unchanged(a, b) {
   if (!b || a.mode !== b.mode) return false;
   if (a.data === null) return b.data === null;
   if (a.modified !== b.modified || a.data.byteLength !== b.data?.byteLength) return false;
-  for (let i = 0; i < a.data.byteLength; ++i) if (a.data[i] !== b.data[i]) return false;
+  const length = a.data.byteLength;
+  const words = length - length % 4;
+  if (words) {
+    const current = new DataView(a.data.buffer, a.data.byteOffset, words);
+    const saved = new DataView(b.data.buffer, b.data.byteOffset, words);
+    for (let i = 0; i < words; i += 4) {
+      if (current.getUint32(i, true) !== saved.getUint32(i, true)) return false;
+    }
+  }
+  for (let i = words; i < length; ++i) if (a.data[i] !== b.data[i]) return false;
   return true;
 }
 

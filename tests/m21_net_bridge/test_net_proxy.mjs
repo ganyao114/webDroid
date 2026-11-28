@@ -1,13 +1,39 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { createNetBridge } from '../../web/launcher/net_bridge.mjs';
 import { BridgeState, Errno, FrameRing, Net, Signal, maxFrameBytes, netFrame, readEndpoints, readFrame,
   targetBody, uintBody, wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+
+test('the staged shell is the default page when the root has no index', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'wa-browser-root-'));
+  const shell = join(root, 'web/shell');
+  let server;
+  try {
+    server = await startServer({ root });
+    assert.equal((await fetch(server.origin)).status, 404);
+    await mkdir(shell, { recursive: true });
+    await writeFile(join(shell, 'index.html'), '<h1>Shell</h1>');
+    const redirect = await fetch(server.origin, { redirect: 'manual' });
+    assert.equal(redirect.status, 302);
+    assert.equal(redirect.headers.get('location'), '/web/shell/');
+    assert.equal(await (await fetch(server.origin)).text(), '<h1>Shell</h1>');
+    await writeFile(join(root, 'index.html'), '<h1>Root</h1>');
+    const index = await fetch(server.origin, { redirect: 'manual' });
+    assert.equal(index.status, 200);
+    assert.equal(await index.text(), '<h1>Root</h1>');
+  } finally {
+    await server?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('shared frames wrap over the end of the ring and survive index overflow', () => {
   const ring = new FrameRing(FrameRing.allocate(128 * 1024));

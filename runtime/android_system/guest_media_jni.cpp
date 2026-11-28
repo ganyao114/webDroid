@@ -1,5 +1,6 @@
 #include "guest_media.h"
 
+#include "bionic_internal.h"
 #include "jni_bridge.h"
 #include "native_methods.h"
 
@@ -351,6 +352,29 @@ jint FindByName(JNIEnv* env, jclass, jstring name) {
 }
 
 } // namespace
+
+#ifdef __EMSCRIPTEN__
+void MediaCodecs::WaitForJavaDequeue(wa_dbt_t& dbt, JNIEnv* env, jobject owner,
+                                   bool input, int64_t timeout_us, int32_t result) {
+    using namespace std::chrono;
+    const auto kind = input ? dbt::WaitKind::MediaCodecInput : dbt::WaitKind::MediaCodecOutput;
+    const auto previous = dbt.running->wait;
+    // The scheduler restarts the JNI call when an output or slot is
+    // available, or when the original deadline expires.
+    if (previous.kind == kind) dbt::Park(dbt, kind, previous.address, previous.deadline);
+    if (result != TryAgain || timeout_us <= 0 || env->ExceptionCheck()) return;
+    const auto now = dbt::Clock::now();
+    const auto delay = std::min(microseconds(timeout_us), duration_cast<microseconds>(dbt::kNoDeadline - now));
+    const auto deadline = previous.kind == kind ? previous.deadline : now + delay;
+    if (deadline <= now) return;
+    auto& jni = interp::JniBridge::From(env);
+    jni.PushFrame(2);
+    struct Pop { interp::JniBridge& jni; ~Pop() { jni.PopFrame(nullptr); } } locals{jni};
+    const auto handle = env->GetLongField(owner, ContextField(env, owner));
+    const auto* media = Find(env);
+    if (media && handle && !env->ExceptionCheck()) dbt::Park(dbt, kind, handle, deadline);
+}
+#endif
 
 void MediaCodecs::RegisterJava(interp::Vm& vm) {
     BindEnvironment(vm.JniEnv());

@@ -5,6 +5,7 @@
 #include "bitmap_access.h"
 #include "dbt_internal.h"
 #include "elf_image.h"
+#include "guest_media.h"
 
 #include <android_runtime/android_util_AssetManager.h>
 
@@ -1127,11 +1128,28 @@ void HybridJniBridge::DispatchCalls(Slot slot, wa_host_call_ctx_t& ctx) {
         CALL(2, Byte)
         CALL(3, Char)
         CALL(4, Short)
-        CALL(5, Int)
         CALL(6, Long)
         CALL(7, Float)
         CALL(8, Double)
 #undef CALL
+    case 5: {
+        const auto result = is_static ? env->CallStaticIntMethodA(cls, id, args.data()) :
+            nonvirtual ? env->CallNonvirtualIntMethodA(receiver, cls, id, args.data()) :
+                         env->CallIntMethodA(receiver, id, args.data());
+#ifdef __EMSCRIPTEN__
+        // A direct reverse JNI call to these final methods can be resumed
+        // when a buffer is ready. A failed dequeue has no guest side effects.
+        if (!is_static && receiver && dbt_.running->resumable && dbt_.running->depth == 1 &&
+            !IsMainThread() && dbt_.bionic->browser_network && method->owner->descriptor == "Landroid/media/MediaCodec;") {
+            if (method->name == "dequeueInputBuffer" && method->signature == "(J)I")
+                MediaCodecs::WaitForJavaDequeue(dbt_, env, receiver, true, args[0].j, result);
+            else if (method->name == "dequeueOutputBuffer" &&
+                     method->signature == "(Landroid/media/MediaCodec$BufferInfo;J)I")
+                MediaCodecs::WaitForJavaDequeue(dbt_, env, receiver, false, args[1].j, result);
+        }
+#endif
+        return Return(ctx, result);
+    }
     case 9:
         if (is_static) env->CallStaticVoidMethodA(cls, id, args.data());
         else if (nonvirtual) env->CallNonvirtualVoidMethodA(receiver, cls, id, args.data());

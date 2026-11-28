@@ -288,14 +288,38 @@ void MediaCodecs::Pump() {
     SendRequests();
 }
 
+bool MediaCodecs::CanDequeueInput(const Decoder& codec) const {
+    return !codec.input_owned && !codec.eos && requests_.size() < kInputQueueLimit &&
+        codec.outputs.size() < OutputBufferCount;
+}
+
+bool MediaCodecs::CanDequeueOutput(const Decoder& codec) {
+    return !codec.outputs.empty() && codec.dequeued.size() < OutputBufferCount;
+}
+
+#ifdef __EMSCRIPTEN__
+void MediaCodecs::WakeNativeWaiters(wa_dbt_t& dbt) {
+    for (auto& [id, thread] : dbt.bionic->threads) {
+        auto& wait = thread.wait;
+        const bool input = wait.kind == dbt::WaitKind::MediaCodecInput;
+        if (wait.ready || (!input && wait.kind != dbt::WaitKind::MediaCodecOutput)) continue;
+        const auto* codec = Get(wait.address);
+        if (!codec || codec->state != Decoder::State::Started || codec->error ||
+            (input ? CanDequeueInput(*codec) : CanDequeueOutput(*codec))) {
+            wait.ready = true;
+            dbt.bionic->signaled_pending = true;
+        }
+    }
+}
+#endif
+
 int32_t MediaCodecs::DequeueInput(Decoder& codec) {
     Pump();
     if (codec.state != Decoder::State::Started) return InvalidOperation;
     if (codec.error) return codec.error;
     // A client can retain dequeued output while submitting its next input.
     // DequeueOutput limits those leases independently of the pending frames.
-    if (codec.input_owned || codec.eos || requests_.size() >= kInputQueueLimit ||
-        codec.outputs.size() >= OutputBufferCount) return TryAgain;
+    if (!CanDequeueInput(codec)) return TryAgain;
     codec.input_owned = true;
     return 0;
 }
@@ -336,7 +360,7 @@ int32_t MediaCodecs::DequeueOutput(Decoder& codec, BufferInfo& info) {
     Pump();
     if (codec.state != Decoder::State::Started) return InvalidOperation;
     if (codec.error) return codec.error;
-    if (codec.outputs.empty() || codec.dequeued.size() == OutputBufferCount) return TryAgain;
+    if (!CanDequeueOutput(codec)) return TryAgain;
     const auto& event = codec.outputs.front();
     const bool eos = event.status == WA_CODEC_EOS;
     const auto width = eos ? codec.output.width : static_cast<int32_t>(event.width);

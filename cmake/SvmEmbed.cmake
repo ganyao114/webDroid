@@ -81,6 +81,21 @@ function(_wa_swiftvm_arm64_overlay source binary)
     set_property(TARGET svm_arm64_ir PROPERTY SOURCES "${overlaid_sources}")
 endfunction()
 
+function(_wa_swiftvm_arm64_numeric_overlay source binary)
+    set(numeric "${source}/runtime/arch/arm64")
+    set(staging "${binary}/arm64-numeric-stage")
+    set(original "${numeric}/fp_scalar.cpp")
+    set(overlay "${binary}/source/runtime/arch/arm64/fp_scalar.cpp")
+    configure_file("${original}" "${staging}/fp_scalar.cpp" COPYONLY)
+    _wa_apply_swiftvm_patch("${staging}"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_fused_fp.patch")
+    configure_file("${staging}/fp_scalar.cpp" "${overlay}" COPYONLY)
+    get_target_property(sources svm_arm64_numeric SOURCES)
+    list(REMOVE_ITEM sources "${original}")
+    set_property(TARGET svm_arm64_numeric PROPERTY SOURCES "${sources};${overlay}")
+    set_property(SOURCE "${overlay}" APPEND PROPERTY INCLUDE_DIRECTORIES "${numeric}")
+endfunction()
+
 # Import source lists without configuring SwiftVM's execution owners and tools.
 function(_wa_embed_swiftvm)
     set(source "${SVM_SOURCE_DIR}/source")
@@ -149,6 +164,7 @@ function(_wa_embed_swiftvm)
     target_link_libraries(svm_arm64_numeric PRIVATE svm_softfloat_ext80 svm_vixl_exact)
     target_compile_definitions(svm_arm64_numeric PRIVATE LITTLEENDIAN=1 SOFTFLOAT_FAST_INT64=1
         SOFTFLOAT_BUILTIN_CLZ=1 FEXCORE_PRESERVE_ALL_ATTR= FEXCORE_HAS_PRESERVE_ALL_ATTR=0)
+    _wa_swiftvm_arm64_numeric_overlay("${source}" "${binary}")
     target_link_libraries(svm_arm32_numeric PUBLIC svm_arm64_numeric)
     target_link_libraries(svm_aarch64_decode PUBLIC svm_vixl_exact)
 

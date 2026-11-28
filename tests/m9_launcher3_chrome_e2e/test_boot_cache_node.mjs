@@ -466,6 +466,12 @@ test('OPFS app data restores private files and permissions across APK updates', 
   assert.deepEqual(next.FS.readdir(path).sort(), ['.', '..', 'files', 'shared_prefs']);
   await warm.flush(next);
   assert.equal(warm.stats.appDataFlushes, 0);
+  const revised = next.FS.readFile(preference);
+  revised[revised.length - 1] ^= 1;
+  next.FS.writeFile(preference, revised);
+  next.FS.utime(preference, 1_700_000_000_000, 1_700_000_000_000);
+  await warm.flush(next);
+  assert.equal(warm.stats.appDataFlushes, 1);
 
   const other = createBootCache('org.wasmandroid.other', apk, { appData: true });
   await other.hydrate(appModule(t));

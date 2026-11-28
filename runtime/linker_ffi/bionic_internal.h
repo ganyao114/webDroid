@@ -81,7 +81,9 @@ enum class WaitKind {
     Io,
     Epoll,
     EventRead,
-    EventWrite
+    EventWrite,
+    MediaCodecInput,
+    MediaCodecOutput
 };
 struct GuestWait {
     WaitKind kind = WaitKind::None;

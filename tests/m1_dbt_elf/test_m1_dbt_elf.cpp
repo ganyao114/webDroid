@@ -2,6 +2,7 @@
 #include "bionic_internal.h"
 #include "boot_profile.h"
 #include "elf_image.h"
+#include "runtime/arch/arm64/numeric.h"
 #include "softmmu_internal.h"
 
 #include <algorithm>
@@ -580,6 +581,25 @@ void EmitArm64CryptoWasm(const char* path) {
     OK(wa_softmmu_map_anon(mmu.get(), entry, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC));
     Write(mmu.get(), entry, code);
     EmitWasm(dbt.get(), entry, path);
+}
+
+void TestArm64FusedMath() {
+    using swift::runtime::arm64::EvaluateFusedFP;
+    const auto check = [](uint32_t a, uint32_t b, uint32_t c, uint32_t fpcr, uint32_t bits, uint32_t flags) {
+        const auto result = EvaluateFusedFP(a, b, c, 32, 0, fpcr);
+        CHECK(result.value == bits);
+        CHECK(result.exceptions == flags);
+    };
+    check(0x3f800800, 0x3f7ff000, 0xbf800000, 0, 0xb3800000, 0); // Fused cancellation.
+    check(0x3f800000, 0x33800000, 0x3f800000, 0, 0x3f800000, 16); // Nearest even.
+    check(0x3f800000, 0x33800000, 0x3f800000, 1u << 22, 0x3f800001, 16);
+    check(0x3f800000, 0xbf800000, 0x3f800000, 2u << 22, 0x80000000, 0);
+    check(0x00800000, 0x3f000000, 0, 0, 0x00400000, 0); // Exact subnormal.
+    check(0x00800000, 0x3f000000, 0, 1u << 24, 0, 8); // Flush to zero.
+    check(0x00000001, 0x3f000000, 0, 0, 0, 24); // Inexact underflow.
+    check(0x7f7fffff, 0x40000000, 0, 0, 0x7f800000, 20);
+    check(0x7f800000, 0, 0x3f800000, 0, 0x7fc00000, 1);
+    check(0x7fa01234, 0x3f800000, 0, 0, 0x7fe01234, 1);
 }
 
 void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output) {
@@ -1565,6 +1585,7 @@ int main(int argc, char** argv) {
     TestSoftMMU();
     TestGuestHeap(WA_ARCH_ARM32);
     TestGuestHeap(WA_ARCH_ARM64);
+    TestArm64FusedMath();
     TestELF(WA_ARCH_ARM32, argv[1], argv[3]);
     TestELF(WA_ARCH_ARM64, argv[2], argv[4]);
     if (argc == 6) EmitArm64CryptoWasm(argv[5]);
