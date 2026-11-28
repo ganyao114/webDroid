@@ -28,6 +28,9 @@ struct Metrics {
 wa_audio_ring_header* Ring();
 Metrics ReadMetrics(Backend backend);
 void ResetMetrics();
+#ifdef __EMSCRIPTEN__
+Clock::time_point LastPcmWrite();
+#endif
 
 // A registered DBT can run native audio and decoder threads between Java frames.
 using WorkerPump = std::function<bool(bool track_playing)>;

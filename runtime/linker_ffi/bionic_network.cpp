@@ -36,6 +36,11 @@ EM_JS(void, WaitOnClientSignal, (int32_t observed, double milliseconds), {
     Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
 });
 
+// The foreground worker replaces just this import with a suspending function.
+EM_JS(void, YieldForegroundToBrowser, (), {});
+constexpr auto kBrowserTurn = std::chrono::milliseconds(8);
+thread_local Deadline yield_to_browser_at = kNoDeadline;
+
 EM_JS(int, AttachBrowserSocket, (int fd, int family, const int* errors, int nonblock,
                                   int fionread, int fionbio, int listener), {
     const start = errors >>> 2;
@@ -1436,8 +1441,20 @@ bool BrowserSocketsEnabled() { return BrowserNetworkAvailable(); }
 
 int32_t BrowserNetworkSignal() { return LoadClientSignal(); }
 
+BrowserEventLoopTurn::BrowserEventLoopTurn()
+    : previous_(std::exchange(yield_to_browser_at, Clock::now() + kBrowserTurn)) {}
+
+BrowserEventLoopTurn::~BrowserEventLoopTurn() { yield_to_browser_at = previous_; }
+
+void YieldToBrowserIfNeeded() {
+    if (yield_to_browser_at == kNoDeadline || Clock::now() < yield_to_browser_at) return;
+    YieldForegroundToBrowser();
+    yield_to_browser_at = Clock::now() + kBrowserTurn;
+}
+
 void WaitForBrowserNetwork(int32_t observed, Deadline until) {
     using namespace std::chrono;
+    YieldToBrowserIfNeeded();
     // The bridge's signal belongs to a separate SharedArrayBuffer. Wait on
     // that word and leave time to revisit guest timers and the codec rings.
     const auto now = Clock::now();

@@ -10,28 +10,61 @@ import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
 let abi, compositor, access, bootCache, netBridge, viewport, startedAt, workerTimer;
-let workerMessage, workerMessageId = 0, pumping = false;
+let workerMessage, workerMessageId = 0, pumping = false, guestWork, pendingTick;
+const noWorkerWakeup = 0x7fffffff;
+let pendingPump = noWorkerWakeup;
 const workerPumpChannel = new MessageChannel();
+const yieldChannel = new MessageChannel();
+let resumeGuest;
+yieldChannel.port1.onmessage = () => {
+  const resume = resumeGuest;
+  resumeGuest = undefined;
+  resume();
+};
+const yieldForeground = () => new Promise(resolve => {
+  resumeGuest = resolve;
+  yieldChannel.port2.postMessage(0);
+});
 
 function stopWorkerPump() {
   pumping = false;
   clearTimeout(workerTimer);
   workerTimer = undefined;
   workerMessage = undefined;
+  pendingTick = undefined;
+  pendingPump = noWorkerWakeup;
+}
+
+function runGuest(work) {
+  // A JNI call can keep a native stack live across a browser turn. Keep
+  // guest execution serialized while the compositor presents committed frames.
+  guestWork = work().catch(error => {
+    stopWorkerPump();
+    compositor.stop();
+    self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+  }).finally(() => {
+    guestWork = undefined;
+    const tick = pendingTick, delay = pendingPump;
+    pendingTick = undefined;
+    pendingPump = noWorkerWakeup;
+    if (tick && pumping) runGuest(tick);
+    scheduleWorkerPump(delay);
+  });
 }
 
 function pumpWorkers() {
   workerTimer = undefined;
-  try {
+  if (!pumping) return;
+  if (guestWork) {
+    pendingPump = 0;
+    return;
+  }
+  runGuest(async () => {
     compositor.codec.pump();
-    const delay = abi.pumpWorkers();
+    const delay = await abi.pumpWorkersAsync();
     compositor.codec.pump();
     scheduleWorkerPump(delay);
-  } catch (error) {
-    stopWorkerPump();
-    compositor.stop();
-    self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
-  }
+  });
 }
 
 workerPumpChannel.port1.onmessage = ({ data }) => {
@@ -41,7 +74,12 @@ workerPumpChannel.port1.onmessage = ({ data }) => {
 };
 
 function scheduleWorkerPump(delay = 0) {
-  if (!pumping || workerMessage !== undefined || delay === 0x7fffffff) return;
+  if (!pumping || delay === noWorkerWakeup) return;
+  if (guestWork) {
+    pendingPump = Math.min(pendingPump, delay);
+    return;
+  }
+  if (workerMessage !== undefined) return;
   if (delay <= 0) {
     clearTimeout(workerTimer);
     workerTimer = undefined;
@@ -100,6 +138,7 @@ serveWorker({
       const [module, , { size: apkSize, read }] = await Promise.all([
         loadAndroidSystem({
           largeApk: true,
+          yieldForeground,
           // Guest libraries use stderr for diagnostics and startup messages.
           // ABI failures propagate as worker errors with the foreground status.
           printErr: message => console.warn(`Android stderr: ${message}`),
@@ -119,7 +158,7 @@ serveWorker({
       const scene = abi.scene;
       viewport = size;
       let display = size;
-      let replacedCanvas, published;
+      let replacedCanvas, state, labelSequence, labels = [];
       let layout = [], inputModal = false;
       compositor = await createSurfaceFlingerCompositor({
         module, scene, canvas, preferredBackend: backend, viewport: () => viewport,
@@ -137,20 +176,25 @@ serveWorker({
           self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
         },
         onVsync() {
-          const { width, height, dpi: densityDpi } = compositor;
-          if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
-            display = { width, height, densityDpi };
-            abi.resize(display);
-          }
           layout = [];
-          published = abi.tick(Math.max(0, performance.now() - startedAt));
-          // Input and frame callbacks can start or wake guest threads.
-          scheduleWorkerPump();
+          const tick = async () => {
+            const { width, height, dpi: densityDpi } = compositor;
+            if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
+              display = { width, height, densityDpi };
+              abi.resize(display);
+            }
+            if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) state = abi.state();
+            scheduleWorkerPump();
+          };
+          if (guestWork) pendingTick = tick;
+          else runGuest(tick);
         },
         onPresented(packet, planeOrder, output, usedOutputs) {
-          if (!published) return;
-          const state = abi.state();
-          const labels = sceneLabels(module, scene);
+          if (!state) return;
+          if (packet.sequence !== labelSequence) {
+            labels = sceneLabels(module, scene);
+            labelSequence = packet.sequence;
+          }
           const overlays = [];
           if (replacedCanvas) overlays.push({ plane: 0, order: 0, image: replacedCanvas.transferToImageBitmap() });
           for (let plane = 1; plane < output.length; ++plane) {
@@ -191,11 +235,15 @@ serveWorker({
   async prepareShutdown() {
     compositor?.stop();
     stopWorkerPump();
+    if (guestWork) await Promise.race([guestWork, new Promise(resolve => setTimeout(resolve, 1500))]);
+    // A suspended JNI call can still be waiting for the transport to close.
+    // Persist the files visible to the guest before waiting for that call.
     if (abi) await bootCache?.flush(abi.module);
   },
   async shutdown() {
     compositor?.stop();
     stopWorkerPump();
+    await guestWork;
     try {
       if (abi) {
         const { module } = abi;

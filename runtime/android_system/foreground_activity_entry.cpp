@@ -31,6 +31,7 @@
 
 #ifdef __EMSCRIPTEN__
 #include "bionic_internal.h"
+#include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
 #endif
 
@@ -595,7 +596,6 @@ struct Session {
 
     int32_t Draw(uint64_t nanos) {
         vm.CollectIfNeeded();
-        if (booted && !frame_pending && !worker_pump) vm.PumpNativeWorkers(std::chrono::milliseconds(5));
         struct ForegroundWork {
             Vm& vm;
             ~ForegroundWork() { vm.EndForegroundWork(); }
@@ -606,7 +606,10 @@ struct Session {
                 const BootProfile::Scope phase(BootProfile::ActivityTransition);
                 ApplyActivityRequests();
             }
-            if (booted && !worker_pump) vm.PumpManagedWorkers(std::chrono::milliseconds(4));
+            if (booted && !worker_pump) {
+                vm.PumpManagedWorkers(std::chrono::milliseconds(6));
+                vm.PumpNativeWorkers(std::chrono::milliseconds(5));
+            }
         }
         vm.SetGcPaused(true);
         int32_t status;
@@ -1241,11 +1244,13 @@ int32_t wa_system_app_pump_workers(void) {
         s.media.Pump();
         bool native_handoff = false;
 #ifdef __EMSCRIPTEN__
-        native_handoff = s.vm.PumpNativeDeadlineWorkers(milliseconds(6));
+        native_handoff = s.vm.PumpNativeDeadlineWorkers(milliseconds(8));
 #endif
-        const auto managed = s.vm.PumpManagedWorkers(milliseconds(6));
+        const bool playing = s.media.HasVideoStreams();
+        const auto managed = s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
         const bool managed_pending = managed && *managed <= Clock::now();
-        const auto native = s.vm.PumpNativeWorkers(milliseconds(native_handoff || managed_pending ? 2 : 4));
+        const auto native = s.vm.PumpNativeWorkers(milliseconds(
+            playing ? 9 : native_handoff && managed_pending ? 3 : 5));
         // A native callback can wake Java after the managed turn has ended.
         const auto next_managed = s.vm.NextManagedWorkerWakeup();
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
@@ -1256,6 +1261,18 @@ int32_t wa_system_app_pump_workers(void) {
         return std::min<int64_t>(ceil<milliseconds>(wakeup - now).count(), INT32_MAX);
     });
 }
+
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_tick_async(uint64_t frame_time_ns) {
+    const wa::dbt::BrowserEventLoopTurn turn;
+    return wa_system_app_tick(frame_time_ns);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_pump_workers_async() {
+    const wa::dbt::BrowserEventLoopTurn turn;
+    return wa_system_app_pump_workers();
+}
+#endif
 
 void wa_system_app_sync_data(void) {
     if (session) session->vm.SyncGuestNativeFiles();

@@ -107,6 +107,7 @@ struct MethodCodeCache {
   void PrepareSites();
 
   art::CodeItemDataAccessor code;
+  bool normalizes_text = false;
   std::vector<uint8_t> instruction_widths;
   std::vector<uint32_t> site_indices;
   std::vector<MemberCache> members;

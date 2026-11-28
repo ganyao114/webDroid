@@ -37,6 +37,17 @@ inline constexpr auto kNoDeadline = Deadline::max();
 bool BrowserSocketsEnabled();
 int32_t BrowserNetworkSignal();
 void WaitForBrowserNetwork(int32_t observed, Deadline until);
+void YieldToBrowserIfNeeded();
+class BrowserEventLoopTurn {
+  public:
+    BrowserEventLoopTurn();
+    ~BrowserEventLoopTurn();
+    BrowserEventLoopTurn(const BrowserEventLoopTurn&) = delete;
+    BrowserEventLoopTurn& operator=(const BrowserEventLoopTurn&) = delete;
+
+  private:
+    Deadline previous_;
+};
 bool BrowserDnsReady(uint32_t request);
 void CancelBrowserDns(uint32_t request);
 bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
@@ -121,6 +132,7 @@ struct GuestThread {
     std::vector<pollfd> poll_wait;
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
+    Deadline last_socket_read{};
     Deadline last_epoll_activity{};
     uint64_t epoll_wait_set = 0;
     bool epoll_notified = false;
@@ -130,6 +142,8 @@ struct GuestThread {
     };
     std::array<Notification, 4> worker_notifications{};
     Deadline notification_deadline = kNoDeadline;
+    uint64_t network_wait_producer = 0, network_condition = 0;
+    bool audio_queue_worker = false;
 #endif
     GuestWait wait;
     CondWait cond_wait;
@@ -244,6 +258,9 @@ struct BionicState {
     int32_t poll_signal = 0;
     uint64_t condition_wakes = 0;
     std::function<void()> pump_wait_media;
+    uint64_t last_playback_worker = 1;
+    unsigned playback_slices = 0;
+    bool media_playing = false;
 #endif
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;

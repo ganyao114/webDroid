@@ -11,10 +11,31 @@ export const manifestName = 'launcher-assets.json';
 export const systemAppNames = [settingsName, 'DeskClock-upstream.apk', 'Browser2-upstream.apk',
   'Gallery2-upstream.apk', 'Music-upstream.apk'];
 
-export async function loadAndroidSystem({ base = buildUrl, largeApk = false, printErr } = {}) {
+export async function loadAndroidSystem({ base = buildUrl, largeApk = false, printErr, yieldForeground } = {}) {
   const runtime = largeApk ? 'android_system_large.mjs' : 'android_system.mjs';
   const { default: createSystem } = await import(new URL(runtime, base).href);
-  return createSystem({ locateFile: name => new URL(name, base).href, printErr });
+  const locateFile = name => new URL(name, base).href;
+  if (!yieldForeground || typeof WebAssembly.Suspending !== 'function' ||
+      typeof WebAssembly.promising !== 'function')
+    return createSystem({ locateFile, printErr });
+
+  const response = await fetch(locateFile(runtime.replace(/\.mjs$/, '.wasm')));
+  if (!response.ok) throw new Error(`Could not load ${runtime} (HTTP ${response.status})`);
+  const compiled = response.headers.get('content-type') === 'application/wasm'
+    ? await WebAssembly.compileStreaming(response)
+    : await WebAssembly.compile(await response.arrayBuffer());
+  const module = await createSystem({ locateFile, printErr, instantiateWasm(imports, receive) {
+    for (const functions of Object.values(imports)) {
+      // Emscripten minifies the Wasm import key in Release.
+      const key = Object.keys(functions).find(key => functions[key]?.name === 'YieldForegroundToBrowser');
+      if (key) functions[key] = new WebAssembly.Suspending(yieldForeground);
+    }
+    return receive(new WebAssembly.Instance(compiled, imports), compiled);
+  } });
+  for (const name of ['_wa_system_app_tick_async', '_wa_system_app_pump_workers_async']) {
+    if (module[name]) module[name] = WebAssembly.promising(module[name]);
+  }
+  return module;
 }
 
 export async function loadLauncherAssets({ base = buildUrl, signal } = {}) {

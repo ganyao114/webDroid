@@ -79,6 +79,7 @@ class MediaCodecs {
     int32_t DequeueOutput(Decoder& codec, BufferInfo& info);
     int32_t ReleaseOutput(Decoder& codec, uint64_t index, bool render, int64_t time_ns);
     const VideoFormat* Format(const Decoder& codec, bool input) const;
+    bool HasVideoStreams() const { return !streams_.empty(); }
     void Pump();
 
   private:

@@ -745,8 +745,15 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
         }
 #endif
         auto& wait = thread.wait;
-        if (wait.kind != kind || wait.address != address || wait.ready)
+        if (wait.kind != kind || wait.address != address)
             return false;
+#ifdef __EMSCRIPTEN__
+        if (wait.reactor_condition && dbt.running != &thread) {
+            thread.network_wait_producer = dbt.running->id;
+            thread.network_condition = address;
+        }
+#endif
+        if (wait.ready) return false;
         wait.ready = true;
         dbt.bionic->signaled_pending = true;
 #ifdef __EMSCRIPTEN__

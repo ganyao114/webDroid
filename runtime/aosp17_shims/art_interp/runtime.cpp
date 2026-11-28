@@ -158,6 +158,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames, bool budget_preemption) {
   if (native_frames > call_depth) return std::nullopt;
   if (call_depth - native_frames <= dispatch.depth) return std::nullopt;
+  if (!active_trace || active_trace->depth != call_depth - native_frames) return std::nullopt;
   struct CapturedFrame {
     const ActiveTraceFrame* frame;
     Object* monitor;
@@ -421,7 +422,10 @@ void Runtime::CheckForegroundBudget() {
       Clock::time_point& due;
       ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(4); }
     } reset{next_native_checkpoint};
-    RunReadyNativeThreads(std::chrono::milliseconds(1), false);
+    if (!options.browser_worker_scheduling ||
+        !guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Deadline)) {
+      RunReadyNativeThreads(std::chrono::milliseconds(1), false);
+    }
   }
 #else
   if (now < worker_deadline) return;
@@ -690,7 +694,8 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThre
     std::chrono::milliseconds budget, bool allow_callbacks) {
   if (!guest_native) return std::nullopt;
 #ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && active_worker && allow_callbacks) {
+  if (options.browser_worker_scheduling && allow_callbacks &&
+      (active_worker || foreground_message_deadline || attached_native_callbacks)) {
     // A synchronous Java wait can otherwise enter another blocking JNI
     // callback while a native producer is ready to release the waiter.
     const auto wakes = worker_wake_order;

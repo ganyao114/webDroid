@@ -5,6 +5,7 @@
 #include "bionic_internal.h"
 #include "dbt_internal.h"
 #include "elf_image.h"
+#include "guest_audio.h"
 #include "guest_media.h"
 #include "guest_zlib.h"
 #include "hybrid_jni_bridge.h"
@@ -154,8 +155,12 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
             managed_ = &jni->Vm();
             if (dbt_->bionic->browser_network) {
-                dbt_->bionic->pump_wait_media = [env = jni->Env()] {
-                    if (auto* media = MediaCodecs::Find(env)) media->Pump();
+                dbt_->bionic->pump_wait_media = [env = jni->Env(), state = dbt_->bionic.get()] {
+                    auto* media = MediaCodecs::Find(env);
+                    if (media) media->Pump();
+                    const auto pcm = audio::LastPcmWrite();
+                    state->media_playing = (media && media->HasVideoStreams()) ||
+                        (pcm != audio::Clock::time_point{} && audio::Clock::now() - pcm < std::chrono::seconds(1));
                 };
             }
 #endif
@@ -238,19 +243,22 @@ class HybridNativeRuntime {
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
                                                  interp::NativeWorkerMode mode) {
         std::lock_guard lock(dbt_->mutex);
+#ifdef __EMSCRIPTEN__
+        const bool browser_network = dbt_->bionic->browser_network;
+        if (browser_network) dbt::YieldToBrowserIfNeeded();
+#endif
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
         const auto start = dbt::Clock::now();
         const auto deadline = start + budget;
 #ifdef __EMSCRIPTEN__
-        const bool browser_network = dbt_->bionic->browser_network;
         const bool deadline_handoff = browser_network && (dbt::HasDeadlineHandoff(*dbt_, start) ||
             dbt::HasReactorDeadline(*dbt_, start));
         const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         const auto* managed = browser_network ? managed_ : nullptr;
         const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
             managed->monitor_wait || managed->foreground_message_deadline);
-        if (nested_managed_wait && dbt_->bionic->pump_wait_media) dbt_->bionic->pump_wait_media();
+        if (dbt_->bionic->pump_wait_media) dbt_->bionic->pump_wait_media();
         const auto condition_wakes = dbt_->bionic->condition_wakes;
         constexpr unsigned slice_limit = 256;
 #else
@@ -287,7 +295,7 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
             ran_worker = true;
             // An attached pthread can post a Java task while draining native I/O.
-            if (managed && managed->worker_wake_order != managed_wakes) break;
+            if (!deadline_only && managed && managed->worker_wake_order != managed_wakes) break;
             if (deadline_only && condition_wakes != dbt_->bionic->condition_wakes) break;
 #endif
         }

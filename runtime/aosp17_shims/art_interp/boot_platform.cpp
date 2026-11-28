@@ -1628,17 +1628,17 @@ const Field& InstallThread(Runtime& vm) {
 #ifdef __EMSCRIPTEN__
         if (vm.options.browser_worker_scheduling) vm.TrySuspendMainDispatch(nullptr, deadline, true, 1);
 #endif
-        const auto network_signal = vm.ObserveBrowserNetwork();
         if (owner) {
           const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);
           if (dependency != vm.workers.end() && dependency->RunnableAt(now)) {
             vm.RunReadyThreads(&active.fields[park_permit.slot], &active.fields[interrupted.slot], nullptr,
                                std::min(deadline, now + Runtime::kManagedWaitSlice), owner);
-            if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i() ||
-                !network_signal || ReadyToAcquireLock(vm, blocker, &active)) return Value{};
+            active.fields[park_permit.slot] = {};
+            return Value{};
           }
         }
         // A native callback may supply the runnable this Java thread is waiting for.
+        const auto network_signal = vm.ObserveBrowserNetwork();
         const auto native_wakeup = vm.RunReadyNativeThreads();
         if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {
           return Value{};

@@ -38,7 +38,6 @@ std::span<Value> ReserveRegisters(Runtime& runtime, size_t count, std::vector<Va
     return overflow;
   }
   auto* base = runtime.frame_registers.data() + runtime.register_top;
-  std::fill_n(base, count, Value{});
   runtime.register_top += count;
   return {base, count};
 }
@@ -70,10 +69,12 @@ class ShadowFrame {
   }
 
   [[gnu::always_inline]] Value Read(size_t i, char type) {
+    if (type == 'I' || type == 'F') return Value::Int(Reg(i).i());
     return IsWide(type) ? Wide(i) : Normalize(Reg(i), type);
   }
   [[gnu::always_inline]] void Write(size_t i, Value value, char type) {
-    if (IsWide(type)) SetWide(i, value);
+    if (type == 'I' || type == 'F') Reg(i) = Value::Int(value.i());
+    else if (IsWide(type)) SetWide(i, value);
     else Reg(i) = Normalize(value, type);
   }
 
@@ -555,6 +556,8 @@ MethodCodeCache::MethodCodeCache(const art::DexFile& dex, const art::dex::CodeIt
     : code(dex, item) {}
 
 void MethodCodeCache::VerifyRegisters(Runtime& runtime, const Method& method) {
+  normalizes_text = method.name == "normalize" && method.owner->descriptor == "Ljava/text/Normalizer;" &&
+      method.signature == "(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Ljava/lang/String;";
   size_t input_slots = !method.IsStatic();
   for (char type : std::string_view(method.shorty).substr(1)) input_slots += IsWide(type) ? 2 : 1;
   const uint32_t registers = code.RegistersSize();
@@ -648,15 +651,6 @@ static BootProfile::Phase InterpreterPhase(const Method& method) {
 
 Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const Value> args,
                              std::span<const SuspendedFrame> suspended) {
-  // ASCII is normalized in every Unicode form. Certificate verification
-  // canonicalizes these names repeatedly on an I/O thread.
-  if (suspended.empty() && method.name == "normalize" &&
-      method.owner->descriptor == "Ljava/text/Normalizer;" &&
-      method.signature == "(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Ljava/lang/String;" &&
-      args[0].ref() && args[0].ref()->type == string_class && args[1].ref() &&
-      std::ranges::all_of(args[0].ref()->text, [](char16_t unit) { return unit <= 0x7f; })) {
-    return args[0];
-  }
   const auto& dex = *method.owner->dex;
   if (!method.code_cache) {
     auto cache = std::make_unique<MethodCodeCache>(dex, method.code);
@@ -664,6 +658,13 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
     method.code_cache = std::move(cache);
   }
   auto& cache = *method.code_cache;
+  // ASCII is normalized in every Unicode form. Certificate verification
+  // canonicalizes these names repeatedly on an I/O thread.
+  if (cache.normalizes_text && suspended.empty() && args[0].ref() &&
+      args[0].ref()->type == string_class && args[1].ref() &&
+      std::ranges::all_of(args[0].ref()->text, [](char16_t unit) { return unit <= 0x7f; })) {
+    return args[0];
+  }
   const auto& code = cache.code;
   const uint32_t* indices = nullptr;
   if (inline_caches) {
@@ -674,6 +675,9 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
   uint32_t pc = 0;
   if (suspended.empty()) {
     size_t reg = code.RegistersSize() - code.InsSize();
+    // Argument slots are initialized from the verified method signature.
+    std::fill_n(&f.Reg(0), reg, Value{});
+    f.Result() = f.Caught() = {};
     if (!method.IsStatic()) f.Reg(reg++) = Value::Ref(receiver);
     for (size_t i = 0; i < args.size(); ++i) {
       const char type = method.shorty[i + 1];

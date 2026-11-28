@@ -138,6 +138,17 @@ export class ForegroundActivityAbi {
 
   pumpWorkers() { return this.#check('pump_workers', this.#call('pump_workers')); }
 
+  async tickAsync(timestamp) {
+    if (!this.module._wa_system_app_tick_async) return this.tick(timestamp);
+    const status = await this.#call('tick_async', frameTimeNs(timestamp));
+    return status !== busy && this.#check('tick', status) >= 0;
+  }
+
+  async pumpWorkersAsync() {
+    if (!this.module._wa_system_app_pump_workers_async) return this.pumpWorkers();
+    return this.#check('pump_workers', await this.#call('pump_workers_async'));
+  }
+
   sendBack() { return this.#check('send_back', this.#call('send_back')) === 1; }
   get scene() { return this.#call('sf_ctx'); }
 

@@ -262,6 +262,9 @@ void StartQueueWorker(OpenSl& sl, uint64_t object) {
     auto& thread = it->second;
     thread.id = id;
     thread.name = "OpenSL ES";
+#ifdef __EMSCRIPTEN__
+    thread.audio_queue_worker = true;
+#endif
     thread.detached = true;
     thread.stack_size = 256 * 1024;
     try {
@@ -307,7 +310,8 @@ int32_t NextBuffer(wa_host_call_ctx_t* ctx, void* data) {
                     if (!buffer.end_frame) buffer.end_frame = player.stream.Written();
                 }
                 const auto end = player.queue.front().end_frame;
-                if (end && player.stream.Position() >= end) {
+                const auto position = player.stream.Position();
+                if (end && position >= end) {
                     player.queue.pop_front();
                     ++player.completion_index;
                     const auto& callback = player.callback;
@@ -317,7 +321,12 @@ int32_t NextBuffer(wa_host_call_ctx_t* ctx, void* data) {
                     ctx->ret0 = 1;
                     return WA_OK;
                 }
-                Park(dbt, WaitKind::Io, arg, Clock::now() + std::chrono::milliseconds(4));
+                using namespace std::chrono;
+                // A short buffer can finish before the next 4 ms poll. Wake
+                // at its playback deadline, or recheck the ring if it is full.
+                const auto delay = end ? ceil<Clock::duration>(duration<double>(
+                    double(end - position) / player.stream.Rate())) : milliseconds(2);
+                Park(dbt, WaitKind::Io, arg, Clock::now() + delay);
             } else {
                 Park(dbt, WaitKind::Io, arg);
             }
