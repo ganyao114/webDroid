@@ -215,3 +215,5 @@ int wa_guest_recv(int fd, void* data, unsigned size) {
 }
 
 int wa_guest_close(int fd) { return close(fd); }
+
+uint64_t wa_guest_return_argument(uint64_t value) { return value; }

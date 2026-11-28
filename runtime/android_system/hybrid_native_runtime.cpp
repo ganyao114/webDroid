@@ -250,23 +250,22 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
         const bool reactor_deadline = browser_network && dbt::HasReactorDeadline(*dbt_, start);
         const bool deadline_handoff = reactor_deadline || (browser_network && dbt::HasDeadlineHandoff(*dbt_, start));
-        if (deadline_only && !deadline_handoff) return std::nullopt;
+        const bool foreground_deadline = mode == interp::NativeWorkerMode::ForegroundDeadline;
+        if (deadline_only && !(foreground_deadline ? reactor_deadline : deadline_handoff)) return std::nullopt;
         if (browser_network) dbt::YieldToBrowserIfNeeded();
-        // The foreground pump can run JNI callbacks after the suspended Java
-        // call has unwound. A pending reactor deadline can use several native
-        // slices before the next Java frame starts.
-        const bool foreground_reactor = mode == interp::NativeWorkerMode::ForegroundDeadline;
-        if (foreground_reactor && !reactor_deadline) return std::nullopt;
-        const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         const auto* managed = browser_network ? managed_ : nullptr;
         const bool nested_managed_wait = managed && (managed->attached_native_callbacks || managed->active_worker ||
             managed->monitor_wait || managed->foreground_message_deadline);
+        // Give a pending reactor more of the foreground worker turn while
+        // still returning to Java and the frame pump once per turn.
+        if (reactor_deadline && !nested_managed_wait && allow_callbacks)
+            budget = std::max(budget, std::chrono::milliseconds(12));
+        const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         if (dbt_->bionic->pump_wait_media) dbt_->bionic->pump_wait_media();
         const auto condition_wakes = dbt_->bionic->condition_wakes;
         constexpr unsigned slice_limit = 256;
 #else
         constexpr bool browser_network = false;
-        constexpr bool foreground_reactor = false;
         constexpr auto burst = std::chrono::milliseconds(10);
         constexpr unsigned slice_limit = 64;
 #endif
@@ -278,19 +277,20 @@ class HybridNativeRuntime {
 #endif
         // A JNI callback can wait in Java for a different pthread. The DBT
         // scheduler skips threads whose suspended native calls are on the stack.
-        for (unsigned slice = 0; foreground_reactor || slice < slice_limit; ++slice) {
+        for (unsigned slice = 0; slice < slice_limit; ++slice) {
 #ifdef __EMSCRIPTEN__
             // Let the browser present the last committed frame during the
             // native turn. The foreground worker serializes new guest frames.
-            if (foreground_reactor) dbt::YieldToBrowserIfNeeded();
+            if (browser_network) dbt::YieldToBrowserIfNeeded();
 #endif
             const auto now = dbt::Clock::now();
-#ifdef __EMSCRIPTEN__
-            if (foreground_reactor && !dbt::HasReactorDeadline(*dbt_, now)) break;
-#endif
             auto limit = burst_deadline;
             auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
 #ifdef __EMSCRIPTEN__
+            const bool reactor_pending = foreground_deadline && dbt::HasReactorDeadline(*dbt_, now);
+            // During a foreground reactor turn, the scheduler tries deadline
+            // dependencies first and polls again after each bounded fallback.
+            if (reactor_pending) selection = dbt::WorkerSelection::Any;
             if (managed && managed->NextThreadWakeup().value_or(dbt::kNoDeadline) <= now) {
                 // A timed native producer can unblock a synchronous Java wait.
                 // Give it the regular budget while that Java stack is blocked.
@@ -308,12 +308,22 @@ class HybridNativeRuntime {
             if (now >= limit) break;
             if (now >= deadline)
                 selection = browser_network ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Expedited;
-            if (!dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit)) break;
+            const bool ran_slice = dbt::RunReadyWorker(*dbt_, selection, allow_callbacks, limit);
+#ifdef __EMSCRIPTEN__
+            if (!ran_slice && reactor_pending && ran_worker) {
+                // A reactor that just parked can be waiting on the independent
+                // network bridge. Give its signal a chance before yielding to layout.
+                const auto signal = dbt::BrowserNetworkSignal();
+                dbt::WaitForBrowserNetwork(signal, std::min(limit, now + std::chrono::milliseconds(1)));
+                continue;
+            }
+#endif
+            if (!ran_slice) break;
 #ifdef __EMSCRIPTEN__
             ran_worker = true;
             // An attached pthread can post a Java task while draining native I/O.
-            if (!deadline_only && managed && managed->worker_wake_order != managed_wakes) break;
-            if (deadline_only && condition_wakes != dbt_->bionic->condition_wakes) break;
+            if ((!deadline_only || foreground_deadline) && managed && managed->worker_wake_order != managed_wakes) break;
+            if (deadline_only && nested_managed_wait && condition_wakes != dbt_->bionic->condition_wakes) break;
 #endif
         }
         if (deadline_only) {

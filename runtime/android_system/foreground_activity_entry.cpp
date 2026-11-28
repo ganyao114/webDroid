@@ -635,19 +635,6 @@ struct Session {
         return SurfaceStatus(status);
     }
 
-#ifdef __EMSCRIPTEN__
-    bool ServiceNativeDeadlines() {
-        using namespace std::chrono;
-        // Let the producer run across browser yields before starting a new
-        // Java frame. A native callback can also make Java workers runnable.
-        constexpr auto budget = milliseconds(450);
-        const auto until = Clock::now() + budget;
-        if (!vm.PumpNativeDeadlineWorkers(budget)) return false;
-        if (Clock::now() < until) vm.PumpManagedWorkers(milliseconds(2));
-        return true;
-    }
-#endif
-
     int32_t DrawWebViews() {
         for (auto it = webviews.begin(); it != webviews.end();) {
             auto& [id, view] = *it;
@@ -1226,10 +1213,6 @@ int32_t wa_system_app_tick(int64_t nanos) {
         // Keep drawing (and draining input) when a host clock repeats or moves backwards.
         if (nanos >= 0) s.last_time = std::max(s.last_time, static_cast<uint64_t>(nanos));
         s.media.Pump();
-#ifdef __EMSCRIPTEN__
-        // A reactor can still be pending after a foreground worker turn.
-        if (s.worker_pump) s.ServiceNativeDeadlines();
-#endif
         wa_webview_event_t event{};
         while (!s.vm.MainThreadWaiting() && wa_webview_poll(s.scene.get(), &event) == 1) {
             if (event.status != WA_WEBVIEW_PAGE_LOADED || event.text_len > sizeof(event.text)) continue;
@@ -1261,14 +1244,15 @@ int32_t wa_system_app_pump_workers(void) {
         s.media.Pump();
         const bool playing = s.media.HasVideoStreams();
 #ifdef __EMSCRIPTEN__
-        if (s.ServiceNativeDeadlines()) return 0;
+        // Keep the deadline turn off the drawing stack and give managed
+        // producers a turn even when native work uses its full budget.
+        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(32))) {
+            s.vm.PumpManagedWorkers(milliseconds(2));
+            return 0;
+        }
 #endif
         s.vm.CollectIfNeeded();
         s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
-#ifdef __EMSCRIPTEN__
-        // A managed worker can start a native wait during its turn.
-        if (s.ServiceNativeDeadlines()) return 0;
-#endif
         const auto native = s.vm.PumpNativeWorkers(milliseconds(playing ? 9 : 4));
         // A native callback can wake Java after the managed turn has ended.
         const auto next_managed = s.vm.NextManagedWorkerWakeup();

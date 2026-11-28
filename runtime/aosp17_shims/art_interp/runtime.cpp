@@ -400,9 +400,13 @@ void Runtime::CheckForegroundBudget() {
 #ifdef __EMSCRIPTEN__
   const auto deadline = active_worker ? worker_deadline
       : foreground_message_deadline.value_or(Clock::time_point::max());
-  const bool budget_expired = deadline != Clock::time_point::min() && now >= deadline;
+  // Attached pthread callbacks have their own Java thread and keep their
+  // native caller on the stack. Only the budget owner can suspend this dispatch.
+  const bool owns_budget = active_worker ? current_thread_field->value.ref() == active_worker->thread
+                                         : !attached_native_callbacks;
+  const bool budget_expired = owns_budget && deadline != Clock::time_point::min() && now >= deadline;
   // A worker that can unwind can keep the monitors in its saved frames.
-  if (budget_expired && worker_dispatch && current_thread_field->value.ref() == active_worker->thread) {
+  if (budget_expired && worker_dispatch) {
     if (auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 0, true)) {
       frames->back().repeat_instruction = true;
       active_worker->unwinding_for_suspend = true;
@@ -449,7 +453,7 @@ void Runtime::CheckForegroundBudget() {
 
 void Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                                      bool waiting, size_t native_frames) {
-  if (!foreground_message_deadline || !loop_dispatch || active_worker) return;
+  if (!foreground_message_deadline || !loop_dispatch || active_worker || attached_native_callbacks) return;
   auto frames = CaptureSuspendedFrames(*loop_dispatch, true, native_frames);
   if (!frames) return;
   frames->back().repeat_instruction = !waiting;

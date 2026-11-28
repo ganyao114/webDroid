@@ -1,5 +1,7 @@
 #include "wasmandroid/softmmu_linker.h"
+#include "../../runtime/linker_ffi/bionic_internal.h"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -32,6 +34,59 @@ int Call(const char* symbol, std::initializer_list<uint64_t> args) {
     return -10000 + status;
 }
 
+bool TestFirstReactorWait() {
+    using namespace wa::dbt;
+    uint64_t routine = 0;
+    if (wa_dbt_find_symbol(dbt.get(), "wa_guest_return_argument", &routine) != WA_OK) return false;
+    auto& state = *dbt->bionic;
+    const std::array ids{state.next_thread++, state.next_thread++, state.next_thread++, state.next_thread++};
+    for (const auto id : ids) {
+        auto& worker = state.threads[id];
+        worker.id = id;
+        if (StartThread(*dbt, worker, routine, id) != WA_OK) return false;
+    }
+    auto& reactor = state.threads.at(ids[0]);
+    auto& playback = state.threads.at(ids[1]);
+    auto& relay = state.threads.at(ids[2]);
+    auto& producer = state.threads.at(ids[3]);
+    reactor.epoll_wait_set = state.next_event++;
+    reactor.wait = {WaitKind::Epoll, reactor.epoll_wait_set};
+    playback.audio_queue_worker = true;
+    dbt->running = &reactor;
+    NoteWorkerWake(*dbt, playback);
+    NoteWorkerWake(*dbt, relay);
+    dbt->running = &relay;
+    NoteWorkerWake(*dbt, producer);
+    dbt->running = &state.main;
+
+    // The reactor has already posted work and parked when the first waiter
+    // arrives. There is no producer history for this condition yet.
+    NoteBrowserSocketRead(*dbt);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(1200);
+    state.main.resumable = true;
+    dbt->defer_callbacks = true;
+    bool parked = false;
+    try {
+        Park(*dbt, WaitKind::Cond, kGuestScratch, deadline);
+    } catch (const GuestFault& fault) {
+        parked = fault.status == kThreadParked;
+    }
+    dbt->defer_callbacks = false;
+    const bool promoted = parked && state.main.wait.reactor_condition && !state.main.wait.wake_dependency &&
+        relay.notification_deadline == deadline && producer.notification_deadline == deadline &&
+        playback.notification_deadline == kNoDeadline;
+    const bool serviced = promoted && RunReadyWorker(*dbt, WorkerSelection::Deadline) &&
+        RunReadyWorker(*dbt, WorkerSelection::Deadline) && relay.exited && producer.exited && !playback.exited;
+    state.main.wait = {};
+    state.main.resumable = false;
+    for (const auto id : ids) {
+        auto& worker = state.threads.at(id);
+        if (!worker.exited) ReleaseThread(*dbt, worker);
+        state.threads.erase(id);
+    }
+    return serviced;
+}
+
 } // namespace
 
 extern "C" {
@@ -50,7 +105,10 @@ EMSCRIPTEN_KEEPALIVE int wa_m21_net_load(const uint8_t* elf, size_t size) {
 }
 
 EMSCRIPTEN_KEEPALIVE int wa_m21_net_http(uint32_t port, uint32_t unused_port) {
-    return Call("wa_guest_http", {port, unused_port});
+    const int status = Call("wa_guest_http", {port, unused_port});
+    if (status || TestFirstReactorWait()) return status;
+    std::fprintf(stderr, "The first reactor wait did not prioritize its notified workers\n");
+    return WA_ERR_INTERNAL;
 }
 
 EMSCRIPTEN_KEEPALIVE int wa_m21_net_open(uint32_t port) { return Call("wa_guest_open", {port}); }
