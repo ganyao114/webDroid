@@ -767,6 +767,7 @@ struct Session {
             ",\"javaTier1Compiles\":" + std::to_string(tier1.compilations) +
             ",\"javaTier1Calls\":" + std::to_string(tier1.calls) +
             ",\"javaTier1Bytes\":" + std::to_string(tier1.compiled_bytes) +
+            ",\"javaTier1ModuleCount\":" + std::to_string(tier1.modules) +
             ",\"javaTier1CompileMs\":" + std::to_string(tier1.compile_ms);
         if (boot_attempted) {
             if (boot_profile_json.empty()) boot_profile_json = DescribeBootProfile(boot_profile);

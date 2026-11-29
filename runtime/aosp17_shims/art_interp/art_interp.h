@@ -182,6 +182,7 @@ struct Tier1Stats {
   uint64_t attempts = 0;
   uint64_t compilations = 0;
   uint64_t calls = 0;
+  size_t modules = 0;
   size_t compiled_bytes = 0;
   double compile_ms = 0;
 };

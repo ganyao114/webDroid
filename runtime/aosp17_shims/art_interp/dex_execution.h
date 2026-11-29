@@ -18,9 +18,14 @@ inline std::span<Value> ReserveRegisters(Runtime& runtime, size_t count, std::ve
 
 class ShadowFrame {
  public:
-  ShadowFrame(Runtime& runtime, size_t registers, Class& declaring_class)
+  ShadowFrame(Runtime& runtime, size_t registers, Class& declaring_class, bool scan_slots = true)
       : saved_top_(runtime.register_top), slots_(ReserveRegisters(runtime, registers + 2, overflow_)),
-        registers_(registers), roots_(runtime, slots_) {
+        registers_(registers), roots_(runtime, scan_slots ? slots_ : std::span<Value>{}) {
+    roots_.declaring_class = &declaring_class;
+  }
+
+  ShadowFrame(Runtime& runtime, std::span<Value> jit_slots, Class& declaring_class)
+      : saved_top_(runtime.register_top), slots_(jit_slots), registers_(jit_slots.size() - 2), roots_(runtime) {
     roots_.declaring_class = &declaring_class;
   }
 
@@ -107,7 +112,7 @@ class ShadowFrame {
 class ScopedDexTrace {
  public:
   ScopedDexTrace(Runtime& runtime, Method& method, const ShadowFrame& frame, const uint32_t& pc)
-      : runtime_(runtime), trace_{&method, &pc, runtime.active_trace, frame.Roots(), runtime.call_depth} {
+      : runtime_(runtime), trace_{&method, &pc, runtime.active_trace, &frame.Roots(), runtime.call_depth} {
     runtime_.active_trace = &trace_;
   }
   ~ScopedDexTrace() { runtime_.active_trace = trace_.caller; }

@@ -128,7 +128,8 @@ if(EMSCRIPTEN AND TARGET aosp17_upstream_framework)
     set(jit_peer "${jit_out}/peer/classes.dex")
     set(jit_probe "${jit_out}/probe/classes.dex")
     set(jit_sources "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmPeer.java"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmProbe.java")
+                    "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmProbe.java"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Intrinsics.java")
     add_custom_command(OUTPUT "${jit_peer}" "${jit_probe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${jit_out}/peer" "${jit_out}/probe"
         COMMAND "${WA_JAVAC_EXECUTABLE}" --release 17 -encoding UTF-8 -d "${jit_out}/peer-classes"
@@ -138,6 +139,7 @@ if(EMSCRIPTEN AND TARGET aosp17_upstream_framework)
             --output "${jit_out}/peer" "${jit_out}/peer.jar"
         COMMAND "${WA_JAVAC_EXECUTABLE}" --release 17 -encoding UTF-8 -d "${jit_out}/probe-classes"
             -classpath "${jit_out}/peer.jar" "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmProbe.java"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Intrinsics.java"
         COMMAND "${WA_JAR_EXECUTABLE}" cf "${jit_out}/probe.jar" -C "${jit_out}/probe-classes" .
         COMMAND "${WA_D8_EXECUTABLE}" --release --min-api 26 --lib "${WA_ANDROID_JAR}"
             --classpath "${jit_out}/peer.jar" --output "${jit_out}/probe" "${jit_out}/probe.jar"

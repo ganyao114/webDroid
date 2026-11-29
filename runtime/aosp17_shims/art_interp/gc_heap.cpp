@@ -57,6 +57,18 @@ GcStats GcHeap::Collect(Runtime& runtime) {
     for (Value value : scope->borrowed) mark(value.ref());
     for (Value value : scope->values) mark(value.ref());
   }
+#ifdef __EMSCRIPTEN__
+  for (auto* trace = runtime.active_trace; trace; trace = trace->caller) {
+    const auto* frame = trace->jit_frame;
+    if (!frame) continue;
+    const auto slots = frame->Slots();
+    if (frame->flags & DexWasmFrame::kInterpreting) {
+      for (Value value : slots) mark(value.ref());
+    } else {
+      for (const uint32_t reg : frame->LiveReferences()) mark(slots[reg].ref());
+    }
+  }
+#endif
   for (const auto& loop : runtime.suspended_loops) {
     for (const auto& frame : loop) {
       for (Value value : frame.slots) mark(value.ref());

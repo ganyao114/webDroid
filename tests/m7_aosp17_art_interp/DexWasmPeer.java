@@ -13,6 +13,19 @@ public class DexWasmPeer {
         return numerator / divisor;
     }
 
+    public int managedRange(int a, int b, int c, long d, int e) {
+        int[] values = {a + b + c + (int) d + e};
+        return values[0];
+    }
+
+    public int virtualSmall(int value) { return managedRange(value, 1, 2, 3, 4); }
+
+    private int stored;
+    public int readStored() { return stored; }
+    public void setStored(int value) { stored = value; }
+
     public static native int nativeStep(int value);
     public static native void expireWorkerBudget();
+    public static native void collectNow();
+    public static native boolean hasInlineFrame();
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "art_interp.h"
+#include "dex_wasm_jit.h"
 #include "native_thunk.h"
 #include "../../softmmu_opfs/boot_profile.h"
 
@@ -25,6 +26,9 @@ struct Class;
 struct Method;
 class ShadowFrame;
 class JniBridge;
+#ifdef __EMSCRIPTEN__
+struct DexWasmFrame;
+#endif
 
 using Builtin = std::function<Value(Runtime&, Object*, std::span<const Value>)>;
 
@@ -98,6 +102,19 @@ struct InvokeCache {
   unsigned replacement = 0;
 };
 
+#ifdef __EMSCRIPTEN__
+struct DexWasmEntry {
+  uint32_t frame_bytes;
+  uint32_t registers;
+  uint32_t first_arg;
+  uint32_t direct_returns = 0;
+  uint32_t direct_return_wraps = 0;
+  bool inline_eligible;
+  std::vector<std::pair<uint32_t, uint32_t>> handlers;
+  DexWasmRootMap roots;
+};
+#endif
+
 struct MethodCodeCache {
   struct CharArrayScan {
     uint32_t backedge;
@@ -117,7 +134,8 @@ struct MethodCodeCache {
   std::vector<InvokeCache> invokes;
   std::vector<CharArrayScan> char_array_scans;
 #ifdef __EMSCRIPTEN__
-  std::vector<std::pair<uint32_t, uint32_t>> jit_handlers;
+  std::unique_ptr<DexWasmEntry> jit_entry;
+  uint64_t jit_pending_until = 0;
 #endif
   bool sites_prepared = false;
 };
@@ -137,12 +155,19 @@ struct Method {
   std::unique_ptr<MethodCodeCache> code_cache;
 #ifdef __EMSCRIPTEN__
   uint32_t jit_slot = 0;
+  DexWasmEntry* jit_entry = nullptr;  // Owned by code_cache once installed.
   uint32_t jit_loop_credit = 0;
   uint8_t jit_backedges = 0;
   uint8_t jit_kind = 0;
   bool jit_attempted = false;
+  bool jit_pending = false;
+
+  uint64_t DirectJitCalls() const {
+    return jit_entry ? (uint64_t{jit_entry->direct_return_wraps} << 32) + jit_entry->direct_returns : 0;
+  }
 #endif
 
+  MethodStats ReportStats() const;
   bool IsStatic() const { return (flags & art::kAccStatic) != 0; }
   bool IsNative() const { return (flags & art::kAccNative) != 0; }
   bool IsAbstract() const { return (flags & art::kAccAbstract) != 0; }
@@ -501,7 +526,11 @@ struct Runtime {
   Value InvokeSlow(Method& method, Object* receiver, std::span<const Value> args);
   bool ShouldPromoteOnInvoke(const Method& method) const {
 #ifdef __EMSCRIPTEN__
-    if (UsesDexWasmJit()) return ShouldPromoteDex(method, method.stats.invocations + 1);
+    if (UsesDexWasmJit()) {
+      if (method.jit_pending) return method.stats.invocations + 1 >= method.code_cache->jit_pending_until &&
+          tier1.compile_ms < jit_compile_limit_ms;
+      return ShouldPromoteDex(method, method.stats.invocations + 1);
+    }
 #endif
     return method.stats.invocations + 1 == options.hotness_threshold && options.install_wasm;
   }
@@ -666,8 +695,14 @@ struct Runtime {
     Method* method;
     const uint32_t* dex_pc;
     ActiveTraceFrame* caller;
-    const RootScope& frame_roots;
+    const RootScope* frame_roots;
     size_t depth;
+#ifdef __EMSCRIPTEN__
+    DexWasmFrame* jit_frame = nullptr;
+#endif
+    std::span<const Value> Monitors() const {
+      return frame_roots ? std::span<const Value>(frame_roots->values) : std::span<const Value>{};
+    }
   };
   ActiveTraceFrame* active_trace = nullptr;
   struct MethodMonitor {
@@ -707,14 +742,12 @@ struct Runtime {
 #ifdef __EMSCRIPTEN__
   void CheckpointNativeProgress();
   bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
-  bool ShouldPromoteDex(const Method& method, uint64_t invocations) const {
-    return !method.jit_attempted &&
-        invocations + method.jit_loop_credit >= (options.hotness_threshold ? options.hotness_threshold : 64) &&
-        tier1.compile_ms < jit_compile_limit_ms;
-  }
-  void PromoteDexWasm(Method& method);
+  bool ShouldPromoteDex(const Method& method, uint64_t invocations) const;
+  void PromoteDexWasm(Method& method, bool immediate = true);
+  void FlushDexWasm();
+  void GrowDexWasmFrames();
   Value InvokeDexWasm(Method& method, Object* receiver, std::span<const Value> args);
-  Value ResumeDexWasmFast(Method& method, bool checkpoint);
+  Value ResumeDexWasmFast(Method& method, uint32_t pc, bool checkpoint);
   void ReleaseDexWasm();
   std::exception_ptr jit_unwind;
   bool jit_managed_exception = false;
@@ -722,6 +755,11 @@ struct Runtime {
   double jit_compile_limit_ms = std::numeric_limits<double>::infinity();
   uint32_t jit_throw_pc = 0;
   uint32_t jit_has_direct_arrays = 0;
+  std::vector<Method*> jit_pending;
+  std::unique_ptr<std::byte[]> jit_frame_storage;
+  std::byte* jit_frame_top = nullptr;
+  std::byte* jit_frame_end = nullptr;
+  size_t jit_frame_requested = 0;
   // Fast entries do not call out or recurse. On a side exit the interpreter
   // copies this register file before running any managed code.
   std::vector<Value> jit_fast_slots;
@@ -783,5 +821,25 @@ struct Runtime {
   bool gc_paused = false;
   bool inline_caches = true;
 };
+
+#ifdef __EMSCRIPTEN__
+// The generated caller can link this record without constructing a C++ frame.
+// Helper calls borrow its slots. A native entry keeps a ShadowFrame for monitors.
+struct alignas(Value) DexWasmFrame {
+  enum : uint32_t { kExceptionTraced = 1, kInterpreting = 2 };
+
+  Runtime* runtime;
+  Value* slots;
+  ShadowFrame* shadow;
+  Runtime::ActiveTraceFrame trace;
+  uint32_t pc = 0;
+  uint32_t flags = 0;
+
+  Method& Target() const { return *trace.method; }
+  std::span<Value> Slots() const { return {slots, size_t{Target().jit_entry->registers} + 2}; }
+  std::span<const uint32_t> LiveReferences() const { return Target().jit_entry->roots.At(pc); }
+  void ClearDeadReferences(std::span<Value> saved) const;
+};
+#endif
 
 }  // namespace wa::interp

@@ -1,6 +1,7 @@
 package wasmandroid.jit;
 
 import java.util.concurrent.locks.LockSupport;
+import kotlin.jvm.internal.Intrinsics;
 
 public final class DexWasmProbe extends DexWasmPeer {
     interface Operation {
@@ -241,6 +242,172 @@ public final class DexWasmProbe extends DexWasmPeer {
         return result;
     }
 
+    public static int consecutiveBridges(Object ignored, int value) {
+        int live = value + 31;
+        DexWasmPeer.collectNow();
+        DexWasmPeer.collectNow();
+        return live;
+    }
+
+    public static int catchRoots(int value) {
+        Cell onlyInCatch = new Cell(new Object());
+        onlyInCatch.i = value + 137;
+        try {
+            DexWasmPeer.collectNow();
+            return DexWasmPeer.divide(9, value);
+        } catch (ArithmeticException expected) {
+            return onlyInCatch.ref != null ? onlyInCatch.i : -1;
+        }
+    }
+
+    public static int upgradeFast(int value) {
+        return DexWasmPeer.divide(777, value) + 8;
+    }
+
+    public static int managedSmall(int value) {
+        int[] result = {value + 17};
+        return result[0];
+    }
+
+    public static int upgradeManaged(int value) {
+        return managedSmall(value) + 9;
+    }
+
+    public interface RangeOp {
+        int small(int value);
+        int range(int a, int b, int c, long d, int e);
+    }
+
+    public static final class RangeImplementation implements RangeOp {
+        public int small(int value) { return managedSmall(value) + 5; }
+        public int range(int a, int b, int c, long d, int e) { return managedStaticRange(a, b, c, d, e) + 6; }
+    }
+
+    private int directSmall(int value) { return managedSmall(value) + 3; }
+    private int directRange(int a, int b, int c, long d, int e) { return managedStaticRange(a, b, c, d, e) + 7; }
+    private static int managedStaticRange(int a, int b, int c, long d, int e) {
+        return managedSmall(a + b + c + (int) d + e);
+    }
+
+    @Override public int managedRange(int a, int b, int c, long d, int e) {
+        return super.managedRange(a, b, c, d, e) + 100;
+    }
+
+    public int shortInvokes(DexWasmPeer receiver, RangeOp op, int value) {
+        return managedSmall(value) + directSmall(value) + super.virtualSmall(value) +
+                receiver.virtualSmall(value) + op.small(value);
+    }
+
+    public int rangeInvokes(DexWasmPeer receiver, RangeOp op, int value, long wide) {
+        return managedStaticRange(value, 1, 2, wide, 3) + directRange(value, 1, 2, wide, 3) +
+                super.managedRange(value, 1, 2, wide, 3) + receiver.managedRange(value, 1, 2, wide, 3) +
+                op.range(value, 1, 2, wide, 3);
+    }
+
+    public static int leafStatic(int value) { return 3 * value + 11; }
+    @Override public int readStored() { return super.readStored() + 23; }
+
+    public static int inlineLeaves(DexWasmPeer receiver, int value) {
+        receiver.setStored(value);
+        return receiver.readStored() + leafStatic(value);
+    }
+
+    public static Class<?> classOf(Object value) { return value.getClass(); }
+    public static Object constant(boolean type) { return type ? Cell.class : "cached JIT literal"; }
+    public static boolean isPeer(Object value) { return value instanceof DexWasmPeer; }
+    public static DexWasmPeer asPeer(Object value) { return (DexWasmPeer) value; }
+
+    public static int mathInt(int op, int a, int b) {
+        return switch (op) {
+            case 0 -> Math.abs(a);
+            case 1 -> Math.min(a, b);
+            case 2 -> Math.max(a, b);
+            case 3 -> Integer.numberOfLeadingZeros(a);
+            case 4 -> Integer.numberOfTrailingZeros(a);
+            default -> Integer.bitCount(a);
+        };
+    }
+
+    public static long mathLong(int op, long a, long b) {
+        return switch (op) {
+            case 0 -> Math.abs(a);
+            case 1 -> Math.min(a, b);
+            case 2 -> Math.max(a, b);
+            case 3 -> Long.numberOfLeadingZeros(a);
+            case 4 -> Long.numberOfTrailingZeros(a);
+            default -> Long.bitCount(a);
+        };
+    }
+
+    public static int mathFloat(int op, int aBits, int bBits) {
+        float a = Float.intBitsToFloat(aBits);
+        float b = Float.intBitsToFloat(bBits);
+        float result = switch (op) {
+            case 0 -> Math.abs(a);
+            case 1 -> Math.min(a, b);
+            case 2 -> Math.max(a, b);
+            default -> a;
+        };
+        return Float.floatToRawIntBits(result);
+    }
+
+    public static long mathDouble(int op, long aBits, long bBits) {
+        double a = Double.longBitsToDouble(aBits);
+        double b = Double.longBitsToDouble(bBits);
+        double result = switch (op) {
+            case 0 -> Math.abs(a);
+            case 1 -> Math.min(a, b);
+            case 2 -> Math.max(a, b);
+            case 3 -> Math.sqrt(a);
+            default -> a;
+        };
+        return Double.doubleToRawLongBits(result);
+    }
+
+    public static int kotlinChecks(Object parameter, Object expression) {
+        try {
+            Intrinsics.checkNotNullParameter(parameter, "parameter");
+            Intrinsics.checkNotNullExpressionValue(expression, "expression");
+            return 1;
+        } catch (NullPointerException expected) {
+            return expected.getMessage().length();
+        }
+    }
+
+    public static long wideLoop(long bits, int count) {
+        for (int i = 0; i < count; ++i) bits = (bits * 13) ^ (bits >>> 37);
+        return bits;
+    }
+
+    public static double doubleLoop(double number, int count) {
+        for (int i = 0; i < count; ++i) number = number * -0.75 + i;
+        return number;
+    }
+
+    public static long mixedWidths(long number, int n) {
+        long wide = number * 13;
+        int narrow = (int) wide + n;
+        if (n == 0) return wide;
+        return (long) narrow << 20;
+    }
+
+    public static int nestedLoops(int count, int stop) {
+        int sum = 0;
+        try {
+            for (int i = 0; i < count; ++i) {
+                if ((i & 1) == 0) continue;
+                for (int j = 0; j < i; ++j) {
+                    if (j == stop) break;
+                    if (j == 2) continue;
+                    sum += 99 / (count - j);
+                }
+            }
+            return sum + 80 / stop;
+        } catch (ArithmeticException expected) {
+            return sum - 91;
+        }
+    }
+
     static volatile int workerStage;
     static final Object workerLock = new Object();
     static Thread worker;
@@ -274,8 +441,19 @@ public final class DexWasmProbe extends DexWasmPeer {
 
     static int workerParent(int mode, int iterations) throws InterruptedException {
         Object held = new Cell(workerLock);
-        int result = workerChild(mode, iterations);
+        int result = mode == 5 ? inlineWorker(iterations) : workerChild(mode, iterations);
         return ((Cell) held).ref == workerLock ? result : -10;
+    }
+
+    static int inlineWorker(int iterations) {
+        Cell held = new Cell(workerLock);
+        if (iterations != 0) {
+            if (!DexWasmPeer.hasInlineFrame()) return -11;
+            workerStage = 1;
+            LockSupport.park();
+        }
+        DexWasmPeer.collectNow();
+        return held.ref == workerLock ? 99 + iterations / 2 : -12;
     }
 
     static synchronized int workerChild(int mode, int iterations) throws InterruptedException {
@@ -297,7 +475,7 @@ public final class DexWasmProbe extends DexWasmPeer {
         if (mode == 1) {
             synchronized (workerLock) { workerLock.notifyAll(); }
         }
-        if (mode == 2) LockSupport.unpark(worker);
+        if (mode == 2 || mode == 5) LockSupport.unpark(worker);
     }
 
     static int exitStage;

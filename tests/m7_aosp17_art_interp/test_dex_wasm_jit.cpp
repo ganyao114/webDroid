@@ -1,7 +1,10 @@
 #include "dex_wasm_jit.h"
 #include "jni_bridge.h"
+#include "dex/standard_dex_file.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -15,6 +18,8 @@ using namespace std::chrono_literals;
 constexpr auto kProbe = "Lwasmandroid/jit/DexWasmProbe;";
 constexpr auto kPeer = "Lwasmandroid/jit/DexWasmPeer;";
 constexpr auto kCross = "(Lwasmandroid/jit/DexWasmPeer;I)I";
+constexpr auto kRange = "(IIIJI)I";
+constexpr auto kRangeImpl = "Lwasmandroid/jit/DexWasmProbe$RangeImplementation;";
 
 void Check(bool condition, std::string_view detail) {
   if (!condition) throw std::runtime_error(std::string(detail));
@@ -23,6 +28,14 @@ void Check(bool condition, std::string_view detail) {
 jint JNICALL NativeStep(JNIEnv*, jclass, jint input) { return input * 31 + 5; }
 void JNICALL ExpireBudget(JNIEnv* env, jclass) {
   JniBridge::From(env).Vm().worker_deadline = std::chrono::steady_clock::now() - 1ms;
+}
+void JNICALL CollectNow(JNIEnv* env, jclass) {
+  auto& runtime = JniBridge::From(env).Vm();
+  runtime.heap.Collect(runtime);
+}
+jboolean JNICALL HasInlineFrame(JNIEnv* env, jclass) {
+  const auto* trace = JniBridge::From(env).Vm().active_trace;
+  return trace && trace->jit_frame && !trace->jit_frame->shadow;
 }
 
 struct Fixture {
@@ -50,9 +63,14 @@ struct Fixture {
     auto cls = env->FindClass("wasmandroid/jit/DexWasmPeer");
     auto* step = reinterpret_cast<void*>(&NativeStep);
     auto* expire = reinterpret_cast<void*>(&ExpireBudget);
+    auto* collect = reinterpret_cast<void*>(&CollectNow);
+    auto* inline_frame = reinterpret_cast<void*>(&HasInlineFrame);
     vm.AddNativeAdapter(step, &NativeCall<&NativeStep>::Invoke);
     vm.AddNativeAdapter(expire, &NativeCall<&ExpireBudget>::Invoke);
-    const JNINativeMethod methods[]{{"nativeStep", "(I)I", step}, {"expireWorkerBudget", "()V", expire}};
+    vm.AddNativeAdapter(collect, &NativeCall<&CollectNow>::Invoke);
+    vm.AddNativeAdapter(inline_frame, &NativeCall<&HasInlineFrame>::Invoke);
+    const JNINativeMethod methods[]{{"nativeStep", "(I)I", step}, {"expireWorkerBudget", "()V", expire},
+                                    {"collectNow", "()V", collect}, {"hasInlineFrame", "()Z", inline_frame}};
     Check(env->RegisterNatives(cls, methods, std::size(methods)) == JNI_OK, "Register the cross-DEX JNI methods");
     env->DeleteLocalRef(cls);
   }
@@ -71,6 +89,67 @@ struct Fixture {
     Check(method.jit_slot && method.stats.tier1_hits, method.QualifiedName() + " did not execute in Wasm");
   }
 };
+
+// Read instructions, skipping immediates so embedded addresses and offsets
+// cannot masquerade as stores, calls, or branch instructions.
+struct WasmBody {
+  std::vector<uint8_t> ops;
+  std::vector<uint32_t> calls;
+  std::array<uint32_t, 4> locals{};
+
+  explicit WasmBody(const DexWasmFunction& function) {
+    auto bytes = std::span(function.body);
+    const auto next = [&] {
+      Check(!bytes.empty(), "Truncated generated Wasm body");
+      const uint8_t byte = bytes.front();
+      bytes = bytes.subspan(1);
+      return byte;
+    };
+    const auto u32 = [&] {
+      uint32_t result = 0;
+      for (int shift = 0; shift <= 28; shift += 7) {
+        const auto byte = next();
+        result |= uint32_t(byte & 0x7f) << shift;
+        if (!(byte & 0x80)) return result;
+      }
+      throw std::runtime_error("Invalid Wasm index");
+    };
+    for (auto groups = u32(); groups; --groups) {
+      const auto count = u32();
+      const auto type = next();
+      Check(type >= 0x7c && type <= 0x7f, "Expected numeric Wasm locals");
+      locals[0x7f - type] += count;
+    }
+    while (!bytes.empty()) {
+      const auto op = next();
+      ops.push_back(op);
+      switch (op) {
+        case 0x02: case 0x03: case 0x04: next(); break;  // block type
+        case 0x0c: case 0x0d: case 0x20 ... 0x22: u32(); break;
+        case 0x0e: {
+          const auto labels = u32();
+          for (uint32_t i = 0; i <= labels; ++i) u32();
+          break;
+        }
+        case 0x10: calls.push_back(u32()); break;
+        case 0x11: case 0x28 ... 0x3e: u32(); u32(); break;
+        case 0x41: case 0x42: while (next() & 0x80) {} break;
+        case 0xfc: if (u32() == 11) u32(); break;  // memory.fill memory index
+        default: break;
+      }
+    }
+  }
+
+  size_t Count(uint8_t op) const { return std::ranges::count(ops, op); }
+  size_t Calls(uint32_t import) const { return std::ranges::count(calls, import); }
+};
+
+DexWasmFunction Generated(Fixture& fixture, Method& method) {
+  fixture.runtime.GetCodeCache(method).PrepareSites();
+  auto code = CompileDexWasm(fixture.runtime, method);
+  Check(code.has_value(), method.QualifiedName() + " did not emit Wasm");
+  return std::move(*code);
+}
 
 void Arithmetic(Fixture& tier0, Fixture& jit) {
   const auto differential = [&](const char* name, const char* sig, std::initializer_list<Value> args) {
@@ -153,7 +232,8 @@ void MemoryAndTypes(Fixture& fixture) {
     Check(fixture.Call("stringOps", "(Ljava/lang/String;I)I", {string, Value::Int(i % 7)}).i() == 77 + 'a' + i % 7,
           "String intrinsics preserve the index and UTF-16 content");
     Check(fixture.Call("stringFailures", "(Ljava/lang/String;I)I", {Value{}, Value::Int(0)}).i() == -2 &&
-              fixture.Call("stringFailures", "(Ljava/lang/String;I)I", {string, Value::Int(7)}).i() == -3,
+              fixture.Call("stringFailures", "(Ljava/lang/String;I)I", {string, Value::Int(7)}).i() == -3 &&
+              fixture.Call("stringFailures", "(Ljava/lang/String;I)I", {string, Value::Int(-1)}).i() == -3,
           "String intrinsic exceptions reach distinct handlers");
     Check(fixture.Call("literals", "(Ljava/lang/Object;)I", {ref}).i() == 7,
           "String and class literals, and filled-new-array");
@@ -238,6 +318,318 @@ void InvokesAndExceptions(Fixture& tier0, Fixture& jit) {
   jit.Compiled("monitors", "(Ljava/lang/Object;Z)I");
 }
 
+void LiveSpills(Fixture& jit) {
+  auto& runtime = jit.runtime;
+  auto& consecutive = jit.MethodAt("consecutiveBridges", "(Ljava/lang/Object;I)I");
+  const auto args = {Value::Ref(jit.marker), Value::Int(57)};
+  Check(jit.Call("consecutiveBridges", "(Ljava/lang/Object;I)I", args).i() == 88, "Warm consecutive collectors");
+  runtime.PromoteDexWasm(consecutive);
+  const auto code = Generated(jit, consecutive);
+  const WasmBody body(code);
+  Check(body.Calls(1) == 2, "Both explicit collectors use the invoke bridge");
+  Check(body.Count(0x36) == 3, "One live primitive spill, one checkpoint store, and one return reference store");
+  Check(code.roots.references.empty(),
+        "Dead incoming reference is absent from GC maps");
+  Check(jit.Call("consecutiveBridges", "(Ljava/lang/Object;I)I", args).i() == 88,
+        "An unmodified value survives consecutive collections");
+  for (int value : {1, 2, 3, 0, 0}) {
+    Check(jit.Call("catchRoots", "(I)I", {Value::Int(value)}).i() == (value ? 9 / value : 137),
+          "Catch-only reference survives GC and an exception from a direct call");
+  }
+  jit.Compiled("catchRoots", "(I)I");
+}
+
+void DynamicInvokes(Fixture& tier0, Fixture& jit) {
+  auto& runtime = jit.runtime;
+  for (const bool managed : {false, true}) {
+    auto& caller = jit.MethodAt(managed ? "upgradeManaged" : "upgradeFast", "(I)I");
+    auto& target = managed ? jit.MethodAt("managedSmall", "(I)I") : jit.MethodAt("divide", "(II)I", true, kPeer);
+    const auto args = {Value::Int(7)};
+    const auto expected = tier0.Call(caller.name, "(I)I", args).i();
+    Check(jit.Call(caller.name, "(I)I", args).i() == expected, "Resolve callee without compiling");
+    runtime.PromoteDexWasm(caller);
+    const uint32_t caller_slot = caller.jit_slot;
+    Check(caller_slot && !target.jit_slot && WasmBody(Generated(jit, caller)).Count(0x11),
+          "Uncompiled resolved target has a dynamic call site");
+    Check(jit.Call(caller.name, "(I)I", args).i() == expected && !target.DirectJitCalls(),
+          "Slot zero invokes through the normal bridge");
+    runtime.PromoteDexWasm(target);
+    Check(target.jit_kind == (managed ? kDexWasmManaged : kDexWasmFast), "Expected callee entry kind");
+    const auto reported = target.ReportStats();
+    const auto native_invocations = target.stats.invocations;
+    Check(jit.Call(caller.name, "(I)I", args).i() == expected && caller.jit_slot == caller_slot,
+          "Caller enters newly installed callee from its original module");
+    const auto updated = target.ReportStats();
+    Check(target.DirectJitCalls() == 1 && target.stats.invocations == native_invocations &&
+              updated.invocations == reported.invocations + 1 && updated.tier1_hits == reported.tier1_hits + 1 &&
+              updated.returned == reported.returned + 1,
+          "A direct invocation updates all public method counters once");
+  }
+
+  auto* operation = jit.roots.Hold(jit.vm.NewObject(kRangeImpl));
+  auto* reference_op = tier0.roots.Hold(tier0.vm.NewObject(kRangeImpl));
+  constexpr auto short_sig = "(Lwasmandroid/jit/DexWasmPeer;Lwasmandroid/jit/DexWasmProbe$RangeOp;I)I";
+  constexpr auto range_sig = "(Lwasmandroid/jit/DexWasmPeer;Lwasmandroid/jit/DexWasmProbe$RangeOp;IJ)I";
+  const auto invoke = [&](Fixture& fixture, Object* op, bool range, bool override) {
+    const auto receiver = Value::Ref(override ? fixture.override_peer : fixture.peer);
+    if (range) {
+      const std::array args{receiver, Value::Ref(op), Value::Int(11), Value::Long(0x123456789abcL)};
+      return fixture.vm.CallVirtual(fixture.override_peer, "rangeInvokes", range_sig, args).i();
+    }
+    const std::array args{receiver, Value::Ref(op), Value::Int(11)};
+    return fixture.vm.CallVirtual(fixture.override_peer, "shortInvokes", short_sig, args).i();
+  };
+  jit.vm.SetDexWasmCompileBudget(0us);
+  for (bool range : {false, true}) {
+    Check(invoke(jit, operation, range, false) == invoke(tier0, reference_op, range, false),
+          "Warm static, virtual, direct, super and interface sites");
+  }
+  jit.vm.SetDexWasmCompileBudget(std::nullopt);
+  runtime.FlushDexWasm();
+  const std::array batch{
+      &jit.MethodAt("shortInvokes", short_sig, false), &jit.MethodAt("rangeInvokes", range_sig, false),
+      &jit.MethodAt("directSmall", "(I)I", false), &jit.MethodAt("directRange", kRange, false),
+      &jit.MethodAt("managedStaticRange", kRange), &jit.MethodAt("managedRange", kRange, false, kPeer),
+      &jit.MethodAt("virtualSmall", "(I)I", false, kPeer), &jit.MethodAt("small", "(I)I", false, kRangeImpl),
+      &jit.MethodAt("range", kRange, false, kRangeImpl)};
+  const auto before = jit.vm.GetTier1Stats();
+  for (auto* method : batch) {
+    runtime.PromoteDexWasm(*method, /*immediate=*/false);
+    Check(!method->jit_slot, "Queued entries remain in Tier 0");
+  }
+  runtime.FlushDexWasm();
+  const auto installed = jit.vm.GetTier1Stats();
+  Check(installed.modules == before.modules + 1 && installed.compilations == before.compilations + batch.size(),
+        "One module installs all queued exports");
+  for (size_t i = 0; i < batch.size(); ++i) {
+    Check(batch[i]->jit_kind == kDexWasmManaged && batch[i]->jit_slot == before.compilations + i + 1,
+          "Each batch export occupies a shared-table slot");
+  }
+  for (bool range : {false, true}) {
+    Check(invoke(jit, operation, range, false) == invoke(tier0, reference_op, range, false),
+          "Managed-to-managed invoke families and wide range operands");
+  }
+  for (auto* target : std::span(batch).subspan(2))
+    Check(target->DirectJitCalls() > 0, target->QualifiedName() + " was entered without the invoke bridge");
+  Check(batch[5]->DirectJitCalls() >= 2 && batch[6]->DirectJitCalls() == 2,
+        "Super and virtual sites both reach managed implementations");
+  Check(invoke(jit, operation, true, true) == invoke(tier0, reference_op, true, true),
+        "An uncached override uses polymorphic dispatch");
+  Check(!jit.MethodAt("managedRange", kRange, false).DirectJitCalls(),
+        "The receiver guard avoids entering the cached target for an override");
+
+  runtime.call_depth = Runtime::kMaxCallDepth - 1;
+  try {
+    jit.Call("upgradeFast", "(I)I", {Value::Int(7)});
+    Check(false, "A direct invoke exceeded the call-depth limit");
+  } catch (const ManagedException&) {
+    Check(jit.vm.ExceptionSummary().starts_with("Ljava/lang/StackOverflowError;"), "Depth guard raises Java exception");
+    jit.vm.ClearException();
+  }
+  runtime.call_depth = 0;
+}
+
+void InlineLeaves(Fixture& jit) {
+  auto& runtime = jit.runtime;
+  constexpr auto signature = "(Lwasmandroid/jit/DexWasmPeer;I)I";
+  auto& caller = jit.MethodAt("inlineLeaves", signature);
+  auto& getter = jit.MethodAt("readStored", "()I", false, kPeer);
+  auto& setter = jit.MethodAt("setStored", "(I)V", false, kPeer);
+  auto& arithmetic = jit.MethodAt("leafStatic", "(I)I");
+  Check(jit.Call("inlineLeaves", signature, {Value::Ref(jit.peer), Value::Int(5)}).i() == 31, "Warm leaf sites");
+  for (auto* target : {&getter, &setter, &arithmetic}) {
+    runtime.PromoteDexWasm(*target);
+    Check(target->jit_kind == kDexWasmFast, "Getter, setter and arithmetic are fast leaves");
+  }
+  runtime.PromoteDexWasm(caller);
+  const WasmBody body(Generated(jit, caller));
+  Check(caller.jit_slot && !body.Count(0x11) && !body.Calls(10), "Leaf bodies need no table dispatch");
+  Check(jit.Call("inlineLeaves", signature, {Value::Ref(jit.peer), Value::Int(-8)}).i() == -21 &&
+            getter.DirectJitCalls() == 1 && setter.DirectJitCalls() == 1 && arithmetic.DirectJitCalls() == 1,
+        "Static arithmetic and guarded field reads and writes execute inside the caller");
+  Check(jit.Call("inlineLeaves", signature, {Value::Ref(jit.override_peer), Value::Int(1)}).i() == 38 &&
+            getter.DirectJitCalls() == 1 && setter.DirectJitCalls() == 1,
+        "Inlining falls back for a different receiver class");
+}
+
+void InlineObjects(Fixture& jit) {
+  auto& runtime = jit.runtime;
+  const auto peer = Value::Ref(jit.peer);
+  const auto subclass = Value::Ref(jit.override_peer);
+  const auto class_sig = "(Ljava/lang/Object;)Ljava/lang/Class;";
+  const auto constant_sig = "(Z)Ljava/lang/Object;";
+  const auto type_sig = "(Ljava/lang/Object;)Z";
+  const auto cast_sig = "(Ljava/lang/Object;)Lwasmandroid/jit/DexWasmPeer;";
+  auto* literal = jit.Call("constant", constant_sig, {Value{}}).ref();
+  auto* mirror = jit.Call("constant", constant_sig, {Value::Int(1)}).ref();
+  auto* peer_class = jit.Call("classOf", class_sig, {peer}).ref();
+  Check(jit.Call("isPeer", type_sig, {peer}).i() == 1 && jit.Call("asPeer", cast_sig, {peer}).ref() == jit.peer,
+        "Resolve type sites");
+  for (auto* method : {&jit.MethodAt("constant", constant_sig), &jit.MethodAt("classOf", class_sig),
+                       &jit.MethodAt("isPeer", type_sig), &jit.MethodAt("asPeer", cast_sig)}) {
+    runtime.PromoteDexWasm(*method);
+    Check(method->jit_slot, "Install compiled object operation");
+  }
+  const WasmBody constants(Generated(jit, jit.MethodAt("constant", constant_sig)));
+  Check(!constants.Calls(0), "Resolved constant references require no operation bridge");
+  jit.vm.Collect();
+  Check(jit.Call("constant", constant_sig, {Value{}}).ref() == literal &&
+            jit.Call("constant", constant_sig, {Value::Int(1)}).ref() == mirror,
+        "Embedded literals and class mirrors remain rooted");
+  auto& get_class = jit.MethodAt("getClass", "()Ljava/lang/Class;", false, "Ljava/lang/Object;");
+  const auto calls = get_class.stats.invocations;
+  Check(jit.Call("classOf", class_sig, {peer}).ref() == peer_class && get_class.stats.invocations == calls,
+        "Object.getClass reads the cached mirror directly");
+  Check(jit.Call("classOf", class_sig, {subclass}).ref() == jit.override_peer->type->mirror &&
+            get_class.stats.invocations == calls + 1,
+        "Object.getClass handles a different receiver and missing mirrors");
+  Check(jit.Call("isPeer", type_sig, {peer}).i() == 1 && jit.Call("isPeer", type_sig, {subclass}).i() == 1 &&
+            jit.Call("isPeer", type_sig, {Value{}}).i() == 0 &&
+            jit.Call("isPeer", type_sig, {Value::Ref(jit.text)}).i() == 0 &&
+            jit.Call("asPeer", cast_sig, {subclass}).ref() == jit.override_peer &&
+            !jit.Call("asPeer", cast_sig, {Value{}}).ref(),
+        "Null, exact-class and assignable-subclass paths");
+  for (bool cast : {false, true}) {
+    try {
+      if (cast) jit.Call("asPeer", cast_sig, {Value::Ref(jit.text)});
+      else jit.Call("classOf", class_sig, {Value{}});
+      Check(false, "Expected type-operation exception");
+    } catch (const ManagedException&) {
+      Check(jit.vm.ExceptionSummary().starts_with(cast ? "Ljava/lang/ClassCastException;"
+                                                       : "Ljava/lang/NullPointerException;"),
+            "Type fast paths preserve exceptions");
+      jit.vm.ClearException();
+    }
+  }
+}
+
+void NumericAndKotlinIntrinsics(Fixture& tier0, Fixture& jit) {
+  constexpr auto int_sig = "(III)I";
+  constexpr auto long_sig = "(IJJ)J";
+  constexpr auto kotlin_sig = "(Ljava/lang/Object;Ljava/lang/Object;)I";
+  using V = Value;
+  const auto compare = [&](const char* name, const char* signature, std::initializer_list<V> args) {
+    const auto expected = tier0.Call(name, signature, args).bits();
+    const auto actual = jit.Call(name, signature, args).bits();
+    Check(actual == expected || (std::string_view(name) == "mathDouble" && args.begin()->i() == 3 &&
+              std::isnan(std::bit_cast<double>(actual)) && std::isnan(std::bit_cast<double>(expected))), name);
+  };
+  const auto exercise = [&] {
+    for (int op = 0; op <= 5; ++op) {
+      for (int32_t a : {INT32_MIN, -178, 0, 0x10000, INT32_MAX})
+        compare("mathInt", int_sig, {V::Int(op), V::Int(a), V::Int(17)});
+      for (int64_t a : {int64_t{INT64_MIN}, int64_t{-257}, int64_t{0}, int64_t{1} << 59, int64_t{INT64_MAX}})
+        compare("mathLong", long_sig, {V::Int(op), V::Long(a), V::Long(-37)});
+    }
+    for (int op = 0; op <= 4; ++op) {
+      for (const uint32_t bits : {0u, 0x80000000u, 0x7fc01111u, 0xbf800000u, 0x40a00000u, 0x7f800000u}) {
+        compare("mathFloat", int_sig, {V::Int(op), V::Bits(bits), V::Bits(0x80000000u)});
+        compare("mathFloat", int_sig, {V::Int(op), V::Bits(bits), V::Bits(0x7fc02222u)});
+      }
+      for (const uint64_t bits : {0ull, 0x8000000000000000ull, 0x7ff8000000000011ull,
+                                 0xbff0000000000000ull, 0x4022000000000000ull, 0x7ff0000000000000ull}) {
+        compare("mathDouble", long_sig, {V::Int(op), V::Bits(bits), V::Bits(0x8000000000000000ull)});
+        compare("mathDouble", long_sig, {V::Int(op), V::Bits(bits), V::Bits(0x7ff8000000000022ull)});
+      }
+    }
+  };
+  jit.vm.SetDexWasmCompileBudget(0us);
+  exercise();
+  const auto object = V::Ref(jit.marker);
+  Check(jit.Call("kotlinChecks", kotlin_sig, {object, object}).i() == 1, "Resolve Kotlin checks");
+  jit.vm.SetDexWasmCompileBudget(std::nullopt);
+  for (const auto& [name, sig] : {std::pair{"mathInt", int_sig}, {"mathLong", long_sig},
+                                   {"mathFloat", int_sig}, {"mathDouble", long_sig}}) {
+    auto& method = jit.MethodAt(name, sig);
+    jit.runtime.PromoteDexWasm(method);
+    Check(method.jit_slot, method.QualifiedName() + " did not compile");
+  }
+  const WasmBody ints(Generated(jit, jit.MethodAt("mathInt", int_sig)));
+  const WasmBody longs(Generated(jit, jit.MethodAt("mathLong", long_sig)));
+  const WasmBody floats(Generated(jit, jit.MethodAt("mathFloat", int_sig)));
+  const WasmBody doubles(Generated(jit, jit.MethodAt("mathDouble", long_sig)));
+  for (uint8_t op : {0x67, 0x68, 0x69}) Check(ints.Count(op), "Native i32 bit counting");
+  for (uint8_t op : {0x79, 0x7a, 0x7b}) Check(longs.Count(op), "Native i64 bit counting");
+  for (uint8_t op : {0x8b, 0x96, 0x97}) Check(floats.Count(op), "Native f32 math");
+  for (uint8_t op : {0x99, 0x9f, 0xa4, 0xa5}) Check(doubles.Count(op), "Native f64 math");
+  exercise();
+
+  jit.runtime.PromoteDexWasm(jit.MethodAt("kotlinChecks", kotlin_sig));
+  const auto kotlin = "Lkotlin/jvm/internal/Intrinsics;";
+  auto& parameter = jit.MethodAt("checkNotNullParameter", "(Ljava/lang/Object;Ljava/lang/String;)V", true, kotlin);
+  auto& expression = jit.MethodAt("checkNotNullExpressionValue", "(Ljava/lang/Object;Ljava/lang/String;)V", true, kotlin);
+  const auto parameter_calls = parameter.ReportStats().invocations;
+  const auto expression_calls = expression.ReportStats().invocations;
+  Check(jit.Call("kotlinChecks", kotlin_sig, {object, object}).i() == 1 &&
+            parameter.ReportStats().invocations == parameter_calls &&
+            expression.ReportStats().invocations == expression_calls,
+        "Kotlin non-null checks finish inside Wasm");
+  Check(jit.Call("kotlinChecks", kotlin_sig, {V{}, object}).i() == 9 &&
+            jit.Call("kotlinChecks", kotlin_sig, {object, V{}}).i() == 10 &&
+            parameter.ReportStats().invocations == parameter_calls + 1 &&
+            expression.ReportStats().invocations == expression_calls + 1,
+        "Each null check invokes Kotlin's throw path");
+}
+
+void StructuredAndWideLoops(Fixture& tier0, Fixture& jit) {
+  for (const auto& [name, sig] : {std::pair{"wideLoop", "(JI)J"}, {"doubleLoop", "(DI)D"},
+                                   {"mixedWidths", "(JI)J"}, {"nestedLoops", "(II)I"}})
+    jit.runtime.PromoteDexWasm(jit.MethodAt(name, sig));
+  for (int count : {0, 1, 17, 53, 119}) {
+    using V = Value;
+    const auto compare = [&](const char* name, const char* signature, std::initializer_list<V> args) {
+      Check(tier0.Call(name, signature, args).bits() == jit.Call(name, signature, args).bits(), name);
+    };
+    compare("wideLoop", "(JI)J", {V::Bits(0xdeadbeef12345678ull), V::Int(count)});
+    compare("doubleLoop", "(DI)D", {V::Double(-12.375), V::Int(count)});
+    compare("mixedWidths", "(JI)J", {V::Bits(0xdeadbeef12345678ull), V::Int(count)});
+    for (int stop : {-3, 0, 7})
+      compare("nestedLoops", "(II)I", {V::Int(count), V::Int(stop)});
+  }
+  const WasmBody wide(Generated(jit, jit.MethodAt("wideLoop", "(JI)J")));
+  const WasmBody real(Generated(jit, jit.MethodAt("doubleLoop", "(DI)D")));
+  const WasmBody mixed(Generated(jit, jit.MethodAt("mixedWidths", "(JI)J")));
+  const WasmBody nested(Generated(jit, jit.MethodAt("nestedLoops", "(II)I")));
+  Check(wide.locals[1] > 3 && real.locals[3], "Exclusive register pairs get i64 and f64 locals");
+  Check(mixed.locals[1] == 4 && mixed.Count(0x84),
+        "A register reused at both widths keeps its split representation");
+  Check(wide.Count(0x03) == 1 && wide.Count(0x0d) && !wide.Count(0x0e),
+        "A natural loop branches inside its structured Wasm loop");
+  Check(nested.Count(0x03) >= 3 && nested.Count(0x0e) == 1,
+        "Nested loops use structured branches and only the exception needs dispatch");
+}
+
+void LargeMethods(Fixture& jit) {
+  constexpr uint16_t registers = 4'608;
+  constexpr uint32_t units = 14'000;
+  using CodeItem = art::StandardDexFile::CodeItem;
+  constexpr auto header_bytes = CodeItem::InsnsOffset();
+  std::vector<uint32_t> storage((header_bytes + units * sizeof(uint16_t) + 3) / 4);
+  auto* bytes = reinterpret_cast<uint8_t*>(storage.data());
+  std::memcpy(bytes + CodeItem::RegistersSizeOffset(), &registers, sizeof(registers));
+  // The instruction count is the last word in a standard DEX code item header.
+  std::memcpy(bytes + header_bytes - sizeof(units), &units, sizeof(units));
+  auto* insns = reinterpret_cast<uint16_t*>(bytes + header_bytes);
+  insns[0] = art::Instruction::CONST_16;
+  insns[1] = 137;
+  insns[units - 1] = art::Instruction::RETURN;
+
+  auto& runtime = jit.runtime;
+  Method method{&runtime.linker.Resolve(kProbe), "largeBody", "()I", "I", art::kAccStatic};
+  method.code = reinterpret_cast<const art::dex::CodeItem*>(storage.data());
+  runtime.GetCodeCache(method);
+  Check(!runtime.ShouldPromoteDex(method, runtime.options.hotness_threshold) &&
+            runtime.ShouldPromoteDex(method, units),
+        "Large bodies require additional invocations");
+  method.name = "<clinit>";
+  method.jit_loop_credit = units;
+  Check(!runtime.ShouldPromoteDex(method, 1), "One-shot initializers do not promote on backedges");
+  method.name = "largeBody";
+  runtime.PromoteDexWasm(method);
+  Check(method.jit_slot && method.jit_entry->registers == registers && runtime.Invoke(method, nullptr, {}).i() == 137,
+        "A large body and register file compile and execute through the ordinary entry point");
+}
+
 void LoopsAndCollection(Fixture& tier0, Fixture& jit) {
   const auto before = jit.vm.HeapStats().collections;
   for (int i = 0; i < 10; ++i) {
@@ -266,18 +658,23 @@ void CooperativeWorkers(Fixture& fixture) {
   auto& runtime = fixture.runtime;
   // Force these two entries before the first suspension. The runnable is Tier 0
   // initially, and the platform sleep/wait/park calls run below both JIT frames.
+  Check(fixture.Call("workerParent", "(II)I", {Value::Int(5), Value{}}).i() == 99, "Resolve the lightweight worker path");
   for (const auto* method : {"workerParent", "workerChild"})
     runtime.PromoteDexWasm(fixture.MethodAt(method, "(II)I"));
   auto& child = fixture.MethodAt("workerChild", "(II)I");
+  auto& inline_worker = fixture.MethodAt("inlineWorker", "(I)I");
+  runtime.PromoteDexWasm(inline_worker);
   Check(child.jit_slot && fixture.MethodAt("workerParent", "(II)I").jit_slot, "Compile both frames before suspension");
   const auto stage = [&] { return vm.ReadStaticField(kProbe, "workerStage", "I").i(); };
-  for (int mode = 0; mode <= 4; ++mode) {
+  for (int mode = 0; mode <= 5; ++mode) {
     const int iterations = mode == 3 ? 2'000'000 : 100;
     fixture.Call("start", "(II)V", {Value::Int(mode), Value::Int(iterations)});
     vm.PumpManagedWorkers(8ms);
     Check(stage() == (mode == 3 ? 0 : 1), "Worker suspended before its final store");
     Check(std::ranges::any_of(runtime.workers, [&](const auto& worker) {
-            return std::ranges::any_of(worker.frames, [&](const auto& frame) { return frame.method == &child; });
+            return std::ranges::any_of(worker.frames, [&](const auto& frame) {
+              return frame.method == (mode == 5 ? &inline_worker : &child);
+            });
           }), "CaptureSuspendedFrames saved the compiled child");
     vm.Collect();
     fixture.Call("release", "(I)V", {Value::Int(mode)});
@@ -334,6 +731,13 @@ int main(int argc, char** argv) {
   try {
     Arithmetic(tier0, jit);
     MemoryAndTypes(jit);
+    DynamicInvokes(tier0, jit);
+    LiveSpills(jit);
+    InlineLeaves(jit);
+    InlineObjects(jit);
+    NumericAndKotlinIntrinsics(tier0, jit);
+    StructuredAndWideLoops(tier0, jit);
+    LargeMethods(jit);
     InvokesAndExceptions(tier0, jit);
     LoopsAndCollection(tier0, jit);
     CooperativeWorkers(jit);
@@ -341,7 +745,9 @@ int main(int argc, char** argv) {
     Check(!jit.runtime.jit_unwind && !jit.runtime.active_trace && !jit.runtime.register_top,
           "The compiled unwind channel and frame stack are empty");
     GuestExit(jit);
-    std::cout << "Verified " << jit.vm.GetTier1Stats().compilations << " DEX-to-Wasm modules\n";
+    const auto stats = jit.vm.GetTier1Stats();
+    std::cout << "Verified 14 DEX-to-Wasm test groups with " << stats.compilations
+              << " compiled methods in " << stats.modules << " modules\n";
   } catch (const ManagedException&) {
     std::cerr << jit.vm.ExceptionSummary() << '\n' << tier0.vm.ExceptionSummary() << '\n';
     return 1;

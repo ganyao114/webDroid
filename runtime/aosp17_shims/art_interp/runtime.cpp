@@ -159,7 +159,12 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   ++method.stats.invocations;
 #ifdef __EMSCRIPTEN__
   if (UsesDexWasmJit()) {
-    if (ShouldPromoteDex(method, method.stats.invocations)) PromoteDexWasm(method);
+    if (jit_frame_requested) GrowDexWasmFrames();
+    if (method.jit_pending) {
+      if (method.stats.invocations >= method.code_cache->jit_pending_until) FlushDexWasm();
+    } else if (ShouldPromoteDex(method, method.stats.invocations)) {
+      PromoteDexWasm(method, /*immediate=*/false);
+    }
     if (method.jit_slot) return InvokeDexWasm(method, receiver, args);
   }
 #endif
@@ -212,7 +217,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     }
     while (held && held->depth > depth) held = held->caller;
     auto* monitor = held && held->depth == depth ? held->object : nullptr;
-    if (!allow_monitors && (monitor || !frame->frame_roots.values.empty())) return std::nullopt;
+    if (!allow_monitors && (monitor || !frame->Monitors().empty())) return std::nullopt;
     captures.push_back({frame, monitor});
     if (frame->method->name == "<clinit>") {
       // A class initializer returns to the instruction that triggered it.
@@ -238,9 +243,18 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   frames.reserve(captures.size());
   for (auto it = captures.rbegin(); it != captures.rend(); ++it) {
     const auto& [frame, monitor, reflected_return, proxy_return, init] = *it;
-    const auto slots = frame->frame_roots.borrowed;
-    frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, frame->frame_roots.values,
+    std::span<const Value> slots;
+#ifdef __EMSCRIPTEN__
+    if (frame->jit_frame) slots = frame->jit_frame->Slots();
+    else
+#endif
+      slots = frame->frame_roots->borrowed;
+    const auto monitors = frame->Monitors();
+    frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, {monitors.begin(), monitors.end()},
                       monitor, false, reflected_return, proxy_return});
+#ifdef __EMSCRIPTEN__
+    if (frame->jit_frame) frame->jit_frame->ClearDeadReferences(frames.back().slots);
+#endif
     if (init) {
       frames[frames.size() - 2].repeat_after_child = true;
       auto& chain = frames.back().initializers;
@@ -601,7 +615,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
   if (park_permit) {
     bool locked = method_monitor != nullptr;
     for (auto* frame = active_trace; frame && !locked; frame = frame->caller)
-      locked = !frame->frame_roots.values.empty();
+      locked = !frame->Monitors().empty();
     if (locked) locked_caller_permit = park_permit;
   }
   struct SweepFinished {
@@ -1283,6 +1297,9 @@ void Vm::BeginForegroundWork() {
 }
 void Vm::EndForegroundWork() {
   runtime_->foreground_message_deadline.reset();
+#ifdef __EMSCRIPTEN__
+  runtime_->FlushDexWasm();
+#endif
 }
 bool Vm::MainThreadWaiting() const { return runtime_->suspended_main_dispatch.has_value(); }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
@@ -1295,6 +1312,7 @@ bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(
     std::chrono::milliseconds budget) {
 #ifdef __EMSCRIPTEN__
+  runtime_->FlushDexWasm();
   constexpr bool cpu_timed = false;
 #else
   // Leave guest timer deadlines on the wall clock. Host preemption should
@@ -1316,25 +1334,36 @@ void Vm::CollectIfNeeded() {
 }
 GcStats Vm::HeapStats() const { return runtime_->heap.Stats(); }
 MethodStats Vm::GetMethodStats(std::string_view owner, std::string_view name, std::string_view signature) {
-  return runtime_->linker.FindMethod(runtime_->linker.Resolve(owner), name, signature, true).stats;
+  return runtime_->linker.FindMethod(runtime_->linker.Resolve(owner), name, signature, true).ReportStats();
 }
 MethodStats Vm::GetInstanceMethodStats(std::string_view owner, std::string_view name,
                                        std::string_view signature) {
-  return runtime_->linker.FindMethod(runtime_->linker.Resolve(owner), name, signature, false).stats;
+  return runtime_->linker.FindMethod(runtime_->linker.Resolve(owner), name, signature, false).ReportStats();
 }
 MethodStats Vm::GetLinkedVirtualMethodStats(std::string_view owner, std::string_view name,
                                             std::string_view signature) const {
   const auto* cls = runtime_->linker.FindLinkedClass(owner);
   if (!cls) return {};
   const auto* method = cls->FindVirtual(MemberKey(name, signature));
-  return method ? method->stats : MethodStats{};
+  return method ? method->ReportStats() : MethodStats{};
 }
 MethodStats Vm::GetLinkedDeclaredMethodStats(std::string_view owner, std::string_view name,
                                              std::string_view signature) const {
   const auto* cls = runtime_->linker.FindLinkedClass(owner);
   if (!cls) return {};
   const auto method = cls->methods.find(MemberKey(name, signature));
-  return method == cls->methods.end() ? MethodStats{} : method->second.stats;
+  return method == cls->methods.end() ? MethodStats{} : method->second.ReportStats();
+}
+
+MethodStats Method::ReportStats() const {
+  auto result = stats;
+#ifdef __EMSCRIPTEN__
+  const uint64_t direct = DirectJitCalls();
+  result.invocations += direct;
+  result.tier1_hits += direct;
+  result.returned += direct;
+#endif
+  return result;
 }
 size_t Vm::InterpretedMethodCount(std::string_view descriptor) const {
   const auto* cls = runtime_->linker.FindLinkedClass(descriptor);

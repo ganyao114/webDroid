@@ -460,7 +460,9 @@ void ExecuteObjectInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFi
       const bool range = insn.Opcode() == I::FILLED_NEW_ARRAY_RANGE;
       const InvokeRegisters registers(insn, range);
       if (!range && registers.size() > I::kMaxVarArgRegs) runtime.Fail("Ljava/lang/VerifyError;", "Invalid filled array count");
-      auto* array = runtime.NewArray(ResolveType(runtime, dex, range ? insn.VRegB_3rc() : insn.VRegB_35c(), member), registers.size());
+      RootScope roots(runtime);
+      auto* array = roots.Hold(runtime.NewArray(
+          ResolveType(runtime, dex, range ? insn.VRegB_3rc() : insn.VRegB_35c(), member), registers.size()));
       f.Result() = Value::Ref(array);
       const char component = array->type->component->descriptor.front();
       if (IsWide(component)) runtime.Fail("Ljava/lang/VerifyError;", "Wide filled-new-array component");
