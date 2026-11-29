@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WeChat</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; }
+  #surface { position: relative; width: 100vw; height: 100dvh; background: #000; }
+</style>
+<div id="surface"></div>
+<script type="module">
+  import { buildUrl, fallbackDexName, frameworkArchiveName, resourcesName } from '/web/launcher/assets.mjs';
+  import { ForegroundWorkerApk } from '/web/launcher/foreground_worker_apk.mjs';
+
+  const apkName = 'weixin8080_arm64.apk';
+  const packageName = 'com.tencent.mm';
+  const surface = document.querySelector('#surface');
+  const started = performance.now();
+  const test = globalThis.wechatTest = {
+    errors: [], phase: 'loading APK and framework', app: null, firstFrameMs: null,
+  };
+  const onError = error => test.errors.push(error.stack ?? error.message);
+  async function read(name, blob = false) {
+    const response = await fetch(new URL(name, buildUrl));
+    if (!response.ok) throw new Error(`Could not fetch ${name} (HTTP ${response.status})`);
+    return blob ? response.blob() : new Uint8Array(await response.arrayBuffer());
+  }
+
+  try {
+    const [frameworkDex, fallbackDex, resources, apk] = await Promise.all([
+      read(frameworkArchiveName), read(fallbackDexName), read(resourcesName), read(apkName, true),
+    ]);
+    test.phase = 'starting foreground worker';
+    const app = test.app = new ForegroundWorkerApk({
+      surface, assets: { frameworkDex, fallbackDex, resources },
+      launch: { package: packageName, apkName, label: '微信' },
+      locale: 'zh-CN', backend: 'webgpu',
+      viewport: () => ({ width: surface.clientWidth, height: surface.clientHeight, densityDpi: 160, pixelRatio: 1 }),
+      onError,
+      onFinish: () => onError(new Error('WeChat finished during the foreground test')),
+      onReady: () => {
+        test.phase = 'first frame rendered';
+        test.firstFrameMs = performance.now() - started;
+      },
+    });
+    await app.start(apk);
+  } catch (error) {
+    onError(error);
+  }
+</script>

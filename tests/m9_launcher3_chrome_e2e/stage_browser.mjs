@@ -14,6 +14,8 @@ export const page = `${suite}/launcher3_e2e.html`;
 export const defaultWasmBuild = resolve(WORKTREE, 'build-wasm');
 export const douyinApkName = 'douyin_arm64.apk';
 export const douyinPage = 'tests/m21_douyin_compat/browser.html';
+export const wechatApkName = 'weixin8080_arm64.apk';
+export const wechatPage = 'tests/m20_wechat_compat/browser.html';
 const m6 = 'tests/m6_apk_chrome_e2e';
 const m1 = 'tests/m1_chrome_ndk_cube';
 const systemRoot = 'runtime/android_system';
@@ -38,11 +40,19 @@ async function firstFile(paths, required = true) {
 }
 
 export async function stageM9Browser(root, {
-  wasmBuild = defaultWasmBuild, hostBuild, robotoRoot = robotoSource, includeDouyin = false,
+  wasmBuild = defaultWasmBuild, hostBuild, robotoRoot = robotoSource, includeDouyin = false, includeWechat = false,
 } = {}) {
   const builds = [wasmBuild, hostBuild].filter(Boolean).map(dir => resolve(dir));
   const artifact = (paths, required) => firstFile(builds.flatMap(dir => paths.map(path => join(dir, path))), required);
-  const douyin = includeDouyin && await firstFile([join(WORKTREE, 'third_party/commercial_apks', douyinApkName)]);
+  const commercialApps = [];
+  for (const [include, name, page] of [
+    [includeDouyin, douyinApkName, douyinPage],
+    [includeWechat, wechatApkName, wechatPage],
+  ]) {
+    if (!include) continue;
+    const apk = await firstFile([join(WORKTREE, 'third_party/commercial_apks', name)]);
+    commercialApps.push({ apk, name, page });
+  }
   const [cube, launcher, systemUi, dex, fallback, resources, roboto] = await Promise.all([
     artifact([cubeName, `${m6}/${cubeName}`]),
     artifact([launcherName, `${systemRoot}/launcher/${launcherName}`, `apk/${launcherName}`]),
@@ -68,7 +78,7 @@ export async function stageM9Browser(root, {
     throw new Error(`Invalid upstream Launcher3 provenance in ${provenancePath}`);
   await stageM6Browser(root, { wasmBuild, apk: cube });
 
-  const files = [page, `${suite}/launcher3_e2e.mjs`,
+  const files = [page, `${suite}/launcher3_e2e.mjs`, ...commercialApps.map(app => app.page),
     ...launcherFiles.map(name => `web/launcher/${name}`),
     ...shellFiles.map(name => `web/shell/${name}`),
     ...sfFiles.map(name => `web/surfaceflinger/${name}.mjs`),
@@ -79,9 +89,9 @@ export async function stageM9Browser(root, {
     [fallback, `build/${fallbackDexName}`], [resources, `build/${resourcesName}`],
     [roboto, `build/fonts/${aospRobotoFile}`], [join(robotoRoot, 'NOTICE'), 'build/fonts/NOTICE'],
     ...apps.map(({ name, path }) => [path, `build/${name}`])];
-  if (douyin) {
+  if (commercialApps.length) {
     const archive = await artifact([frameworkArchiveName, `${systemRoot}/upstream-framework/${frameworkArchiveName}`]);
-    copies.push([archive, `build/${frameworkArchiveName}`], [join(WORKTREE, douyinPage), douyinPage]);
+    copies.push([archive, `build/${frameworkArchiveName}`]);
     for (const name of ['android_system_large.mjs', 'android_system_large.wasm']) {
       copies.push([join(wasmBuild, name), `build/${name}`]);
     }
@@ -98,13 +108,13 @@ export async function stageM9Browser(root, {
   }));
   const failures = results.filter(result => result.status === 'rejected');
   if (failures.length) throw new Error(failures.map(({ reason }) => reason.message).join('\n'));
-  if (douyin) {
-    const destination = join(root, 'build', douyinApkName);
+  for (const { apk, name } of commercialApps) {
+    const destination = join(root, 'build', name);
     try {
-      await link(douyin, destination);
+      await link(apk, destination);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const [source, staged] = await Promise.all([stat(douyin), lstat(destination)]);
+      const [source, staged] = await Promise.all([stat(apk), lstat(destination)]);
       if (source.dev !== staged.dev || source.ino !== staged.ino) throw error;
     }
   }
@@ -116,10 +126,11 @@ export async function stageM9Browser(root, {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { values } = parseArgs({ options: {
     'wasm-build': { type: 'string' }, 'host-build': { type: 'string' }, output: { type: 'string' },
-    'include-douyin': { type: 'boolean' },
+    'include-douyin': { type: 'boolean' }, 'include-wechat': { type: 'boolean' },
   } });
   const wasmBuild = resolve(values['wasm-build'] ?? defaultWasmBuild);
   const root = resolve(values.output ?? join(wasmBuild, 'launcher-browser'));
-  await stageM9Browser(root, { wasmBuild, hostBuild: values['host-build'], includeDouyin: values['include-douyin'] });
+  await stageM9Browser(root, { wasmBuild, hostBuild: values['host-build'],
+    includeDouyin: values['include-douyin'], includeWechat: values['include-wechat'] });
   console.log(root);
 }
