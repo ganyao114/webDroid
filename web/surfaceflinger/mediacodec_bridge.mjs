@@ -1,4 +1,4 @@
-import { Codec, CodecAction, CodecFlag, CodecStatus, CODEC_AU_SIZE, Ring } from './abi.mjs';
+import { Codec, CodecAction, CodecFlag, CodecStatus, CODEC_AU_SIZE, CODEC_REQUEST_CAPACITY, Ring } from './abi.mjs';
 const defaultCodecs = ['', 'avc1.42001f', 'vp09.00.10.08', 'av01.0.04M.08', 'hvc1.1.6.L93.B0'];
 
 function annexBUnits(bytes) {
@@ -154,17 +154,18 @@ const decoderQueueCapacity = 8;
 export class MediaCodecBridge {
   constructor(memory, requests, events, platform = globalThis) {
     this.memory = memory;
-    this.requests = new Ring(memory, requests, 8, 88 + CODEC_AU_SIZE);
+    if (typeof requests === 'function') this.requestPointer = requests;
+    else this.requests = new Ring(memory, requests, CODEC_REQUEST_CAPACITY, 88 + CODEC_AU_SIZE);
     this.events = new Ring(memory, events, 64, 32);
-    // The guest can hold a full set of output leases and pending outputs
-    // while access units are still in the guest, shared, and decoder queues.
-    this.outputCapacity = 2 * guestOutputBuffers + 2 * this.requests.capacity + decoderQueueCapacity;
+    // Include pending outputs, guest leases, and in-flight access units.
+    this.outputCapacity = 2 * guestOutputBuffers + 2 * CODEC_REQUEST_CAPACITY + decoderQueueCapacity;
     this.platform = platform;
     this.decoders = new Map();
     this.inBandConfigs = new Map();
     this.telemetry = { configured: 0, decoded: 0, presented: 0, unsupported: 0, errors: 0 };
     this.notifications = [];
     this.serial = 0;
+    this.lastFrameAt = -Infinity;
     this.closed = false;
     this.pending = false;
   }
@@ -220,6 +221,7 @@ export class MediaCodecBridge {
     entry.frame?.close();
     entry.frame = frame;
     entry.generation = ++this.serial;
+    this.lastFrameAt = performance.now();
     ++this.telemetry.presented;
   }
 
@@ -309,10 +311,18 @@ export class MediaCodecBridge {
     ).finally(() => { this.pending = false; });
   }
 
+  get playing() { return this.decoders.size > 0 && performance.now() - this.lastFrameAt < 1000; }
+
   // Called on vsync. Only configure/flush yield, so an AU cannot overtake its
   // configuration. Hold a full decoder queue in Wasm until it has capacity.
   pump() {
     if (this.closed) return;
+    if (!this.requests) {
+      const pointer = this.requestPointer();
+      if (!pointer) return;
+      this.requests = new Ring(this.memory, pointer, CODEC_REQUEST_CAPACITY, 88 + CODEC_AU_SIZE);
+      this.requestPointer = undefined;
+    }
     this.publishEvents();
     const now = performance.now();
     for (const entry of this.decoders.values()) {
@@ -407,6 +417,7 @@ export class MediaCodecBridge {
 
 const workletUrl = new URL('../gfx/audio_worklet.js', import.meta.url);
 const readPosition = 5;
+const underrunFrames = 6;
 
 export async function connectPcmRing(context, buffer, byteOffset) {
   await context.audioWorklet.addModule(workletUrl);
@@ -460,6 +471,7 @@ export class PcmAudioOutput {
   stats() {
     return {
       audio_frames: this.#header ? (Atomics.load(this.#header, readPosition) - this.#start) >>> 0 : 0,
+      audio_underrun_frames: this.#header ? Atomics.load(this.#header, underrunFrames) : 0,
       audio_state: this.#context?.state,
       audio_sample_rate: this.#context?.sampleRate,
       audio_error: this.#error,

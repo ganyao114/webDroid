@@ -1396,6 +1396,9 @@ int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int mill
             thread.poll_wait = descriptors;
             wake = thread.io_deadline;
         }
+#else
+        thread.poll_wait = descriptors;
+        wake = thread.io_deadline;
 #endif
         Park(dbt, epoll ? WaitKind::Epoll : WaitKind::Io, epoll ? epoll->id : 0, wake);
     }
@@ -1439,18 +1442,14 @@ void EpollControl(wa_host_call_ctx_t& ctx) {
     if (op == 2) {
         epoll->interests.erase(found);
         ++epoll->revision;
-#ifdef __EMSCRIPTEN__
-        if (dbt.bionic->browser_network) Wake(dbt, WaitKind::Epoll, epoll->id);
-#endif
+        Wake(dbt, WaitKind::Epoll, epoll->id);
         return;
     }
     if (!ctx.args[3]) return Fail(ctx, EFAULT);
     const auto event = GuestMemory(ctx).Read<EpollEvent>(ctx.args[3]);
     if (event.events & ~(kEpollPollFlags | kEpollOneShot)) return Fail(ctx, ENOTSUP);
     epoll->interests.insert_or_assign(fd, GuestEpoll::Interest{event.events, event.data, ++epoll->revision});
-#ifdef __EMSCRIPTEN__
-    if (dbt.bionic->browser_network) Wake(dbt, WaitKind::Epoll, epoll->id);
-#endif
+    Wake(dbt, WaitKind::Epoll, epoll->id);
 }
 
 void EpollWait(wa_host_call_ctx_t& ctx) {
@@ -1702,12 +1701,16 @@ void TtyName(wa_host_call_ctx_t& ctx) {
     if (!ctx.ret0) GuestMemory(ctx).Write(ctx.args[1], buffer.data(), std::strlen(buffer.data()) + 1);
 }
 
-void Fdatasync(wa_host_call_ctx_t& ctx) {
-#if defined(__APPLE__)
-    PosixResult(ctx, fsync(HostFd(*ctx.dbt, ctx.args[0])));
-#else
-    PosixResult(ctx, fdatasync(HostFd(*ctx.dbt, ctx.args[0])));
+template <bool DataOnly> void SyncFile(wa_host_call_ctx_t& ctx) {
+    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+    if (fd < 0) return PosixResult(ctx, -1);
+    // MAP_SHARED pages live in guest memory until they are copied back.
+    // Resolve aliases by inode so a separately opened fd syncs them too.
+    if (const auto error = ctx.dbt->bionic->FlushSharedFile(fd)) return Fail(ctx, error);
+#if !defined(__APPLE__)
+    if constexpr (DataOnly) return PosixResult(ctx, fdatasync(fd));
 #endif
+    PosixResult(ctx, fsync(fd));
 }
 
 int AllocateFileRange(int fd, int64_t offset, int64_t length) {
@@ -2049,7 +2052,7 @@ void RegisterFiles(wa_dbt& dbt) {
         {"dup", Dispatch<DuplicateFd<false>>},
         {"dup2", Dispatch<DuplicateFd<true>>},
         {"dup3", Dispatch<DuplicateFd<true, true>>},
-        FD(fsync),
+        {"fsync", Dispatch<SyncFile<false>>},
         FD(flock),
         {"isatty", Dispatch<Isatty>},
         {"tcgetattr", Dispatch<TerminalAttributes>},
@@ -2160,7 +2163,7 @@ void RegisterFiles(wa_dbt& dbt) {
         {"lchown", Dispatch<ChangeOwner<false>>},
         {"futimens", Dispatch<Futimens>},
         {"ttyname_r", Dispatch<TtyName>},
-        {"fdatasync", Dispatch<Fdatasync>},
+        {"fdatasync", Dispatch<SyncFile<true>>},
         {"posix_fallocate", Dispatch<PosixAllocation<true>>},
         {"fallocate", Dispatch<Fallocate<false>>},
         {"fallocate64", Dispatch<Fallocate<true>>},

@@ -3,7 +3,7 @@ import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
-import { createForegroundSurface } from './foreground_java_apk.mjs';
+import { centerForegroundSurface, createForegroundSurface } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
@@ -59,7 +59,7 @@ export class ForegroundWorkerApk {
   constructor(options) { this.options = options; }
 
   async start(blob) {
-    const { surface, assets, packages, launch, locale, backend, viewport } = this.options;
+    const { surface, assets, packages, launch, locale, backend, viewport, initialMemory } = this.options;
     const { signal } = this.#abort;
     this.#staging = stageApk(blob, signal);
     const { handle } = await this.#staging;
@@ -80,7 +80,7 @@ export class ForegroundWorkerApk {
     this.#size = viewport();
     const { memory, networkSignals, input, audioRing, webviewRequests, webviewEvents } = await worker.request('open', {
       handle, canvas: offscreen, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
-      packages: catalog, launch, locale, backend,
+      packages: catalog, launch, locale, backend, initialMemory,
     }, [offscreen]);
     if (signal.aborted) return;
     this.#networkSignals = networkSignals;
@@ -110,12 +110,24 @@ export class ForegroundWorkerApk {
     });
     this.#input.editor.setAttribute('aria-label', 'Android text input');
     this.#observer = new ResizeObserver(() => {
-      void worker.request('resize', { size: viewport() }).catch(error => {
+      const available = viewport();
+      centerForegroundSurface(host, available, this.#size);
+      void worker.request('resize', { size: available }).catch(error => {
         if (!signal.aborted) this.options.onError(error);
       });
     });
     this.#observer.observe(surface);
     await worker.request('start', { timeOrigin: performance.timeOrigin + startedAt });
+    const document = surface.ownerDocument;
+    const flushAppData = () => {
+      void worker.request('flushAppData').catch(error => {
+        if (!signal.aborted) this.options.onError(error);
+      });
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushAppData();
+    }, { signal });
+    document.defaultView.addEventListener('pagehide', flushAppData, { signal });
   }
 
   #receive({ type, state, labels, size, inputRead, layout, inputModal, overlays, message }, canvas) {
@@ -123,6 +135,8 @@ export class ForegroundWorkerApk {
     if (type !== 'frame') return;
     this.#state = { ...state, surfaceWidth: size.width, surfaceHeight: size.height };
     this.#labels = labels;
+    if (size.width !== this.#size.width || size.height !== this.#size.height)
+      centerForegroundSurface(this.#host, this.options.viewport(), size);
     this.#size = size;
     if (state.finishing) {
       for (const { image } of overlays) image.close();
@@ -216,25 +230,19 @@ export class ForegroundWorkerApk {
     const closeTransport = () => {
       if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
     };
-    let timer, transportTimer;
+    let transportTimer;
     try {
       if (worker && this.#ready) {
-        // Give the worker time to stop and save before closing its sockets.
-        // A blocked socket can also keep the worker from receiving the request.
-        transportTimer = setTimeout(closeTransport, 3000);
-        await Promise.race([worker.request('prepareShutdown'), new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Timed out saving foreground app data')), 15000);
-        })]);
-        clearTimeout(timer);
-        clearTimeout(transportTimer);
+        try { await worker.request('prepareShutdown'); }
+        catch { /* Shutdown still attempts the final app-data save. */ }
       }
-      closeTransport();
-      if (worker) await Promise.race([
-        worker.request('shutdown'),
-        new Promise(resolve => { timer = setTimeout(resolve, 3000); }),
-      ]);
+      if (worker) {
+        // Give pending I/O a chance to finish after the app-data snapshot.
+        // Closing the transport wakes socket calls that still hold the guest stack.
+        transportTimer = setTimeout(closeTransport, 3000);
+        await worker.request('shutdown');
+      }
     } finally {
-      clearTimeout(timer);
       clearTimeout(transportTimer);
       closeTransport();
       worker?.close();

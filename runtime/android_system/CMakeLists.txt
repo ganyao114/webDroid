@@ -118,7 +118,7 @@ if(EMSCRIPTEN)
             _wa_system_app_set_framework_res_apk _wa_system_app_install_package_catalog_apk
             _wa_system_app_install_package_catalog_apk_file
             _wa_system_app_boot_apk _wa_system_app_boot_apk_file _wa_system_app_tick _wa_system_app_pump_workers _wa_system_app_resize
-            _wa_system_app_sync_data
+            _wa_system_app_sync_data _wa_system_app_sync_preferences
             _wa_system_app_send_back _wa_system_app_state_json _wa_system_app_last_error
             _wa_system_app_read_webview_file
             _wa_system_sf_init _wa_system_sf_ctx _wa_system_sf_destroy
@@ -128,7 +128,8 @@ if(EMSCRIPTEN)
             _wa_bitmap_put _wa_bitmap_remove _wa_bitmap_acquire _wa_bitmap_release _wa_bitmap_pixels
             _wa_sf_input _wa_sf_vsync _wa_sf_vsync_read _wa_sf_vsync_write _wa_sf_font_metrics
             _wa_input_push _wa_input_poll
-            _wa_sf_codec_requests _wa_sf_codec_events _wa_sf_webview_requests _wa_sf_webview_events
+            _wa_sf_codec_requests _wa_sf_active_codec_requests _wa_sf_codec_events
+            _wa_sf_webview_requests _wa_sf_webview_events
             _wa_canvas_begin _wa_canvas_draw_color _wa_canvas_end)
         if(BUILD_TESTING)
             list(APPEND exports _wa_canvas_measure_text _wa_test_vlc_abi _wa_test_vlc_labels _wa_test_vlc_media)
@@ -174,7 +175,10 @@ if(EMSCRIPTEN)
         # ART-to-JNI callbacks and cooperative guest thread dispatch share
         # this stack with the interpreter. Reserve space for their nesting.
         wa_add_android_system_wasm(android_system_large ${wa_large_apk_memory} 8388608)
-        target_link_options(android_system_large PRIVATE -sSTACK_OVERFLOW_CHECK=1)
+        # Each foreground worker chooses its fixed imported heap. The Wasm
+        # module can accept larger heaps without enabling memory growth.
+        target_link_options(android_system_large PRIVATE -sSTACK_OVERFLOW_CHECK=1
+            -sMAXIMUM_MEMORY=4294967296)
 
         # The large profile needs Bionic's existing fts wrappers. Emscripten's
         # musl sysroot does not supply fts(3), so link the portable implementation.

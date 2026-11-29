@@ -357,6 +357,8 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
                     component = {};
                     component.icon = typed("icon", Res_value::TYPE_REFERENCE, indexed->icon);
                     component.launch_mode = typed("launchMode", Res_value::TYPE_INT_DEC, 0);
+                    component.screen_orientation =
+                        static_cast<int32_t>(typed("screenOrientation", Res_value::TYPE_INT_DEC, UINT32_MAX));
                     component.label = attr("label");
                     component.process = attr("process");
                     if (component.process.empty()) component.process = indexed->process;
@@ -369,6 +371,8 @@ bool ParseManifest(AssetManager2& manager, Manifest& manifest,
                             activity_enabled = false;
                         } else {
                             component.launch_mode = target->launch_mode;
+                            if (component.screen_orientation == -1)
+                                component.screen_orientation = target->screen_orientation;
                             component.process = target->process;
                             component.icon = typed("icon", Res_value::TYPE_REFERENCE, target->icon);
                             if (component.label.empty()) component.label = target->label;

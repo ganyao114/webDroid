@@ -1508,9 +1508,12 @@ bool ExpireWaits(wa_dbt& dbt) {
             state.next_poll_probe = now + kIoPollInterval;
         }
     }
+#else
+    const bool probe = now >= state.next_poll_probe;
+    if (probe) state.next_poll_probe = now + kIoPollInterval;
+#endif
     bool timers_refreshed = false;
     const auto saved_errno = errno;
-#endif
     const auto expire = [&](GuestThread& thread) {
         auto& wait = thread.wait;
 #ifdef __EMSCRIPTEN__
@@ -1525,6 +1528,7 @@ bool ExpireWaits(wa_dbt& dbt) {
             state.signaled_pending = true;
             return;
         }
+#endif
         if (probe && !thread.poll_wait.empty() && IsPollWait(wait.kind)) {
             if (!timers_refreshed) {
                 RefreshTimers(dbt);
@@ -1537,7 +1541,6 @@ bool ExpireWaits(wa_dbt& dbt) {
                 return;
             }
         }
-#endif
         if (wait.deadline == kNoDeadline) return;
         if (wait.deadline <= now) {
             wait.ready = true;
@@ -1552,9 +1555,7 @@ bool ExpireWaits(wa_dbt& dbt) {
     };
     expire(state.main);
     for (auto& [id, thread] : state.threads) expire(thread);
-#ifdef __EMSCRIPTEN__
     errno = saved_errno;
-#endif
     return timed_condition;
 }
 
@@ -1622,9 +1623,8 @@ int32_t RunSlice(wa_dbt& dbt, GuestThread& thread, GuestCpu& cpu, bool resumable
                  Deadline deadline = kNoDeadline, JitCompilation compilation = JitCompilation::Enabled) {
     const CallDepth frame{thread.depth};
     thread.resumable = resumable;
-    const auto slice = resumable ? quantum : UINT64_MAX;
-    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, slice, caller_wait, deadline, compilation)
-                                     : Run(dbt, cpu, cpu.arm64, slice, caller_wait, deadline, compilation);
+    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, quantum, caller_wait, deadline, compilation)
+                                     : Run(dbt, cpu, cpu.arm64, quantum, caller_wait, deadline, compilation);
 }
 
 int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
@@ -1658,14 +1658,22 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
                 const auto now = Clock::now();
                 const bool reactor = HasReactorDeadline(dbt, now);
                 const auto interval = reactor ? kIoPollInterval : kBrowserCheckpointInterval;
-                status = RunSlice(dbt, thread, cpu, false, nullptr, kTimeSlice, now + interval,
+                status = RunSlice(dbt, thread, cpu, false, nullptr, UINT64_MAX, now + interval,
                                   browser_compilation(reactor, now));
                 if (status != kThreadYielded) break;
                 PumpBrowserCriticalWorkers(dbt, false, Clock::now() + kBrowserCheckpointTurn);
             }
-        } else
+        } else {
+            status = RunSlice(dbt, thread, cpu, false, nullptr, UINT64_MAX);
+        }
+#else
+        // A reverse JNI call can spin while a native producer is runnable.
+        // Keep the call synchronous and give other native threads slices.
+        do {
+            status = RunSlice(dbt, thread, cpu, false, nullptr, 8 * kTimeSlice);
+            if (status == kThreadYielded) RunReadyWorker(dbt, WorkerSelection::Any, false);
+        } while (status == kThreadYielded);
 #endif
-            status = RunSlice(dbt, thread, cpu, false);
     } else {
         ActiveThread active(dbt, thread);
         thread.steps_left = budget;
@@ -1916,7 +1924,15 @@ int32_t wa::dbt::StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine,
     wa_guest_call_frame_t frame{};
     frame.gpr[0] = argument;
     const auto status = InitCpu(dbt, thread, *cpu, routine, frame);
-    if (status == WA_OK) thread.cpu = std::move(cpu);
+    if (status == WA_OK) {
+        thread.cpu = std::move(cpu);
+#ifndef __EMSCRIPTEN__
+        // A newly created pthread is a ready producer, just like a waiter
+        // that was notified. Give its initialization a turn promptly.
+        thread.needs_first_turn = true;
+        dbt.bionic->signaled_pending = true;
+#endif
+    }
     return status;
 }
 
@@ -2002,7 +2018,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         return false;
 #else
     constexpr bool reactor_pending = false;
-    if (selection == WorkerSelection::Deadline || (expedite_only && !timed_condition)) return false;
+    if (selection == WorkerSelection::Deadline ||
+        (expedite_only && !timed_condition && !state.signaled_pending)) return false;
 #endif
     const auto& wait = dbt.running->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
@@ -2198,6 +2215,9 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
 #endif
         if (next == state.threads.end())
             next = select(state.last_signaled, [](const GuestThread& thread) {
+#ifndef __EMSCRIPTEN__
+                if (thread.needs_first_turn) return true;
+#endif
                 return thread.wait.ready && !thread.wait.error;
             });
 #ifndef __EMSCRIPTEN__
@@ -2285,6 +2305,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     thread.callback_deferred = false;
 #ifdef __EMSCRIPTEN__
     if (thread.wait.resume_after_call) thread.wait = {};
+#else
+    thread.needs_first_turn = false;
 #endif
     const auto& ready = thread.wait;
     if (ready.ready && (IsIoWait(ready.kind) ||
@@ -2652,15 +2674,17 @@ int32_t wa_dbt_call_abi(wa_dbt_t* dbt, uint64_t entry_vaddr, const wa_guest_call
 
 int32_t wa::dbt::CallJniMethod(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& frame,
                                wa_guest_call_result_t& result) {
-#ifdef __EMSCRIPTEN__
     std::lock_guard lock(dbt.mutex);
     // JNI can call another native method from a managed callback. The nested
     // invocation has its own watchdog, independent of the suspended caller.
-    if (dbt.bionic->browser_network && dbt.running->depth) {
+    if (
+#ifdef __EMSCRIPTEN__
+        dbt.bionic->browser_network &&
+#endif
+        dbt.running->depth) {
         const ScopedCallBudget budget(*dbt.running, kJniMethodBudget);
         return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
     }
-#endif
     return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
 }
 

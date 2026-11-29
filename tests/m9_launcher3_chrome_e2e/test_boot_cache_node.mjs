@@ -244,7 +244,7 @@ test('JIT loads reject stale keys, corrupt headers and truncated records', async
   }
 });
 
-test('JIT writes merge concurrent launches, respect the byte cap and tolerate quota failures', async t => {
+test('JIT writes merge concurrent launches beyond 32 MiB and tolerate quota failures', async t => {
   const database = indexedDb();
   installStorage(t, database, undefined);
   const first = createBootCache(packageName, apk);
@@ -252,8 +252,12 @@ test('JIT writes merge concurrent launches, respect the byte cap and tolerate qu
   await Promise.all([first.ready, second.ready]);
   first.jit.put(pc, hash, wasm);
   second.jit.put(pc + 1n, hash, wasm);
-  second.jit.put(pc + 2n, hash, new Uint8Array(32 * 1024 * 1024));
-  assert.equal(second.jit.get(pc + 2n, hash), undefined);
+  const large = new Uint8Array(32 * 1024 * 1024 + 14);
+  large.set(wasm);
+  // A custom section with an empty name and a 32 MiB payload.
+  large.set([0, 0x81, 0x80, 0x80, 0x10, 0], 8);
+  second.jit.put(pc + 2n, hash, large);
+  assert.equal(second.jit.get(pc + 2n, hash), large);
   await Promise.all([first.jit.flush(), second.jit.flush()]);
   first.close();
   second.close();
@@ -261,7 +265,8 @@ test('JIT writes merge concurrent launches, respect the byte cap and tolerate qu
 
   const warm = createBootCache(packageName, apk);
   await warm.ready;
-  assert.equal(warm.stats.jitCacheLoaded, 2);
+  assert.equal(warm.stats.jitCacheLoaded, 3);
+  assert.equal(warm.jit.get(pc + 2n, hash).byteLength, large.byteLength);
   database.denyWrites = true;
   warm.jit.put(pc + 3n, hash, wasm);
   await warm.jit.flush();
@@ -269,7 +274,7 @@ test('JIT writes merge concurrent launches, respect the byte cap and tolerate qu
   warm.close();
   const reloaded = createBootCache(packageName, apk);
   await reloaded.ready;
-  assert.equal(reloaded.stats.jitCacheLoaded, 2);
+  assert.equal(reloaded.stats.jitCacheLoaded, 3);
   assert.equal(reloaded.jit.get(pc + 3n, hash), undefined);
   reloaded.close();
 });
@@ -359,7 +364,7 @@ test('OPFS DEX cache falls back and repairs corrupt headers, entry tables and pa
   }
 });
 
-test('OPFS evicts the least recently used bundles for capacity and retries quota failure', async t => {
+test('OPFS evicts the least recently used bundle only when a write reaches quota', async t => {
   const disk = opfs();
   installStorage(t, undefined, disk.navigator);
   const seeded = createBootCache(packageName, apk, { dex: true });
@@ -375,9 +380,9 @@ test('OPFS evicts the least recently used bundles for capacity and retries quota
   await cache.ready;
   await cache.flush(loadDex(cache));
   cache.close();
-  assert.deepEqual(disk.evicted, oldNames);
+  assert.deepEqual(disk.evicted, oldNames.slice(0, 1));
   assert.equal(disk.aborted, 1);
-  assert.equal(disk.files.size, 1);
+  assert.equal(disk.files.size, oldNames.length);
   const warm = createBootCache(packageName, apk, { dex: true });
   await warm.ready;
   loadDex(warm);
@@ -410,20 +415,52 @@ test('absent and denied browser storage both allow boot', async t => {
 function appModule(t) {
   const root = fs.mkdtempSync(join(tmpdir(), 'wa-app-data-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return { FS: {
-    analyzePath: path => ({ object: fs.lstatSync(join(root, path), { throwIfNoEntry: false }) }),
+  const at = path => join(root, path);
+  const node = path => {
+    const stat = fs.lstatSync(at(path), { throwIfNoEntry: false });
+    return stat && { path, mode: stat.mode };
+  };
+  const FS = {
+    analyzePath: path => ({ object: node(path) }),
+    lookupPath: path => ({ path, node: node(path) }),
+    getPath: entry => entry.path,
     isDir: mode => (mode & 0o170000) === 0o040000,
     isFile: mode => (mode & 0o170000) === 0o100000,
-    mkdirTree: path => fs.mkdirSync(join(root, path), { recursive: true }),
-    readdir: path => ['.', '..', ...fs.readdirSync(join(root, path))],
-    lstat: path => fs.lstatSync(join(root, path)),
-    readFile: path => new Uint8Array(fs.readFileSync(join(root, path))),
-    writeFile: (path, data) => fs.writeFileSync(join(root, path), data),
-    chmod: (path, mode) => fs.chmodSync(join(root, path), mode),
-    utime: (path, atime, mtime) => fs.utimesSync(join(root, path), new Date(atime), new Date(mtime)),
-    unlink: path => fs.unlinkSync(join(root, path)),
-    symlink: (target, path) => fs.symlinkSync(join(root, target), join(root, path)),
-  } };
+    mkdirTree(path) {
+      let directory = '';
+      for (const part of path.split('/').filter(Boolean)) {
+        directory += `/${part}`;
+        if (!node(directory)) this.mknod(directory, 0o040755);
+      }
+    },
+    mknod(path, mode) {
+      if (this.isDir(mode)) fs.mkdirSync(at(path));
+      else fs.writeFileSync(at(path), '');
+      return node(path);
+    },
+    readdir: path => ['.', '..', ...fs.readdirSync(at(path))],
+    lstat: path => fs.lstatSync(at(path)),
+    readFile: path => new Uint8Array(fs.readFileSync(at(path))),
+    writeFile(path, data) {
+      const entry = node(path) ?? this.mknod(path, 0o100644);
+      this.write({ node: entry }, data);
+    },
+    write(stream, data) {
+      fs.writeFileSync(at(stream.node.path), data);
+      return Buffer.byteLength(data);
+    },
+    doSetAttr(_stream, entry, { mode, atime, mtime }) {
+      if (mode !== undefined) fs.chmodSync(at(entry.path), mode);
+      if (mtime !== undefined) fs.utimesSync(at(entry.path), new Date(atime), new Date(mtime));
+    },
+    chmod(path, mode) { this.doSetAttr(null, node(path), { mode }); },
+    utime(path, atime, mtime) { this.doSetAttr(null, node(path), { atime, mtime }); },
+    unlink: path => fs.unlinkSync(at(path)),
+    rmdir: path => fs.rmdirSync(at(path)),
+    rename: (before, after) => fs.renameSync(at(before), at(after)),
+    symlink: (target, path) => fs.symlinkSync(at(target), at(path)),
+  };
+  return { FS };
 }
 
 test('OPFS app data restores private files and permissions across APK updates', async t => {
@@ -503,4 +540,71 @@ test('OPFS app data merges concurrent saves and preserves guest deletions', asyn
   const warm = await start();
   assert.equal(warm.cache.stats.appDataRestoredFiles, 2);
   assert.deepEqual(warm.FS.readdir(path).sort(), ['.', '..', 'first', 'second']);
+});
+
+test('OPFS snapshots only dirty files and saves preferences ahead of bulk playback writes', async t => {
+  installStorage(t, undefined, opfs().navigator);
+  const root = `/data/user/0/${packageName}`;
+  const module = appModule(t);
+  const cache = createBootCache(packageName, apk, { appData: true });
+  await cache.hydrate(module);
+  const { FS } = module;
+  const reads = [], directories = [];
+  const { readFile, readdir } = FS;
+  FS.readFile = path => { reads.push(path); return readFile(path); };
+  FS.readdir = path => { directories.push(path); return readdir(path); };
+  const preferences = `${root}/shared_prefs`;
+  const files = `${root}/files`;
+  const keva = `${files}/keva/settings.blk`;
+  FS.mkdirTree(preferences);
+  FS.mkdirTree(`${files}/before`);
+  FS.mkdirTree(`${files}/keva`);
+  FS.writeFile(`${preferences}/settings.xml`, 'one');
+  FS.writeFile(`${files}/before/data`, 'initial');
+  FS.writeFile(keva, 'original preference');
+  await cache.flushAppData(module);
+
+  reads.length = directories.length = 0;
+  await cache.flushAppData(module);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(directories, []);
+  assert.equal(cache.stats.appDataFlushes, 1);
+
+  FS.writeFile(`${files}/before/data`, 'changed');
+  FS.writeFile(`${preferences}/settings.xml`, 'two');
+  await cache.flushAppData(module, { preferencesOnly: true });
+  assert.deepEqual(reads, [`${preferences}/settings.xml`]);
+  assert.deepEqual(directories, []);
+
+  assert.equal(module.waAppDataIsPreference(keva), true);
+  assert.equal(module.waAppDataIsPreference(`${files}/before/data`), false);
+  reads.length = 0;
+  const beforeWriteback = cache.stats.appDataFlushes;
+  module._wa_system_app_sync_preferences = () => {
+    // Native pwrite reaches the already-open file through this hook.
+    FS.write({ node: FS.lookupPath(keva).node }, 'mapped preference');
+  };
+  await cache.flushAppData(module, { preferencesOnly: true });
+  assert.deepEqual(reads, [keva]);
+  assert.deepEqual(directories, []);
+  assert.equal(cache.stats.appDataFlushes, beforeWriteback + 1);
+  delete module._wa_system_app_sync_preferences;
+  reads.length = 0;
+  await cache.flushAppData(module, { preferencesOnly: true });
+  assert.deepEqual(reads, []);
+  assert.equal(cache.stats.appDataFlushes, beforeWriteback + 1);
+
+  reads.length = 0;
+  FS.rename(`${files}/before`, `${files}/after`);
+  await cache.flushAppData(module);
+  assert.deepEqual(reads, [`${files}/after/data`]);
+  cache.close();
+  const restored = appModule(t);
+  const warm = createBootCache(packageName, apk, { appData: true });
+  await warm.hydrate(restored);
+  assert.equal(new TextDecoder().decode(restored.FS.readFile(`${files}/after/data`)), 'changed');
+  assert.equal(new TextDecoder().decode(restored.FS.readFile(`${preferences}/settings.xml`)), 'two');
+  assert.equal(new TextDecoder().decode(restored.FS.readFile(keva)), 'mapped preference');
+  assert.equal(restored.FS.analyzePath(`${files}/before`).object, undefined);
+  warm.close();
 });

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <iomanip>
 #include <limits>
@@ -215,9 +216,9 @@ class HybridNativeRuntime {
     wa_guest_arch_t Arch() const { return arch_; }
     HybridJniBridge& Jni() { return *jni_; }
 
-    void SyncFiles() noexcept {
+    void SyncFiles(bool preferences_only) noexcept {
         std::lock_guard lock(dbt_->mutex);
-        dbt_->bionic->FlushSharedMappings();
+        dbt_->bionic->FlushSharedMappings(preferences_only);
     }
 
     std::optional<std::string> GetEnvironment(std::string_view name) const {
@@ -239,7 +240,7 @@ class HybridNativeRuntime {
         wa_softmmu_stats_t pages{};
         wa_softmmu_get_stats(mmu_.get(), &pages);
         return {Abi(arch_), load_order_.size(), stats.host_calls, stats.reverse_callbacks, pages.demand_file_faults,
-                dbt_->jit_tier0_exits, dbt_->tier0_dispatches, stats.tier0_insns};
+                dbt_->jit_tier0_exits, dbt_->tier0_dispatches, stats.tier0_insns, dbt_->jit_units_installed};
     }
 
     interp::GuestNativeHeapStats HeapStats() const {
@@ -260,10 +261,21 @@ class HybridNativeRuntime {
                                    mode == interp::NativeWorkerMode::ForegroundDeadline;
 #ifdef __EMSCRIPTEN__
         const bool browser_network = dbt_->bionic->browser_network;
+        const auto worker_time = dbt::Clock::now;
+#else
+        // The host scheduler runs guest pthreads cooperatively on one thread.
+        // Charge CPU time to its quantum so host preemption cannot consume an
+        // entire turn. Guest sleeps and I/O deadlines use their own wall clock.
+        const auto worker_time = [] {
+            struct timespec cpu{};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu)) return dbt::Clock::now();
+            const auto used = std::chrono::seconds(cpu.tv_sec) + std::chrono::nanoseconds(cpu.tv_nsec);
+            return dbt::Deadline(std::chrono::duration_cast<dbt::Clock::duration>(used));
+        };
 #endif
         // Leave time for layout and composition at 60 Hz while giving native
         // network, decoder, and audio workers time to meet their deadlines.
-        const auto start = dbt::Clock::now();
+        const auto start = worker_time();
 #ifdef __EMSCRIPTEN__
         if (mode == interp::NativeWorkerMode::Checkpoint) {
             if (browser_network && dbt::PumpBrowserCriticalWorkers(*dbt_, allow_callbacks, start + budget))
@@ -307,7 +319,7 @@ class HybridNativeRuntime {
             // native turn. The foreground worker serializes new guest frames.
             if (browser_network) dbt::YieldToBrowserIfNeeded();
 #endif
-            const auto now = dbt::Clock::now();
+            const auto now = worker_time();
             auto limit = burst_deadline;
             auto selection = deadline_only ? dbt::WorkerSelection::Deadline : dbt::WorkerSelection::Any;
 #ifdef __EMSCRIPTEN__
@@ -912,10 +924,11 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
     void WaitForBrowserNetwork(int32_t observed, dbt::Deadline until) override {
         dbt::WaitForBrowserNetwork(observed, until);
     }
+
 #endif
 
-    void SyncFiles() noexcept override {
-        if (runtime_) runtime_->SyncFiles();
+    void SyncFiles(bool preferences_only) noexcept override {
+        if (runtime_) runtime_->SyncFiles(preferences_only);
     }
 
     void Shutdown() noexcept override {

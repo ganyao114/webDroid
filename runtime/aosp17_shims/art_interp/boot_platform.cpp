@@ -1555,6 +1555,8 @@ const Field& InstallThread(Runtime& vm) {
 #ifdef __EMSCRIPTEN__
     if (vm.options.browser_worker_scheduling && vm.active_worker &&
         vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
+#else
+    if (vm.active_worker && vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
 #endif
     return Value::Int(vm.worker_dispatch && vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1).has_value());
   });

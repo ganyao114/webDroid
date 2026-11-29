@@ -289,8 +289,13 @@ void BitmapPrepare(JNIEnv*, jclass, jlong) {
     // Raster pixels are already CPU-accessible. The scene imports them on draw.
 }
 jlong BitmapFinalizer(JNIEnv*, jclass) { return 0; }
+template <class Result, class... Args>
+Result UnsupportedGainmap(JNIEnv* env, jclass, Args...) {
+    Throw(env, "java/lang/UnsupportedOperationException", "HDR gainmaps require hardware graphics");
+    if constexpr (!std::is_void_v<Result>) return {};
+}
 void SetBitmapGainmap(JNIEnv* env, jclass, jlong, jlong gainmap) {
-    if (gainmap) Throw(env, "java/lang/UnsupportedOperationException", "HDR gainmaps require hardware graphics");
+    if (gainmap) UnsupportedGainmap<void>(env, nullptr);
 }
 
 struct DecodeOptions {
@@ -644,6 +649,34 @@ void FinalizeNinePatch(JNIEnv* env, jclass, jlong id) {
 
 #include "bitmap_storage.inc"
 
+void RegisterGainmap(interp::Vm& vm) {
+    // Keep the framework type available for reflection and bitmap APIs. The
+    // software bitmap backend has no gainmap renderer or native gainmap peer.
+    constexpr auto set_triplet = UnsupportedGainmap<void, jlong, jfloat, jfloat, jfloat>;
+    constexpr auto get_triplet = UnsupportedGainmap<void, jlong, jfloatArray>;
+    constexpr auto set_ratio = UnsupportedGainmap<void, jlong, jfloat>;
+    constexpr auto get_ratio = UnsupportedGainmap<jfloat, jlong>;
+    constexpr auto parcel = UnsupportedGainmap<void, jlong, jobject>;
+    Register(vm, "android/graphics/Gainmap",
+             Method<UnsupportedGainmap<jlong>>(vm, "nGetFinalizer", "()J"),
+             Method<UnsupportedGainmap<jlong>>(vm, "nCreateEmpty", "()J"),
+             Method<UnsupportedGainmap<jlong, jlong>>(vm, "nCreateCopy", "(J)J"),
+             Method<UnsupportedGainmap<void, jlong, jobject>>(vm, "nSetBitmap", "(JLandroid/graphics/Bitmap;)V"),
+             Method<set_triplet>(vm, "nSetRatioMin", "(JFFF)V"), Method<get_triplet>(vm, "nGetRatioMin", "(J[F)V"),
+             Method<set_triplet>(vm, "nSetRatioMax", "(JFFF)V"), Method<get_triplet>(vm, "nGetRatioMax", "(J[F)V"),
+             Method<set_triplet>(vm, "nSetGamma", "(JFFF)V"), Method<get_triplet>(vm, "nGetGamma", "(J[F)V"),
+             Method<set_triplet>(vm, "nSetEpsilonSdr", "(JFFF)V"), Method<get_triplet>(vm, "nGetEpsilonSdr", "(J[F)V"),
+             Method<set_triplet>(vm, "nSetEpsilonHdr", "(JFFF)V"), Method<get_triplet>(vm, "nGetEpsilonHdr", "(J[F)V"),
+             Method<set_ratio>(vm, "nSetDisplayRatioHdr", "(JF)V"), Method<get_ratio>(vm, "nGetDisplayRatioHdr", "(J)F"),
+             Method<set_ratio>(vm, "nSetDisplayRatioSdr", "(JF)V"), Method<get_ratio>(vm, "nGetDisplayRatioSdr", "(J)F"),
+             Method<UnsupportedGainmap<void, jlong, jlong>>(vm, "nSetAlternativeColorSpace", "(JJ)V"),
+             Method<UnsupportedGainmap<jobject, jlong>>(vm, "nGetAlternativeColorSpace", "(J)Landroid/graphics/ColorSpace;"),
+             Method<UnsupportedGainmap<void, jlong, jint>>(vm, "nSetDirection", "(JI)V"),
+             Method<UnsupportedGainmap<jint, jlong>>(vm, "nGetDirection", "(J)I"),
+             Method<parcel>(vm, "nWriteGainmapToParcel", "(JLandroid/os/Parcel;)V"),
+             Method<parcel>(vm, "nReadGainmapFromParcel", "(JLandroid/os/Parcel;)V"));
+}
+
 void RegisterModernBitmaps(interp::Vm& vm) {
     constexpr const char* bitmap = "android/graphics/Bitmap";
     Register(vm, bitmap,
@@ -698,6 +731,7 @@ void RegisterModernBitmaps(interp::Vm& vm) {
              Method<SameBitmaps>(vm, "nativeSameAs", "(JJ)Z"),
              Method<ExtractBitmapAlpha>(vm, "nativeExtractAlpha", "(JJ[I)Landroid/graphics/Bitmap;"),
              Method<CompressBitmap>(vm, "nativeCompress", "(JIILjava/io/OutputStream;[B)Z"));
+    if (vm.HasClass("Landroid/graphics/Gainmap;")) RegisterGainmap(vm);
     if (vm.HasClass("Landroid/graphics/ColorSpace$Rgb$Native;"))
         Register(vm, "android/graphics/ColorSpace$Rgb$Native",
                  Method<BitmapFinalizer>(vm, "nativeGetNativeFinalizer", "()J"),

@@ -687,8 +687,8 @@ void Vm::SetAppDataDirectory(std::string path, std::string backing) {
   runtime_->app_data_backing = std::move(backing);
 }
 
-void Vm::SyncGuestNativeFiles() noexcept {
-  if (runtime_->guest_native) runtime_->guest_native->SyncFiles();
+void Vm::SyncGuestNativeFiles(bool preferences_only) noexcept {
+  if (runtime_->guest_native) runtime_->guest_native->SyncFiles(preferences_only);
 }
 
 void MountReadOnlyGuestFile(Runtime& vm, std::string_view name, std::span<const uint8_t> bytes) {
@@ -1159,10 +1159,13 @@ void InstallFiles(Runtime& vm) {
     return Value::Int(self->fields[android_fd.slot].i() >= 0);
   });
   cl.AddMethod(fd, "sync", "()V", 0, [&android_fd](Runtime& vm, Object* self, Values) {
-    const auto number = self->fields[android_fd.slot].i();
-    if (!vm.file_handles.contains(self) &&
-        ((number != 1 && number != 2) || std::fflush(number == 1 ? stdout : stderr) != 0)) {
-      vm.Fail("Ljava/io/SyncFailedException;");
+    const auto handle = vm.file_handles.find(self);
+    if (handle != vm.file_handles.end()) {
+      if (handle->second.backing && fsync(handle->second.backing->fd)) vm.Fail("Ljava/io/SyncFailedException;");
+    } else {
+      const auto number = self->fields[android_fd.slot].i();
+      if ((number != 1 && number != 2) || std::fflush(number == 1 ? stdout : stderr))
+        vm.Fail("Ljava/io/SyncFailedException;");
     }
     return Value{};
   });

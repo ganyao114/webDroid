@@ -88,7 +88,7 @@ struct JitExclusiveAccess {
 
 class WasmJit {
   public:
-    explicit WasmJit(wa_dbt& dbt, unsigned capacity = kMaxUnits);
+    explicit WasmJit(wa_dbt& dbt);
     ~WasmJit();
 
     bool Observe(uint64_t pc, bool deadline_worker = false, bool reactor_worker = false) noexcept;
@@ -99,7 +99,6 @@ class WasmJit {
                      const GuestWait* caller_wait, JitExclusiveAccess exclusive = {});
 
   private:
-    static constexpr unsigned kMaxUnits = 12288;
     struct Heat {
         uint64_t pc = 0;
         uint8_t hits = 0;
@@ -109,7 +108,6 @@ class WasmJit {
 
     struct DispatchCache;
     wa_dbt& dbt_;
-    const unsigned capacity_;
     std::unique_ptr<DispatchCache> cache_;
     std::unique_ptr<softmmu::Iotlb> tlb_;
     WasmCompileScratch scratch_;

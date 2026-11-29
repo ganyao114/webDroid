@@ -22,7 +22,7 @@ const systemRoot = 'runtime/android_system';
 const provenanceName = 'upstream_provenance.json';
 const robotoSource = join(WORKTREE, 'third_party/aosp17/external/roboto-fonts');
 const shellFiles = ['index.html', 'launcher.css', 'launcher_playground.mjs', 'runtime.mjs', 'elf_inspector.mjs'];
-const launcherFiles = ['abi_helpers.mjs', 'app_data.mjs', 'assets.mjs', 'boot_cache.mjs', 'foreground_apk.mjs', 'foreground_java_apk.mjs',
+const launcherFiles = ['abi_helpers.mjs', 'app_data.mjs', 'app_data_worker.mjs', 'assets.mjs', 'boot_cache.mjs', 'foreground_apk.mjs', 'foreground_java_apk.mjs',
   'foreground_worker_apk.mjs', 'foreground_worker.mjs', 'launcher_host.mjs', 'net_bridge.mjs',
   'net_bridge_protocol.mjs', 'net_bridge_worker.mjs', 'scene_labels.mjs'];
 const sfFiles = ['abi', 'atlas_cache', 'backend_common', 'compositor', 'display_list', 'input_ime',

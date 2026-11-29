@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -18,7 +19,9 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 #ifdef __EMSCRIPTEN__
@@ -177,6 +180,52 @@ uint64_t Call(wa_dbt_t* dbt, uint64_t address, std::initializer_list<uint64_t> a
         std::cerr << "Guest call at 0x" << std::hex << address << std::dec << '\n';
     OK(status);
     return result;
+}
+
+void TestSharedMappingWriteback() {
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    char path[] = "/tmp/wa-shared-mapping-XXXXXX";
+    const auto fd = mkstemp(path);
+    CHECK(fd >= 0 && ftruncate(fd, 4) == 0);
+    const auto guest_fd = wa::dbt::AdoptFd(*dbt, fd, false);
+    CHECK(guest_fd >= 0);
+    const auto mmap_stub = wa::dbt::FindVirtualSymbol(*dbt, "", "mmap");
+    const auto munmap_stub = wa::dbt::FindVirtualSymbol(*dbt, "", "munmap");
+    CHECK(mmap_stub && munmap_stub);
+    const auto mapping = Call(dbt.get(), mmap_stub, {0, WA_PAGE_SIZE, 3, 1, uint64_t(guest_fd), 0});
+    CHECK(mapping && mapping != UINT64_MAX);
+
+    constexpr uint64_t code = 0x00200000;
+    constexpr std::array store{0x39000001u, 0xd65f03c0u}; // strb w1, [x0]; ret
+    OK(wa_softmmu_map_anon(mmu.get(), code, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC));
+    Write(mmu.get(), code, store);
+    Call(dbt.get(), code, {mapping, 'A'});
+    CHECK(pwrite(fd, "B", 1, 1) == 1);
+
+    const auto contents = [&] {
+        std::array<char, 4> bytes{};
+        CHECK(pread(fd, bytes.data(), bytes.size(), 0) == bytes.size());
+        return bytes;
+    };
+    dbt->bionic->FlushSharedMappings(true);
+    CHECK((contents() == std::array<char, 4>{0, 'B'}));
+    const auto preference = std::string(path) + ".blk";
+    CHECK(std::rename(path, preference.c_str()) == 0);
+    const bool preferences_only =
+#ifdef __EMSCRIPTEN__
+        EM_ASM_INT({ return !!Module['waAppDataIsPreference']; });
+#else
+        false;
+#endif
+    dbt->bionic->FlushSharedMappings(preferences_only);
+    CHECK((contents() == std::array<char, 4>{'A', 'B'}));
+    CHECK(pwrite(fd, "C", 1, 0) == 1);
+    dbt->bionic->FlushSharedMappings(preferences_only);
+    CHECK((contents() == std::array<char, 4>{'C', 'B'}));
+    CHECK(Call(dbt.get(), munmap_stub, {mapping, WA_PAGE_SIZE}) == 0);
+    CHECK(close(fd) == 0 && unlink(preference.c_str()) == 0);
 }
 
 void TestGuestHeap(wa_guest_arch_t arch) {
@@ -814,7 +863,10 @@ EM_JS(void, HoldUnitTable, (const wa_dbt_t* dbt), {
 EM_JS(int, CheckInvalidatedUnitTable, (const wa_dbt_t* dbt), {
     const table = Module['testInvalidatedTable'];
     delete Module['testInvalidatedTable'];
-    return !Module['waDbtJit'].has(dbt) && !table.get(1) && !table.get(2);
+    if (Module['waDbtJit'].has(dbt)) return 0;
+    for (let slot = 0; slot < table.length; ++slot)
+        if (table.get(slot)) return 0;
+    return 1;
 });
 
 EM_JS(void, SetMockJitCache, (int mode), {
@@ -1161,11 +1213,13 @@ void TestUnitChaining(bool indirect) {
     auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt));
     WarmJitUnit(jit, first);
     WarmJitUnit(jit, second);
-    const auto entries = std::make_unique<std::array<JitDispatchEntry, kJitDispatchEntries>>();
+    constexpr size_t capacity = 128;
+    const auto entries = std::make_unique<std::array<JitDispatchEntry, capacity + 1>>();
+    entries->front().slot = (capacity - 1) << kJitDispatchEntryShift;
     auto& first_entry = FindJitDispatchEntry(entries->data(), first);
+    first_entry = {first, 1};
     auto& second_entry = FindJitDispatchEntry(entries->data(), second);
-    first_entry = {first, 1, 0};
-    second_entry = {second, 2, 0};
+    second_entry = {second, 2};
     const auto make_cpu = [&](uint64_t pc, int64_t ticks) {
         GuestCpu cpu;
         cpu.arm64.pc = pc;
@@ -1180,7 +1234,7 @@ void TestUnitChaining(bool indirect) {
     CHECK(InvokeJitTestUnit(dbt.get(), &cpu, first, 1) == first);
     CHECK(cpu.arm64.pc == first && cpu.arm64.gprs[0] == hops);
     CHECK(cpu.run.dispatches == hops - 1 && cpu.run.slice_ticks == 0);
-    CHECK(first_entry.recent == 1 && second_entry.recent == 1);
+    CHECK(first_entry.slot == 1 && second_entry.slot == 2);
 
     cpu = make_cpu(first, 3);
     CHECK(InvokeJitTestUnit(dbt.get(), &cpu, first, 1) ==
@@ -1193,17 +1247,17 @@ void TestUnitChaining(bool indirect) {
     CHECK(InvokeJitTestUnit(dbt.get(), &cpu, first, 1) == second);
     CHECK(cpu.arm64.gprs[0] == 1 && cpu.run.dispatches == 0 && cpu.run.slice_ticks == 2);
 
-    second_entry = {second, 0, 0};
+    second_entry = {second, 0};
     cpu = make_cpu(first, 8);
     CHECK(InvokeJitTestUnit(dbt.get(), &cpu, first, 0) == second);
     CHECK(cpu.arm64.gprs[0] == 1 && cpu.run.dispatches == 1 && cpu.run.slice_ticks == 6);
-    second_entry = {second, 2, 0};
+    second_entry = {second, 2};
 
     if (indirect) {
         // Even a matching tag cannot make a host stub or native exit chain.
         for (const auto target : {uint64_t(WA_HOST_STUB_BASE + WA_HOST_STUB_STRIDE), uint64_t{0}}) {
             auto& forbidden = FindJitDispatchEntry(entries->data(), target);
-            forbidden = {target, 1, 0};
+            forbidden = {target, 1};
             cpu = make_cpu(second, 8);
             cpu.arm64.gprs[1] = target;
             CHECK(InvokeJitTestUnit(dbt.get(), &cpu, second, 2) == target);
@@ -1270,41 +1324,57 @@ void TestThumbUnitChaining() {
     CHECK(result.exit == first_key && cpu.arm32.pc == first_key && cpu.arm32.r[0] == 4096);
 }
 
-void TestUnitEvictionAndInvalidation() {
+void TestUnitGrowthAndInvalidation() {
     using namespace wa::dbt;
-    constexpr uint64_t first = 0x218604, target = 0x231354, replacement = 0x265f6c;
-    static_assert(JitDispatchIndex(first) == kJitDispatchMask &&
-                  JitDispatchIndex(target) == kJitDispatchMask &&
-                  JitDispatchIndex(replacement) == kJitDispatchMask);
+    constexpr uint64_t first = 0x212124, target = 0x214804, collision = 0x217774;
+    constexpr unsigned mask = 2047;
+    static_assert((JitDispatchHash(first) & mask) == mask &&
+                  (JitDispatchHash(target) & mask) == mask &&
+                  (JitDispatchHash(collision) & mask) == mask);
     constexpr uint32_t ret = 0xd65f03c0u;
     Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
     Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
     CHECK(mmu && dbt);
     MapJitCode(mmu.get(), first, Arm64Branch(first, target));
     MapJitCode(mmu.get(), target, std::array{0x528000e0u, ret}); // mov w0, #7; ret
-    MapJitCode(mmu.get(), replacement, std::array{0x52800120u, ret}); // mov w0, #9; ret
-    auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt, 2));
+    MapJitCode(mmu.get(), collision, std::array{0x52800120u, ret}); // mov w0, #9; ret
+    constexpr uint64_t pool = 0x300000;
+    constexpr unsigned unit_count = 640;
+    std::array<uint32_t, 2 * unit_count> functions;
+    for (unsigned i = 0; i < unit_count; ++i) {
+        functions[2 * i] = 0x52800000u | (i << 5); // mov w0, #i
+        functions[2 * i + 1] = ret;
+    }
+    const auto size = (sizeof(functions) + WA_PAGE_SIZE - 1) & ~(WA_PAGE_SIZE - 1);
+    OK(wa_softmmu_map_anon(mmu.get(), pool, size, kCodeRWX));
+    Write(mmu.get(), pool, functions);
+    OK(wa::softmmu::Protect(mmu.get(), pool, size, kCodeRX));
+    auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt));
     WarmJitUnit(jit, target);
     WarmJitUnit(jit, first);
     CHECK(Call(dbt.get(), first) == 7);
-    WarmJitUnit(jit, replacement);
-    CHECK(jit.Ready(first) && jit.Ready(replacement) && !jit.Ready(target));
-    CHECK(Call(dbt.get(), replacement) == 9);
+    for (unsigned i = 0; i < unit_count; ++i) WarmJitUnit(jit, pool + i * 8);
+    WarmJitUnit(jit, collision);
+    CHECK(dbt->jit_units_installed == unit_count + 3);
+    CHECK(jit.Ready(first) && jit.Ready(collision) && jit.Ready(target));
+    for (unsigned i = 0; i < unit_count; ++i) CHECK(jit.Ready(pool + i * 8));
+    CHECK(Call(dbt.get(), collision) == 9);
+    CHECK(Call(dbt.get(), first) == 7);
     const auto run = [&] {
         GuestCpu cpu;
         cpu.arm64.pc = first;
         wa::softmmu::CpuAccess memory(mmu.get());
         return jit.Run(cpu, first, 8, memory, nullptr);
     };
-    const auto miss = run();
-    CHECK(miss.status == WA_OK && miss.exit == target && miss.entries == 1 && miss.ticks == 1);
+    const auto chained = run();
+    CHECK(chained.status == WA_OK && chained.entries == 2 && chained.ticks == 3);
 
     HoldUnitTable(dbt.get());
     const auto page = target & ~uint64_t(WA_PAGE_SIZE - 1);
     OK(wa::softmmu::Protect(mmu.get(), page, WA_PAGE_SIZE, kCodeRWX));
     Write(mmu.get(), target, std::array{0xf9400040u, ret}); // ldr x0, [x2]; ret
     OK(wa::softmmu::Protect(mmu.get(), page, WA_PAGE_SIZE, kCodeRX));
-    CHECK(run().entries == 0 && !jit.Ready(first) && !jit.Ready(replacement));
+    CHECK(run().entries == 0 && !jit.Ready(first) && !jit.Ready(target) && !jit.Ready(collision));
     CHECK(CheckInvalidatedUnitTable(dbt.get()));
     WarmJitUnit(jit, target);
     WarmJitUnit(jit, first);
@@ -1565,17 +1635,19 @@ void TestDeadlineJitHeat() {
     Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
     Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
     CHECK(mmu && dbt);
-    MapJitCode(mmu.get(), code, std::array{ret, ret, ret});
+    MapJitCode(mmu.get(), code, std::array{ret, ret, ret, ret});
     auto& jit = *(dbt->wasm_jit = std::make_unique<wa::dbt::WasmJit>(*dbt));
-    const auto heat = [&](uint64_t pc, bool deadline_worker) {
-        for (unsigned hit = 1; hit <= 253; ++hit)
-            if (jit.Observe(pc, deadline_worker)) return hit;
+    const auto heat = [&](uint64_t pc, bool deadline_worker = false, bool reactor_worker = false) {
+        for (unsigned hit = 1; hit <= 254; ++hit)
+            if (jit.Observe(pc, deadline_worker, reactor_worker)) return hit;
         CHECK(false);
         return 0u;
     };
-    const auto normal = heat(code, false);
+    const auto normal = heat(code);
     const auto urgent = heat(code + 4, true);
-    CHECK(urgent == std::min(4 * normal, 253u));
+    CHECK(urgent == std::min(4 * normal, 254u));
+    CHECK(heat(code + 12, true, true) == std::min(16 * normal, 254u));
+    CHECK(jit.Prepare(code + 12));
     CHECK(jit.Prepare(code + 4));
     CHECK(jit.Observe(code + 4, true) && jit.Ready(code + 4));
     for (unsigned i = 0; i < normal; ++i)
@@ -1826,7 +1898,7 @@ int main(int argc, char** argv) {
     TestUnitChaining(false);
     TestUnitChaining(true);
     TestThumbUnitChaining();
-    TestUnitEvictionAndInvalidation();
+    TestUnitGrowthAndInvalidation();
     TestPersistentJitCache();
     TestJitRegionDensity();
     TestArm64ConditionalCompare();
@@ -1838,6 +1910,7 @@ int main(int argc, char** argv) {
     TestDeadlineJitHeat();
 #endif
     TestSoftMMU();
+    TestSharedMappingWriteback();
     TestGuestHeap(WA_ARCH_ARM32);
     TestGuestHeap(WA_ARCH_ARM64);
     TestArm64FusedMath();

@@ -8,6 +8,7 @@ export const INPUT_SIZE = 320;
 export const INPUT_CAPACITY = 128;
 export const INPUT_TEXT_SIZE = 256;
 export const CODEC_AU_SIZE = 512 * 1024;
+export const CODEC_REQUEST_CAPACITY = 16;
 export const WEBVIEW_TEXT_SIZE = 2048;
 
 export const Flag = Object.freeze({

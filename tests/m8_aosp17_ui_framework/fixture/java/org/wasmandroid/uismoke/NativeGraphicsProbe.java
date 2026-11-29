@@ -7,6 +7,7 @@ import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.ColorSpace;
 import android.graphics.ComposeShader;
+import android.graphics.Gainmap;
 import android.graphics.Interpolator;
 import android.graphics.Matrix;
 import android.graphics.NinePatch;
@@ -288,6 +289,12 @@ public final class NativeGraphicsProbe {
     }
 
     public static void verify() {
+        try {
+            check(Bitmap.class.getDeclaredMethod("getGainmap").getReturnType() == Gainmap.class,
+                    "Bitmap gainmap type resolves through reflection");
+        } catch (NoSuchMethodException missing) {
+            throw new AssertionError(missing);
+        }
         verifyShaders();
         verifyRegionAndDraws();
         Interpolator interp = new Interpolator(1);

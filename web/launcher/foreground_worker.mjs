@@ -4,12 +4,12 @@ import { serveWorker } from '../workers/worker_rpc.mjs';
 import { measureApkReads } from './abi_helpers.mjs';
 import { loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
-import { bootForegroundActivity } from './foreground_java_apk.mjs';
+import { bootForegroundActivity, foregroundViewport } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
-let abi, compositor, access, bootCache, netBridge, viewport, startedAt, workerTimer;
+let abi, compositor, access, bootCache, netBridge, viewport, state, startedAt, workerTimer;
 let workerMessage, workerMessageId = 0, pumping = false, guestWork, pendingTick;
 const noWorkerWakeup = 0x7fffffff;
 let pendingPump = noWorkerWakeup;
@@ -120,13 +120,13 @@ function dispose() {
     } finally {
       netBridge?.close();
       access?.close();
-      compositor = abi = access = netBridge = undefined;
+      compositor = abi = access = netBridge = state = undefined;
     }
   }
 }
 
 serveWorker({
-  async open({ handle, canvas, size, assets, packages, launch, locale, backend }) {
+  async open({ handle, canvas, size, assets, packages, launch, locale, backend, initialMemory }) {
     let failed = false;
     try {
       const apk = handle.createSyncAccessHandle({ mode: 'read-only' }).then(opened => {
@@ -145,6 +145,7 @@ serveWorker({
       const [module, , { size: apkSize, read }] = await Promise.all([
         loadAndroidSystem({
           largeApk: true,
+          initialMemory,
           yieldForeground,
           // Guest libraries use stderr for diagnostics and startup messages.
           // ABI failures propagate as worker errors with the foreground status.
@@ -163,11 +164,13 @@ serveWorker({
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;
       const scene = abi.scene;
       viewport = size;
-      let display = size;
-      let replacedCanvas, state, inputRead, labelSequence, labels = [];
+      let display = foregroundViewport(size, started.state.orientation);
+      state = started.state;
+      let replacedCanvas, inputRead, labelSequence, labels = [];
       let layout = [], inputModal = false;
       compositor = await createSurfaceFlingerCompositor({
-        module, scene, canvas, preferredBackend: backend, viewport: () => viewport,
+        module, scene, canvas, preferredBackend: backend,
+        viewport: () => foregroundViewport(viewport, state.orientation),
         webviewLayout: {
           layout(...geometry) {
             layout.push(geometry);
@@ -218,7 +221,7 @@ serveWorker({
               presentedFrames: compositor.frame,
               freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
           }, overlays.map(({ image }) => image));
-          cache.scheduleFlush(module);
+          cache.scheduleFlush(module, () => state.videoActive || compositor.codec.playing);
         },
       });
       void watchNetwork(netBridge);
@@ -241,27 +244,46 @@ serveWorker({
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
   pixels() { return compositor.pixels(); },
   hold() { compositor.stop(); stopWorkerPump(); },
+  flushAppData() { if (abi) return bootCache?.flushAppData(abi.module); },
   async prepareShutdown() {
     compositor?.stop();
     stopWorkerPump();
+    bootCache?.stopScheduling();
     if (guestWork) await Promise.race([guestWork, new Promise(resolve => setTimeout(resolve, 1500))]);
-    // A suspended JNI call can still be waiting for the transport to close.
-    // Persist the files visible to the guest before waiting for that call.
-    if (abi) await bootCache?.flush(abi.module);
+    // A suspended JNI call can still be draining I/O. Save the files already
+    // visible to the guest before waiting for that call to finish.
+    if (abi && bootCache) {
+      let timeout;
+      try {
+        // A slow optional DEX write must leave time for the final app-data commit.
+        await Promise.race([bootCache.flush(abi.module), new Promise(resolve => {
+          timeout = setTimeout(resolve, 7000);
+        })]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
   },
   async shutdown() {
     compositor?.stop();
     stopWorkerPump();
+    bootCache?.stopScheduling();
     await guestWork;
     try {
       if (abi) {
         const { module } = abi;
-        compositor?.dispose();
-        compositor = undefined;
-        abi.dispose();
-        abi = undefined;
-        // Java shutdown hooks and native unmaps can write private files.
-        await bootCache?.flushAppData(module);
+        bootCache?.closeBootArtifacts();
+        try {
+          await abi.disposeAsync();
+        } finally {
+          abi = undefined;
+          try { compositor?.dispose(); }
+          finally {
+            compositor = undefined;
+            // Java shutdown hooks and native unmaps can write private files.
+            await bootCache?.flushAppData(module, { required: true });
+          }
+        }
       }
     } finally {
       dispose();

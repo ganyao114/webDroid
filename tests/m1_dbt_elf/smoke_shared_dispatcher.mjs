@@ -15,6 +15,7 @@ async function run(create, fixtures, print) {
   if (!(module.wasmMemory.buffer instanceof SharedArrayBuffer)) {
     throw new Error('Expected a shared Wasm dispatcher');
   }
+  module.waAppDataIsPreference = path => path.startsWith('/tmp/wa-shared-mapping-') && path.endsWith('.blk');
   module.FS.writeFile('/arm32.so', fixtures[0]);
   module.FS.writeFile('/arm64.so', fixtures[1]);
   const status = module.callMain(['/arm32.so', '/arm64.so', '/arm32.wasm', '/arm64.wasm']);

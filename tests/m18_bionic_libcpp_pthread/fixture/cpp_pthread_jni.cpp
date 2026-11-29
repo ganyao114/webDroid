@@ -390,6 +390,8 @@ int Posix() {
         reader[1] != 'K') return 50;
     writer[2] = 'V';
     char persisted[4]{};
+    if (fsync(fd) || pread(fd, persisted, sizeof(persisted), page) != sizeof(persisted) ||
+        std::memcmp(persisted, "MKV", sizeof(persisted))) return 58;
     if (munmap(const_cast<char*>(writer), page) || reader[2] != 'V' ||
         pread(fd, persisted, sizeof(persisted), page) != sizeof(persisted) ||
         std::memcmp(persisted, "MKV", sizeof(persisted)) ||

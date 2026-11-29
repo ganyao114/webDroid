@@ -27,6 +27,7 @@ struct ApkComponent {
     std::string name, label;
     uint32_t icon = 0;
     uint32_t launch_mode = 0;
+    int32_t screen_orientation = -1;
     bool enabled = true;
     bool exported = false;
     std::vector<ApkIntentFilter> filters;

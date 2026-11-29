@@ -1,3 +1,5 @@
+import { WorkerClient } from '../workers/worker_rpc.mjs';
+
 const archiveDirectory = 'wa-app-data-v1';
 const maxFileBytes = 4 * 1024 * 1024;
 const cacheDirectories = new Set(['cache', 'code_cache', 'code cache', 'gpucache']);
@@ -47,27 +49,87 @@ function makeArchive(entries) {
   return new Blob([header, metadata, ...payload]);
 }
 
-function snapshot(FS, root) {
-  const entries = new Map();
-  const node = FS.analyzePath(root, true).object;
-  if (!node || !FS.isDir(node.mode)) return entries;
-  const pending = [''];
-  while (pending.length) {
-    const directory = pending.pop();
-    for (const name of FS.readdir(directory ? `${root}/${directory}` : root)) {
-      if (name === '.' || name === '..') continue;
-      const relative = directory ? `${directory}/${name}` : name;
-      const path = `${root}/${relative}`;
-      const { mode, size, mtime } = FS.lstat(path);
-      if (FS.isDir(mode) && !cacheDirectories.has(name.toLowerCase())) {
-        pending.push(relative);
-        entries.set(relative, { mode: mode & 0o777, modified: mtime.getTime(), data: null });
-      } else if (FS.isFile(mode) && size <= maxFileBytes) {
-        entries.set(relative, { mode: mode & 0o777, modified: mtime.getTime(), data: FS.readFile(path) });
-      }
-    }
+function trackChanges(FS, mark) {
+  const hooks = [];
+  function after(method, changed) {
+    const original = FS[method];
+    if (!original) return;
+    const wrapper = FS[method] = function (...args) {
+      const result = original.apply(this, args);
+      changed(result, ...args);
+      return result;
+    };
+    hooks.push(() => { if (FS[method] === wrapper) FS[method] = original; });
   }
-  return entries;
+  const markNode = node => mark(FS.getPath(node));
+  const canonical = path => FS.lookupPath(path, { noent_okay: true }).path;
+  after('mknod', markNode);
+  after('doSetAttr', (_, stream, node, attr) => {
+    if (attr.size !== undefined || attr.mode !== undefined || attr.mtime !== undefined) markNode(node ?? stream.node);
+  });
+  after('write', (bytes, stream) => { if (bytes && FS.isFile(stream.node.mode)) markNode(stream.node); });
+  after('msync', (status, stream, _buffer, _offset, length, flags) => {
+    if (status === 0 && length && !(flags & 2)) markNode(stream.node);
+  });
+  // Resolve parent symlinks (including /data/data) and track both sides of a
+  // move. The tracked path of an open descriptor comes from its current node.
+  after('rename', (_, from, to) => {
+    mark(canonical(from), true);
+    mark(canonical(to), true);
+  });
+  after('unlink', (_, path) => mark(canonical(path), true));
+  after('rmdir', (_, path) => mark(canonical(path), true));
+  return () => { for (const undo of hooks) undo(); };
+}
+
+function readEntry(FS, path) {
+  const node = FS.analyzePath(path, true).object;
+  if (!node) return;
+  const { mode, size, mtime } = FS.lstat(path);
+  const directory = FS.isDir(mode) && !cacheDirectories.has(path.split('/').at(-1).toLowerCase());
+  if (directory || FS.isFile(mode) && size <= maxFileBytes) {
+    return { mode: mode & 0o777, modified: mtime.getTime(), data: directory ? null : FS.readFile(path) };
+  }
+}
+
+function captureChanges(FS, root, dirty, local) {
+  const entries = new Map();
+  const removed = new Set();
+  const visited = new Set();
+  const read = path => {
+    if (visited.has(path)) return entries.get(path);
+    visited.add(path);
+    const entry = readEntry(FS, `${root}/${path}`);
+    if (entry) entries.set(path, entry);
+    else if (local.has(path)) removed.add(path);
+    return entry;
+  };
+  for (const [path, recursive] of dirty) {
+    const entry = path ? read(path) : null;
+    if (recursive) {
+      const prefix = path ? `${path}/` : '';
+      const pending = (entry?.data === null || !path && FS.isDir(FS.analyzePath(root, true).object?.mode))
+        ? [path] : [];
+      while (pending.length) {
+        const dir = pending.pop();
+        for (const name of FS.readdir(dir ? `${root}/${dir}` : root)) {
+          if (name === '.' || name === '..') continue;
+          const child = dir ? `${dir}/${name}` : name;
+          if (read(child)?.data === null) pending.push(child);
+        }
+      }
+      if (entry?.data === null || !entry)
+        for (const name of local.keys()) if (name.startsWith(prefix) && !entries.has(name)) removed.add(name);
+    }
+    if (entry) for (let dir = parent(path); dir; dir = parent(dir)) read(dir);
+  }
+  const changed = [...entries].filter(([path, entry]) => !unchanged(entry, local.get(path)));
+  return { entries, removed, changed };
+}
+
+function isPreference(path) {
+  const parts = path.split('/');
+  return parts[0] === 'shared_prefs' || parts.includes('keva');
 }
 
 function unchanged(a, b) {
@@ -101,12 +163,58 @@ function setEntry(entries, path, entry, source) {
   entries.set(path, entry);
 }
 
+function withArchiveLock(locks, name, operation) {
+  return locks?.request(`${archiveDirectory}/${name}`, operation) ?? operation();
+}
+
+async function readStoredArchive(root, name, loadBytes) {
+  try {
+    const directory = await root.getDirectoryHandle(archiveDirectory);
+    const handle = await directory.getFileHandle(name);
+    const file = await handle.getFile();
+    if (file.size) {
+      try { return { entries: await readAppDataArchive(file, loadBytes), corrupt: false }; }
+      catch { return { entries: new Map(), corrupt: true }; }
+    }
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
+  }
+  return { entries: new Map(), corrupt: false };
+}
+
+export function saveAppDataArchive({ root, name, entries, removed, changed }, locks, closed = () => false) {
+  return withArchiveLock(locks, name, async () => {
+    if (closed()) return;
+    const { entries: saved, corrupt } = await readStoredArchive(root, name, false);
+    for (const path of removed) removeTree(saved, path);
+    for (const [path, entry] of changed) setEntry(saved, path, entry, entries);
+    const directory = await root.getDirectoryHandle(archiveDirectory, { create: true });
+    const handle = await directory.getFileHandle(name, { create: true });
+    const output = await handle.createWritable();
+    let committed = false;
+    try {
+      await output.write(makeArchive(saved));
+      if (closed()) return;
+      await output.close();
+      committed = true;
+      let files = 0;
+      for (const entry of saved.values()) if (entry.data !== null) ++files;
+      return { files, corrupt };
+    } finally {
+      if (!committed) await output.abort().catch(() => {});
+    }
+  });
+}
+
 export class AppDataCache {
   #root;
   #name;
   #load;
   #local;
+  #dirty = new Map();
+  #untrack;
   #flush;
+  #writer;
   #closed = false;
 
   constructor(storage, locks, packageName, stats) {
@@ -116,28 +224,13 @@ export class AppDataCache {
     this.locks = locks;
     this.stats = stats;
     this.storage = Promise.resolve().then(() => storage.getDirectory()).catch(() => null);
-    this.#load = this.#locked(() => this.#read(true)).catch(() => { ++stats.appDataErrors; });
-  }
-
-  #locked(operation) {
-    return this.locks?.request(`${archiveDirectory}/${this.#name}`, operation) ?? operation();
-  }
-
-  async #read(loadBytes) {
-    try {
+    this.#load = withArchiveLock(locks, this.#name, async () => {
       const root = await this.storage;
-      if (!root) return new Map();
-      const directory = await root.getDirectoryHandle(archiveDirectory);
-      const handle = await directory.getFileHandle(this.#name);
-      const file = await handle.getFile();
-      return file.size ? await readAppDataArchive(file, loadBytes).catch(() => {
-        ++this.stats.appDataErrors;
-        return new Map();
-      }) : new Map();
-    } catch (error) {
-      if (error.name === 'NotFoundError') return new Map();
-      throw error;
-    }
+      if (!root) return;
+      const { entries, corrupt } = await readStoredArchive(root, this.#name, true);
+      if (corrupt) ++stats.appDataErrors;
+      return entries;
+    }).catch(() => { ++stats.appDataErrors; });
   }
 
   async hydrate(module) {
@@ -163,50 +256,84 @@ export class AppDataCache {
       FS.utime(path, modified, modified);
     }
     this.#local = entries ?? new Map();
+    const untrack = trackChanges(FS, (path, recursive) => {
+      const relative = path.startsWith(`${this.#root}/`) ? path.slice(this.#root.length + 1) : '';
+      if (!relative && !(recursive && (path === this.#root || this.#root.startsWith(`${path}/`)))) return;
+      if (relative.split('/').some(part => cacheDirectories.has(part.toLowerCase()))) return;
+      this.#dirty.set(relative, recursive || this.#dirty.get(relative) || false);
+    });
+    module.waAppDataIsPreference = path => path.startsWith(`${this.#root}/`) &&
+      isPreference(path.slice(this.#root.length + 1));
+    this.#untrack = () => {
+      untrack();
+      delete module.waAppDataIsPreference;
+    };
   }
 
-  flush(module) {
+  flush(module, { preferencesOnly = false, required = false } = {}) {
     if (this.#closed || !this.#local) return this.#flush;
-    const task = (this.#flush ?? Promise.resolve()).then(() => this.#save(module)).catch(() => {
-      ++this.stats.appDataErrors;
+    if (preferencesOnly && !module._wa_system_app_sync_preferences &&
+        ![...this.#dirty.keys()].some(isPreference)) return this.#flush;
+    const save = (this.#flush ?? Promise.resolve()).then(() => this.#save(module, preferencesOnly));
+    const task = save.catch(() => {
+      if (!this.#closed) ++this.stats.appDataErrors;
     });
     this.#flush = task;
-    return task.finally(() => { if (this.#flush === task) this.#flush = undefined; });
+    void task.then(() => { if (this.#flush === task) this.#flush = undefined; });
+    return required ? save : task;
   }
 
-  async #save(module) {
+  async #save(module, preferencesOnly) {
     const root = await this.storage;
     if (!root || this.#closed) return;
-    module._wa_system_app_sync_data?.();
-    const current = snapshot(module.FS, this.#root);
-    const removed = [...this.#local.keys()].filter(path => !current.has(path));
-    const changed = [...current].filter(([path, entry]) => !unchanged(entry, this.#local.get(path)));
-    if (!removed.length && !changed.length) return;
-    await this.#locked(async () => {
-      if (this.#closed) return;
-      const saved = await this.#read();
-      for (const path of removed) removeTree(saved, path);
-      for (const [path, entry] of changed) setEntry(saved, path, entry, current);
-      const directory = await root.getDirectoryHandle(archiveDirectory, { create: true });
-      const handle = await directory.getFileHandle(this.#name, { create: true });
-      const output = await handle.createWritable();
-      let committed = false;
-      try {
-        await output.write(makeArchive(saved));
-        if (this.#closed) return;
-        await output.close();
-        committed = true;
-        this.#local = current;
-        ++this.stats.appDataFlushes;
-        this.stats.appDataSavedFiles = [...saved.values()].filter(entry => entry.data !== null).length;
-      } finally {
-        if (!committed) await output.abort().catch(() => {});
+    // Shared mmap writes become filesystem changes when the guest syncs them.
+    if (preferencesOnly) module._wa_system_app_sync_preferences?.();
+    else module._wa_system_app_sync_data?.();
+    const dirty = new Map();
+    for (const [name, recursive] of this.#dirty) {
+      if (preferencesOnly && !isPreference(name)) continue;
+      dirty.set(name, recursive);
+      this.#dirty.delete(name);
+    }
+    if (!dirty.size) return;
+    try {
+      const { entries, removed, changed } = captureChanges(module.FS, this.#root, dirty, this.#local);
+      if (!removed.size && !changed.length) return;
+      if (!this.#writer && typeof Worker === 'function') {
+        try { this.#writer = new WorkerClient(new URL('./app_data_worker.mjs', import.meta.url), 'app-data'); }
+        catch { /* Worker creation is optional in restricted embeddings. */ }
       }
-    });
+      const changes = { root, name: this.#name, entries, removed, changed };
+      let saved;
+      if (this.#writer) {
+        try {
+          saved = await this.#writer.request('save', changes);
+        } catch {
+          if (this.#closed) return;
+          this.#writer.close();
+          this.#writer = undefined;
+        }
+      }
+      saved ??= await saveAppDataArchive(changes, this.locks, () => this.#closed);
+      if (!saved || this.#closed) return;
+      for (const path of removed) removeTree(this.#local, path);
+      for (const [path, entry] of changed) this.#local.set(path, entry);
+      ++this.stats.appDataFlushes;
+      if (saved.corrupt) ++this.stats.appDataErrors;
+      this.stats.appDataSavedFiles = saved.files;
+    } catch (error) {
+      if (!this.#closed) {
+        for (const [name, recursive] of dirty) this.#dirty.set(name, recursive || this.#dirty.get(name) || false);
+      }
+      throw error;
+    }
   }
 
   close() {
     this.#closed = true;
+    this.#writer?.close();
+    this.#untrack?.();
+    this.#dirty.clear();
     this.#local = this.#load = undefined;
   }
 }

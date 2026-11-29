@@ -12,11 +12,9 @@ import { defaultWasmBuild, douyinPage, stageM9Browser } from '../m9_launcher3_ch
 const { values } = parseArgs({ options: {
   help: { type: 'boolean', short: 'h' }, 'wasm-build': { type: 'string' }, 'host-build': { type: 'string' },
   chrome: { type: 'string' }, headed: { type: 'boolean' }, timeout: { type: 'string' },
-  'screenshot-dir': { type: 'string' },
+  'screenshot-dir': { type: 'string' }, width: { type: 'string' }, height: { type: 'string' },
 } });
 
-const width = 480;
-const height = 800;
 const rateSettingsBudget = 45_000;
 const minVideoUploadsPerSecond = 18;
 const minAudioFramesPerSecond = 30_000;
@@ -31,27 +29,24 @@ const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 
 
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 const hasUpdateDialog = labels => labels.some(({ text }) => text === '检测到更新');
+const hasYouthPrompt = labels => labels.some(({ text }) => text === '开启未成年人模式');
 const guestLoginActivity = 'com.ss.android.ugc.aweme.account.business.login.DYLoginActivity';
 const hasGuestLoginSheet = labels => labels.some(({ text }) => text === '登录后，体验完整功能') ||
   labels.some(({ text }) => text === '一键登录') && labels.some(({ text }) => text === '其他方式登录');
 const hasGuestLogin = ({ labels, stats }) => stats?.activity === guestLoginActivity || hasGuestLoginSheet(labels);
-const hasRecommendationFeed = labels => labels.some(({ text, y }) => text === '推荐' && y < height * .15) &&
-  labels.some(({ text, y }) => text === '首页' && y > height * .9);
 const nativePlaybackLogs = {
   tlsVerifierCalls: /<tls_openssl\.c verify_custom_callbak \d+> try do verify call/g,
   tlsOpenFailures: /<tls_openssl\.c vcn_tls_open \d+> open fail/g,
   softwareDecoderCreations: /ByteVC1 decoder[^\r\n]*?is created/g,
 };
 
-function feedText(labels) {
+function feedText(labels, width, height) {
   return labels.filter(({ text, x, y }) => {
     const label = text.trim();
     return x < width * .78 && y > height * .65 && y < height * .93 &&
       (label.startsWith('@') || (label.length >= 5 && /\p{L}/u.test(label)));
   }).map(({ text }) => text.trim());
 }
-
-const feedAuthor = labels => feedText(labels).find(text => text.startsWith('@'));
 
 function rgbDifference(first, second) {
   assert.equal(first.length, second.length);
@@ -69,13 +64,21 @@ async function run() {
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
   const timeout = Number(values.timeout ?? 240_000);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
+  const viewport = { width: Number(values.width ?? 480), height: Number(values.height ?? 800) };
+  assert(Object.values(viewport).every(side => Number.isSafeInteger(side) && side > 0), 'Invalid viewport size');
+  let { width, height } = viewport;
+  const surfaceX = () => (viewport.width - width) / 2;
+  const surfaceY = () => (viewport.height - height) / 2;
+  const hasRecommendationFeed = labels => labels.some(({ text, y }) => text === '推荐' && y < height * .15) &&
+    labels.some(({ text, y }) => text === '首页' && y > height * .9);
+  const feedAuthor = labels => feedText(labels, width, height).find(text => text.startsWith('@'));
   const newNativePlayback = () => ({ tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 });
-  const report = { errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
+  const report = { viewport, errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
     nativePlayback: newNativePlayback(), tlsDiagnostics: [], warmNetworkErrors: [] };
   let warmBoot = false;
   let server, browser, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
-  let lastUpdateTap = -Infinity;
+  let lastPromptTap = -Infinity;
   let guestLoginAttempt;
   const playbackMarks = new Map();
   const videoToolboxFrames = [];
@@ -142,7 +145,7 @@ async function run() {
     await send('Runtime.enable');
     await send('Log.enable');
     await send('Target.setAutoAttach', autoAttach);
-    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setDeviceMetricsOverride', { ...viewport, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
     let decoderTrace;
     cdp.on('Tracing.dataCollected', ({ value }) => {
@@ -201,6 +204,7 @@ async function run() {
     await waitFor('recommendation tab and processed tap', ({ labels, stats }) =>
       stats?.inputEventsProcessed >= inputBeforeTap + 2 && !hasPrivacyDialog(labels), dismissConsent);
     let lastDataFlush, candidate;
+    let nextRateSettingsPoll = 0;
     const observeRateSettings = async () => {
       const saved = await evaluate('douyinTest.rateSettings()');
       if (!saved || saved.modified === candidate?.modified && saved.name === candidate.name &&
@@ -210,9 +214,11 @@ async function run() {
         savedMsAfterConsent: saved.modified - consentAt,
         observedMsAfterConsent: await evaluate('Date.now()') - consentAt };
     };
-    await waitFor('a post-consent write of the hardware decoder settings', async ({ stats }) => {
-      if (stats?.appDataFlushes !== lastDataFlush) {
+    await waitFor('a post-consent write of the hardware decoder settings', async ({ stats, time }) => {
+      // An archive commit can race the read or reach OPFS before the compositor reports its counters.
+      if (stats?.appDataFlushes !== lastDataFlush || time >= nextRateSettingsPoll) {
         lastDataFlush = stats?.appDataFlushes;
+        nextRateSettingsPoll = time + 1000;
         await observeRateSettings();
       }
       return candidate?.modified >= consentAt && hasHardwareFlags(candidate.decoder);
@@ -236,7 +242,8 @@ async function run() {
     }
     await waitFor('returning user recommendation feed', snapshot => {
       assert(!hasPrivacyDialog(snapshot.labels), 'Warm boot requested privacy consent again');
-      return !hasGuestLogin(snapshot) && !hasUpdateDialog(snapshot.labels) && hasRecommendationFeed(snapshot.labels);
+      return !hasGuestLogin(snapshot) && !hasUpdateDialog(snapshot.labels) && !hasYouthPrompt(snapshot.labels) &&
+        hasRecommendationFeed(snapshot.labels);
     }, dismissBlockingDialog);
     // An unmapped key gives the web audio context a trusted gesture without tapping the guest UI.
     await pressKey('F2', 113);
@@ -377,6 +384,8 @@ async function run() {
       throw error;
     }
     const { stats } = state;
+    width = stats.surfaceWidth;
+    height = stats.surfaceHeight;
     assert.equal(state.isolated, true);
     assert.equal(stats.backend, 'webgpu');
     assert.equal(stats.package, 'com.ss.android.ugc.aweme');
@@ -395,7 +404,8 @@ async function run() {
   }
 
   function touch(type, point) {
-    return send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x: point.x, y: point.y, id: 0 }] : [] });
+    return send('Input.dispatchTouchEvent', { type, touchPoints: point
+      ? [{ x: surfaceX() + point.x, y: surfaceY() + point.y, id: 0 }] : [] });
   }
 
   async function pressKey(key, windowsVirtualKeyCode) {
@@ -407,10 +417,10 @@ async function run() {
     const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     return evaluate(`(async () => {
       const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
-      const width = Math.floor(image.width * .15), height = Math.floor(image.height * .11);
+      const width = Math.floor(${width} * .15), height = Math.floor(${height} * .11);
       const canvas = new OffscreenCanvas(width, height);
       const context = canvas.getContext('2d');
-      context.drawImage(image, 0, 0);
+      context.drawImage(image, ${surfaceX()}, ${surfaceY()}, width, height, 0, 0, width, height);
       image.close();
       const pixels = context.getImageData(0, 0, width, height).data;
       const brightness = (x, y) => {
@@ -444,7 +454,7 @@ async function run() {
   }
 
   async function dismissBlockingDialog(snapshot) {
-    if (!hasGuestLogin(snapshot)) return dismissUpdate(snapshot);
+    if (!hasGuestLogin(snapshot)) return dismissFeedPrompt(snapshot);
     const { stats, time } = snapshot;
     if (!stats) return true;
     const activity = stats.activity;
@@ -470,11 +480,12 @@ async function run() {
     return true;
   }
 
-  async function dismissUpdate({ labels, time }) {
-    if (!hasUpdateDialog(labels)) return false;
-    const later = labels.findLast(({ text }) => text === '以后再说');
-    if (later && time - lastUpdateTap >= 2000) {
-      lastUpdateTap = time;
+  async function dismissFeedPrompt({ labels, time }) {
+    const label = hasUpdateDialog(labels) ? '以后再说' : hasYouthPrompt(labels) ? '不再提醒' : undefined;
+    if (!label) return false;
+    const later = labels.findLast(({ text }) => text === label);
+    if (later && time - lastPromptTap >= 2000) {
+      lastPromptTap = time;
       await touch('touchStart', later);
       await touch('touchEnd');
     }
@@ -497,7 +508,7 @@ async function run() {
       const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
       const canvas = new OffscreenCanvas(48, 48);
       const context = canvas.getContext('2d');
-      context.drawImage(image, image.width * .2, image.height * .17, image.width * .52, image.height * .53,
+      context.drawImage(image, ${surfaceX() + width * .2}, ${surfaceY() + height * .17}, ${width * .52}, ${height * .53},
         0, 0, canvas.width, canvas.height);
       image.close();
       return Array.from(context.getImageData(0, 0, canvas.width, canvas.height).data);
@@ -521,8 +532,8 @@ async function run() {
       const { stats, labels } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
-      if (!currentAuthor || !stats || !matches(snapshot) || hasUpdateDialog(labels) || hasGuestLogin(snapshot) ||
-          !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
+      if (!currentAuthor || !stats || !matches(snapshot) || hasGuestLogin(snapshot) || hasUpdateDialog(labels) ||
+          hasYouthPrompt(labels) || !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
         start = undefined;
         return;
       }
@@ -542,6 +553,7 @@ async function run() {
       if (elapsed < 1.2) return;
       const image = await capture();
       const audioFrames = stats.audio_frames - start.stats.audio_frames;
+      const audioUnderrunFrames = stats.audio_underrun_frames - start.stats.audio_underrun_frames;
       const decoded = stats.decoded - start.stats.decoded;
       const videoUploads = stats.videoUploads - start.stats.videoUploads;
       const bitmapUploads = stats.bitmap_uploads - start.stats.bitmap_uploads;
@@ -550,7 +562,7 @@ async function run() {
       const videoUploadsPerSecond = videoUploads / elapsed;
       const audioFramesPerSecond = audioFrames / elapsed;
       const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
-        bitmapUploads, audioFrames, sampleRate: stats.audio_sample_rate,
+        bitmapUploads, audioFrames, audioUnderrunFrames, sampleRate: stats.audio_sample_rate,
         videoUploadsPerSecond, audioFramesPerSecond,
         rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
       // Record what played even when the settings response omits hardware flags.
@@ -582,17 +594,18 @@ function metrics(stats) {
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
     'javaTier1Attempts', 'javaTier1Compiles', 'javaTier1Calls', 'javaTier1Bytes', 'javaTier1CompileMs',
-    'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions',
+    'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions', 'nativeJitUnitsInstalled',
+    'surfaceWidth', 'surfaceHeight',
     'backend', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
     'bitmap_uploads', 'errors', 'unsupported', 'input_dropped', 'audio_error',
-    'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];
-  return Object.fromEntries(keys.map(key => [key, stats[key]]));
+    'audio_frames', 'audio_sample_rate', 'audio_underrun_frames', 'inputEventsProcessed'];
+  return { ...Object.fromEntries(keys.map(key => [key, stats[key]])), jitEvictions: stats.bootProfile?.jitEvictions };
 }
 
 if (values.help) {
   console.log(`Run the live Douyin 41.3.0 feed in Chrome 158 with WebGPU.
   node run_chrome_e2e.mjs [--wasm-build DIR] [--host-build DIR] [--chrome BIN] [--headed]
-       [--timeout MS] [--screenshot-dir DIR]`);
+       [--timeout MS] [--screenshot-dir DIR] [--width PX] [--height PX]`);
 } else {
   await run();
 }

@@ -1108,9 +1108,9 @@ void Syscall(wa_host_call_ctx_t& ctx) {
             if (ctx.ret0 < ctx.args[3] && wait.kind == WaitKind::Futex && wait.address == address &&
                 !wait.ready) {
                 wait.ready = true;
+                dbt.bionic->signaled_pending = true;
 #ifdef __EMSCRIPTEN__
                 if (dbt.bionic->browser_network) {
-                    dbt.bionic->signaled_pending = true;
                     NoteWorkerWake(dbt, thread);
                 }
 #endif

@@ -4,10 +4,10 @@
 
 #include "dex_execution.h"
 
-#include <bitset>
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 
 #include <emscripten/emscripten.h>
 
@@ -116,12 +116,12 @@ EM_JS(int, SharedDexMemory, (), {
 });
 
 EM_JS_DEPS(wa_art_jit_imports, "$getWasmTableEntry,$addFunction,$removeFunction");
-EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers, uint32_t limit,
+EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
                                    const uint8_t* bridge, size_t bridge_size), {
   let dispatchSlot = 0;
   try {
-    const table = new WebAssembly.Table({initial: 512, maximum: limit + 1, element: 'anyfunc'});
-    const env = {memory: wasmMemory, table};
+    const table = new WebAssembly.Table({initial: 512, element: 'anyfunc'});
+    const env = {memory: wasmMemory};
     const names = ['rt_op', 'rt_invoke_site', 'rt_divide_by_zero', 'rt_checkpoint', 'rt_catch',
                    'rt_resume_fast', 'fmodf', 'fmod'];
     for (let i = 0; i < names.length; ++i)
@@ -131,7 +131,7 @@ EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
     const dispatch = new WebAssembly.Instance(dispatchModule, {env: {table}}).exports.invoke;
     dispatchSlot = addFunction(dispatch);
     if (!Module['javaJitTables']) Module['javaJitTables'] = new Map();
-    Module['javaJitTables'].set(runtime, {table, imports: {env}, dispatchSlot});
+    Module['javaJitTables'].set(runtime, {table, imports: {env, compiled: []}, dispatchSlot});
     return dispatchSlot;
   } catch {
     if (dispatchSlot) removeFunction(dispatchSlot);
@@ -139,13 +139,14 @@ EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
   }
 });
 
-EM_JS(bool, InstallDexWasm, (Runtime* runtime, uint32_t slot, const uint8_t* bytes, size_t size, uint32_t limit), {
+EM_JS(bool, InstallDexWasm, (Runtime* runtime, uint32_t slot, const uint8_t* bytes, size_t size, bool fast), {
   try {
     const {table, imports} = Module['javaJitTables'].get(runtime);
     const module = new WebAssembly.Module(HEAPU8.subarray(bytes >>> 0, (bytes >>> 0) + size));
     const callable = new WebAssembly.Instance(module, imports).exports.invoke;
-    if (slot >= table.length) table.grow(Math.min(limit + 1, 2 * table.length) - table.length);
+    if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
     table.set(slot, callable);
+    if (fast) imports.compiled[slot] = callable;
     return true;
   } catch {
     return false;
@@ -156,10 +157,7 @@ EM_JS(void, ReleaseDexWasmTable, (Runtime* runtime), {
   const tables = Module['javaJitTables'];
   const state = tables?.get(runtime);
   if (!state) return;
-  const {table, dispatchSlot} = state;
-  // The installed instances import this table. Drop the reverse references too.
-  for (let slot = 1; slot < table.length; ++slot) table.set(slot, null);
-  removeFunction(dispatchSlot);
+  removeFunction(state.dispatchSlot);
   tables.delete(runtime);
 });
 
@@ -409,7 +407,8 @@ class Compiler {
         dex_(*method.owner->dex), size_(code_.InsnsSizeInCodeUnits()), registers_(code_.RegistersSize()),
         shared_memory_(shared_memory),
         string_class_(runtime.linker.FindLinkedClass("Ljava/lang/String;")),
-        block_by_pc_(size_, -1), covered_(size_), fast_(!(method.flags & kFastExcluded)) {
+        block_by_pc_(size_, -1), covered_(size_), uses_bits_(registers_), uses_ref_(registers_),
+        locals_(registers_), fast_(!(method.flags & kFastExcluded)) {
     imports_.fill(-1);
   }
 
@@ -506,6 +505,7 @@ class Compiler {
   void BranchTo(WasmOp op, uint32_t depth) { Op(op); body_.U32(depth); }
   void Exit(Status status) { Int(static_cast<int32_t>(status)); Op(Return); }
   void CallHelper(Function function);
+  void CallCompiled(uint32_t slot);
   void CallAt(Function function, uint32_t pc) {
     Get(kFrame);
     Int(pc);
@@ -529,24 +529,25 @@ class Compiler {
   std::vector<bool> covered_;
   std::vector<uint32_t> blocks_;
   std::vector<std::pair<uint32_t, uint32_t>> handlers_;
-  std::bitset<Runtime::kMaxDexWasmRegisters> uses_bits_, uses_ref_;
-  std::array<Register, Runtime::kMaxDexWasmRegisters> locals_;
+  std::vector<bool> uses_bits_, uses_ref_;
+  std::vector<Register> locals_;
   uint32_t result_bits_ = 0, wide_temp_ = 0, wide_rhs_ = 0;
   bool fast_;
   bool has_backedge_ = false;
-  bool uses_table_ = false;
   uint32_t block_ = 0, nested_ = 0;
   std::array<int32_t, static_cast<size_t>(Function::Count)> imports_;
-  std::vector<Function> functions_;
+  std::unordered_map<uint32_t, uint32_t> compiled_imports_;
+  uint32_t import_count_ = 0;
+  Bytes function_imports_;
   Bytes body_;
 };
 
 bool Compiler::Mark(uint32_t reg, char type) {
   if (reg >= registers_ || (IsWide(type) && reg + 1 >= registers_)) return false;
-  if (IsReference(type)) uses_ref_.set(reg);
+  if (IsReference(type)) uses_ref_[reg] = true;
   else {
-    uses_bits_.set(reg);
-    if (IsWide(type)) uses_bits_.set(reg + 1);
+    uses_bits_[reg] = true;
+    if (IsWide(type)) uses_bits_[reg + 1] = true;
   }
   return true;
 }
@@ -793,11 +794,30 @@ bool Compiler::Analyze() {
 void Compiler::CallHelper(Function function) {
   auto& index = imports_[static_cast<size_t>(function)];
   if (index < 0) {
-    index = functions_.size();
-    functions_.push_back(function);
+    index = import_count_++;
+    const auto i = static_cast<size_t>(function);
+    function_imports_.Name("env");
+    function_imports_.Name(kImportNames[i]);
+    function_imports_.Byte(0);  // Function.
+    function_imports_.U32(kImportTypes[i]);
   }
   Op(Call);
   body_.U32(index);
+}
+
+void Compiler::CallCompiled(uint32_t slot) {
+  // Import the resolved callee itself. Only the VM's dispatch trampoline
+  // needs the growing table, so its updates don't touch compiled callers.
+  const auto [entry, inserted] = compiled_imports_.try_emplace(slot, import_count_);
+  if (inserted) {
+    ++import_count_;
+    function_imports_.Name("compiled");
+    function_imports_.Name(std::to_string(slot));
+    function_imports_.Byte(0);
+    function_imports_.U32(EntryType);
+  }
+  Op(Call);
+  body_.U32(entry->second);
 }
 
 void Compiler::Read(uint32_t reg, char type) {
@@ -1549,23 +1569,73 @@ void Compiler::EmitStringInvoke(uint32_t pc, const InvokeSite& site) {
 }
 
 bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
-  if (fast_ || !runtime_.jit_fast_slots || !runtime_.inline_caches) return false;
+  if (fast_ || !runtime_.inline_caches) return false;
   const bool is_static = site.op == I::INVOKE_STATIC;
-  const Class* receiver_class = nullptr;
-  Method* target = nullptr;
+  const auto ready = [&](const Method* target) {
+    return target && target->jit_slot && target->jit_kind == kDexWasmFast && target->shorty == site.shorty &&
+        (is_static || target->name != "execute" || target->signature != "(Ljava/lang/Runnable;)V");
+  };
+  const auto* static_target = site.cache.declaration;
   if (is_static) {
-    target = site.cache.declaration;
-    if (!target || target->owner->init_state != InitState::Initialized) return false;
-  } else {
-    for (const auto& receiver : site.cache.receivers) {
-      if (!receiver.target) continue;
-      if (target && (target != receiver.target || receiver_class != receiver.receiver)) return false;
-      target = receiver.target;
-      receiver_class = receiver.receiver;
-    }
-    if (target && target->name == "execute" && target->signature == "(Ljava/lang/Runnable;)V") return false;
+    if (!ready(static_target) || static_target->owner->init_state != InitState::Initialized) return false;
+  } else if (std::ranges::none_of(site.cache.receivers, [&](const auto& entry) { return ready(entry.target); })) {
+    return false;
   }
-  if (!target || !target->jit_slot || target->jit_kind != kDexWasmFast || target->shorty != site.shorty) return false;
+  const auto invoke = [&](const Method& target) {
+    const auto& target_code = target.code_cache->code;
+    uint32_t reg = target_code.RegistersSize() - target_code.InsSize();
+    uint32_t pos = 0;
+    // Compiling a method with more registers can move the shared fast slots.
+    Int(Address(&runtime_.jit_fast_slots_data));
+    Load(0);
+    Set(kTemp0);
+    const auto push = [&](char type) {
+      WriteMemory(kTemp0, reg++ * sizeof(Value), {site.cache.operands[pos++], type});
+    };
+    if (!is_static) push('L');
+    for (const char type : site.shorty.substr(1)) {
+      if (IsWide(type)) {
+        push('I');
+        push('I');
+      } else {
+        push(type);
+      }
+    }
+
+    CountAt(target.stats.invocations);
+    const auto depth_address = Address(&runtime_.call_depth);
+    const auto change_depth = [&](WasmOp op) {
+      Int(depth_address);
+      Int(depth_address);
+      Load(0);
+      Int(1);
+      Op(op);
+      Store(0);
+    };
+    change_depth(I32Add);
+    Int(0);
+    Get(kTemp0);
+    Get(kBounded);
+    CallCompiled(target.jit_slot);
+    Set(kTemp2);
+    change_depth(I32Sub);
+    Get(kTemp2);
+    Begin(If);
+    FlushAll();
+    Get(kFrame);
+    Int(pc);
+    Int(Address(&target));
+    Get(kTemp2);
+    CallHelper(Function::ResumeFast);
+    HandleUnwind(pc);
+    if (HasMoveResult(pc)) LoadResult(kSlots, registers_);
+    Op(Else);
+    CountAt(runtime_.tier1.calls);
+    CountAt(target.stats.tier1_hits);
+    CountAt(target.stats.returned);
+    if (HasMoveResult(pc)) LoadResult(kTemp0, target_code.RegistersSize());
+    Close();
+  };
 
   Begin(Block);
   Begin(Block);
@@ -1575,74 +1645,28 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
   Op(I32LtU);
   Op(I32Eqz);
   BranchTo(BrIf, 0);
-  if (receiver_class) {
+  if (is_static) {
+    invoke(*static_target);
+    BranchTo(Br, 1);
+  } else {
     Read(site.cache.operands[0], 'L');
     Tee(kTemp0);
     Op(I32Eqz);
     BranchTo(BrIf, 0);
     ObjectClass(kTemp0);
-    Int(Address(receiver_class));
-    Op(I32Ne);
-    BranchTo(BrIf, 0);
-  }
-
-  const auto& target_code = target->code_cache->code;
-  uint32_t reg = target_code.RegistersSize() - target_code.InsSize();
-  uint32_t pos = 0;
-  Int(Address(runtime_.jit_fast_slots->data()));
-  Set(kTemp0);
-  const auto push = [&](char type) {
-    WriteMemory(kTemp0, reg++ * sizeof(Value), {site.cache.operands[pos++], type});
-  };
-  if (!is_static) push('L');
-  for (const char type : site.shorty.substr(1)) {
-    if (IsWide(type)) {
-      push('I');
-      push('I');
-    } else {
-      push(type);
+    Set(kTemp1);
+    // Keep the normal resolver for unseen classes and non-leaf methods.
+    for (const auto& [receiver, target] : site.cache.receivers) {
+      if (!ready(target)) continue;
+      Get(kTemp1);
+      Int(Address(receiver));
+      Op(I32Eq);
+      Begin(If);
+      invoke(*target);
+      BranchTo(Br, 2);
+      Close();
     }
   }
-
-  CountAt(target->stats.invocations);
-  const auto depth_address = Address(&runtime_.call_depth);
-  const auto change_depth = [&](WasmOp op) {
-    Int(depth_address);
-    Int(depth_address);
-    Load(0);
-    Int(1);
-    Op(op);
-    Store(0);
-  };
-  change_depth(I32Add);
-  Int(0);
-  Get(kTemp0);
-  Get(kBounded);
-  Int(target->jit_slot);
-  Op(CallIndirect);
-  body_.U32(EntryType);
-  body_.U32(0);
-  uses_table_ = true;
-  Set(kTemp2);
-  change_depth(I32Sub);
-  Get(kTemp2);
-  Begin(If);
-  FlushAll();
-  Get(kFrame);
-  Int(pc);
-  Int(Address(target));
-  Get(kTemp2);
-  CallHelper(Function::ResumeFast);
-  HandleUnwind(pc);
-  if (HasMoveResult(pc)) LoadResult(kSlots, registers_);
-  Op(Else);
-  CountAt(runtime_.tier1.calls);
-  CountAt(target->stats.tier1_hits);
-  CountAt(target->stats.returned);
-  if (HasMoveResult(pc)) LoadResult(kTemp0, target_code.RegistersSize());
-  Close();
-
-  BranchTo(Br, 1);
   Close();
   EmitSlowInvoke(pc);
   Close();
@@ -1737,25 +1761,18 @@ Bytes Compiler::MakeModule() const {
   module.Section(1, types);
 
   Bytes imports;
-  imports.U32(functions_.size() + 1 + uses_table_);
-  for (const auto function : functions_) {
-    const auto i = static_cast<size_t>(function);
-    imports.Name("env");
-    imports.Name(kImportNames[i]);
-    imports.Byte(0);  // Function.
-    imports.U32(kImportTypes[i]);
-  }
+  imports.U32(import_count_ + 1);
+  imports.Append(function_imports_);
   imports.Name("env");
   imports.Name("memory");
   imports.Byte(2);
   imports.Byte(shared_memory_ ? 3 : 0);
   imports.U32(0);
   if (shared_memory_) imports.U32(65536);
-  if (uses_table_) TableImport(imports);
   module.Section(2, imports);
 
   module.Section(3, Bytes{{1, EntryType}});
-  ExportEntry(module, functions_.size());
+  ExportEntry(module, import_count_);
 
   Bytes code;
   code.U32(1);
@@ -1833,32 +1850,38 @@ std::optional<DexWasmModule> CompileDexWasm(Runtime& runtime, Method& method, bo
   return Compiler(runtime, method, shared_memory).Compile();
 }
 
+void Vm::SetDexWasmCompileBudget(std::optional<std::chrono::microseconds> budget) {
+  runtime_->jit_compile_limit_ms = budget ? runtime_->tier1.compile_ms +
+      std::chrono::duration<double, std::milli>(*budget).count() : std::numeric_limits<double>::infinity();
+}
+
 void Runtime::PromoteDexWasm(Method& method) {
   method.jit_attempted = true;
-  if (!method.code || method.name == "<clinit>" || tier1.compilations >= kMaxDexWasmMethods) return;
-  const art::CodeItemDataAccessor code(*method.owner->dex, method.code);
-  if (code.RegistersSize() > kMaxDexWasmRegisters || code.InsnsSizeInCodeUnits() > kMaxDexWasmCodeUnits) return;
-  auto& cache = GetCodeCache(method);
+  if (!method.code || method.name == "<clinit>") return;
   const auto start = std::chrono::steady_clock::now();
   ++tier1.attempts;
   try {
+    auto& cache = GetCodeCache(method);
     if (!cache.sites_prepared) cache.PrepareSites();
-    if (!jit_fast_slots) {
-      auto slots = std::make_unique<std::array<Value, kMaxDexWasmRegisters + 2>>();
+    if (!jit_dispatch_slot) {
       const std::array<uintptr_t, static_cast<size_t>(Function::Count)> helpers{
           reinterpret_cast<uintptr_t>(&wa_art_jit_operation), reinterpret_cast<uintptr_t>(&wa_art_jit_invoke_site),
           reinterpret_cast<uintptr_t>(&wa_art_jit_divide_by_zero), reinterpret_cast<uintptr_t>(&wa_art_jit_checkpoint),
           reinterpret_cast<uintptr_t>(&wa_art_jit_catch), reinterpret_cast<uintptr_t>(&wa_art_jit_resume_fast),
           reinterpret_cast<uintptr_t>(&FloatRemainder), reinterpret_cast<uintptr_t>(&DoubleRemainder)};
       const auto bridge = MakeDispatchModule();
-      jit_dispatch_slot = CreateDexWasmTable(this, helpers.data(), kMaxDexWasmMethods,
-                                            bridge.data.data(), bridge.data.size());
-      if (jit_dispatch_slot) jit_fast_slots = std::move(slots);
+      jit_dispatch_slot = CreateDexWasmTable(this, helpers.data(), bridge.data.data(), bridge.data.size());
     }
-    if (jit_fast_slots) {
+    if (jit_dispatch_slot) {
       if (auto module = CompileDexWasm(*this, method, SharedDexMemory())) {
+        const size_t slots = cache.code.RegistersSize() + 2;
+        const bool fast = module->kind == kDexWasmFast;
+        if (fast && jit_fast_slots.size() < slots) {
+          jit_fast_slots.resize(slots);
+          jit_fast_slots_data = jit_fast_slots.data();
+        }
         const uint32_t slot = tier1.compilations + 1;
-        if (InstallDexWasm(this, slot, module->bytes.data(), module->bytes.size(), kMaxDexWasmMethods)) {
+        if (InstallDexWasm(this, slot, module->bytes.data(), module->bytes.size(), fast)) {
           cache.jit_handlers = std::move(module->handlers);
           method.jit_kind = module->kind;
           method.jit_slot = slot;
@@ -1879,7 +1902,7 @@ void Runtime::PromoteDexWasm(Method& method) {
 Value Runtime::ResumeDexWasmFast(Method& method, bool checkpoint) {
   ShadowFrame frame(*this, method.code_cache->code.RegistersSize(), *method.owner);
   uint32_t pc = jit_throw_pc;
-  frame.Restore(std::span(*jit_fast_slots).first(frame.Slots().size()));
+  frame.Restore(std::span(jit_fast_slots).first(frame.Slots().size()));
   ScopedDexTrace trace(*this, method, frame, pc);
   return InterpretFrame(method, frame, pc, {}, checkpoint);
 }
@@ -1894,7 +1917,7 @@ Value Runtime::InvokeDexWasm(Method& method, Object* receiver, std::span<const V
   const auto dispatch = reinterpret_cast<Dispatch>(jit_dispatch_slot);
   Value result;
   if (method.jit_kind == kDexWasmFast) {
-    auto* slots = jit_fast_slots->data();
+    auto* slots = jit_fast_slots_data;
     InitializeFastArguments(slots, method, receiver, args);
     const auto status = static_cast<Status>(dispatch(method.jit_slot, nullptr, slots, HasForegroundBudget()));
     result = status == Status::Returned ? slots[method.code_cache->code.RegistersSize()]
@@ -1924,7 +1947,7 @@ Value Runtime::InvokeDexWasm(Method& method, Object* receiver, std::span<const V
 }
 
 void Runtime::ReleaseDexWasm() {
-  if (jit_fast_slots) ReleaseDexWasmTable(this);
+  if (jit_dispatch_slot) ReleaseDexWasmTable(this);
 }
 
 }  // namespace wa::interp

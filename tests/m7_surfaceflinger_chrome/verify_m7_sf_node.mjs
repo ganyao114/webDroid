@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  Action, checkedRecordSize, CodecAction, CodecStatus, CODEC_AU_SIZE, encoder, FramePacket, Ime, Input, Memory, Op,
+  Action, checkedRecordSize, CodecAction, CodecStatus, CODEC_AU_SIZE, CODEC_REQUEST_CAPACITY, encoder, FramePacket, Ime, Input, Memory, Op,
   Ring, Surface, WEBVIEW_TEXT_SIZE, WebViewAction, WebViewStatus, writeVsync,
 } from '../../web/surfaceflinger/abi.mjs';
 import { DisplayListRenderer } from '../../web/surfaceflinger/display_list.mjs';
@@ -242,7 +242,7 @@ const decode = new MediaCodecBridge(m, module._wa_sf_codec_requests(scene), modu
   VideoDecoder: TestDecoder,
   EncodedVideoChunk: class { constructor(data) { Object.assign(this, data); } },
 });
-const codecRequests = new Ring(m, module._wa_sf_codec_requests(scene), 8, 88 + CODEC_AU_SIZE);
+const codecRequests = new Ring(m, module._wa_sf_codec_requests(scene), CODEC_REQUEST_CAPACITY, 88 + CODEC_AU_SIZE);
 const codecEvents = new Ring(m, module._wa_sf_codec_events(scene), 64, 32);
 function codecRequest(action, bytes = new Uint8Array(0), timestamp = 0n) {
   const slot = codecRequests.reserve();

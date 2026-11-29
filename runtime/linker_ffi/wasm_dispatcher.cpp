@@ -55,7 +55,6 @@ template <bool Arm32> uint64_t Dispatch(GuestCpu* cpu, uint64_t pc) {
         }
         auto& entry = FindJitDispatchEntry(entries, pc);
         if (!entry.slot) break;
-        entry.recent = 1;
         ++dispatches;
         pc = reinterpret_cast<Unit>(entry.slot)(cpu);
         if (cpu->run.exit_subcode || pc == UINT64_MAX || address(pc) < kMinJitCodeAddress) break;

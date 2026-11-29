@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(wa_sf_ring_header_t) == 16, "ring header ABI");
@@ -118,15 +119,36 @@ int32_t wa_sf_vsync_read(const wa_sf_vsync_t *v, wa_sf_vsync_state_t *s) {
     return WA_SF_BUSY;
 }
 
+wa_codec_requests_t *wa_sf_active_codec_requests(wa_sf_t *sf) {
+    return sf ? __atomic_load_n(&sf->codec_requests, __ATOMIC_ACQUIRE) : NULL;
+}
+
 wa_codec_requests_t *wa_sf_codec_requests(wa_sf_t *sf) {
-    return sf ? &sf->codec_requests : NULL;
+    if (!sf)
+        return NULL;
+    wa_codec_requests_t *current = wa_sf_active_codec_requests(sf);
+    if (current)
+        return current;
+    // Only published slots are readable. Their metadata is initialized in
+    // codec_slot and the payload is written before the producer advances.
+    wa_codec_requests_t *ring = malloc(sizeof(*ring));
+    if (!ring)
+        return NULL;
+    ring->header = (wa_sf_ring_header_t){0};
+    if (__atomic_compare_exchange_n(&sf->codec_requests, &current, ring, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return ring;
+    free(ring);
+    return current;
 }
 wa_codec_events_t *wa_sf_codec_events(wa_sf_t *sf) {
     return sf ? &sf->codec_events : NULL;
 }
 
 static wa_codec_request_t *codec_slot(wa_sf_t *sf) {
-    wa_codec_requests_t *r = &sf->codec_requests;
+    wa_codec_requests_t *r = wa_sf_codec_requests(sf);
+    if (!r)
+        return NULL;
     wa_codec_request_t *slot = ring_write(&r->header, r->entries, WA_CODEC_REQUEST_CAPACITY,
                                          sizeof(*slot));
     if (slot)
@@ -150,7 +172,7 @@ int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc
     }
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
-        return WA_SF_FULL;
+        return wa_sf_active_codec_requests(sf) ? WA_SF_FULL : WA_SF_NOMEM;
     slot->action = WA_CODEC_CONFIGURE;
     slot->decoder_id = id;
     slot->codec = desc->codec;
@@ -161,7 +183,7 @@ int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc
     memcpy(slot->codec_string, desc->codec_string, sizeof(slot->codec_string));
     if (size)
         memcpy(slot->data, description, size);
-    ring_publish(&sf->codec_requests.header);
+    ring_publish(&sf->codec_requests->header);
     return WA_SF_OK;
 }
 
@@ -172,7 +194,7 @@ int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
         return WA_SF_INVALID;
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
-        return WA_SF_FULL;
+        return wa_sf_active_codec_requests(sf) ? WA_SF_FULL : WA_SF_NOMEM;
     slot->action = WA_CODEC_ACCESS_UNIT;
     slot->decoder_id = id;
     slot->flags = flags;
@@ -181,7 +203,7 @@ int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
     slot->timestamp_us = timestamp_us;
     if (size)
         memcpy(slot->data, au, size);
-    ring_publish(&sf->codec_requests.header);
+    ring_publish(&sf->codec_requests->header);
     return WA_SF_OK;
 }
 
@@ -190,10 +212,10 @@ int32_t wa_codec_control(wa_sf_t *sf, uint32_t id, uint32_t action) {
         return WA_SF_INVALID;
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
-        return WA_SF_FULL;
+        return wa_sf_active_codec_requests(sf) ? WA_SF_FULL : WA_SF_NOMEM;
     slot->action = action;
     slot->decoder_id = id;
-    ring_publish(&sf->codec_requests.header);
+    ring_publish(&sf->codec_requests->header);
     return WA_SF_OK;
 }
 
@@ -210,13 +232,13 @@ int32_t wa_codec_release_output(wa_sf_t *sf, uint32_t id, uint32_t token,
         return WA_SF_INVALID;
     wa_codec_request_t *slot = codec_slot(sf);
     if (!slot)
-        return WA_SF_FULL;
+        return wa_sf_active_codec_requests(sf) ? WA_SF_FULL : WA_SF_NOMEM;
     slot->action = WA_CODEC_RELEASE_OUTPUT;
     slot->decoder_id = id;
     slot->duration_us = token;
     slot->timestamp_us = delay_us;
     slot->flags = render ? WA_CODEC_RENDER : 0;
-    ring_publish(&sf->codec_requests.header);
+    ring_publish(&sf->codec_requests->header);
     return WA_SF_OK;
 }
 

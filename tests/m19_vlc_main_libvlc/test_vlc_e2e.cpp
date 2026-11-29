@@ -2,6 +2,7 @@
 #include "vlc_probe.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <set>
@@ -140,13 +141,23 @@ void VerifyPlayback(int64_t& now) {
     size_t previous = 0;
     int stable = 0;
     for (int i = 0; i < 150; ++i) {
+        using Clock = std::chrono::steady_clock;
+        const auto next_frame = Clock::now() + std::chrono::milliseconds(10);
+        // Playback can have runnable demux or audio threads between frames.
+        // Only sleep once the cooperative scheduler reports a future wakeup.
+        do {
+            const auto delay = wa_system_app_pump_workers();
+            Check(delay >= 0, "Pump VLC guest workers");
+            if (delay > 0)
+                std::this_thread::sleep_until(
+                    std::min(next_frame, Clock::now() + std::chrono::milliseconds(delay)));
+        } while (Clock::now() < next_frame);
         Tick(now, 1);
         audio = Probe(wa_test_vlc_audio, "Read decoded PCM metrics");
         const auto frames = Metric(audio, "frames");
         stable = frames == previous ? stable + 1 : 0;
         if (frames >= 12000 || (frames >= 8640 && stable >= 10)) break;
         previous = frames;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     std::cout << "VLC PCM " << audio << std::endl;
     Probe(wa_test_vlc_stop, "Stop LibVLC playback");

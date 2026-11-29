@@ -159,13 +159,13 @@ using rt::ir::OpCode;
 using rt::NativeExit;
 using Block128 = rt::x86::crypto::Block128;
 
-constexpr uint8_t kRejected = 254, kReady = 255;
+constexpr uint8_t kRejected = 255;
 static_assert(WA_JIT_HOT_THRESHOLD > 0 && WA_JIT_HOT_THRESHOLD < kRejected);
 constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
 constexpr uint8_t kReactorHot = std::min<unsigned>(16 * kHot, kRejected - 1);
 // Bump when compiled code or its runtime ABI changes.
-constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v5";
+constexpr std::string_view kWasmJitCacheAbiVersion = "p34-v2";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
 
 constexpr uint8_t kUnsharedDispatcher[] = {
@@ -213,12 +213,11 @@ EM_JS(int, JitMemoryIsShared, (), {
 
 EM_JS_DEPS(wa_jit_dispatch_table, "$addFunction,$removeFunction");
 
-EM_JS(int, InitJitUnits, (const wa_dbt* owner, unsigned capacity, const uint8_t* dispatcher,
+EM_JS(int, InitJitUnits, (const wa_dbt* owner, const uint8_t* dispatcher,
                           size_t dispatcher_size), {
     try {
         const caches = Module['waDbtJit'] || (Module['waDbtJit'] = new Map());
-        const table = new WebAssembly.Table({ initial: capacity + 1, maximum: capacity + 1,
-                                               element: 'anyfunc' });
+        const table = new WebAssembly.Table({ initial: 512, element: 'anyfunc' });
         const svm = {
             guest_mem: wasmMemory,
             unit_table: table,
@@ -301,6 +300,8 @@ EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code
                 2, 9, 1, 1, 0x6d, 3, 0x72, 0x75, 0x6e, 0, 0 // import m.run
             )));
         new WebAssembly.Instance(signature, { m: { run } });
+        const table = cache.table;
+        if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
         cache.table.set(slot, run);
         return 1;
     } catch {
@@ -316,7 +317,9 @@ EM_JS(int, InstallJitUnit, (const wa_dbt* owner, unsigned slot, const uint8_t* b
         // main thread. A rejected unit stays in the interpreter.
         const module = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + size));
         const instance = new WebAssembly.Instance(module, { svm: cache.svm });
-        cache.table.set(slot, instance.exports.run);
+        const table = cache.table;
+        if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
+        table.set(slot, instance.exports.run);
         if (persist) cache.compiledModule = module;
         return 1;
     } catch {
@@ -331,9 +334,10 @@ EM_JS(void, StoreCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code
         const module = cache.compiledModule;
         cache.compiledModule = undefined;
         const hook = Module['waJitCache'];
+        const start = bytes >>> 0;
         if (typeof hook?.put === 'function')
             hook.put(BigInt.asUintN(64, pc), BigInt.asUintN(64, code_hash),
-                     HEAPU8.slice(bytes, bytes + size), module)?.catch?.(() => {});
+                     HEAPU8.slice(start, start + size), module)?.catch?.(() => {});
     } catch {
         // Persistence is best effort.
     }
@@ -541,58 +545,35 @@ EMSCRIPTEN_KEEPALIVE uint64_t wa_dbt_jit_helper(GuestCpu* cpu, uint32_t id, uint
 } // extern "C"
 
 struct WasmJit::DispatchCache {
-    std::array<JitDispatchEntry, kJitDispatchEntries> entries{};
-    std::array<uint64_t, kMaxUnits + 1> pcs{};
-    unsigned next = 1, hand = 1;
+    std::vector<JitDispatchEntry> entries;
+    unsigned next = 1;
     Dispatcher dispatch = nullptr;
     bool initialized = false;
 
-    unsigned SelectSlot(unsigned capacity) {
-        if (next <= capacity) return next;
-        // Give each unit used since the previous pass a second chance.
-        for (;;) {
-            const auto slot = hand;
-            hand = slot == capacity ? 1 : slot + 1;
-            if (!std::exchange(FindJitDispatchEntry(entries.data(), pcs[slot]).recent, 0))
-                return slot;
+    void ReserveSlot() {
+        // Keep linear probes short and start small for the 256 MiB module.
+        const auto capacity = entries.empty() ? 0 : entries.size() - 1;
+        if (next <= capacity / 2) return;
+        const auto grown = capacity ? capacity * 2 : 1024;
+        std::vector<JitDispatchEntry> table(grown + 1);
+        table.front().slot = (grown - 1) << kJitDispatchEntryShift;
+        for (size_t index = 1; index < entries.size(); ++index) {
+            const auto& entry = entries[index];
+            if (entry.slot) FindJitDispatchEntry(table.data(), entry.pc) = entry;
         }
-    }
-
-    uint64_t Install(unsigned slot, uint64_t pc) {
-        const auto old = std::exchange(pcs[slot], pc);
-        if (old) {
-            // Shift displaced entries back into the hole so lookups can still
-            // stop at the first empty slot after a collision.
-            size_t hole = &FindJitDispatchEntry(entries.data(), old) - entries.data();
-            for (size_t at = (hole + 1) & kJitDispatchMask; entries[at].slot;
-                 at = (at + 1) & kJitDispatchMask) {
-                const auto home = JitDispatchIndex(entries[at].pc);
-                if (((hole - home) & kJitDispatchMask) < ((at - home) & kJitDispatchMask)) {
-                    entries[hole] = entries[at];
-                    hole = at;
-                }
-            }
-            entries[hole] = {};
-        } else {
-            ++next;
-        }
-        FindJitDispatchEntry(entries.data(), pc) = {pc, slot, 0};
-        return old;
+        entries.swap(table);
     }
 
     void Clear() {
-        entries.fill({});
-        pcs.fill(0);
-        next = hand = 1;
+        std::fill(entries.begin() + 1, entries.end(), JitDispatchEntry{});
+        next = 1;
         dispatch = nullptr;
         initialized = false;
     }
 };
 
-WasmJit::WasmJit(wa_dbt& dbt, unsigned capacity)
-    : dbt_(dbt), capacity_(std::clamp(capacity, 1u, kMaxUnits)),
-      shared_memory_(JitMemoryIsShared()) {
-    static_assert(kMaxUnits < kJitDispatchEntries);
+WasmJit::WasmJit(wa_dbt& dbt)
+    : dbt_(dbt), shared_memory_(JitMemoryIsShared()) {
     softmmu::CpuAccess memory(dbt_.mmu);
     code_generation_ = memory.CodeGeneration();
 }
@@ -602,7 +583,7 @@ WasmJit::~WasmJit() {
 }
 
 std::span<const WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) const noexcept {
-    return std::span<const Heat, 4>{heat_.data() + (JitDispatchIndex(pc) & (heat_.size() - 4)), 4};
+    return std::span<const Heat, 4>{heat_.data() + (JitDispatchHash(pc) & (heat_.size() - 4)), 4};
 }
 
 std::span<WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) noexcept {
@@ -613,27 +594,25 @@ bool WasmJit::Observe(uint64_t pc, bool deadline_worker, bool reactor_worker) no
     if (disabled_) return false;
     const auto address = dbt_.arch == WA_ARCH_ARM32 ? uint64_t(uint32_t(pc)) : pc;
     if (address < kMinJitCodeAddress || address >= WA_HOST_STUB_BASE) return false;
+    if (Ready(pc)) return true;
     // A burst can heat many short-lived entries. Spend synchronous compilation
     // time on tight loops, especially when a TLS reactor needs to make progress.
     const auto threshold = reactor_worker ? kReactorHot : deadline_worker ? kDeadlineHot : kHot;
     Heat* coolest = nullptr;
     for (auto& entry : Bucket(pc)) {
         if (entry.pc == pc) {
-            if (entry.hits == kReady) return true;
             if (entry.hits == kRejected) return false;
             if (entry.hits < threshold) ++entry.hits;
             return entry.hits >= threshold;
         }
-        if (entry.hits < kRejected && (!coolest || entry.hits < coolest->hits)) coolest = &entry;
+        if (!coolest || (entry.hits != kRejected && entry.hits < coolest->hits)) coolest = &entry;
     }
-    if (coolest) *coolest = {pc, 1};
+    *coolest = {pc, 1};
     return false;
 }
 
 bool WasmJit::Ready(uint64_t pc) const noexcept {
-    return std::ranges::any_of(Bucket(pc), [pc](const auto& entry) {
-        return entry.pc == pc && entry.hits == kReady;
-    });
+    return cache_ && !cache_->entries.empty() && FindJitDispatchEntry(cache_->entries.data(), pc).slot;
 }
 
 void WasmJit::WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_t size) noexcept {
@@ -641,10 +620,10 @@ void WasmJit::WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_
 }
 
 bool WasmJit::Prepare(uint64_t pc) {
+    if (Ready(pc)) return true;
     auto bucket = Bucket(pc);
     auto entry = std::ranges::find(bucket, pc, &Heat::pc);
     if (entry == bucket.end()) return false;
-    if (entry->hits == kReady) return true;
     if (entry->hits < kHot || entry->hits == kRejected || preparing_) return false;
     struct Preparing {
         bool& active;
@@ -661,17 +640,18 @@ bool WasmJit::Prepare(uint64_t pc) {
         const auto select_slot = [&]() {
             if (!tlb_) tlb_ = std::make_unique<softmmu::Iotlb>(dbt_.mmu);
             if (!cache_) cache_ = std::make_unique<DispatchCache>();
+            cache_->ReserveSlot();
             if (!cache_->initialized) {
                 slot = 0;
                 const auto dispatcher = shared_memory_ ? std::span<const uint8_t>(kSharedDispatcher) :
                                                          std::span<const uint8_t>(kUnsharedDispatcher);
-                const auto dispatch_slot = InitJitUnits(&dbt_, capacity_, dispatcher.data(),
+                const auto dispatch_slot = InitJitUnits(&dbt_, dispatcher.data(),
                                                         dispatcher.size());
                 if (!dispatch_slot) return false;
                 if (dispatch_slot > 0) cache_->dispatch = reinterpret_cast<Dispatcher>(dispatch_slot);
                 cache_->initialized = true;
             }
-            if (!slot) slot = cache_->SelectSlot(capacity_);
+            slot = cache_->next;
             return true;
         };
         const auto capabilities = JitCacheCapabilities();
@@ -693,16 +673,10 @@ bool WasmJit::Prepare(uint64_t pc) {
                 }
             }
             if (installed) {
-                // Publish the new tag and remove the old one before running
-                // the optional hook, which can call back into the runtime.
-                const auto evicted = cache_->Install(slot, pc);
-                if (evicted) {
-                    for (auto& old : Bucket(evicted)) {
-                        if (old.pc == evicted) old = {};
-                    }
-                    if (profile) ++profile->dbt_stats.jit_evictions;
-                }
-                *entry = {pc, kReady};
+                FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
+                ++cache_->next;
+                ++dbt_.jit_units_installed;
+                *entry = {};
                 if (persist) StoreCachedJitUnit(&dbt_, pc, hash, bytes.data(), bytes.size());
             }
         }

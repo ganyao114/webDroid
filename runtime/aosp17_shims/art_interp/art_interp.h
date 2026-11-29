@@ -76,6 +76,7 @@ struct GuestNativeStats {
   uint64_t jit_tier0_exits = 0;
   uint64_t tier0_dispatches = 0;
   uint64_t tier0_instructions = 0;
+  uint64_t jit_units_installed = 0;
 };
 
 struct GuestNativeImage {
@@ -124,7 +125,7 @@ class GuestNativeLibraries {
   virtual std::optional<int32_t> ObserveBrowserNetwork() const = 0;
   virtual void WaitForBrowserNetwork(int32_t observed, std::chrono::steady_clock::time_point until) = 0;
 #endif
-  virtual void SyncFiles() noexcept = 0;
+  virtual void SyncFiles(bool preferences_only) noexcept = 0;
   virtual void Shutdown() noexcept = 0;
 };
 
@@ -220,7 +221,7 @@ class Vm {
   void MountReadOnlyHostFile(const std::string& path);
   // Share app-private files with native code. An empty backing path uses the guest path.
   void SetAppDataDirectory(std::string path, std::string backing = {});
-  void SyncGuestNativeFiles() noexcept;
+  void SyncGuestNativeFiles(bool preferences_only = false) noexcept;
   // The view stays valid until the file changes or its generated contents are read again.
   std::optional<std::span<const uint8_t>> ReadGuestFile(std::string_view path) const;
   // Adds the numbered DEX entries atomically, in DEX order. DEX files loaded
@@ -230,6 +231,9 @@ class Vm {
   void LoadApkDexFiles(const std::string& apk_path, bool fallback = false);
   DexStats GetDexStats() const;
   Tier1Stats GetTier1Stats() const;
+#ifdef __EMSCRIPTEN__
+  void SetDexWasmCompileBudget(std::optional<std::chrono::microseconds> budget);
+#endif
   std::string DexLocation(std::string_view descriptor) const;
   void RegisterResourceNatives();
   // Supply a typed adapter before RegisterNatives for additional JNI libraries.

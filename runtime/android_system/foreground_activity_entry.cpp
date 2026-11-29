@@ -187,6 +187,17 @@ bool ValidDisplay(int32_t width, int32_t height, int32_t dpi) {
         dpi > 0 && dpi <= UINT16_MAX;
 }
 
+enum class Orientation { Flexible, Portrait, Landscape };
+
+Orientation RequestedOrientation(int32_t value) {
+    // ActivityInfo's fixed, sensor and user orientations with an axis.
+    switch (value) {
+        case 1: case 7: case 9: case 12: return Orientation::Portrait;
+        case 0: case 6: case 8: case 11: return Orientation::Landscape;
+        default: return Orientation::Flexible;
+    }
+}
+
 int32_t SurfaceStatus(int32_t status) {
     switch (status) {
     case WA_SF_OK: return WA_OK;
@@ -328,6 +339,17 @@ struct Session {
                   .density_dpi = static_cast<uint32_t>(dpi)},
           locale(language), scene(wa_sf_create(), wa_sf_destroy), media(scene.get()) {
         if (!scene) throw std::bad_alloc{};
+    }
+
+    void Resize(uint32_t width, uint32_t height, uint32_t dpi) {
+        const auto fit = [](uint64_t side, uint64_t opposite) {
+            return std::max<uint64_t>(1, (side * side + opposite / 2) / opposite);
+        };
+        if (orientation == Orientation::Portrait && width > height) width = fit(height, width);
+        else if (orientation == Orientation::Landscape && height > width) height = fit(width, height);
+        display.viewport_w = width;
+        display.viewport_h = height;
+        display.density_dpi = dpi;
     }
 
     Object* Activity() {
@@ -713,11 +735,14 @@ struct Session {
             on_create, on_start, on_resume, static_cast<unsigned long long>(on_destroy));
         auto state = std::string("{\"booted\":") + (booted ? "true" : "false") +
             ",\"finishing\":" + (finishing ? "true" : "false") +
+            ",\"videoActive\":" + (media.HasVideoStreams() ? "true" : "false") +
             ",\"imeFocused\":" + (ime_focused ? "true" : "false") +
             ",\"package\":" + Quote(package_name) + ",\"activity\":" + Quote(activity_class) +
             ",\"launchActivity\":" + Quote(launch_activity) +
             ",\"application\":" + Quote(application_class) +
             ",\"iconName\":" + Quote(icon_name) + ",\"iconLoaded\":" + (icon_loaded ? "true" : "false") +
+            ",\"orientation\":" + Quote(orientation == Orientation::Portrait ? "portrait" :
+                                           orientation == Orientation::Landscape ? "landscape" : "flexible") +
             numbers;
         if (const auto active = catalog.find(package_name); active != catalog.end()) {
             const auto& manifest = active->second.manifest;
@@ -737,6 +762,7 @@ struct Session {
             ",\"nativeJitTier0Exits\":" + std::to_string(native.jit_tier0_exits) +
             ",\"nativeTier0Dispatches\":" + std::to_string(native.tier0_dispatches) +
             ",\"nativeTier0Instructions\":" + std::to_string(native.tier0_instructions) +
+            ",\"nativeJitUnitsInstalled\":" + std::to_string(native.jit_units_installed) +
             ",\"javaTier1Attempts\":" + std::to_string(tier1.attempts) +
             ",\"javaTier1Compiles\":" + std::to_string(tier1.compilations) +
             ",\"javaTier1Calls\":" + std::to_string(tier1.calls) +
@@ -754,6 +780,7 @@ struct Session {
     }
 
     wa_sf_vsync_state_t display;
+    Orientation orientation = Orientation::Flexible;
     std::string locale;
     std::unique_ptr<wa_sf_t, decltype(&wa_sf_destroy)> scene;
     std::unique_ptr<MountedApk> framework_resources;
@@ -1000,6 +1027,13 @@ void wa_system_app_destroy() {
     last_error.clear();
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE void wa_system_app_destroy_async() {
+    const wa::dbt::BrowserEventLoopTurn turn;
+    wa_system_app_destroy();
+}
+#endif
+
 wa_sf_t* wa_system_app_sf_ctx() { return session ? session->scene.get() : nullptr; }
 
 int32_t wa_system_app_load_framework_dex(const uint8_t* bytes, size_t size) {
@@ -1107,6 +1141,8 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
     const auto chosen = std::ranges::find_if(package.manifest.activities,
         [&](const auto& candidate) { return SelectActivity(candidate, requested); });
     if (chosen == package.manifest.activities.end()) return WA_ERR_NOENT;
+    s.orientation = RequestedOrientation(chosen->screen_orientation);
+    s.Resize(s.display.viewport_w, s.display.viewport_h, s.display.density_dpi);
     s.activity_class = chosen->name;
     s.activity_descriptor = Descriptor(chosen->target_activity.empty() ? chosen->name : chosen->target_activity);
     s.launch_activity = s.activity_class;
@@ -1208,10 +1244,13 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         s.application_descriptor = Descriptor(s.application_class);
         s.ReadIcon(current);
     }
-#ifdef __EMSCRIPTEN__
     // Give workers started by Application and the launcher activity their
     // first turn before applying the startup redirect and publishing a frame.
+#ifdef __EMSCRIPTEN__
     if (wa::dbt::BrowserSocketsEnabled()) s.vm.RunReadyThreads();
+#else
+    s.vm.PumpNativeWorkers(std::chrono::milliseconds(5));
+    s.vm.PumpManagedWorkers(std::chrono::milliseconds(6));
 #endif
     const BootProfile::Scope first_frame(BootProfile::FirstFrame);
     const int32_t frame = s.Draw(0);
@@ -1329,13 +1368,15 @@ void wa_system_app_sync_data(void) {
     if (session) session->vm.SyncGuestNativeFiles();
 }
 
+void wa_system_app_sync_preferences(void) {
+    if (session) session->vm.SyncGuestNativeFiles(true);
+}
+
 int32_t wa_system_app_resize(int32_t width, int32_t height, int32_t dpi) {
     return Api("Resize foreground activity", [&]() -> int32_t {
         if (!session) return WA_ERR_NOENT;
         if (!ValidDisplay(width, height, dpi)) return WA_ERR_INVALID;
-        session->display.viewport_w = width;
-        session->display.viewport_h = height;
-        session->display.density_dpi = dpi;
+        session->Resize(width, height, dpi);
         return WA_OK;
     });
 }

@@ -405,6 +405,7 @@ frameworks/base/graphics/java/android/graphics/ColorFilter.java
 frameworks/base/graphics/java/android/graphics/ColorSpace.java
 frameworks/base/graphics/java/android/graphics/ComposeShader.java
 frameworks/base/graphics/java/android/graphics/DrawFilter.java
+frameworks/base/graphics/java/android/graphics/Gainmap.java
 frameworks/base/graphics/java/android/graphics/Insets.java
 frameworks/base/graphics/java/android/graphics/Interpolator.java
 frameworks/base/graphics/java/android/graphics/LinearGradient.java
@@ -1915,3 +1916,4 @@ patches/1204-embedded-statvfs.patch
 patches/1205-lazy-date-format-symbols.patch
 patches/1206-embedded-package-context.patch
 patches/1207-embedded-audio-playback-callbacks.patch
+patches/1208-gainmap-sdk-annotation.patch

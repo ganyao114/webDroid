@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <list>
 #include <map>
 #include <set>
@@ -533,7 +534,7 @@ struct Runtime {
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
                        const Object* awaited_monitor = nullptr,
                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
-                       const Object* preferred_thread = nullptr);
+                       const Object* preferred_thread = nullptr, bool cpu_timed = false);
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
       std::chrono::milliseconds budget = std::chrono::milliseconds(5), bool allow_callbacks = true);
   std::optional<std::chrono::steady_clock::time_point> RunNativeWorkers(
@@ -705,13 +706,11 @@ struct Runtime {
   }
 #ifdef __EMSCRIPTEN__
   void CheckpointNativeProgress();
-  static constexpr uint32_t kMaxDexWasmMethods = 2048;
-  static constexpr uint32_t kMaxDexWasmRegisters = 256;
-  static constexpr uint32_t kMaxDexWasmCodeUnits = 4096;
   bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
   bool ShouldPromoteDex(const Method& method, uint64_t invocations) const {
-    return !method.jit_attempted && tier1.compilations < kMaxDexWasmMethods &&
-        invocations + method.jit_loop_credit >= (options.hotness_threshold ? options.hotness_threshold : 64);
+    return !method.jit_attempted &&
+        invocations + method.jit_loop_credit >= (options.hotness_threshold ? options.hotness_threshold : 64) &&
+        tier1.compile_ms < jit_compile_limit_ms;
   }
   void PromoteDexWasm(Method& method);
   Value InvokeDexWasm(Method& method, Object* receiver, std::span<const Value> args);
@@ -720,11 +719,13 @@ struct Runtime {
   std::exception_ptr jit_unwind;
   bool jit_managed_exception = false;
   uint32_t jit_dispatch_slot = 0;
+  double jit_compile_limit_ms = std::numeric_limits<double>::infinity();
   uint32_t jit_throw_pc = 0;
   uint32_t jit_has_direct_arrays = 0;
   // Fast entries do not call out or recurse. On a side exit the interpreter
   // copies this register file before running any managed code.
-  std::unique_ptr<std::array<Value, kMaxDexWasmRegisters + 2>> jit_fast_slots;
+  std::vector<Value> jit_fast_slots;
+  Value* jit_fast_slots_data = nullptr;
 #endif
   struct MonitorWait {
     Object& monitor;
@@ -772,6 +773,7 @@ struct Runtime {
   const Value* worker_park_permit = nullptr;
   std::optional<std::chrono::steady_clock::time_point> foreground_message_deadline;
   std::chrono::steady_clock::time_point worker_deadline = std::chrono::steady_clock::time_point::max();
+  bool worker_uses_cpu_time = false;
 #ifdef __EMSCRIPTEN__
   std::chrono::steady_clock::time_point next_native_checkpoint{};
 #endif

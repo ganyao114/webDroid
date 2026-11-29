@@ -222,11 +222,24 @@ export class ForegroundActivityAbi {
     try {
       if (this.#created) this.#call('destroy');
     } finally {
-      if (this.#scratch) this.module._free(this.#scratch);
-      delete this.module.waApkDex;
-      this.#created = false;
-      this.#scratch = 0;
+      this.#release();
     }
+  }
+
+  async disposeAsync() {
+    if (!this.module._wa_system_app_destroy_async) return this.dispose();
+    try {
+      if (this.#created) await this.#call('destroy_async');
+    } finally {
+      this.#release();
+    }
+  }
+
+  #release() {
+    if (this.#scratch) this.module._free(this.#scratch);
+    delete this.module.waApkDex;
+    this.#created = false;
+    this.#scratch = 0;
   }
 }
 
@@ -263,6 +276,23 @@ export function createForegroundSurface(surface, launch) {
   host.append(canvas);
   surface.replaceChildren(host);
   return { host, canvas };
+}
+
+export function foregroundViewport(size, orientation) {
+  const { width, height } = size;
+  if (orientation === 'portrait' && width > height)
+    return { ...size, width: Math.max(1, Math.round(height * height / width)) };
+  if (orientation === 'landscape' && height > width)
+    return { ...size, height: Math.max(1, Math.round(width * width / height)) };
+  return size;
+}
+
+export function centerForegroundSurface(host, viewport, size) {
+  if (!viewport.width || !viewport.height) return;
+  const x = Math.max(0, 50 * (1 - size.width / viewport.width));
+  const y = Math.max(0, 50 * (1 - size.height / viewport.height));
+  const inset = x === y ? `${x}%` : `${y}% ${x}%`;
+  if (host.style.inset !== inset) host.style.inset = inset;
 }
 
 export class ForegroundJavaApk {
@@ -303,6 +333,8 @@ export class ForegroundJavaApk {
     this.#state = state;
 
     const { host, canvas } = createForegroundSurface(surface, launch);
+    this.#size = foregroundViewport(this.#size, state.orientation);
+    centerForegroundSurface(host, viewport(), this.#size);
     this.#host = host;
     this.#audio = new PcmAudioOutput(module);
     this.#activation = new AbortController();
@@ -311,10 +343,11 @@ export class ForegroundJavaApk {
     }
     this.#documents = new BrowserDocumentPicker(host, (id, files, signal) => this.#finishDocuments(id, files, signal));
     this.#creating = createSurfaceFlingerCompositor({
-      module, scene: abi.scene, canvas, webviewHost: host, viewport, preferredBackend: backend,
+      module, scene: abi.scene, canvas, webviewHost: host,
+      viewport: () => foregroundViewport(viewport(), this.#state.orientation), preferredBackend: backend,
       readWebViewFile: (id, url) => abi.readWebViewFile(id, url),
       onVsync: () => this.#tick(),
-      onPresented: () => cache.scheduleFlush(module),
+      onPresented: () => cache.scheduleFlush(module, () => this.#state.videoActive || this.#compositor.codec.playing),
       onError: error => { if (!this.#closed) this.options.onError(error); },
       onCanvasChanged: next => { if (this.#input && !this.#closed) this.#bindInput(next); },
     });
@@ -346,6 +379,7 @@ export class ForegroundJavaApk {
       this.#abi.resize(size);
     }
     this.#size = size;
+    centerForegroundSurface(this.#host, this.options.viewport(), size);
     const now = performance.now();
     if (Number.isFinite(now)) this.#frameTime = Math.max(this.#frameTime, now);
     const retryingFrame = this.#framePending;
@@ -419,6 +453,7 @@ export class ForegroundJavaApk {
   async #dispose() {
     const abi = this.#abi, compositor = this.#compositor, input = this.#input;
     const cache = this.#cache;
+    cache?.stopScheduling();
     this.#cache = undefined;
     this.#abi = this.#compositor = this.#input = this.#host = this.#state = this.#tap = undefined;
     try {
@@ -429,9 +464,12 @@ export class ForegroundJavaApk {
       } finally {
         try {
           abi?.dispose();
-          if (abi) await cache?.flush(abi.module);
         } finally {
-          cache?.close();
+          try {
+            if (abi) await cache?.flush(abi.module, { required: true });
+          } finally {
+            cache?.close();
+          }
         }
       }
     }

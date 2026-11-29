@@ -8,14 +8,11 @@ const encoder = new TextEncoder();
 const miB = 1024 * 1024;
 const jitDatabase = 'wa-boot-cache-v1';
 const jitStore = 'jit';
-const jitLimit = 32 * miB;
 const jitMagic = 0x54494a57; // WJIT
 const jitHeaderBytes = 8;
 const jitEntryBytes = 20;
 const dexDirectory = 'wa-dex-cache-v1';
-const dexLimit = 512 * miB;
-const dexBundleLimit = 32;
-const dexEntryLimit = 4096;
+const maxDexBundleBytes = 0xffffffff; // WDEX stores length and offsets as uint32.
 const dexMagic = 0x58454457; // WDEX
 const dexHeaderBytes = 88;
 const dexKeyOffset = 16;
@@ -23,8 +20,6 @@ const dexUseOffset = 80;
 const dexEntryBytes = 12;
 const dexWriteBytes = 2 * miB;
 const dexClassDirectory = 'wa-dex-classes-v1';
-const dexClassEntryLimit = 64 * miB;
-const dexClassLimit = 128 * miB;
 
 export async function deriveApkKey(packageName, source) {
   const inMemory = source instanceof Uint8Array;
@@ -74,7 +69,7 @@ function packJitChunk(entries, size) {
 }
 
 function unpackJitChunk(buffer) {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < jitHeaderBytes || buffer.byteLength > jitLimit)
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < jitHeaderBytes)
     return null;
   const view = new DataView(buffer);
   if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION) return null;
@@ -90,14 +85,6 @@ function unpackJitChunk(buffer) {
     offset += length;
   }
   return entries;
-}
-
-function storeJitUnit(entries, size, key, bytes) {
-  const previous = entries.get(key);
-  const nextSize = size + bytes.byteLength + (previous ? -previous.byteLength : jitEntryBytes);
-  if (nextSize > jitLimit) return 0;
-  entries.set(key, bytes);
-  return nextSize;
 }
 
 function openJitDatabase(indexedDB) {
@@ -154,7 +141,6 @@ async function accessJitRecord(indexedDB, apkKey, update) {
 
 class JitCache {
   #entries = new Map();
-  #size = jitHeaderBytes;
   #pending = new Map();
   #flush;
   #closed = false;
@@ -172,11 +158,8 @@ class JitCache {
       if (!entries || this.#closed) return;
       for (const [key, bytes] of entries) {
         if (this.#entries.has(key)) continue;
-        const size = storeJitUnit(this.#entries, this.#size, key, bytes);
-        if (size) {
-          this.#size = size;
-          ++this.stats.jitCacheLoaded;
-        }
+        this.#entries.set(key, bytes);
+        ++this.stats.jitCacheLoaded;
       }
     } catch {
       // Storage can be unavailable even when IndexedDB is exposed.
@@ -193,11 +176,8 @@ class JitCache {
   put(pc, hash, bytes) {
     if (this.#closed || !(bytes instanceof Uint8Array) || bytes.byteLength < 8) return;
     const key = jitKey(pc, hash);
-    const size = storeJitUnit(this.#entries, this.#size, key, bytes);
-    if (size) {
-      this.#size = size;
-      this.#pending.set(key, bytes);
-    }
+    this.#entries.set(key, bytes);
+    this.#pending.set(key, bytes);
   }
 
   flush() {
@@ -212,10 +192,10 @@ class JitCache {
     this.#pending = new Map();
     // Merge inside the transaction so concurrent launches do not replace each other's entries.
     await accessJitRecord(this.indexedDB, this.apkKey, record => {
-      const saved = unpackJitChunk(record);
-      const entries = saved ?? new Map();
-      let size = saved ? record.byteLength : jitHeaderBytes;
-      for (const [key, bytes] of pending) size = storeJitUnit(entries, size, key, bytes) || size;
+      const entries = unpackJitChunk(record) ?? new Map();
+      for (const [key, bytes] of pending) entries.set(key, bytes);
+      let size = jitHeaderBytes;
+      for (const bytes of entries.values()) size += jitEntryBytes + bytes.byteLength;
       return packJitChunk(entries, size);
     });
   }
@@ -231,7 +211,7 @@ class JitCache {
 // The table holds (classes number, uncompressed size, ZIP CRC32) for each payload, in order.
 function unpackDexHeader(access, key) {
   const size = access.getSize();
-  if (size < dexHeaderBytes || size > dexLimit) return null;
+  if (size < dexHeaderBytes || size > maxDexBundleBytes) return null;
   const header = new Uint8Array(dexHeaderBytes);
   if (access.read(header, { at: 0 }) !== header.byteLength) return null;
   const view = new DataView(header.buffer);
@@ -239,7 +219,7 @@ function unpackDexHeader(access, key) {
       view.getUint32(8, true) !== size ||
       !encoder.encode(key).every((byte, index) => byte === header[dexKeyOffset + index])) return null;
   const count = view.getUint32(12, true);
-  if (!count || count > dexEntryLimit || count * (dexEntryBytes + 1) > size - dexHeaderBytes) return null;
+  if (!count || count * (dexEntryBytes + 1) > size - dexHeaderBytes) return null;
   const table = new Uint8Array(count * dexEntryBytes);
   if (access.read(table, { at: dexHeaderBytes }) !== table.byteLength) return null;
   const fields = new DataView(table.buffer);
@@ -280,9 +260,33 @@ async function listOldDexBundles(directory, current, pattern = /^[0-9a-f]{64}\.d
   for await (const [name, handle] of directory.entries()) {
     if (name === current || !pattern.test(name) || handle.kind !== 'file') continue;
     const file = await handle.getFile();
-    bundles.push({ name, size: file.size, used: file.lastModified });
+    bundles.push({ name, used: file.lastModified });
   }
   return bundles.sort((a, b) => a.used - b.used);
+}
+
+async function saveDexBundle(directory, name, closed, write, pattern) {
+  let older;
+  while (!closed()) {
+    try {
+      await write();
+      return;
+    } catch (error) {
+      if (error.name !== 'QuotaExceededError' || closed()) throw error;
+      older ??= await listOldDexBundles(directory, name, pattern);
+      let freed = false;
+      while (older.length && !closed() && !freed) {
+        const { name: candidate } = older.shift();
+        try {
+          await directory.removeEntry(candidate);
+          freed = true;
+        } catch {
+          // A concurrent reader may still hold this file open.
+        }
+      }
+      if (!freed) throw error;
+    }
+  }
 }
 
 class DexCache {
@@ -326,7 +330,8 @@ class DexCache {
   }
 
   begin(count) {
-    if (this.#closed || this.#expected || !count || count > dexEntryLimit) return false;
+    if (this.#closed || this.#expected || !Number.isSafeInteger(count) || count <= 0 ||
+        dexHeaderBytes + count * (dexEntryBytes + 1) > maxDexBundleBytes) return false;
     this.#expected = count;
     this.#size = dexHeaderBytes + count * dexEntryBytes;
     if (this.#cached?.length !== count) this.closeReader();
@@ -346,7 +351,7 @@ class DexCache {
       this.closeReader();
     }
     this.#size += length;
-    if (this.#size <= dexLimit && this.locks) this.#entries.push({ number, crc, pointer, length });
+    if (this.#size <= maxDexBundleBytes && this.locks) this.#entries.push({ number, crc, pointer, length });
   }
 
   closeReader() {
@@ -382,31 +387,8 @@ class DexCache {
         }
         return;
       }
-      const bundles = await listOldDexBundles(directory, name);
-      let used = this.#size + bundles.reduce((sum, entry) => sum + entry.size, 0);
-      let count = bundles.length + 1;
-      const evict = async () => {
-        for (let entry; (entry = bundles.shift());) {
-          try {
-            await directory.removeEntry(entry.name);
-          } catch {
-            continue; // A reader may still hold the file open.
-          }
-          used -= entry.size;
-          --count;
-          return true;
-        }
-        return false;
-      };
-      while (used > dexLimit || count > dexBundleLimit) {
-        if (this.#closed || !await evict()) return;
-      }
-      const write = () => this.#write(directory, name, heap, entries, packDexHeader(key, entries, this.#size));
-      try {
-        await write();
-      } catch (error) {
-        if (error.name === 'QuotaExceededError' && !this.#closed && await evict()) await write();
-      }
+      const header = packDexHeader(key, entries, this.#size);
+      await saveDexBundle(directory, name, () => this.#closed, () => this.#write(directory, name, heap, entries, header));
     });
   }
 
@@ -477,11 +459,10 @@ class DexClassCache {
   }
 
   store(parts) {
-    const size = parts.reduce((sum, part) => sum + part.byteLength, 0);
-    if (this.#closed || !this.locks || size > dexClassEntryLimit) return;
+    if (this.#closed || !this.locks) return;
     this.closeReader();
     // WASM supplies some parts from its stack. Take a copy before returning.
-    this.#pending = { size, parts: parts.map(part => part.slice()) };
+    this.#pending = parts.map(part => part.slice());
   }
 
   closeReader() {
@@ -498,32 +479,26 @@ class DexClassCache {
     return this.#flush = this.#save(pending).catch(() => {});
   }
 
-  async #save({ size, parts }) {
+  async #save(parts) {
     const [root, key] = await this.#location;
     if (!root || !key || this.#closed) return;
     await this.locks.request(dexClassDirectory, async () => {
       if (this.#closed) return;
       const directory = await root.getDirectoryHandle(dexClassDirectory, { create: true });
       const name = `${key}.classes`;
-      const older = await listOldDexBundles(directory, name, /^[0-9a-f]{64}\.classes$/);
-      let used = size + older.reduce((sum, entry) => sum + entry.size, 0);
-      while (used > dexClassLimit || older.length >= dexBundleLimit) {
-        const entry = older.shift();
-        if (!entry || this.#closed) return;
-        await directory.removeEntry(entry.name);
-        used -= entry.size;
-      }
-      const handle = await directory.getFileHandle(name, { create: true });
-      const output = await handle.createWritable();
-      let committed = false;
-      try {
-        for (const part of parts) await output.write(part);
-        if (this.#closed) return;
-        await output.close();
-        committed = true;
-      } finally {
-        if (!committed) await output.abort().catch(() => {});
-      }
+      await saveDexBundle(directory, name, () => this.#closed, async () => {
+        const handle = await directory.getFileHandle(name, { create: true });
+        const output = await handle.createWritable();
+        let committed = false;
+        try {
+          for (const part of parts) await output.write(part);
+          if (this.#closed) return;
+          await output.close();
+          committed = true;
+        } finally {
+          if (!committed) await output.abort().catch(() => {});
+        }
+      }, /^[0-9a-f]{64}\.classes$/);
     });
   }
 
@@ -567,34 +542,55 @@ export function createBootCache(packageName, source, options = {}) {
   const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
-  const flush = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush(),
-    appData?.flush(module)]);
-  let scheduled = false, timer, appDataTimer, savingAppData = false;
+  const flushBoot = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush()]);
+  const flush = (module, options) => Promise.all([flushBoot(module), appData?.flush(module, options)]);
+  let scheduled = false, stopped = false, timer, appDataTimer, savingAppData = false;
+  let lastAppDataFlush = -Infinity, lastBulkFlush = -Infinity;
+  function stopScheduling() {
+    stopped = true;
+    clearTimeout(timer);
+    clearInterval(appDataTimer);
+  }
+  function closeBootArtifacts() {
+    jit?.close();
+    dex?.close();
+    dexClasses?.close();
+  }
   return { jit, dex, dexClasses, stats, ready, flush,
-    flushAppData: module => appData?.flush(module),
+    flushAppData: (module, options) => appData?.flush(module, options),
     async hydrate(module) {
       const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate]);
       module.waStorageEstimate = estimate;
     },
-    scheduleFlush(module) {
-      if (!scheduled && (jit || dex)) {
+    scheduleFlush(module, isPlaying) {
+      if (stopped) return;
+      if (!scheduled && (jit || dex || dexClasses)) {
         scheduled = true;
-        timer = setTimeout(() => void flush(module), 0);
+        timer = setTimeout(() => void flushBoot(module), 0);
       }
       if (appData && appDataTimer === undefined) appDataTimer = setInterval(async () => {
-        if (savingAppData) return;
+        // Each commit replaces the archive. Batch ordinary app files across
+        // multiple preference polls, even if playback hasn't started yet.
+        const now = performance.now();
+        if (savingAppData || now - lastAppDataFlush < 4000) {
+          // Observe shared preference writes promptly. The archive can wait
+          // for the next batch, with the file's modification time intact.
+          module._wa_system_app_sync_preferences?.();
+          return;
+        }
         savingAppData = true;
-        try { await appData.flush(module); }
+        lastAppDataFlush = now;
+        const preferencesOnly = now - lastBulkFlush < (isPlaying?.() ? 20_000 : 12_000);
+        if (!preferencesOnly) lastBulkFlush = now;
+        try { await appData.flush(module, { preferencesOnly }); }
         finally { savingAppData = false; }
-      }, 2500);
+      }, 1000);
     },
+    stopScheduling, closeBootArtifacts,
     close() {
-      clearTimeout(timer);
-      clearInterval(appDataTimer);
+      stopScheduling();
       appData?.close();
-      jit?.close();
-      dex?.close();
-      dexClasses?.close();
+      closeBootArtifacts();
     },
   };
 }

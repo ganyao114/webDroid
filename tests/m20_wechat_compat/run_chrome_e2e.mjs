@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { launchChrome } from '../../tools/chrome_harness/cdp_client.mjs';
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
@@ -178,6 +179,11 @@ try {
     for await (const name of directory.keys()) if (name.startsWith('wa-foreground-')) ++count;
     return count;
   })()`);
+  const bootBudget = 600_000;
+  const welcomeReady = `waLauncher.phase === "app" && waLauncher.app?.activity === ${JSON.stringify(activity)} &&
+      waLauncher.app?.presentedFrames >= 3 &&
+      ${JSON.stringify(welcomeLabels)}.every(label => waLauncher.appLabels().some(({ text }) => text === label)) &&
+      getComputedStyle(document.querySelector(".wa-app-surface")).opacity === "1"`;
 
   try {
     await Promise.all(['Runtime.enable', 'Page.enable', 'Log.enable', 'DOM.enable', 'Page.bringToFront']
@@ -226,10 +232,7 @@ try {
       const launch = waLauncher.activeLaunch;
       return launch && (launch.package === 'com.tencent.mm' || { error: 'Launched ' + launch.package });
     })()`);
-    await wait(`waLauncher.phase === "app" && waLauncher.app?.activity === ${JSON.stringify(activity)} &&
-      waLauncher.app?.presentedFrames >= 3 &&
-      ${JSON.stringify(welcomeLabels)}.every(label => waLauncher.appLabels().some(({ text }) => text === label)) &&
-      getComputedStyle(document.querySelector(".wa-app-surface")).opacity === "1"`, 600_000);
+    await wait(welcomeReady, bootBudget);
     const launchToWelcomeMs = performance.now() - launchStart;
     const { state, labels } = await snapshot();
     boot = { launchToWelcomeMs, state, labels };
@@ -310,11 +313,34 @@ try {
     assert.equal(await stagedApks(), 1);
     await evaluate('waLauncher.navigate("home")');
     await wait('waLauncher.phase === "launcher"');
+    const warmStarted = performance.now();
+    const warmDeadline = warmStarted + bootBudget;
+    while (performance.now() < warmDeadline && await stagedApks()) await delay(50);
+    assert.equal(await stagedApks(), 0);
+    const persisted = await evaluate(`(async () => {
+      const { readAppDataArchive } = await import('/web/launcher/app_data.mjs');
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle('wa-app-data-v1');
+      const archive = await (await directory.getFileHandle('com.tencent.mm.bin')).getFile();
+      const files = Array.from((await readAppDataArchive(archive)).values()).filter(({ data }) => data !== null);
+      return { files: files.length, bytes: files.reduce((bytes, { data }) => bytes + data.size, 0) };
+    })()`);
+    assert(persisted.files > 0 && persisted.bytes > 0, 'Cold WeChat did not save app data to OPFS');
+    await evaluate('waLauncher.reopenRecent()');
+    await wait(welcomeReady, Math.max(1, warmDeadline - performance.now()));
+    const { state: warm } = await snapshot();
+    const opfsWarm = { launchToWelcomeMs: performance.now() - warmStarted,
+      restoredFiles: warm.appDataRestoredFiles, restoredBytes: warm.appDataRestoredBytes };
+    assert.equal(opfsWarm.restoredFiles, persisted.files);
+    assert.equal(opfsWarm.restoredBytes, persisted.bytes);
+    assert.equal(warm.appDataErrors, 0);
+    await evaluate('waLauncher.navigate("home")');
+    await wait('waLauncher.phase === "launcher"');
     await evaluate('waLauncher.close()');
     assert.equal(await stagedApks(), 0);
     assert.deepEqual(errors, []);
     report = { chrome, screenshot, signupScreenshot, launchToWelcomeMs, state, labels, pixels, errors,
-      welcomeFps, webviewUrl, interactions, guestDiagnostics: [...guestDiagnostics] };
+      welcomeFps, webviewUrl, interactions, opfsWarm, guestDiagnostics: [...guestDiagnostics] };
   } catch (error) {
     throw new Error(`${error.message}\n${JSON.stringify({ boot, app: await snapshot().catch(() => null), interactions, errors })}`,
       { cause: error });

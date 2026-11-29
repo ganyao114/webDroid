@@ -1,4 +1,5 @@
 #include "art_interp.h"
+#include "jni_bridge.h"
 #include "native_thunk.h"
 
 #include <algorithm>
@@ -40,6 +41,22 @@ void Equal(int64_t actual, int64_t expected, std::string_view context) {
     throw std::runtime_error(std::string(context) + " expected " + std::to_string(expected) +
                              ", got " + std::to_string(actual));
   }
+}
+
+void CheckParkPermit(Vm& vm) {
+  auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+  Object thread;
+  runtime.StartThread(&thread);
+  auto& work = runtime.workers.back();
+  work.frames.emplace_back();
+  const bool consumed_while_runnable = runtime.WakeThread(&thread, false);
+  work.parked = true;
+  work.due.reset();
+  const bool woke_parked_thread = runtime.WakeThread(&thread, false) &&
+      work.RunnableAt(std::chrono::steady_clock::now());
+  runtime.workers.pop_back();
+  Expect(!consumed_while_runnable, "Unpark preserves the permit for a preempted continuation");
+  Expect(woke_parked_thread, "Unpark resumes an already parked continuation");
 }
 
 void Text(Vm& vm, const Object* result, std::string_view expected, std::string_view context) {
@@ -371,6 +388,7 @@ void CheckAssetManager(Vm& vm, const char* base) {
 }
 
 void Run(Vm& vm, char** argv) {
+  CheckParkPermit(vm);
   CheckVerifiedLoad(vm, argv[1]);
   vm.LoadDexFile(argv[2]);
   vm.RegisterResourceNatives();

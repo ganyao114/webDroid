@@ -35,6 +35,8 @@ int32_t wa_system_app_tick(int64_t frame_time_ns);
 int32_t wa_system_app_pump_workers(void);
 // Write native MAP_SHARED changes back to the foreground filesystem.
 void wa_system_app_sync_data(void);
+// Sync only files classified as app preferences by the browser launcher.
+void wa_system_app_sync_preferences(void);
 int32_t wa_system_app_resize(int32_t width, int32_t height, int32_t density_dpi);
 // Returns 1 if the activity is still running, 0 after it finishes, or a WA_ERR_*.
 int32_t wa_system_app_send_back(void);

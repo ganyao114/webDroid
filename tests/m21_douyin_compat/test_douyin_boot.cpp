@@ -71,6 +71,8 @@ void PrintStartup(Vm& vm) {
     }
     const auto privacy = vm.GetLinkedDeclaredMethodStats(kPrivacyDialog, "show", "()V");
     std::cout << "Privacy dialog show entered=" << privacy.invocations << " returned=" << privacy.returned << '\n';
+    const auto cronet = vm.GetLinkedDeclaredMethodStats(kCronetContext, "onContextInitCompleted", "()V");
+    std::cout << "Cronet context initialization entered=" << cronet.invocations << " returned=" << cronet.returned << '\n';
     for (const auto& image : vm.GetGuestNativeImages()) {
         std::cout << "Native image " << image.name << " base=" << image.mapped_base
                   << " JNI_OnLoad=" << image.jni_on_load << " host_calls=" << image.host_calls
@@ -514,14 +516,14 @@ int main(int argc, char** argv) try {
         // Cold consent depends on asynchronous guest work even in the UI-only
         // check. Pump it independently of rendering, on the same clock as input.
         const auto next_frame = Clock::now() + std::chrono::nanoseconds(kFrameNanos);
-        while (Clock::now() < next_frame) {
+        do {
             const auto wakeup_ms = wa_system_app_pump_workers();
             Check(wakeup_ms >= 0, "Pump Douyin guest workers");
             if (wakeup_ms > 0) {
                 std::this_thread::sleep_until(
                     std::min(next_frame, Clock::now() + std::chrono::milliseconds(wakeup_ms)));
             }
-        }
+        } while (Clock::now() < next_frame);
         const auto tick_start = Clock::now();
         Check(wa_system_app_tick(frame_time()), "Advance Douyin foreground frame");
         longest_tick = std::max(longest_tick, Clock::now() - tick_start);

@@ -18,6 +18,8 @@ struct Image {
     jint generation;
     uint32_t id;
     uint32_t tint;
+    uint32_t width, height;
+    uint32_t fingerprint;
 };
 
 struct MatrixStore;

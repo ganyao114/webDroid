@@ -10,7 +10,7 @@ namespace wa::dbt {
 
 struct JitDispatchEntry {
     uint64_t pc = 0;
-    uint32_t slot = 0, recent = 0;
+    uint32_t slot = 0;
 };
 inline constexpr unsigned kJitDispatchEntryShift = 4;
 static_assert(sizeof(JitDispatchEntry) == (1u << kJitDispatchEntryShift));
@@ -62,22 +62,25 @@ struct InlineCtypeStubs {
     }
 };
 
-inline constexpr unsigned kJitDispatchShiftA = 11, kJitDispatchShiftB = 32, kJitDispatchHashShift = 49;
+inline constexpr unsigned kJitDispatchShiftA = 11, kJitDispatchShiftB = 32, kJitDispatchHashShift = 32;
 inline constexpr uint64_t kJitDispatchMultiplier = 0x9e3779b97f4a7c15ull;
-inline constexpr size_t kJitDispatchEntries = 1u << (64 - kJitDispatchHashShift);
-inline constexpr size_t kJitDispatchMask = kJitDispatchEntries - 1;
+// The first entry is a header. Its slot holds the byte mask for the probe offsets
+// used by compiled units, so growing the table does not invalidate their code.
+inline constexpr size_t kJitDispatchMaskOffset = offsetof(JitDispatchEntry, slot);
 inline constexpr uint64_t kMinJitCodeAddress = 0x10000;
 
-inline constexpr size_t JitDispatchIndex(uint64_t pc) noexcept {
+inline constexpr uint32_t JitDispatchHash(uint64_t pc) noexcept {
     const auto hash = (pc ^ (pc >> kJitDispatchShiftA) ^ (pc >> kJitDispatchShiftB)) *
                       kJitDispatchMultiplier;
     return hash >> kJitDispatchHashShift;
 }
 
-inline JitDispatchEntry& FindJitDispatchEntry(JitDispatchEntry* entries, uint64_t pc) noexcept {
-    auto index = JitDispatchIndex(pc);
+inline JitDispatchEntry& FindJitDispatchEntry(JitDispatchEntry* table, uint64_t pc) noexcept {
+    const auto mask = table->slot >> kJitDispatchEntryShift;
+    auto* entries = table + 1;
+    auto index = JitDispatchHash(pc) & mask;
     while (entries[index].pc != pc && entries[index].slot)
-        index = (index + 1) & kJitDispatchMask;
+        index = (index + 1) & mask;
     return entries[index];
 }
 

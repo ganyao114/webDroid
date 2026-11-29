@@ -1,0 +1,51 @@
+--- a/frameworks/base/graphics/java/android/graphics/Gainmap.java
++++ b/frameworks/base/graphics/java/android/graphics/Gainmap.java
+@@ -24,6 +24,4 @@
+ import android.os.Parcel;
+ import android.os.Parcelable;
+-
+-import com.android.graphics.hwui.flags.Flags;
+ 
+ import libcore.util.NativeAllocationRegistry;
+@@ -101,5 +99,5 @@
+      * results in an HDR image.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     public static final int GAINMAP_DIRECTION_SDR_TO_HDR = 0;
+ 
+@@ -108,5 +106,5 @@
+      * results in an SDR image.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     public static final int GAINMAP_DIRECTION_HDR_TO_SDR = 1;
+ 
+@@ -340,5 +338,5 @@
+      * gamut of the base image.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     public void setAlternativeImagePrimaries(@Nullable ColorSpace colorSpace) {
+         long colorSpaceInstance = colorSpace == null ? 0 : colorSpace.getNativeInstance();
+@@ -354,5 +352,5 @@
+      * gamut of the base image.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     @Nullable
+     public ColorSpace getAlternativeImagePrimaries() {
+@@ -363,5 +361,5 @@
+      * Sets the direction that the gainmap math should be applied in.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     public void setGainmapDirection(@GainmapDirection int direction) {
+         if (direction != GAINMAP_DIRECTION_SDR_TO_HDR
+@@ -375,5 +373,5 @@
+      * Gets the direction that the gainmap math should be applied in.
+      */
+-    @FlaggedApi(Flags.FLAG_ISO_GAINMAP_APIS)
++    @FlaggedApi("com.android.graphics.hwui.flags.iso_gainmap_apis")
+     public @GainmapDirection int getGainmapDirection() {
+         return nGetDirection(mNativePtr);

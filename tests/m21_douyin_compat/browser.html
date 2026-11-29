@@ -116,6 +116,7 @@
       surface, assets: { frameworkDex, fallbackDex, resources },
       launch: { package: packageName, apkName, label: '抖音' },
       locale: 'zh-CN', backend: 'webgpu',
+      initialMemory: 3840 * 1024 * 1024,
       viewport: () => ({ width: surface.clientWidth, height: surface.clientHeight, densityDpi: 160, pixelRatio: 1 }),
       onError,
       onFinish: () => onError(new Error('Douyin finished during the foreground test')),

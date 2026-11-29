@@ -80,8 +80,9 @@ class SurfaceFlingerCompositor {
     this.webviewHost = webviewHost;
     this.createOverlayCanvas = createOverlayCanvas;
     this.frames = new Float64Array(historySize);
-    this.codec = new MediaCodecBridge(this.memory,
-      module._wa_sf_codec_requests(scene), module._wa_sf_codec_events(scene));
+    const codecRequests = module._wa_sf_active_codec_requests
+      ? () => module._wa_sf_active_codec_requests(scene) : module._wa_sf_codec_requests(scene);
+    this.codec = new MediaCodecBridge(this.memory, codecRequests, module._wa_sf_codec_events(scene));
     this.webview = webviewHost && new BrowserIframeWebViewProvider(this.memory,
       module._wa_sf_webview_requests(scene), module._wa_sf_webview_events(scene), webviewHost,
       { methods: webviewMethods, readFile: readWebViewFile });

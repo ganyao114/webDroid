@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -72,6 +74,11 @@ using wa::interp::Object;
 using wa::interp::ScopedHandleScope;
 using wa::interp::Value;
 using wa::interp::Vm;
+
+bool ReportReturned(Vm& vm) {
+    return vm.GetLinkedDeclaredMethodStats(kHttpClient, "<init>", "()V").returned > 0 &&
+           vm.GetLinkedDeclaredMethodStats(kReport, "run", "()V").returned > 0;
+}
 
 std::string JsonString(std::string_view value) {
     std::ostringstream out;
@@ -692,15 +699,19 @@ int main(int argc, char** argv) try {
     const auto capture = [&](const char* name) {
         if (capture_dir) ReadFrame(std::filesystem::path(capture_dir) / name);
     };
-    // Allow a delayed redirect and count steady frames after the control fade.
-    for (int i = 0; status >= 0 && i <= 180; ++i) {
+    constexpr int startup_frames = 180;
+    const auto frame_origin = std::chrono::steady_clock::now();
+    // The control fade and delayed reporting run independently. Give both
+    // work items the startup frame window before moving on to input checks.
+    for (int i = 0; status >= 0 && i <= startup_frames; ++i) {
         const auto state = hybrid_test::State();
         if (state.contains("\"activity\":\"com.tencent.mm.plugin.account.ui.WelcomeActivity\"") &&
             Metric(state, "frames")) {
             auto next_frame = ReadFrame();
             if (next_frame.sequence != frame.sequence) {
                 welcome_frames = next_frame.ShowsWelcome() ? welcome_frames + 1 : 0;
-                steady_welcome_frames = next_frame.ShowsSettledWelcome() ? steady_welcome_frames + 1 : 0;
+                steady_welcome_frames = next_frame.ShowsSettledWelcome()
+                    ? std::min(steady_welcome_frames + 1, kSteadyWelcomeFrames) : 0;
                 frame = std::move(next_frame);
                 if (welcome_frames == 3) {
                     early_welcome = frame;
@@ -708,13 +719,21 @@ int main(int argc, char** argv) try {
                     capture("welcome-early.waf");
                 }
             }
-            if (steady_welcome_frames == kSteadyWelcomeFrames) break;
+            if (steady_welcome_frames == kSteadyWelcomeFrames) {
+                std::array<char, 8> reporter{};
+                Check(wa::system::RunForegroundProbe([](Vm& vm, Object*) -> std::string {
+                    return ReportReturned(vm) ? "done" : "pending";
+                }, reporter.data(), reporter.size()), "Inspect delayed WeChat report task");
+                if (std::string_view(reporter.data()) == "done") break;
+            }
         } else {
             welcome_frames = 0;
             steady_welcome_frames = 0;
         }
-        if (i == 180) break;
-        status = wa_system_app_tick(++ticks * kFrameNanos);
+        if (i == startup_frames) break;
+        const auto frame_time = ++ticks * kFrameNanos;
+        std::this_thread::sleep_until(frame_origin + std::chrono::nanoseconds(frame_time));
+        status = wa_system_app_tick(frame_time);
         if (status < 0) error = hybrid_test::LastError();
     }
     const auto state = hybrid_test::State();
@@ -852,8 +871,7 @@ int main(int argc, char** argv) try {
               << ",\"settled_alpha\":" << (frame.labels.at("Log In").color >> 24)
               << ",\"steady_frames\":" << steady_welcome_frames << "}\n";
     Check(wa::system::RunForegroundVmProbe([](Vm& vm) {
-        Require(vm.GetLinkedDeclaredMethodStats(kHttpClient, "<init>", "()V").returned > 0 &&
-                vm.GetLinkedDeclaredMethodStats(kReport, "run", "()V").returned > 0,
+        Require(ReportReturned(vm),
                 "The scheduled WeChat reporter did not construct DefaultHttpClient and return");
         std::cout << "{\"event\":\"reporter_returned\"}\n";
     }), "Verify the delayed WeChat report task");

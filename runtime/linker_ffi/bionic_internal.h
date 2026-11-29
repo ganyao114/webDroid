@@ -148,6 +148,8 @@ struct GuestThread {
     Deadline notification_deadline = kNoDeadline;
     uint64_t network_wait_producer = 0, network_condition = 0;
     bool audio_queue_worker = false;
+#else
+    bool needs_first_turn = false;
 #endif
     GuestWait wait;
     CondWait cond_wait;
@@ -266,6 +268,8 @@ struct BionicState {
     uint64_t last_deadline_relay = 1;
     unsigned playback_slices = 0;
     bool media_playing = false;
+#else
+    Deadline next_poll_probe{};
 #endif
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;
@@ -312,7 +316,8 @@ struct BionicState {
     int log_mask = 0xff;
     uint32_t random = 1;
     ~BionicState();
-    void FlushSharedMappings() noexcept;
+    void FlushSharedMappings(bool preferences_only = false) noexcept;
+    int FlushSharedFile(int fd) noexcept;
 };
 
 struct GuestBuffer {

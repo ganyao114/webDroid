@@ -770,11 +770,12 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
   const uint32_t size = code.InsnsSizeInCodeUnits();
   const uint8_t* widths = cache.instruction_widths.data();
   const bool bounded = HasForegroundBudget();
+  constexpr unsigned checkpoint_mask = 0xff;
 #ifdef __EMSCRIPTEN__
   const bool count_hot_backedges = UsesDexWasmJit() && !method.jit_attempted;
 #endif
   const auto checkpoint = [&] {
-    if (bounded && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();
+    if (bounded && (++worker_checkpoints & checkpoint_mask) == 0) CheckForegroundBudget();
   };
   const auto branch_target = [&](int32_t offset) {
     if (offset <= 0) {

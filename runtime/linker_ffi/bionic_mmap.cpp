@@ -8,7 +8,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 namespace wa::dbt {
+
+#ifdef __EMSCRIPTEN__
+EM_JS_DEPS(wa_bionic_file_preferences, "$FS");
+EM_JS(bool, IsPreferenceFile, (int fd), {
+    const isPreference = Module['waAppDataIsPreference'];
+    const stream = isPreference && FS.getStream(fd);
+    return stream?.node ? isPreference(FS.getPath(stream.node)) : false;
+});
+#endif
 
 struct SharedFileDescriptor {
     int fd = -1;
@@ -38,11 +51,13 @@ struct SharedFilePage {
     }
 
     int Flush() {
-        if (*bytes == saved) return 0;
+        if (!file->writable || *bytes == saved) return 0;
         struct stat info{};
         if (fstat(file->fd, &info)) return errno;
         const auto end = std::clamp<int64_t>(info.st_size - static_cast<int64_t>(Offset()), 0, WA_PAGE_SIZE);
-        // Copy back changed bytes only. The file may also be written through a descriptor.
+        // pwrite goes through the filesystem's write hook, updating the mtime
+        // and marking the file dirty before the next app-data snapshot.
+        // Preserve other bytes that may have been written through a descriptor.
         for (size_t pos = 0; pos < static_cast<size_t>(end);) {
             if ((*bytes)[pos] == saved[pos]) {
                 ++pos;
@@ -451,9 +466,41 @@ int32_t CheckMappedAccess(const wa_dbt* dbt, uint64_t address, uint64_t size, un
     return WA_OK;
 }
 
-void BionicState::FlushSharedMappings() noexcept {
-    for (auto& [address, page] : map_pages)
-        if (page.shared) page.shared->Flush();
+void BionicState::FlushSharedMappings(bool preferences_only) noexcept {
+    const auto flush = [](auto first, auto end) {
+        for (; first != end; ++first)
+            if (const auto page = first->second.lock()) page->Flush();
+    };
+    if (!preferences_only) {
+        flush(map_file_pages.begin(), map_file_pages.end());
+        return;
+    }
+#ifdef __EMSCRIPTEN__
+    // Classify each open file by its current path. Renames can move a live
+    // mapping into or out of a preference directory between snapshots.
+    for (auto first = map_file_pages.begin(); first != map_file_pages.end();) {
+        const auto& [device, inode, offset] = first->first;
+        const auto next = map_file_pages.upper_bound({device, inode, UINT64_MAX});
+        const auto page = first->second.lock();
+        if (page && IsPreferenceFile(page->file->fd)) flush(first, next);
+        first = next;
+    }
+#endif
+}
+
+int BionicState::FlushSharedFile(int fd) noexcept {
+    if (map_file_pages.empty()) return 0;
+    struct stat info{};
+    if (fstat(fd, &info)) return errno;
+    const auto device = static_cast<uint64_t>(info.st_dev);
+    const auto inode = static_cast<uint64_t>(info.st_ino);
+    for (auto it = map_file_pages.lower_bound({device, inode, 0}); it != map_file_pages.end(); ++it) {
+        const auto& [mapped_device, mapped_inode, offset] = it->first;
+        if (mapped_device != device || mapped_inode != inode) break;
+        if (const auto page = it->second.lock(); page && page->file->writable)
+            if (const auto error = page->Flush()) return error;
+    }
+    return 0;
 }
 
 void RegisterMappings(wa_dbt& dbt) {

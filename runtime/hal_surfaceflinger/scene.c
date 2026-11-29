@@ -27,6 +27,7 @@ void wa_sf_destroy(wa_sf_t *sf) {
         }
         for (uint32_t i = 0; i < WA_BITMAP_SLOTS; ++i)
             free(sf->bitmaps.entries[i]);
+        free(sf->codec_requests);
         wa_canvas_close_fonts(sf);
         free(sf);
     }

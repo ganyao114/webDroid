@@ -55,7 +55,7 @@ struct wa_sf {
     wa_font_metric_t fonts[WA_FONT_FACE_COUNT][WA_FONT_WEIGHT_COUNT];
     wa_font_advances_t advances[WA_FONT_FACE_COUNT][WA_FONT_WEIGHT_COUNT];
     struct wa_font_face_ref *custom_fonts;
-    wa_codec_requests_t codec_requests;
+    wa_codec_requests_t *codec_requests;
     wa_codec_events_t codec_events;
     wa_webview_requests_t webview_requests;
     wa_webview_events_t webview_events;

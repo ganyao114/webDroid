@@ -19,7 +19,7 @@ extern "C" {
 #define WA_INPUT_TEXT_CAPACITY 256u
 #define WA_FONT_FACE_COUNT 3u
 #define WA_FONT_WEIGHT_COUNT 9u
-#define WA_CODEC_REQUEST_CAPACITY 8u
+#define WA_CODEC_REQUEST_CAPACITY 16u
 #define WA_CODEC_EVENT_CAPACITY 64u
 #define WA_CODEC_AU_CAPACITY (512u * 1024u)
 #define WA_CODEC_NAME_CAPACITY 48u
@@ -283,6 +283,8 @@ typedef struct wa_codec_events {
     wa_codec_event_t entries[WA_CODEC_EVENT_CAPACITY];
 } wa_codec_events_t;
 wa_codec_requests_t *wa_sf_codec_requests(wa_sf_t *sf);
+/* Observe the queue without allocating payload storage on a non-video scene. */
+wa_codec_requests_t *wa_sf_active_codec_requests(wa_sf_t *sf);
 wa_codec_events_t *wa_sf_codec_events(wa_sf_t *sf);
 /* AVCC/HVCC carry decoder configuration records. PARAMETER_SETS carries Annex B
  * SPS/PPS or VPS/SPS/PPS, to be prepended to key frames by the decoder bridge. */

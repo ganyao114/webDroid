@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -357,6 +358,28 @@ uint32_t PublishBitmapPixels(State& state, std::span<const jint> argb, jint widt
         rgba[i * 4 + 3] = has_alpha ? color >> 24 : 255;
     }
     auto* store = wa_sf_bitmaps(state.sf);
+    // Rasterizing an unchanged drawable can give it a fresh identity or
+    // generation. Keep its texture when the rendered pixels are identical.
+    uint32_t fingerprint = 0;
+    for (size_t i = 0; i < count; i += std::max<size_t>(1, count / 8)) {
+        uint32_t sample;
+        std::memcpy(&sample, rgba + i * 4, sizeof(sample));
+        fingerprint = (fingerprint ^ sample) * 16777619u;
+    }
+    for (auto& image : state.images) {
+        if (image.width != static_cast<uint32_t>(width) || image.height != static_cast<uint32_t>(height) ||
+            image.fingerprint != fingerprint) continue;
+        if (const auto* existing = wa_bitmap_acquire(store, image.id)) {
+            const bool same = std::memcmp(wa_bitmap_pixels(existing), rgba, count * 4) == 0;
+            wa_bitmap_release(store, existing);
+            if (same) {
+                image.identity = identity;
+                image.generation = generation;
+                image.tint = tint;
+                return image.id;
+            }
+        }
+    }
     auto next_id = [&] {
         uint32_t id = state.next_image_id++;
         if (state.next_image_id == 0)
@@ -368,7 +391,8 @@ uint32_t PublishBitmapPixels(State& state, std::span<const jint> argb, jint widt
         wa_bitmap_release(store, existing);
         id = next_id();
     }
-    state.images.push_back({identity, generation, id, tint});
+    state.images.push_back({identity, generation, id, tint, static_cast<uint32_t>(width),
+                            static_cast<uint32_t>(height), fingerprint});
     state.result = wa_bitmap_put(store, id, width, height, width * 4, rgba);
     if (state.result != WA_SF_OK) {
         state.images.pop_back();

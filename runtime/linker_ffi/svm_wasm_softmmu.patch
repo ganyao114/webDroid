@@ -505,7 +505,7 @@
 +
  namespace swift::runtime::backend::wasm::detail {
  bool Writer::ConstantPC(CellView cell, u64& value, bool raw, unsigned depth) const {
-@@ -40,6 +41,137 @@
+@@ -40,6 +41,140 @@
          return false;
      if (!raw) value &= Mask(TypeBits(View(cell)));
      return true;
@@ -578,7 +578,7 @@
 +            B(0x45);  // i32.eqz
 +            bail();
 +            if (constant) {
-+                I32(JitDispatchIndex(target) << kJitDispatchEntryShift);
++                I32(JitDispatchHash(target) << kJitDispatchEntryShift);
 +            } else {
 +                Get(allocation.pc);
 +                for (const auto shift : {kJitDispatchShiftA, kJitDispatchShiftB}) {
@@ -595,10 +595,15 @@
 +                I32(kJitDispatchEntryShift);
 +                B(0x74);  // i32.shl
 +            }
++            Get(base);
++            HostLoad32(kJitDispatchMaskOffset);
++            B(0x71);  // i32.and
 +            Set(offset);
 +            Block(0x03);  // loop over displaced entries
 +            Get(base);
 +            Get(offset);
++            B(0x6a);  // i32.add
++            I32(sizeof(JitDispatchEntry));  // skip the header
 +            B(0x6a);  // i32.add
 +            Tee(entry);
 +            HostLoad32(offsetof(JitDispatchEntry, slot));
@@ -611,9 +616,6 @@
 +            else Get(allocation.pc);
 +            B(0x51);  // i64.eq
 +            Block(0x04);
-+            Get(entry);
-+            I32(1);
-+            StoreI32(8, abi::HostMemory, offsetof(JitDispatchEntry, recent));
 +            Get(0);
 +            Get(0);
 +            Load(64, abi::HostMemory, abi::Dispatches);
@@ -629,7 +631,8 @@
 +            Get(offset);
 +            I32(sizeof(JitDispatchEntry));
 +            B(0x6a);  // i32.add
-+            I32(kJitDispatchMask << kJitDispatchEntryShift);
++            Get(base);
++            HostLoad32(kJitDispatchMaskOffset);
 +            B(0x71);  // i32.and
 +            Set(offset);
 +            B(0x0c);  // br

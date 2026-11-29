@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -14,6 +15,20 @@
 
 namespace wa::interp {
 namespace {
+
+auto ManagedTurnTime([[maybe_unused]] bool cpu_timed) {
+  using Clock = std::chrono::steady_clock;
+#ifndef __EMSCRIPTEN__
+  if (cpu_timed) {
+    timespec cpu{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0) {
+      const auto elapsed = std::chrono::seconds(cpu.tv_sec) + std::chrono::nanoseconds(cpu.tv_nsec);
+      return Clock::time_point(std::chrono::duration_cast<Clock::duration>(elapsed));
+    }
+  }
+#endif
+  return Clock::now();
+}
 
 struct LoopSuspended {
   std::vector<Runtime::SuspendedFrame> frames;
@@ -310,15 +325,13 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
   const auto worker = std::ranges::find(workers, thread, &Worker::thread);
   if (worker == workers.end() || worker->running || worker->finished || worker->frames.empty() ||
       (worker->acquire && !worker->interruptible) || (worker->interruptible && !interrupt)) return false;
-#ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && !interrupt && !worker->parked) {
-    // A native callback can publish work after the reader was preempted.
-    // Prioritize the reader and keep its permit for the next park.
+  if (!interrupt && !worker->parked) {
+    // A suspended continuation may have been preempted just before park().
+    // Keep the permit for that call instead of consuming it as a wakeup.
     if (attached_native_callbacks && worker->RunnableAt(std::chrono::steady_clock::now()))
       worker->wake_order = ++worker_wake_order;
     return false;
   }
-#endif
   worker->due = std::chrono::steady_clock::time_point::min();
   worker->wake_order = ++worker_wake_order;
   worker->interrupted = worker->interruptible && interrupt;
@@ -424,6 +437,8 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
   if (!worker_dispatch) return;
 #ifdef __EMSCRIPTEN__
   if (options.browser_worker_scheduling && current_thread_field->value.ref() != active_worker->thread) return;
+#else
+  if (current_thread_field->value.ref() != active_worker->thread) return;
 #endif
   auto frames = CaptureSuspendedFrames(*worker_dispatch, true, native_frames);
   if (!frames) return;
@@ -442,8 +457,8 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
 
 void Runtime::CheckForegroundBudget() {
   using Clock = std::chrono::steady_clock;
-  const auto now = Clock::now();
 #ifdef __EMSCRIPTEN__
+  const auto now = Clock::now();
   const auto deadline = active_worker ? worker_deadline
       : foreground_message_deadline.value_or(Clock::time_point::max());
   // Attached pthread callbacks have their own Java thread and keep their
@@ -473,7 +488,8 @@ void Runtime::CheckForegroundBudget() {
   // Native and locked frames can stay on the stack after a managed budget expires.
   CheckpointNativeProgress();
 #else
-  if (now < worker_deadline) return;
+  if (ManagedTurnTime(worker_uses_cpu_time) < worker_deadline ||
+      current_thread_field->value.ref() != active_worker->thread) return;
   if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0, true)) {
     frames->back().repeat_instruction = true;
     active_worker->unwinding_for_suspend = true;
@@ -561,7 +577,7 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
 
 void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_flag,
                               const Object* awaited_monitor, std::chrono::steady_clock::time_point deadline,
-                              const Object* preferred_thread) {
+                              const Object* preferred_thread, bool cpu_timed) {
   if (workers.empty()) return;
   auto& thread = linker.Resolve("Ljava/lang/Thread;");
   auto& current = linker.FindField(thread, "currentThread", thread.descriptor, true);
@@ -622,10 +638,19 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       resume_owner = true;
     }
   }
+  const bool nested = active_worker || attached_native_callbacks || monitor_wait ||
+      foreground_message_deadline || park_permit || awaited_monitor || preferred_thread;
 #ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && bounded && !resume_owner && consecutive_worker_wakes < 4) {
+  const bool prioritize_wakes = options.browser_worker_scheduling;
+#else
+  const bool prioritize_wakes = guest_native && !nested;
+#endif
+  if (prioritize_wakes && bounded && !resume_owner && consecutive_worker_wakes < 4) {
     for (auto candidate = workers.begin(); candidate != workers.end(); ++candidate) {
-      if (candidate->wake_order && !candidate->frames.empty() && candidate->RunnableAt(now) &&
+#ifdef __EMSCRIPTEN__
+      if (candidate->frames.empty()) continue;
+#endif
+      if (candidate->wake_order && candidate->RunnableAt(now) &&
           (signaled == workers.end() || candidate->wake_order < signaled->wake_order)) {
         signaled = candidate;
       }
@@ -635,15 +660,12 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       // for workers with new tasks or expired timers.
       first = signaled;
       // A nested wait must return to its caller after servicing the handoff.
-      const bool nested = active_worker || attached_native_callbacks || monitor_wait ||
-          foreground_message_deadline || park_permit || awaited_monitor || preferred_thread;
       remaining = nested ? 1 : remaining + 1;
       resume_signaled = true;
     }
   }
-#endif
   for (auto worker = first; remaining; worker = advance(worker), --remaining) {
-    if (bounded && Clock::now() >= deadline) break;
+    if (bounded && ManagedTurnTime(cpu_timed) >= deadline) break;
     if (worker == signaled && !resume_signaled) continue;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
@@ -674,6 +696,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
       const LoopDispatch* outer_dispatch;
       const Value* outer_park_permit;
       Clock::time_point outer_deadline;
+      bool outer_cpu_timed;
       unsigned outer_checkpoints;
       ~Reset() {
         if (vm.active_worker->finished) vm.active_worker->thread->fields[native_peer.slot] = Value::Long(0);
@@ -684,11 +707,13 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
         vm.worker_dispatch = outer_dispatch;
         vm.worker_park_permit = outer_park_permit;
         vm.worker_deadline = outer_deadline;
+        vm.worker_uses_cpu_time = outer_cpu_timed;
         vm.worker_checkpoints = outer_checkpoints;
       }
     } reset{*this, current, native_peer, previous, previous_exception, std::exchange(active_worker, &*worker),
             std::exchange(worker_dispatch, &dispatch), std::exchange(worker_park_permit, locked_caller_permit),
             std::exchange(worker_deadline, deadline),
+            std::exchange(worker_uses_cpu_time, cpu_timed),
             std::exchange(worker_checkpoints, 0)};
     worker->running = true;
     worker->monitor = nullptr;
@@ -1267,8 +1292,16 @@ bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
   return runtime_->guest_native &&
       runtime_->RunNativeWorkers(budget, true, NativeWorkerMode::ForegroundDeadline).has_value();
 }
-std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
-  runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);
+std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(
+    std::chrono::milliseconds budget) {
+#ifdef __EMSCRIPTEN__
+  constexpr bool cpu_timed = false;
+#else
+  // Leave guest timer deadlines on the wall clock. Host preemption should
+  // consume neither side of the foreground turn's native and Java budgets.
+  const bool cpu_timed = runtime_->guest_native != nullptr;
+#endif
+  runtime_->RunReadyThreads(nullptr, nullptr, nullptr, ManagedTurnTime(cpu_timed) + budget, nullptr, cpu_timed);
   return NextManagedWorkerWakeup();
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::NextManagedWorkerWakeup() const {

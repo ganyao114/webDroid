@@ -14,6 +14,7 @@
 #include <ctime>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -907,6 +908,15 @@ int32_t wa_system_launcher_tick(int64_t nanos) {
             (s.frame_pending && static_cast<uint64_t>(nanos) < s.pending_time))
             return WA_ERR_INVALID;
         const auto start = Clock::now();
+#ifdef __EMSCRIPTEN__
+        // Promotion is synchronous. Pace new compilations on the UI thread
+        // and let methods which are still hot try again on subsequent frames.
+        struct FrameCompileBudget {
+            Vm& vm;
+            ~FrameCompileBudget() { vm.SetDexWasmCompileBudget(std::nullopt); }
+        } budget{s.runtime->vm};
+        budget.vm.SetDexWasmCompileBudget(std::chrono::microseconds(400));
+#endif
         const auto status = s.Draw(nanos, true);
         if (status == WA_OK && !s.paused) {
             s.frame_ms[s.frames % s.frame_ms.size()] = ElapsedMs(start);
