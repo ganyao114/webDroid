@@ -853,13 +853,13 @@ void InstallFiles(Runtime& vm) {
       });
   cl.AddMethod(file, "<init>", "(Ljava/lang/String;)V", 0,
       [](Runtime& vm, Object* self, Values a) {
-        self->text = NormalizePath(vm.NonNull(a[0].ref()).text);
+        self->SetText(NormalizePath(vm.NonNull(a[0].ref()).text));
         return Value{};
       });
   const Builtin child = [](Runtime& vm, Object* self, Values a) {
     const auto& leaf = vm.NonNull(a[1].ref()).text;
-    if (!a[0].ref() || a[0].ref()->text.empty()) self->text = NormalizePath(leaf);
-    else self->text = NormalizePath(a[0].ref()->text + u'/' + leaf);
+    if (!a[0].ref() || a[0].ref()->text.empty()) self->SetText(NormalizePath(leaf));
+    else self->SetText(NormalizePath(a[0].ref()->text + u'/' + leaf));
     return Value{};
   };
   cl.AddMethod(file, "<init>", "(Ljava/io/File;Ljava/lang/String;)V", 0, child);
@@ -881,7 +881,7 @@ void InstallFiles(Runtime& vm) {
         RootScope roots(vm);
         const auto absolute = roots.Hold(CallVirtual(vm, self, "getAbsolutePath", "()Ljava/lang/String;"));
         auto* result = vm.heap.Allocate(vm, file);
-        result->text = vm.NonNull(absolute.ref()).text;
+        result->SetText(vm.NonNull(absolute.ref()).text);
         return Value::Ref(result);
       });
   cl.AddMethod(file, "getCanonicalPath", "()Ljava/lang/String;", 0, [](Runtime& vm, Object* self, Values) {
@@ -930,7 +930,7 @@ void InstallFiles(Runtime& vm) {
         const auto parent = parent_path(self);
         if (parent.empty()) return Value{};
         auto* result = vm.heap.Allocate(vm, file);
-        result->text = parent;
+        result->SetText(std::u16string(parent));
         return Value::Ref(result);
       });
   using Type = std::filesystem::file_type;
@@ -989,7 +989,7 @@ void InstallFiles(Runtime& vm) {
       next_temp_file.value = Value::Long(sequence + 1);
       const auto path = start + std::to_string(sequence + 1) + end;
       if (CreateGuestFile(vm, path)) {
-        result->text = DecodeUtf8(path);
+        result->SetText(DecodeUtf8(path));
         return Value::Ref(result);
       }
     }
@@ -1111,7 +1111,7 @@ void InstallFiles(Runtime& vm) {
         accepted.push_back(name);
       } else {
         auto* child = roots.Hold(vm.heap.Allocate(vm, file));
-        child->text = DecodeUtf8(path);
+        child->SetText(DecodeUtf8(path));
         if (filter && filter_files && !CallVirtual(vm, filter, "accept", "(Ljava/io/File;)Z",
                                                   std::array{Value::Ref(child)}).i()) continue;
         accepted.push_back(child);

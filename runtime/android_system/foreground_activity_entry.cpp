@@ -764,7 +764,7 @@ struct Session {
 #endif
     Vm vm{wa::interp::Options{.gc_interval = 4096,
 #ifdef __EMSCRIPTEN__
-        .hotness_threshold = 256, .wasm_leaf_jit = true,
+        .wasm_jit = true,
 #endif
         .verify_dex = true, .capture_exception_stack = true,
         .sandboxed_files = true,

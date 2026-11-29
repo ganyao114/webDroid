@@ -135,7 +135,8 @@ struct Options {
   size_t gc_interval = 1024;  // In allocations. Zero enables explicit collection only.
   uint64_t hotness_threshold = 0;
   InstallWasm install_wasm;
-  bool wasm_leaf_jit = false;
+  bool wasm_leaf_jit = false;  // Compatibility name for wasm_jit.
+  bool wasm_jit = false;
   bool verify_dex = true;  // Disable only for trusted, previously verified inputs.
   bool capture_exception_stack = false;
   bool sandboxed_files = false;
@@ -290,6 +291,7 @@ class Vm {
   // Defers allocation-triggered collections. Explicit Collect() remains available.
   void SetGcPaused(bool paused);
   // Switches resolution caches off or on for the same loaded methods.
+  // Disabling caches also pauses the direct DEX Wasm JIT, which uses resolved sites.
   void SetInlineCachesEnabled(bool enabled);
 
  private:

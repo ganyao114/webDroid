@@ -38,6 +38,10 @@ target_include_directories(aosp17_core_jni PRIVATE "${_interp}")
 _wa_art_static(aosp17_art_interp "${_interp}"
     class_linker.cpp gc_heap.cpp interpreter.cpp runtime.cpp boot.cpp boot_collections.cpp
     boot_platform.cpp boot_files.cpp certificates.cpp deflater.cpp jni.cpp tier1.cpp vm_runtime.cpp)
+if(EMSCRIPTEN)
+    target_sources(aosp17_art_interp PRIVATE "${_interp}/dex_wasm_jit.cpp")
+    target_link_options(aosp17_art_interp INTERFACE -sALLOW_TABLE_GROWTH=1)
+endif()
 target_include_directories(aosp17_art_interp PUBLIC "${_interp}"
     PRIVATE "${AOSP17_SOURCE_DIR}/art/runtime" "${CMAKE_CURRENT_LIST_DIR}/../include")
 target_link_libraries(aosp17_art_interp PUBLIC aosp17_libdexfile aosp17_libartbase

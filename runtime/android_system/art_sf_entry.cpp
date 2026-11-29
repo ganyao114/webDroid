@@ -25,7 +25,7 @@ using wa::system::MountedApk;
 constexpr char kApkAssets[] = "Landroid/content/res/ApkAssets;";
 
 struct ArtSession {
-    explicit ArtSession(uint32_t interval) : vm(wa::interp::Options{.gc_interval = interval}) {}
+    explicit ArtSession(uint32_t interval) : vm(wa::interp::Options{.gc_interval = interval, .wasm_jit = true}) {}
 
     Vm vm;
     std::vector<std::unique_ptr<MountedApk>> mounts;

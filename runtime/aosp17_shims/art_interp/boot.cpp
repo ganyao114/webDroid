@@ -1530,14 +1530,15 @@ void InstallObject(Runtime& vm) {
           vm.Fail("Ljava/lang/CloneNotSupportedException;", self->type->descriptor);
         }
         Object* copy = vm.heap.Allocate(vm, *self->type);
-        copy->fields = self->fields;
+        std::ranges::copy(self->fields, copy->fields.begin());
         if (vm.DirectArray(*self)) {
           copy->elements.resize(vm.ArrayLength(*self));
           for (size_t i = 0; i < copy->elements.size(); ++i) copy->elements[i] = vm.ArrayElement(*self, i);
         } else {
           copy->elements = self->elements;
         }
-        copy->text = self->text;
+        copy->SyncJitElements();
+        copy->SetText(self->text);
         copy->payload = self->payload;
         return Value::Ref(copy);
       });
@@ -1596,13 +1597,13 @@ void InstallThrowable(Runtime& vm) {
     });
     cl.AddMethod(cls, "<init>", "(Ljava/lang/String;)V", 0,
         [](Runtime& vm, Object* self, Values args) {
-          if (args[0].ref()) self->text = args[0].ref()->text;
+          if (args[0].ref()) self->SetText(args[0].ref()->text);
           vm.CaptureThrowableStack(*self);
           return Value{};
         });
     cl.AddMethod(cls, "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", 0,
         [&cause_assigned](Runtime& vm, Object* self, Values args) {
-          if (args[0].ref()) self->text = args[0].ref()->text;
+          if (args[0].ref()) self->SetText(args[0].ref()->text);
           self->payload = args[1];
           self->fields[cause_assigned.slot] = Value::Int(1);
           vm.CaptureThrowableStack(*self);
@@ -1610,7 +1611,7 @@ void InstallThrowable(Runtime& vm) {
         });
     cl.AddMethod(cls, "<init>", "(Ljava/lang/Throwable;)V", 0,
         [&cause_assigned](Runtime& vm, Object* self, Values args) {
-          if (args[0].ref()) self->text = JavaText(vm, args[0].ref());
+          if (args[0].ref()) self->SetText(JavaText(vm, args[0].ref()));
           self->payload = args[0];
           self->fields[cause_assigned.slot] = Value::Int(1);
           vm.CaptureThrowableStack(*self);
@@ -1657,7 +1658,7 @@ void InstallThrowable(Runtime& vm) {
   cl.AddMethod(base, "getSuppressed", "()[Ljava/lang/Throwable;", suppression_flags,
       [](Runtime& vm, Object* self, Values) {
         auto* array = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Throwable;"), self->elements.size());
-        array->elements = self->elements;
+        std::ranges::copy(self->elements, array->elements.begin());
         return Value::Ref(array);
       });
   const Builtin print_stack = [&stack](Runtime& vm, Object* self, Values a) {
@@ -1699,7 +1700,7 @@ void InstallThrowable(Runtime& vm) {
         auto& trace = vm.NonNull(a[0].ref());
         for (Value element : trace.elements) vm.NonNull(element.ref());
         auto* copy = vm.NewArray(*trace.type, trace.elements.size());
-        copy->elements = trace.elements;
+        std::ranges::copy(trace.elements, copy->elements.begin());
         self->fields[stack.slot] = Value::Ref(copy);
         return Value{};
       });
@@ -1707,7 +1708,7 @@ void InstallThrowable(Runtime& vm) {
       [&stack](Runtime& vm, Object* self, Values) {
         if (auto* trace = self->fields[stack.slot].ref()) {
           auto* copy = vm.NewArray(*trace->type, trace->elements.size());
-          copy->elements = trace->elements;
+          std::ranges::copy(trace->elements, copy->elements.begin());
           return Value::Ref(copy);
         }
         if (self->exception_stack) return StackTraceArray(vm, *self->exception_stack);
@@ -2921,7 +2922,7 @@ void InstallStrings(Runtime& vm) {
   const auto add = [&](auto name, auto sig, Builtin fn) { cl.AddMethod(str, name, sig, 0, std::move(fn)); };
   add("<init>", "()V", Void);
   add("<init>", "(Ljava/lang/String;)V", [](Runtime& vm, Object* self, Values a) {
-    self->text = vm.NonNull(a[0].ref()).text;
+    self->SetText(vm.NonNull(a[0].ref()).text);
     return Value{};
   });
   const Builtin from_chars = [](Runtime& vm, Object*, Values a) {
@@ -2932,8 +2933,8 @@ void InstallStrings(Runtime& vm) {
   for (auto parameters : {"([C)", "([CII)"}) {
     add("<init>", std::string(parameters) + "V", [](Runtime& vm, Object* self, Values a) {
       const auto& chars = vm.NonNull(a[0].ref());
-      self->text = CharSlice(vm, chars, a.size() == 1 ? 0 : a[1].i(),
-                             a.size() == 1 ? vm.ArrayLength(chars) : a[2].i());
+      self->SetText(CharSlice(vm, chars, a.size() == 1 ? 0 : a[1].i(),
+                             a.size() == 1 ? vm.ArrayLength(chars) : a[2].i()));
       return Value{};
     });
     cl.AddMethod(str, "valueOf", std::string(parameters) + "Ljava/lang/String;", art::kAccStatic, from_chars);
@@ -2958,9 +2959,9 @@ void InstallStrings(Runtime& vm) {
       std::vector<Value> copy;
       copy.reserve(length);
       for (int32_t i = 0; i < length; ++i) copy.push_back(vm.ArrayElement(bytes, start + i));
-      self->text = DecodeString(copy, encoding);
+      self->SetText(DecodeString(copy, encoding));
     } else {
-      self->text = DecodeString(std::span(bytes.elements).subspan(start, length), encoding);
+      self->SetText(DecodeString(std::span(bytes.elements).subspan(start, length), encoding));
     }
     return Value{};
   };
@@ -3370,11 +3371,12 @@ void InstallStrings(Runtime& vm) {
     cl.AddMethod(builder, "<init>", "(I)V", 0, [](Runtime& vm, Object* self, Values a) {
       if (a[0].i() < 0) vm.Fail("Ljava/lang/NegativeArraySizeException;");
       self->text.reserve(a[0].i());
+      self->SyncJitText();
       return Value{};
     });
     for (auto sig : {"(Ljava/lang/String;)V", "(Ljava/lang/CharSequence;)V"}) {
       cl.AddMethod(builder, "<init>", sig, 0, [](Runtime& vm, Object* self, Values a) {
-        self->text = JavaText(vm, &vm.NonNull(a[0].ref()));
+        self->SetText(JavaText(vm, &vm.NonNull(a[0].ref())));
         return Value{};
       });
     }
@@ -3401,17 +3403,20 @@ void InstallStrings(Runtime& vm) {
           ++i;
         }
       }
+      self->SyncJitText();
       return Value::Ref(self);
     });
     cl.AddMethod(builder, "setLength", "(I)V", 0, [](Runtime& vm, Object* self, Values a) {
       if (a[0].i() < 0) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
       self->text.resize(a[0].i(), u'\0');
+      self->SyncJitText();
       return Value{};
     });
     cl.AddMethod(builder, "delete", std::string("(II)") + name, 0, [](Runtime& vm, Object* self, Values a) {
       const int32_t end = std::min<int32_t>(self->text.size(), a[1].i());
       const auto length = Substring(vm, *self, a[0].i(), end).size();
       self->text.erase(a[0].i(), length);
+      self->SyncJitText();
       return Value::Ref(self);
     });
     cl.AddMethod(builder, "replace", std::string("(IILjava/lang/String;)") + name, 0,
@@ -3421,6 +3426,7 @@ void InstallStrings(Runtime& vm) {
           const auto length = Substring(vm, *self, start, end).size();
           const auto& replacement = vm.NonNull(args[2].ref()).text;
           self->text.replace(start, length, replacement);
+          self->SyncJitText();
           return Value::Ref(self);
         });
     cl.AddMethod(builder, "deleteCharAt", std::string("(I)") + name, 0,
@@ -3428,12 +3434,14 @@ void InstallStrings(Runtime& vm) {
           const size_t index = static_cast<uint32_t>(a[0].i());
           if (index >= self->text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
           self->text.erase(index, 1);
+          self->SyncJitText();
           return Value::Ref(self);
         });
     cl.AddMethod(builder, "setCharAt", "(IC)V", 0, [](Runtime& vm, Object* self, Values a) {
       const size_t index = static_cast<uint32_t>(a[0].i());
       if (index >= self->text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
       self->text[index] = static_cast<char16_t>(a[1].i());
+      self->SyncJitText();
       return Value{};
     });
     cl.AddMethod(builder, "appendCodePoint", std::string("(I)") + name, 0,
@@ -3441,6 +3449,7 @@ void InstallStrings(Runtime& vm) {
           const auto point = CodePoint(a[0].i());
           if (point.empty()) vm.Fail("Ljava/lang/IllegalArgumentException;");
           self->text += point;
+          self->SyncJitText();
           return Value::Ref(self);
         });
     for (std::string_view parameter : {"Ljava/lang/String;", "Ljava/lang/Object;", "Ljava/lang/CharSequence;",
@@ -3481,6 +3490,7 @@ void InstallStrings(Runtime& vm) {
             vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
           }
           self->text.insert(start, value);
+          self->SyncJitText();
           return Value::Ref(self);
         };
         const std::string signature = (insert ? "(I" : "(") + std::string(parameter) + ")";

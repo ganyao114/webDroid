@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <list>
 #include <map>
 #include <set>
@@ -21,6 +22,7 @@ namespace wa::interp {
 
 struct Class;
 struct Method;
+class ShadowFrame;
 class JniBridge;
 
 using Builtin = std::function<Value(Runtime&, Object*, std::span<const Value>)>;
@@ -113,6 +115,9 @@ struct MethodCodeCache {
   std::vector<MemberCache> members;
   std::vector<InvokeCache> invokes;
   std::vector<CharArrayScan> char_array_scans;
+#ifdef __EMSCRIPTEN__
+  std::vector<std::pair<uint32_t, uint32_t>> jit_handlers;
+#endif
   bool sites_prepared = false;
 };
 
@@ -129,6 +134,13 @@ struct Method {
   std::function<Value(Object*, std::span<const Value>)> compiled;
   MethodStats stats;
   std::unique_ptr<MethodCodeCache> code_cache;
+#ifdef __EMSCRIPTEN__
+  uint32_t jit_slot = 0;
+  uint32_t jit_loop_credit = 0;
+  uint8_t jit_backedges = 0;
+  uint8_t jit_kind = 0;
+  bool jit_attempted = false;
+#endif
 
   bool IsStatic() const { return (flags & art::kAccStatic) != 0; }
   bool IsNative() const { return (flags & art::kAccNative) != 0; }
@@ -205,6 +217,37 @@ struct Object {
   std::vector<Value> fields;
   std::vector<Value> elements;
   std::u16string text;
+#ifdef __EMSCRIPTEN__
+  Value* jit_fields_data = nullptr;
+  Value* jit_elements_data = nullptr;
+  uint32_t jit_elements_len = 0;
+  const char16_t* jit_text_data = nullptr;
+  uint32_t jit_text_len = 0;
+#endif
+
+  void ResizeFields(size_t size) {
+    fields.resize(size);
+#ifdef __EMSCRIPTEN__
+    jit_fields_data = fields.data();
+#endif
+  }
+  void SyncJitElements() {
+#ifdef __EMSCRIPTEN__
+    jit_elements_data = elements.data();
+    jit_elements_len = static_cast<uint32_t>(elements.size());
+#endif
+  }
+  void SyncJitText() {
+#ifdef __EMSCRIPTEN__
+    jit_text_data = text.data();
+    jit_text_len = static_cast<uint32_t>(text.size());
+#endif
+  }
+  void SetText(std::u16string value) {
+    text = std::move(value);
+    SyncJitText();
+  }
+
   Value payload;
   std::unique_ptr<HashEntries> table;
   struct TraceFrame {
@@ -364,6 +407,7 @@ class GcHeap {
 };
 
 struct Runtime {
+  static constexpr size_t kMaxCallDepth = 384;
   explicit Runtime(Options options);
   ~Runtime();
   void InstallBootClasses();
@@ -423,20 +467,19 @@ struct Runtime {
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
     if (args.size() + 1 != method.shorty.size())
       Fail("Ljava/lang/VerifyError;", "Wrong argument count for " + method.QualifiedName());
-    if (call_depth >= 384) Fail("Ljava/lang/StackOverflowError;");
+    if (call_depth >= kMaxCallDepth) Fail("Ljava/lang/StackOverflowError;");
     if (!method.IsStatic()) NonNull(receiver);
     constexpr auto monitor = art::kAccSynchronized | art::kAccDeclaredSynchronized;
     if (method.code && !(method.flags & monitor) &&
         (!method.IsStatic() || method.owner->init_state == InitState::Initialized)) {
-      if (method.compiled) {
-        // A foreground leaf borrows arguments until it returns. There are no
-        // managed calls or safepoints inside it that can collect those references.
-        if (options.wasm_leaf_jit) {
-          ++method.stats.invocations;
-          return InvokeCompiled(method, receiver, args);
-        }
-      } else if (method.stats.invocations + 1 != options.hotness_threshold ||
-                 (!options.wasm_leaf_jit && !options.install_wasm)) {
+#ifdef __EMSCRIPTEN__
+      if (method.jit_slot && inline_caches) {
+        CallDepth depth(call_depth);
+        ++method.stats.invocations;
+        return InvokeDexWasm(method, receiver, args);
+      }
+#endif
+      if (!method.compiled && !ShouldPromoteOnInvoke(method)) {
         CallDepth depth(call_depth);
         ++method.stats.invocations;
         ++method.stats.interpreted;
@@ -455,6 +498,12 @@ struct Runtime {
     return result;
   }
   Value InvokeSlow(Method& method, Object* receiver, std::span<const Value> args);
+  bool ShouldPromoteOnInvoke(const Method& method) const {
+#ifdef __EMSCRIPTEN__
+    if (UsesDexWasmJit()) return ShouldPromoteDex(method, method.stats.invocations + 1);
+#endif
+    return method.stats.invocations + 1 == options.hotness_threshold && options.install_wasm;
+  }
   [[gnu::always_inline]] Value Interpret(Method& method, Object* receiver, std::span<const Value> args,
                                         std::span<const SuspendedFrame> suspended = {}) {
     if (BootProfile::active) [[unlikely]] return InterpretProfiled(method, receiver, args, suspended);
@@ -464,6 +513,9 @@ struct Runtime {
                           std::span<const SuspendedFrame> suspended);
   Value InterpretCode(Method& method, Object* receiver, std::span<const Value> args,
                       std::span<const SuspendedFrame> suspended);
+  MethodCodeCache& GetCodeCache(Method& method);
+  Value InterpretFrame(Method& method, ShadowFrame& frame, uint32_t& pc,
+                       std::span<const SuspendedFrame> suspended, bool entry_checkpoint = true);
   Value ResumeSuspendedLoop(std::span<const SuspendedFrame> frames);
   Value DispatchMainMessage(Object& looper, Value now);
   [[noreturn]] void SuspendMainLooper();
@@ -548,6 +600,15 @@ struct Runtime {
   std::unique_ptr<GuestNativeLibraries> guest_native;
   std::function<void(std::string_view)> guest_library_observer;
   std::unique_ptr<DirectArrays> direct_arrays;
+  DirectArrays& GetDirectArrays() {
+    if (!direct_arrays) {
+      direct_arrays = std::make_unique<DirectArrays>();
+#ifdef __EMSCRIPTEN__
+      jit_has_direct_arrays = 1;
+#endif
+    }
+    return *direct_arrays;
+  }
   struct GuestFile {
     std::vector<uint8_t> bytes;
     int64_t last_modified;
@@ -634,8 +695,36 @@ struct Runtime {
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
+  bool HasForegroundBudget() const {
+    bool bounded = worker_deadline != std::chrono::steady_clock::time_point::max();
+#ifdef __EMSCRIPTEN__
+    bounded |= !active_worker && foreground_message_deadline.has_value();
+    bounded |= options.browser_worker_scheduling && attached_native_callbacks;
+#endif
+    return bounded;
+  }
 #ifdef __EMSCRIPTEN__
   void CheckpointNativeProgress();
+  static constexpr uint32_t kMaxDexWasmMethods = 2048;
+  static constexpr uint32_t kMaxDexWasmRegisters = 256;
+  static constexpr uint32_t kMaxDexWasmCodeUnits = 4096;
+  bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
+  bool ShouldPromoteDex(const Method& method, uint64_t invocations) const {
+    return !method.jit_attempted && tier1.compilations < kMaxDexWasmMethods &&
+        invocations + method.jit_loop_credit >= (options.hotness_threshold ? options.hotness_threshold : 64);
+  }
+  void PromoteDexWasm(Method& method);
+  Value InvokeDexWasm(Method& method, Object* receiver, std::span<const Value> args);
+  Value ResumeDexWasmFast(Method& method, bool checkpoint);
+  void ReleaseDexWasm();
+  std::exception_ptr jit_unwind;
+  bool jit_managed_exception = false;
+  uint32_t jit_dispatch_slot = 0;
+  uint32_t jit_throw_pc = 0;
+  uint32_t jit_has_direct_arrays = 0;
+  // Fast entries do not call out or recurse. On a side exit the interpreter
+  // copies this register file before running any managed code.
+  std::unique_ptr<std::array<Value, kMaxDexWasmRegisters + 2>> jit_fast_slots;
 #endif
   struct MonitorWait {
     Object& monitor;

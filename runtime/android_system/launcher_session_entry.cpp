@@ -356,7 +356,11 @@ struct InstalledApp {
 };
 
 struct LauncherRuntime {
-    Vm vm{wa::interp::Options{.gc_interval = kGcInterval, .verify_dex = WA_VERIFY_LAUNCHER_DEX,
+    Vm vm{wa::interp::Options{.gc_interval = kGcInterval,
+#ifdef __EMSCRIPTEN__
+                              .wasm_jit = true,
+#endif
+                              .verify_dex = WA_VERIFY_LAUNCHER_DEX,
                               .capture_exception_stack = true}};
     wa::ui_jni::UiBridge ui;
     SystemUi system_ui{vm};

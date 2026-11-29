@@ -87,11 +87,20 @@ Runtime::Runtime(Options opts)
   InstallBootClasses();
 }
 
-Runtime::~Runtime() { ReleaseGuestNativeSource(); }
+Runtime::~Runtime() {
+  // JNI_OnUnload can still call Java methods through the JIT.
+  ReleaseGuestNativeSource();
+#ifdef __EMSCRIPTEN__
+  ReleaseDexWasm();
+#endif
+}
 
 void Runtime::ReleaseGuestNativeSource() noexcept {
   if (guest_native) guest_native->Shutdown();
   direct_arrays.reset();
+#ifdef __EMSCRIPTEN__
+  jit_has_direct_arrays = 0;
+#endif
   guest_native.reset();
   guest_native_factory = nullptr;
   guest_native_source = nullptr;
@@ -133,8 +142,13 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   MonitorGuard monitor_guard{*this, monitor};
 
   ++method.stats.invocations;
-  if (method.stats.invocations == options.hotness_threshold &&
-      (options.wasm_leaf_jit || options.install_wasm)) Promote(method);
+#ifdef __EMSCRIPTEN__
+  if (UsesDexWasmJit()) {
+    if (ShouldPromoteDex(method, method.stats.invocations)) PromoteDexWasm(method);
+    if (method.jit_slot) return InvokeDexWasm(method, receiver, args);
+  }
+#endif
+  if (method.stats.invocations == options.hotness_threshold && options.install_wasm) Promote(method);
   if (method.compiled) return InvokeCompiled(method, receiver, args);
   Value result;
   if (method.IsNative()) {
@@ -864,13 +878,14 @@ Object* Runtime::NewArray(Class& cls, int32_t length) {
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
   }
+  array->SyncJitElements();
   return array;
 }
 
 Object* Runtime::NewString(std::u16string text) {
   if (!string_class) string_class = &linker.Resolve("Ljava/lang/String;");
   Object* string = heap.Allocate(*this, *string_class);
-  string->text = std::move(text);
+  string->SetText(std::move(text));
   return string;
 }
 
@@ -968,8 +983,7 @@ Object* Runtime::NewNonMovableArray(Class& cls, int32_t length) {
     auto* libraries = NativeLibraries();
     auto memory = libraries ? libraries->AllocateMemory(bytes) : std::make_unique<OwnedDirectMemory>(bytes);
     if (!memory) Fail("Ljava/lang/OutOfMemoryError;");
-    if (!direct_arrays) direct_arrays = std::make_unique<DirectArrays>();
-    direct_arrays->emplace(array, std::move(memory));
+    GetDirectArrays().emplace(array, std::move(memory));
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
   }
@@ -1012,10 +1026,9 @@ Object* Runtime::NewDirectBuffer(int32_t capacity, std::unique_ptr<DirectBufferM
   if (capacity < 0) Fail("Ljava/lang/IllegalArgumentException;", "Negative direct buffer capacity");
   if (!linker.HasClass("Ljava/nio/HeapByteBuffer;")) Fail("Ljava/lang/UnsupportedOperationException;", "Direct buffer");
   if (!memory) memory = std::make_unique<OwnedDirectMemory>(capacity);
-  if (!direct_arrays) direct_arrays = std::make_unique<DirectArrays>();
   RootScope roots(*this);
   auto* array = roots.Hold(heap.Allocate(*this, linker.Resolve("[B")));
-  direct_arrays->emplace(array, std::move(memory));
+  GetDirectArrays().emplace(array, std::move(memory));
   auto& cls = linker.Resolve("Ljava/nio/HeapByteBuffer;");
   auto& ctor = linker.FindMethod(cls, "<init>", "([BI)V", false);
   const Value args[]{Value::Ref(array), Value::Int(capacity)};
@@ -1038,7 +1051,7 @@ std::optional<DirectBufferView> Runtime::DirectBuffer(Object* buffer) {
 
 Object* Runtime::MakeException(std::string_view type, std::string_view message) {
   Object* object = heap.Allocate(*this, linker.Resolve(type));
-  object->text = DecodeUtf8(message);
+  object->SetText(DecodeUtf8(message));
   return object;
 }
 

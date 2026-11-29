@@ -33,7 +33,7 @@ Object* GcHeap::Allocate(Runtime& runtime, Class& cls) {
     }
   }
   Object* object = free_;
-  object->fields.resize(cls.instance_slots);
+  object->ResizeFields(cls.instance_slots);
   free_ = object->next_free;
   object->next_free = nullptr;
   object->type = &cls;

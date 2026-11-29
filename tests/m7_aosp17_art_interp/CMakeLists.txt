@@ -122,3 +122,37 @@ else()
     endif()
     add_test(NAME test_aosp17_art_interp COMMAND test_aosp17_art_interp "${pm_dex}" "${bridge_dex}" ${apks})
 endif()
+
+if(EMSCRIPTEN AND TARGET aosp17_upstream_framework)
+    set(jit_out "${out}/dex-wasm-jit")
+    set(jit_peer "${jit_out}/peer/classes.dex")
+    set(jit_probe "${jit_out}/probe/classes.dex")
+    set(jit_sources "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmPeer.java"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmProbe.java")
+    add_custom_command(OUTPUT "${jit_peer}" "${jit_probe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${jit_out}/peer" "${jit_out}/probe"
+        COMMAND "${WA_JAVAC_EXECUTABLE}" --release 17 -encoding UTF-8 -d "${jit_out}/peer-classes"
+            "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmPeer.java"
+        COMMAND "${WA_JAR_EXECUTABLE}" cf "${jit_out}/peer.jar" -C "${jit_out}/peer-classes" .
+        COMMAND "${WA_D8_EXECUTABLE}" --release --min-api 26 --lib "${WA_ANDROID_JAR}"
+            --output "${jit_out}/peer" "${jit_out}/peer.jar"
+        COMMAND "${WA_JAVAC_EXECUTABLE}" --release 17 -encoding UTF-8 -d "${jit_out}/probe-classes"
+            -classpath "${jit_out}/peer.jar" "${CMAKE_CURRENT_SOURCE_DIR}/DexWasmProbe.java"
+        COMMAND "${WA_JAR_EXECUTABLE}" cf "${jit_out}/probe.jar" -C "${jit_out}/probe-classes" .
+        COMMAND "${WA_D8_EXECUTABLE}" --release --min-api 26 --lib "${WA_ANDROID_JAR}"
+            --classpath "${jit_out}/peer.jar" --output "${jit_out}/probe" "${jit_out}/probe.jar"
+        DEPENDS ${jit_sources} "${WA_JAVAC_EXECUTABLE}" "${WA_D8_EXECUTABLE}" "${WA_ANDROID_JAR}"
+        VERBATIM)
+    add_custom_target(dex_wasm_jit_fixtures DEPENDS "${jit_peer}" "${jit_probe}")
+    get_target_property(jit_framework aosp17_upstream_framework WA_FRAMEWORK_DEX)
+    get_target_property(jit_fallback aosp17_framework_core WA_FRAMEWORK_DEX)
+    add_executable(test_dex_wasm_jit test_dex_wasm_jit.cpp)
+    add_dependencies(test_dex_wasm_jit dex_wasm_jit_fixtures aosp17_framework_core)
+    target_link_libraries(test_dex_wasm_jit PRIVATE aosp17_art_interp)
+    set_target_properties(test_dex_wasm_jit PROPERTIES SUFFIX ".js")
+    target_link_options(test_dex_wasm_jit PRIVATE -sENVIRONMENT=node -sNODERAWFS=1
+        -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152)
+    add_test(NAME test_dex_wasm_jit COMMAND "${WA_NODE_EXECUTABLE}" "$<TARGET_FILE:test_dex_wasm_jit>"
+        "${jit_framework}" "${jit_fallback}" "${jit_peer}" "${jit_probe}")
+    set_tests_properties(test_dex_wasm_jit PROPERTIES TIMEOUT 60)
+endif()

@@ -1,4 +1,4 @@
-#include "runtime_internal.h"
+#include "dex_execution.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,91 +31,6 @@ using I = art::Instruction;
 using art::interpreter::SafeAdd;
 using art::interpreter::SafeMul;
 using art::interpreter::SafeSub;
-
-std::span<Value> ReserveRegisters(Runtime& runtime, size_t count, std::vector<Value>& overflow) {
-  if (count > runtime.frame_registers.size() - runtime.register_top) {
-    overflow.resize(count);
-    return overflow;
-  }
-  auto* base = runtime.frame_registers.data() + runtime.register_top;
-  runtime.register_top += count;
-  return {base, count};
-}
-
-class ShadowFrame {
- public:
-  ShadowFrame(Runtime& runtime, size_t registers, Class& declaring_class)
-      : saved_top_(runtime.register_top), slots_(ReserveRegisters(runtime, registers + 2, overflow_)),
-        registers_(registers), roots_(runtime, slots_) {
-    roots_.declaring_class = &declaring_class;
-  }
-
-  ~ShadowFrame() {
-    for (Value monitor : roots_.values) roots_.runtime.UnwindFrameMonitor(*monitor.ref());
-    roots_.runtime.register_top = saved_top_;
-  }
-
-  Value& Reg(size_t i) { return slots_[i]; }
-
-  Value Wide(size_t i) {
-    CheckWide(i);
-    return Value::Bits(Reg(i).bits() | (Reg(i + 1).bits() << 32));
-  }
-
-  void SetWide(size_t i, Value value) {
-    CheckWide(i);
-    Reg(i) = Value::Bits(static_cast<uint32_t>(value.bits()));
-    Reg(i + 1) = Value::Bits(value.bits() >> 32);
-  }
-
-  [[gnu::always_inline]] Value Read(size_t i, char type) {
-    if (type == 'I' || type == 'F') return Value::Int(Reg(i).i());
-    return IsWide(type) ? Wide(i) : Normalize(Reg(i), type);
-  }
-  [[gnu::always_inline]] void Write(size_t i, Value value, char type) {
-    if (type == 'I' || type == 'F') Reg(i) = Value::Int(value.i());
-    else if (IsWide(type)) SetWide(i, value);
-    else Reg(i) = Normalize(value, type);
-  }
-
-  Value& Result() { return slots_[registers_]; }
-  Value& Caught() { return slots_[registers_ + 1]; }
-  const RootScope& Roots() const { return roots_; }
-  void Restore(std::span<const Value> saved) { std::copy(saved.begin(), saved.end(), slots_.begin()); }
-
-  void EnterMonitor(Object& object) {
-    roots_.runtime.EnterMonitor(object, 0);
-    roots_.Hold(&object);
-  }
-
-  void RestoreMonitor(Object& object, bool reacquire) {
-    if (reacquire) roots_.runtime.EnterMonitor(object, std::nullopt);
-    roots_.Hold(&object);
-  }
-
-  void ExitMonitor(Object& object) {
-    for (auto it = roots_.values.end(); it != roots_.values.begin();) {
-      if ((--it)->ref() == &object) {
-        roots_.runtime.ExitMonitor(object);
-        roots_.values.erase(it);
-        return;
-      }
-    }
-    roots_.runtime.Fail("Ljava/lang/IllegalMonitorStateException;");
-  }
-
- private:
-  void CheckWide(size_t i) {
-    // Field and array component types are resolved from the object at runtime.
-    if (i + 1 >= registers_) roots_.runtime.Fail("Ljava/lang/VerifyError;", "Invalid wide register");
-  }
-
-  size_t saved_top_;
-  std::vector<Value> overflow_;
-  std::span<Value> slots_;
-  size_t registers_;
-  RootScope roots_;
-};
 
 enum class Binary { Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr, Ushr };
 
@@ -460,7 +375,148 @@ void FieldInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
   else f.Write(reg, *storage, field.value_type);
 }
 
-bool FindHandler(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
+void ArrayInstruction(Runtime& runtime, ShadowFrame& f, const I& insn, uint8_t op) {
+  Object& array = runtime.NonNull(f.Reg(insn.VRegB_23x()).ref());
+  const auto index = f.Reg(insn.VRegC_23x()).i();
+  if (!array.type->IsArray()) runtime.Fail("Ljava/lang/VerifyError;", "Expected an array");
+  const char component = array.type->component->kind;
+  if (op >= I::APUT) {
+    runtime.StoreArrayElement(array, index, f.Read(insn.VRegA_23x(), component));
+  } else {
+    // Direct byte buffers keep their bytes outside the ordinary array slots.
+    const Value value = static_cast<size_t>(index) < array.elements.size()
+        ? array.elements[index] : runtime.ArrayElement(array, index);
+    f.Write(insn.VRegA_23x(), value, component);
+  }
+}
+
+bool HasMoveResultAt(const art::CodeItemDataAccessor& code, uint32_t next) {
+  if (next >= code.InsnsSizeInCodeUnits()) return false;
+  const uint8_t opcode = static_cast<uint8_t>(code.Insns()[next]);
+  return opcode >= I::MOVE_RESULT && opcode <= I::MOVE_RESULT_OBJECT;
+}
+
+Class& ResolveType(Runtime& runtime, const art::DexFile& dex, uint16_t index, MemberCache* member) {
+  if (member && member->resolved) return *static_cast<Class*>(member->resolved);
+  if (index >= dex.NumTypeIds()) runtime.Fail("Ljava/lang/VerifyError;", "Bad DEX type index");
+  Class& cls = runtime.linker.Resolve(dex.GetTypeDescriptorView(art::dex::TypeIndex(index)));
+  if (member) member->resolved = &cls;
+  return cls;
+}
+
+Value ResolveString(Runtime& runtime, const art::DexFile& dex, uint32_t index, MemberCache* member) {
+  if (member && member->resolved) return Value::Ref(static_cast<Object*>(member->resolved));
+  if (index >= dex.NumStringIds()) runtime.Fail("Ljava/lang/VerifyError;", "Bad DEX string index");
+  Object* result = runtime.InternLiteral(DecodeUtf8(dex.GetStringData(art::dex::StringIndex(index))));
+  if (member) member->resolved = result;
+  return Value::Ref(result);
+}
+
+void ExecuteObjectInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
+                              const art::CodeItemDataAccessor& code, uint32_t pc, const I& insn,
+                              MemberCache* member) {
+  switch (insn.Opcode()) {
+    case I::CONST_STRING: f.Reg(insn.VRegA_21c()) = ResolveString(runtime, dex, insn.VRegB_21c(), member); break;
+    case I::CONST_STRING_JUMBO: f.Reg(insn.VRegA_31c()) = ResolveString(runtime, dex, insn.VRegB_31c(), member); break;
+    case I::CONST_CLASS: f.Reg(insn.VRegA_21c()) = Value::Ref(runtime.ClassObject(ResolveType(runtime, dex, insn.VRegB_21c(), member))); break;
+
+    case I::MONITOR_ENTER: f.EnterMonitor(runtime.NonNull(f.Reg(insn.VRegA_11x()).ref())); break;
+    case I::MONITOR_EXIT: f.ExitMonitor(runtime.NonNull(f.Reg(insn.VRegA_11x()).ref())); break;
+    case I::CHECK_CAST: {
+      Class& target = ResolveType(runtime, dex, insn.VRegB_21c(), member);
+      Object* object = f.Reg(insn.VRegA_21c()).ref();
+      if (object && !runtime.linker.IsAssignable(target, *object->type)) {
+        runtime.Fail("Ljava/lang/ClassCastException;", object->type->descriptor + " cannot be cast to " + target.descriptor);
+      }
+      break;
+    }
+    case I::INSTANCE_OF: {
+      Class& target = ResolveType(runtime, dex, insn.VRegC_22c(), member);
+      Object* object = f.Reg(insn.VRegB_22c()).ref();
+      f.Reg(insn.VRegA_22c()) = Value::Int(object && runtime.linker.IsAssignable(target, *object->type));
+      break;
+    }
+    case I::ARRAY_LENGTH: {
+      Object& array = runtime.NonNull(f.Reg(insn.VRegB_12x()).ref());
+      if (!array.type->IsArray()) runtime.Fail("Ljava/lang/VerifyError;", "Expected an array");
+      const auto length = runtime.direct_arrays ? runtime.ArrayLength(array) : array.elements.size();
+      f.Reg(insn.VRegA_12x()) = Value::Int(length);
+      break;
+    }
+    case I::NEW_INSTANCE: {
+      Class& cls = ResolveType(runtime, dex, insn.VRegB_21c(), member);
+      if (cls.IsArray() || cls.IsPrimitive() || (cls.flags & (art::kAccAbstract | art::kAccInterface))) {
+        runtime.Fail("Ljava/lang/InstantiationError;", cls.descriptor);
+      }
+      runtime.linker.Initialize(cls);
+      f.Reg(insn.VRegA_21c()) = Value::Ref(runtime.heap.Allocate(runtime, cls));
+      break;
+    }
+    case I::NEW_ARRAY:
+      f.Reg(insn.VRegA_22c()) = Value::Ref(runtime.NewArray(ResolveType(runtime, dex, insn.VRegC_22c(), member), f.Reg(insn.VRegB_22c()).i()));
+      break;
+    case I::FILLED_NEW_ARRAY:
+    case I::FILLED_NEW_ARRAY_RANGE: {
+      const bool range = insn.Opcode() == I::FILLED_NEW_ARRAY_RANGE;
+      const InvokeRegisters registers(insn, range);
+      if (!range && registers.size() > I::kMaxVarArgRegs) runtime.Fail("Ljava/lang/VerifyError;", "Invalid filled array count");
+      auto* array = runtime.NewArray(ResolveType(runtime, dex, range ? insn.VRegB_3rc() : insn.VRegB_35c(), member), registers.size());
+      f.Result() = Value::Ref(array);
+      const char component = array->type->component->descriptor.front();
+      if (IsWide(component)) runtime.Fail("Ljava/lang/VerifyError;", "Wide filled-new-array component");
+      for (size_t i = 0; i < registers.size(); ++i) runtime.StoreArrayElement(*array, i, f.Read(registers[i], component));
+      if (!HasMoveResultAt(code, pc + insn.SizeInCodeUnits())) f.Result() = {};
+      break;
+    }
+    case I::FILL_ARRAY_DATA:
+      FillArray(runtime, runtime.NonNull(f.Reg(insn.VRegA_31t()).ref()),
+                PayloadAt(runtime, code, pc + insn.VRegB_31t(), I::kArrayDataSignature));
+      break;
+    case I::THROW: runtime.Throw(f.Reg(insn.VRegA_11x()).ref());
+    default: std::unreachable();
+  }
+}
+
+InvokeCache* CachedInvoke(Runtime& runtime, MethodCodeCache& cache, uint32_t pc) {
+  if (!runtime.inline_caches) return nullptr;
+  return &cache.invokes[cache.site_indices[pc]];
+}
+
+void ExecuteInvoke(Runtime& runtime, ShadowFrame& frame, Method& method, const I& insn,
+                   uint32_t pc, InvokeCache* site) {
+  const auto op = insn.Opcode();
+  const auto result = site
+      ? InvokeInstruction(runtime, frame, method, insn, op, site->operands, site)
+      : InvokeInstruction(runtime, frame, method, insn, op, InvokeRegisters(insn, op >= I::INVOKE_VIRTUAL_RANGE),
+                          nullptr);
+  if (HasMoveResultAt(method.code_cache->code, pc + insn.SizeInCodeUnits())) frame.Result() = result;
+}
+
+}  // namespace
+
+void ExecuteDexOperation(Runtime& runtime, ShadowFrame& frame, Method& method, uint32_t pc) {
+  auto& cache = *method.code_cache;
+  const auto& dex = *method.owner->dex;
+  const auto& insn = cache.code.InstructionAt(pc);
+  const auto op = insn.Opcode();
+  auto* member = runtime.inline_caches && IsMemberAccess(op) ? &cache.members[cache.site_indices[pc]] : nullptr;
+  switch (op) {
+    case I::CONST_STRING ... I::THROW:
+      ExecuteObjectInstruction(runtime, frame, dex, cache.code, pc, insn, member);
+      break;
+    case I::AGET ... I::APUT_SHORT: ArrayInstruction(runtime, frame, insn, op); break;
+    case I::IGET ... I::IPUT_SHORT: FieldInstruction<false>(runtime, frame, dex, insn, op, member); break;
+    case I::SGET ... I::SPUT_SHORT: FieldInstruction<true>(runtime, frame, dex, insn, op, member); break;
+    default: std::unreachable();
+  }
+}
+
+void ExecuteDexInvoke(Runtime& runtime, ShadowFrame& frame, Method& method, uint32_t pc) {
+  auto& cache = *method.code_cache;
+  ExecuteInvoke(runtime, frame, method, cache.code.InstructionAt(pc), pc, CachedInvoke(runtime, cache, pc));
+}
+
+bool FindDexHandler(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
                  const art::CodeItemDataAccessor& code, uint32_t& pc) {
   const art::dex::TryItem* item = code.TriesSize() ? code.FindTryItem(pc) : nullptr;
   if (!item) return false;
@@ -478,6 +534,8 @@ bool FindHandler(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
   }
   return false;
 }
+
+namespace {
 
 // Match a read-only char[] scan using a bound, a register match, and two
 // constant matches. The uncommon paths stay in the interpreter.
@@ -598,6 +656,10 @@ void MethodCodeCache::VerifyRegisters(Runtime& runtime, const Method& method) {
 
 void MethodCodeCache::PrepareSites() {
   // The code-unit table holds offsets into the two compact site arrays.
+  if (sites_prepared) return;
+  members.clear();
+  invokes.clear();
+  char_array_scans.clear();
   std::vector<uint32_t> indices;
   for (uint32_t pc = 0; pc < code.InsnsSizeInCodeUnits();) {
     const I& instruction = code.InstructionAt(pc);
@@ -649,95 +711,83 @@ static BootProfile::Phase InterpreterPhase(const Method& method) {
   return InterpretCode(method, receiver, args, suspended);
 }
 
-Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const Value> args,
-                             std::span<const SuspendedFrame> suspended) {
-  const auto& dex = *method.owner->dex;
+MethodCodeCache& Runtime::GetCodeCache(Method& method) {
   if (!method.code_cache) {
-    auto cache = std::make_unique<MethodCodeCache>(dex, method.code);
+    auto cache = std::make_unique<MethodCodeCache>(*method.owner->dex, method.code);
     cache->VerifyRegisters(*this, method);
     method.code_cache = std::move(cache);
   }
-  auto& cache = *method.code_cache;
+  return *method.code_cache;
+}
+
+Object* AsciiNormalizedText(const Runtime& runtime, const MethodCodeCache& cache, std::span<const Value> args) {
   // ASCII is normalized in every Unicode form. Certificate verification
   // canonicalizes these names repeatedly on an I/O thread.
-  if (cache.normalizes_text && suspended.empty() && args[0].ref() &&
-      args[0].ref()->type == string_class && args[1].ref() &&
-      std::ranges::all_of(args[0].ref()->text, [](char16_t unit) { return unit <= 0x7f; })) {
-    return args[0];
+  if (cache.normalizes_text && args[0].ref() && args[0].ref()->type == runtime.string_class &&
+      args[1].ref() && std::ranges::all_of(args[0].ref()->text, [](char16_t unit) { return unit <= 0x7f; })) {
+    return args[0].ref();
   }
+  return nullptr;
+}
+
+Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const Value> args,
+                             std::span<const SuspendedFrame> suspended) {
+  const auto& cache = GetCodeCache(method);
+  if (suspended.empty()) {
+    if (auto* normalized = AsciiNormalizedText(*this, cache, args)) return Value::Ref(normalized);
+  }
+  ShadowFrame frame(*this, cache.code.RegistersSize(), *method.owner);
+  uint32_t pc = 0;
+  if (suspended.empty()) {
+    frame.Initialize(method, receiver, args);
+  } else {
+    pc = suspended.front().dex_pc;
+    frame.Restore(suspended.front().slots);
+    for (Value monitor : suspended.front().monitors) {
+      frame.RestoreMonitor(*monitor.ref(), active_worker && active_worker->acquire == monitor.ref());
+    }
+  }
+  ScopedDexTrace trace(*this, method, frame, pc);
+  return InterpretFrame(method, frame, pc, suspended);
+}
+
+Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
+                              std::span<const SuspendedFrame> suspended, bool entry_checkpoint) {
+  const auto& dex = *method.owner->dex;
+  auto& cache = *method.code_cache;
   const auto& code = cache.code;
   const uint32_t* indices = nullptr;
   if (inline_caches) {
     if (!cache.sites_prepared) cache.PrepareSites();
     if (!cache.site_indices.empty()) indices = cache.site_indices.data();
   }
-  ShadowFrame f(*this, code.RegistersSize(), *method.owner);
-  uint32_t pc = 0;
-  if (suspended.empty()) {
-    size_t reg = code.RegistersSize() - code.InsSize();
-    // Argument slots are initialized from the verified method signature.
-    std::fill_n(&f.Reg(0), reg, Value{});
-    f.Result() = f.Caught() = {};
-    if (!method.IsStatic()) f.Reg(reg++) = Value::Ref(receiver);
-    for (size_t i = 0; i < args.size(); ++i) {
-      const char type = method.shorty[i + 1];
-      f.Write(reg, args[i], type);
-      reg += IsWide(type) ? 2 : 1;
-    }
-  } else {
-    pc = suspended.front().dex_pc;
-    f.Restore(suspended.front().slots);
-    for (Value monitor : suspended.front().monitors) {
-      f.RestoreMonitor(*monitor.ref(), active_worker && active_worker->acquire == monitor.ref());
-    }
-  }
-  ActiveTraceFrame trace{&method, &pc, active_trace, f.Roots(), call_depth};
-  struct RestoreTrace {
-    ActiveTraceFrame*& active;
-    ActiveTraceFrame* caller;
-    ~RestoreTrace() { active = caller; }
-  } restore_trace{active_trace, active_trace};
-  active_trace = &trace;
   const auto member = [&]() -> MemberCache* {
     if (!indices) return nullptr;
     if (indices[pc] == UINT32_MAX) Fail("Ljava/lang/VerifyError;", "Invalid member instruction");
     return &cache.members[indices[pc]];
   };
-  const auto type = [&](uint16_t index) -> Class& {
-    MemberCache* entry = member();
-    if (entry && entry->resolved) return *static_cast<Class*>(entry->resolved);
-    if (index >= dex.NumTypeIds()) Fail("Ljava/lang/VerifyError;", "Bad DEX type index");
-    Class& cls = linker.Resolve(dex.GetTypeDescriptorView(art::dex::TypeIndex(index)));
-    if (entry) entry->resolved = &cls;
-    return cls;
-  };
-  const auto string = [&](uint32_t index) {
-    MemberCache* entry = member();
-    if (entry && entry->resolved) return Value::Ref(static_cast<Object*>(entry->resolved));
-    if (index >= dex.NumStringIds()) Fail("Ljava/lang/VerifyError;", "Bad DEX string index");
-    Object* result = InternLiteral(DecodeUtf8(dex.GetStringData(art::dex::StringIndex(index))));
-    if (entry) entry->resolved = result;
-    return Value::Ref(result);
-  };
   const uint16_t* insns = code.Insns();
   const uint32_t size = code.InsnsSizeInCodeUnits();
   const uint8_t* widths = cache.instruction_widths.data();
-  bool bounded = worker_deadline != std::chrono::steady_clock::time_point::max();
+  const bool bounded = HasForegroundBudget();
 #ifdef __EMSCRIPTEN__
-  bounded |= !active_worker && foreground_message_deadline.has_value();
-  bounded |= options.browser_worker_scheduling && attached_native_callbacks;
+  const bool count_hot_backedges = UsesDexWasmJit() && !method.jit_attempted;
 #endif
   const auto checkpoint = [&] {
     if (bounded && (++worker_checkpoints & 0xff) == 0) CheckForegroundBudget();
   };
   const auto branch_target = [&](int32_t offset) {
-    if (offset <= 0) checkpoint();
+    if (offset <= 0) {
+#ifdef __EMSCRIPTEN__
+      if (count_hot_backedges && !method.jit_attempted && ++method.jit_backedges == 64) {
+        method.jit_backedges = 0;
+        ++method.jit_loop_credit;
+        if (ShouldPromoteDex(method, method.stats.invocations)) PromoteDexWasm(method);
+      }
+#endif
+      checkpoint();
+    }
     return pc + offset;
-  };
-  const auto move_result_at = [insns, size](uint32_t next) {
-    if (next >= size) return false;
-    const uint8_t opcode = static_cast<uint8_t>(insns[next]);
-    return opcode >= I::MOVE_RESULT && opcode <= I::MOVE_RESULT_OBJECT;
   };
   for (;;) {
     try {
@@ -747,11 +797,11 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
           const auto result = ResumeSuspendedLoop(caller.subspan(1));
           if (!caller.front().repeat_after_child) {
             pc += widths[pc];
-            if (move_result_at(pc)) f.Result() = result;
+            if (HasMoveResultAt(code, pc)) f.Result() = result;
           }
         }
       }
-      checkpoint();
+      if (entry_checkpoint) checkpoint();
       for (;;) {
         if (pc >= size || widths[pc] == 0) Fail("Ljava/lang/VerifyError;", "Invalid DEX instruction address");
         const uint16_t* address = insns + pc;
@@ -787,63 +837,9 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
           case I::CONST_WIDE_32: f.SetWide(insn.VRegA_31i(), Value::Long(insn.VRegB_31i())); break;
           case I::CONST_WIDE: f.SetWide(insn.VRegA_51l(), Value::Bits(insn.VRegB_51l())); break;
           case I::CONST_WIDE_HIGH16: f.SetWide(insn.VRegA_21h(), Value::Bits(uint64_t{insn.VRegB_21h()} << 48)); break;
-          case I::CONST_STRING: f.Reg(insn.VRegA_21c()) = string(insn.VRegB_21c()); break;
-          case I::CONST_STRING_JUMBO: f.Reg(insn.VRegA_31c()) = string(insn.VRegB_31c()); break;
-          case I::CONST_CLASS: f.Reg(insn.VRegA_21c()) = Value::Ref(ClassObject(type(insn.VRegB_21c()))); break;
-
-          case I::MONITOR_ENTER: f.EnterMonitor(NonNull(f.Reg(insn.VRegA_11x()).ref())); break;
-          case I::MONITOR_EXIT: f.ExitMonitor(NonNull(f.Reg(insn.VRegA_11x()).ref())); break;
-          case I::CHECK_CAST: {
-            Class& target = type(insn.VRegB_21c());
-            Object* object = f.Reg(insn.VRegA_21c()).ref();
-            if (object && !linker.IsAssignable(target, *object->type)) {
-              Fail("Ljava/lang/ClassCastException;", object->type->descriptor + " cannot be cast to " + target.descriptor);
-            }
+          case I::CONST_STRING ... I::THROW:
+            ExecuteObjectInstruction(*this, f, dex, code, pc, insn, IsMemberAccess(op) ? member() : nullptr);
             break;
-          }
-          case I::INSTANCE_OF: {
-            Class& target = type(insn.VRegC_22c());
-            Object* object = f.Reg(insn.VRegB_22c()).ref();
-            f.Reg(insn.VRegA_22c()) = Value::Int(object && linker.IsAssignable(target, *object->type));
-            break;
-          }
-          case I::ARRAY_LENGTH: {
-            Object& array = NonNull(f.Reg(insn.VRegB_12x()).ref());
-            if (!array.type->IsArray()) Fail("Ljava/lang/VerifyError;", "Expected an array");
-            const auto length = direct_arrays ? ArrayLength(array) : array.elements.size();
-            f.Reg(insn.VRegA_12x()) = Value::Int(length);
-            break;
-          }
-          case I::NEW_INSTANCE: {
-            Class& cls = type(insn.VRegB_21c());
-            if (cls.IsArray() || cls.IsPrimitive() || (cls.flags & (art::kAccAbstract | art::kAccInterface))) {
-              Fail("Ljava/lang/InstantiationError;", cls.descriptor);
-            }
-            linker.Initialize(cls);
-            f.Reg(insn.VRegA_21c()) = Value::Ref(heap.Allocate(*this, cls));
-            break;
-          }
-          case I::NEW_ARRAY:
-            f.Reg(insn.VRegA_22c()) = Value::Ref(NewArray(type(insn.VRegC_22c()), f.Reg(insn.VRegB_22c()).i()));
-            break;
-          case I::FILLED_NEW_ARRAY:
-          case I::FILLED_NEW_ARRAY_RANGE: {
-            const bool range = op == I::FILLED_NEW_ARRAY_RANGE;
-            const InvokeRegisters registers(insn, range);
-            if (!range && registers.size() > I::kMaxVarArgRegs) Fail("Ljava/lang/VerifyError;", "Invalid filled array count");
-            auto* array = NewArray(type(range ? insn.VRegB_3rc() : insn.VRegB_35c()), registers.size());
-            f.Result() = Value::Ref(array);
-            const char component = array->type->component->descriptor.front();
-            if (IsWide(component)) Fail("Ljava/lang/VerifyError;", "Wide filled-new-array component");
-            for (size_t i = 0; i < registers.size(); ++i) StoreArrayElement(*array, i, f.Read(registers[i], component));
-            if (!move_result_at(next)) f.Result() = {};
-            break;
-          }
-          case I::FILL_ARRAY_DATA:
-            FillArray(*this, NonNull(f.Reg(insn.VRegA_31t()).ref()),
-                      PayloadAt(*this, code, pc + insn.VRegB_31t(), I::kArrayDataSignature));
-            break;
-          case I::THROW: Throw(f.Reg(insn.VRegA_11x()).ref());
           case I::GOTO:
             next = branch_target(insn.VRegA_10t());
             if (!cache.char_array_scans.empty()) {
@@ -880,21 +876,7 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
             if (Branch(static_cast<I::Code>(op), f.Reg(insn.VRegA_21t()), {})) next = branch_target(insn.VRegB_21t());
             break;
 
-          case I::AGET ... I::APUT_SHORT: {
-            Object& array = NonNull(f.Reg(insn.VRegB_23x()).ref());
-            const auto index = f.Reg(insn.VRegC_23x()).i();
-            if (!array.type->IsArray()) Fail("Ljava/lang/VerifyError;", "Expected an array");
-            const char component = array.type->component->kind;
-            if (op >= I::APUT) {
-              StoreArrayElement(array, index, f.Read(insn.VRegA_23x(), component));
-            } else {
-              // Direct byte buffers keep their bytes outside the ordinary array slots.
-              const Value value = static_cast<size_t>(index) < array.elements.size()
-                  ? array.elements[index] : ArrayElement(array, index);
-              f.Write(insn.VRegA_23x(), value, component);
-            }
-            break;
-          }
+          case I::AGET ... I::APUT_SHORT: ArrayInstruction(*this, f, insn, op); break;
           case I::IGET ... I::IPUT_SHORT: FieldInstruction<false>(*this, f, dex, insn, op, member()); break;
           case I::SGET ... I::SPUT_SHORT: FieldInstruction<true>(*this, f, dex, insn, op, member()); break;
           case I::INVOKE_VIRTUAL ... I::INVOKE_INTERFACE:
@@ -908,7 +890,7 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
               const InvokeRegisters registers(insn, op >= I::INVOKE_VIRTUAL_RANGE);
               result = InvokeInstruction(*this, f, method, insn, op, registers, nullptr);
             }
-            if (move_result_at(next)) f.Result() = result;
+            if (HasMoveResultAt(code, next)) f.Result() = result;
             break;
           }
           case I::NEG_INT ... I::INT_TO_SHORT: Unary(f, insn); break;
@@ -935,7 +917,7 @@ Value Runtime::InterpretCode(Method& method, Object* receiver, std::span<const V
     } catch (const ManagedException&) {
       if (options.capture_exception_stack) AppendExceptionFrame(method, pc);
       f.Result() = {};
-      if (!FindHandler(*this, f, dex, code, pc)) throw;
+      if (!FindDexHandler(*this, f, dex, code, pc)) throw;
     }
   }
 }

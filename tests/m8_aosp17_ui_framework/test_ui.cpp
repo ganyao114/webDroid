@@ -519,9 +519,9 @@ void VerifyManagedInitialization(const char* upstream, const char* framework, co
             "Resuming a superclass initializer publishes its result once and resumes both readers");
 }
 
-void VerifyLeafTier(const char* upstream, const char* framework, const char* apk) {
+void VerifyDexWasmTier(const char* upstream, const char* framework, const char* apk) {
     constexpr auto probe = "Lorg/wasmandroid/uismoke/Tier1Probe;";
-    Vm vm({.gc_interval = 7, .hotness_threshold = 4, .wasm_leaf_jit = true,
+    Vm vm({.gc_interval = 7, .hotness_threshold = 4, .wasm_jit = true,
            .browser_worker_scheduling = true});
     try {
         vm.LoadDexFile(upstream);
@@ -535,7 +535,7 @@ void VerifyLeafTier(const char* upstream, const char* framework, const char* apk
             Require(vm.CallStatic(probe, "floatLeaf", "(FD)F", floats).f() == -4.75f,
                     "The compiled leaf preserves floating-point argument and result types");
             Require(vm.CallStatic(probe, "verify", "()I").i() == 1,
-                    "Virtual and interface calls retain reference identity and synchronized fallback handles exceptions");
+                    "Virtual and interface calls retain reference identity and compiled synchronized code handles exceptions");
             vm.Collect();
         }
         for (const auto& [name, signature] : {std::pair{"scalar", "(JI)J"}, std::pair{"floatLeaf", "(FD)F"}}) {
@@ -543,7 +543,7 @@ void VerifyLeafTier(const char* upstream, const char* framework, const char* apk
         }
         Require(vm.GetLinkedVirtualMethodStats(probe, "select", "(Ljava/lang/Object;I)Ljava/lang/Object;").tier1_hits > 0,
                 "Expected Wasm instance leaf execution");
-        Require(vm.GetMethodStats(probe, "divide", "(I)I").tier1_hits == 0, "Synchronized code stays in Tier 0");
+        Require(vm.GetMethodStats(probe, "divide", "(I)I").tier1_hits > 0, "Expected synchronized Wasm execution");
         vm.CallStatic(probe, "startWorker", "()V");
         vm.PumpManagedWorkers(std::chrono::milliseconds(1));
         Require(vm.CallStatic(probe, "workerResult", "()I").i() == 0, "Managed loop yields at its deadline");
@@ -552,7 +552,7 @@ void VerifyLeafTier(const char* upstream, const char* framework, const char* apk
         Require(vm.CallStatic(probe, "workerResult", "()I").i() == 1'409'965'408,
                 "Managed loop resumes without repeating compiled calls or updates");
     } catch (const wa::interp::ManagedException&) {
-        throw std::runtime_error("Wasm leaf test: " + vm.ExceptionSummary());
+        throw std::runtime_error("DEX Wasm test: " + vm.ExceptionSummary());
     }
 }
 #endif
@@ -984,7 +984,7 @@ int main(int argc, char** argv) {
     try {
 #ifdef __EMSCRIPTEN__
         VerifyManagedInitialization(argv[1], argv[2], argv[3]);
-        VerifyLeafTier(argv[1], argv[2], argv[3]);
+        VerifyDexWasmTier(argv[1], argv[2], argv[3]);
 #endif
         VerifyProcessExit(argv[1], argv[2], argv[3]);
         Run(vm, argv[1], argv[2], argv[3], argv[4]);

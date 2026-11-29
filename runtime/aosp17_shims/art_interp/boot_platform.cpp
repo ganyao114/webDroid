@@ -1344,7 +1344,7 @@ void InstallSystem(Runtime& vm) {
         vm.linker.Resolve(charset.descriptor);
         for (size_t i = 0; i < fields.size(); ++i) {
           auto* encoding = vm.heap.Allocate(vm, charset);
-          encoding->text = names[i];
+          encoding->SetText(names[i]);
           standard.field_order[i]->value = Value::Ref(encoding);
         }
         return Value{};
