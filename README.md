@@ -31,7 +31,7 @@ Browser-native **Android 17 (`android-17.0.0_r1`)** runtime running inside stand
 
 To build locally, provide the following external dependencies (ignored by `.gitignore`):
 - `third_party/aosp17/`: Read-only AOSP `android-17.0.0_r1` repositories (frameworks, system, art, packages/apps/Launcher3, Settings, packages/modules/Connectivity, packages/providers/MediaProvider, etc.).
-- `SVM_SOURCE_DIR`: SwiftVM source tree (`-DSVM_SOURCE_DIR=/path/to/SwiftVM`).
+- CMake uses `build-host/swiftvm-dev` for SwiftVM when present and fetches the pinned upstream revision otherwise. Set `-DSVM_SOURCE_DIR=/path/to/SwiftVM` to use a specific checkout.
 - Android SDK (API 36 `aapt2`/`d8`/`android.jar`), Android NDK (e.g., NDK 29), JDK 17+, Emscripten SDK, Node.js 22+, and Google Chrome (for CDP E2E tests).
 
 ## Build & Test

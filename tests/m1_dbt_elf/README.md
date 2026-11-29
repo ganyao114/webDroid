@@ -17,9 +17,8 @@ cmake --build ../wa-build-w2-wasm
 ctest --test-dir ../wa-build-w2-wasm --output-on-failure
 ```
 
-`SVM_SOURCE_DIR`, `WA_ANDROID_NDK_BIN`, and `WA_NODE_EXECUTABLE` select the source tree and tools.
-`SvmEmbed.cmake` applies the standalone SoftMMU patch to copies of the SwiftVM emitter under each
-build directory.
+`WA_ANDROID_NDK_BIN` and `WA_NODE_EXECUTABLE` select the build tools. The SwiftVM emitter builds
+directly from the pinned upstream source. Set `SVM_SOURCE_DIR` to reuse an existing checkout.
 
 ## Runtime integration
 

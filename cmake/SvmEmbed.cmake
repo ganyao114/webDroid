@@ -1,110 +1,22 @@
 include_guard(GLOBAL)
 
 if(NOT DEFINED SVM_SOURCE_DIR)
-    set(SVM_SOURCE_DIR "/Volumes/Data2/SwiftVM-submit-20261104" CACHE PATH
-        "Read-only SwiftVM source tree")
+    if(IS_DIRECTORY "${CMAKE_SOURCE_DIR}/build-host/swiftvm-dev")
+        set(SVM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/build-host/swiftvm-dev")
+    else()
+        include(FetchContent)
+        # Populate SwiftVM for the portable targets declared below.
+        FetchContent_Declare(wa_swiftvm
+            GIT_REPOSITORY https://github.com/ganyao114/SwiftVM.git
+            GIT_TAG f1b50bb160d0ca7b8264c9d0186606509c2d4c1e
+            GIT_SUBMODULES_RECURSE TRUE
+            SOURCE_SUBDIR source/runtime)
+        FetchContent_MakeAvailable(wa_swiftvm)
+        set(SVM_SOURCE_DIR "${wa_swiftvm_SOURCE_DIR}")
+    endif()
 endif()
 
-function(_wa_apply_swiftvm_patch staging patch)
-    find_program(WA_SWIFTVM_PATCH_EXECUTABLE patch REQUIRED)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch}")
-    execute_process(COMMAND "${WA_SWIFTVM_PATCH_EXECUTABLE}" -p1 -f -F 0 -s
-        WORKING_DIRECTORY "${staging}" INPUT_FILE "${patch}"
-        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
-    if(NOT status STREQUAL "0")
-        message(FATAL_ERROR "Cannot apply SwiftVM overlay ${patch}\n${output}${error}")
-    endif()
-endfunction()
-
-# Keep the patched emitter and its public headers together in the build tree.
-function(_wa_swiftvm_wasm_overlay source binary)
-    set(backend "${source}/runtime/backend/wasm")
-    set(patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_wasm_softmmu.patch")
-    set(overlay "${binary}/source/runtime/backend/wasm")
-    set(staging "${binary}/wasm-stage")
-    file(MAKE_DIRECTORY "${staging}")
-    get_target_property(sources svm_wasm SOURCES)
-    file(GLOB headers CONFIGURE_DEPENDS "${backend}/*.h")
-    set(files)
-    set(overlaid_sources)
-    foreach(original IN LISTS sources headers)
-        get_filename_component(file "${original}" NAME)
-        configure_file("${original}" "${staging}/${file}" COPYONLY)
-        list(APPEND files "${file}")
-        if(original IN_LIST sources)
-            list(APPEND overlaid_sources "${overlay}/${file}")
-        endif()
-    endforeach()
-    _wa_apply_swiftvm_patch("${staging}" "${patch}")
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_wasm_arm64_fp.patch")
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_wasm_arm64_exclusive.patch")
-    foreach(file IN LISTS files)
-        configure_file("${staging}/${file}" "${overlay}/${file}" COPYONLY)
-    endforeach()
-    set_property(TARGET svm_wasm PROPERTY SOURCES "${overlaid_sources}")
-    target_include_directories(svm_wasm BEFORE PUBLIC "${binary}/source")
-endfunction()
-
-function(_wa_swiftvm_vector_crypto_overlay source binary)
-    set(crypto "${source}/runtime/arch/x86")
-    set(staging "${binary}/vector-crypto-stage")
-    set(overlay "${binary}/source/runtime/arch/x86/vector_crypto.cpp")
-    set(patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_vector_crypto.patch")
-    configure_file("${crypto}/vector_crypto.cpp" "${staging}/vector_crypto.cpp" COPYONLY)
-    _wa_apply_swiftvm_patch("${staging}" "${patch}")
-    configure_file("${staging}/vector_crypto.cpp" "${overlay}" COPYONLY)
-    target_sources(svm_ir_direct PRIVATE "${overlay}")
-    target_include_directories(svm_ir_direct PRIVATE "${crypto}")
-endfunction()
-
-function(_wa_swiftvm_arm64_overlay source binary)
-    set(frontend "${source}/runtime/frontend/arm64")
-    set(staging "${binary}/arm64-frontend-stage")
-    set(overlay "${binary}/source/runtime/frontend/arm64")
-    set(patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_aes.patch")
-    file(GLOB headers CONFIGURE_DEPENDS "${frontend}/*.h" "${frontend}/*.inc")
-    get_target_property(sources svm_arm64_ir SOURCES)
-    set(files)
-    set(overlaid_sources)
-    foreach(original IN LISTS headers sources)
-        get_filename_component(file "${original}" NAME)
-        configure_file("${original}" "${staging}/${file}" COPYONLY)
-        list(APPEND files "${file}")
-        if(original IN_LIST sources)
-            list(APPEND overlaid_sources "${overlay}/${file}")
-        endif()
-    endforeach()
-    _wa_apply_swiftvm_patch("${staging}" "${patch}")
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_flags.patch")
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_wasm_fp.patch")
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/svm_arm64_wasm_exclusive.patch")
-    foreach(file IN LISTS files)
-        configure_file("${staging}/${file}" "${overlay}/${file}" COPYONLY)
-    endforeach()
-    set_property(TARGET svm_arm64_ir PROPERTY SOURCES "${overlaid_sources}")
-endfunction()
-
-function(_wa_swiftvm_arm64_numeric_overlay source binary file patch)
-    set(numeric "${source}/runtime/arch/arm64")
-    set(staging "${binary}/arm64-numeric-stage")
-    set(original "${numeric}/${file}")
-    set(overlay "${binary}/source/runtime/arch/arm64/${file}")
-    configure_file("${original}" "${staging}/${file}" COPYONLY)
-    _wa_apply_swiftvm_patch("${staging}"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/linker_ffi/${patch}")
-    configure_file("${staging}/${file}" "${overlay}" COPYONLY)
-    get_target_property(sources svm_arm64_numeric SOURCES)
-    list(REMOVE_ITEM sources "${original}")
-    set_property(TARGET svm_arm64_numeric PROPERTY SOURCES "${sources};${overlay}")
-    set_property(SOURCE "${overlay}" APPEND PROPERTY INCLUDE_DIRECTORIES "${numeric}")
-endfunction()
-
-# Import source lists without configuring SwiftVM's execution owners and tools.
+# Import the source lists for SwiftVM's portable targets.
 function(_wa_embed_swiftvm)
     set(source "${SVM_SOURCE_DIR}/source")
     set(externals "${source}/runtime/externals")
@@ -172,21 +84,18 @@ function(_wa_embed_swiftvm)
     target_link_libraries(svm_arm64_numeric PRIVATE svm_softfloat_ext80 svm_vixl_exact)
     target_compile_definitions(svm_arm64_numeric PRIVATE LITTLEENDIAN=1 SOFTFLOAT_FAST_INT64=1
         SOFTFLOAT_BUILTIN_CLZ=1 FEXCORE_PRESERVE_ALL_ATTR= FEXCORE_HAS_PRESERVE_ALL_ATTR=0)
-    _wa_swiftvm_arm64_numeric_overlay("${source}" "${binary}" fp_scalar.cpp svm_arm64_fused_fp.patch)
-    _wa_swiftvm_arm64_numeric_overlay("${source}" "${binary}" simd_numeric.cpp svm_arm64_crc32.patch)
     target_link_libraries(svm_arm32_numeric PUBLIC svm_arm64_numeric)
     target_link_libraries(svm_aarch64_decode PUBLIC svm_vixl_exact)
 
     target_compile_definitions(svm_ir_direct PRIVATE SVM_EMBEDDED_ARM32=1)
-    _wa_swiftvm_vector_crypto_overlay("${source}" "${binary}")
+    target_sources(svm_ir_direct PRIVATE "${source}/runtime/arch/x86/vector_crypto.cpp")
+    target_include_directories(svm_ir_direct PRIVATE "${source}/runtime/arch/x86")
     target_link_libraries(svm_ir_direct PUBLIC svm_ir PRIVATE svm_arm64_numeric)
     target_link_libraries(svm_arm32_ir PUBLIC svm_ir PRIVATE svm_ir_direct svm_arm32_numeric)
     target_sources(svm_arm64_ir PRIVATE "${source}/runtime/frontend/arm64/interpreter.cpp")
-    _wa_swiftvm_arm64_overlay("${source}" "${binary}")
     target_link_libraries(svm_arm64_ir PUBLIC svm_ir
         PRIVATE svm_aarch64_decode svm_ir_direct svm_arm64_numeric svm_system_query)
     target_link_libraries(svm_wasm PUBLIC svm_ir)
-    _wa_swiftvm_wasm_overlay("${source}" "${binary}")
 endfunction()
 
 _wa_embed_swiftvm()
