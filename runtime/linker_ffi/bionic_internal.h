@@ -292,6 +292,10 @@ struct BionicState {
     std::map<std::string, uint64_t, std::less<>> strings;
     std::map<std::string, uint64_t, std::less<>> environment;
     std::function<std::optional<GuestMountedFile>(std::string_view)> find_guest_file;
+#ifndef __EMSCRIPTEN__
+    std::function<std::string(std::string_view)> map_app_data_path;
+    std::function<std::string(std::string_view)> unmap_app_data_path;
+#endif
     std::function<std::optional<std::string_view>(std::string_view)> read_system_property;
     std::function<std::vector<std::string>()> list_system_properties;
     std::map<uint64_t, GuestProperty> property_handles;

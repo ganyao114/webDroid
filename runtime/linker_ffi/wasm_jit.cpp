@@ -73,6 +73,7 @@ struct ActiveJitAccess {
     softmmu::CpuAccess& memory;
     softmmu::Iotlb& tlb;
     const GuestWait* caller_wait;
+    JitExclusiveAccess exclusive;
     int32_t status = WA_OK;
 };
 
@@ -164,7 +165,7 @@ constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
 constexpr uint8_t kReactorHot = std::min<unsigned>(16 * kHot, kRejected - 1);
 // Bump when compiled code or its runtime ABI changes.
-constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v4";
+constexpr std::string_view kWasmJitCacheAbiVersion = "p17a-v5";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
 
 constexpr uint8_t kUnsharedDispatcher[] = {
@@ -488,8 +489,22 @@ EMSCRIPTEN_KEEPALIVE uint64_t wa_dbt_jit_helper(GuestCpu* cpu, uint32_t id, uint
                                                uint64_t pc, uint64_t a, uint64_t b, uint64_t c,
                                                uint64_t d, uint64_t e, uint64_t f, uint64_t g,
                                                uint64_t h) {
-    const auto arch = cpu->jit_access->dbt.arch;
+    auto& active = *cpu->jit_access;
+    const auto arch = active.dbt.arch;
     const auto op = static_cast<OpCode>(opcode);
+    if (id == static_cast<uint32_t>(JitSymbol::ArmLambdaBridge) && arch == WA_ARCH_ARM64 &&
+        b == rt::backend::wasm::abi::ForegroundArm64ExclusiveId) {
+        const auto access = active.exclusive;
+        if (a || op != OpCode::CallLambda || !access.call || c > UINT32_MAX) {
+            RecordFault(*cpu, WA_ERR_NOTSUP, pc, NativeExit::FPEnvironment);
+            return 0;
+        }
+        uint64_t value = 0;
+        const FastHostCall host{active.dbt, active.memory, active.tlb, nullptr};
+        const auto status = access.call(access.context, host, static_cast<uint32_t>(c), d, e, value);
+        if (status != WA_OK) RecordFault(*cpu, status, active.dbt.last_fault_address, NativeExit::MemoryFault);
+        return value;
+    }
     const uint64_t words[]{a, b, c, d, e, f, g, h};
     Block128 result{};
     try {
@@ -713,7 +728,7 @@ bool WasmJit::Prepare(uint64_t pc) {
 }
 
 JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::CpuAccess& memory,
-                           const GuestWait* caller_wait) {
+                           const GuestWait* caller_wait, JitExclusiveAccess exclusive) {
     const auto generation = memory.CodeGeneration();
     if (code_generation_ != generation) {
         const auto next_slot = cache_->next;
@@ -724,7 +739,7 @@ JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::
         return {};
     }
 
-    ActiveJitAccess active{dbt_, memory, *tlb_, caller_wait};
+    ActiveJitAccess active{dbt_, memory, *tlb_, caller_wait, exclusive};
     cpu.jit_access = &active;
     cpu.jit_fast_calls = 0;
     cpu.jit_inline_host_calls = 0;

@@ -20,6 +20,7 @@ struct Iotlb;
 namespace wa::dbt {
 
 struct ActiveJitAccess;
+struct FastHostCall;
 struct GuestWait;
 struct InlineCtypeStubs;
 struct GuestCpu {
@@ -80,6 +81,11 @@ struct JitRunResult {
     int32_t status = WA_OK;
 };
 
+struct JitExclusiveAccess {
+    void* context = nullptr;
+    int32_t (*call)(void*, const FastHostCall&, uint32_t, uint64_t, uint64_t, uint64_t&) = nullptr;
+};
+
 class WasmJit {
   public:
     explicit WasmJit(wa_dbt& dbt, unsigned capacity = kMaxUnits);
@@ -90,7 +96,7 @@ class WasmJit {
     bool Ready(uint64_t pc) const noexcept;
     void WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_t size) noexcept;
     JitRunResult Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::CpuAccess& memory,
-                     const GuestWait* caller_wait);
+                     const GuestWait* caller_wait, JitExclusiveAccess exclusive = {});
 
   private:
     static constexpr unsigned kMaxUnits = 12288;

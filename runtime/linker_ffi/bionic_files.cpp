@@ -116,13 +116,29 @@ int AtFd(const wa_host_call_ctx_t& ctx, uint64_t fd) {
     return static_cast<int32_t>(fd) == kAtCwd ? AT_FDCWD : HostFd(*ctx.dbt, fd);
 }
 
+std::string MapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std::string path) {
+#ifndef __EMSCRIPTEN__
+    const auto& map = ctx.dbt->bionic->map_app_data_path;
+    if (map) return map(path);
+#endif
+    return path;
+}
+
+std::string UnmapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std::string_view path) {
+#ifndef __EMSCRIPTEN__
+    const auto& unmap = ctx.dbt->bionic->unmap_app_data_path;
+    if (unmap) return unmap(path);
+#endif
+    return std::string(path);
+}
+
 std::string Path(const wa_host_call_ctx_t& ctx, uint64_t address, int directory = AT_FDCWD) {
     auto path = GuestMemory(ctx).String(address);
     if (!path.empty() && path.front() != '/' && directory == AT_FDCWD &&
         !ctx.dbt->bionic->cwd.empty()) {
         path = ctx.dbt->bionic->cwd + "/" + path;
     }
-    return path;
+    return MapAppDataPath(ctx, std::move(path));
 }
 
 bool StatMountedFile(const wa_host_call_ctx_t& ctx, std::string_view path, struct stat& result) {
@@ -422,8 +438,13 @@ uint64_t FileTreeEntry(wa_host_call_ctx_t& ctx, GuestFileTree& tree, const FTSEN
     const auto level = inode + 2 * word + 4;
     const auto stat_ptr = AlignUp(level + 4 * sizeof(uint16_t), word);
     const auto name = stat_ptr + word;
-    const auto path = name + entry.fts_namelen + 1;
-    const auto stat = AlignUp(path + entry.fts_pathlen + 1, 8);
+    const auto host_path = entry.fts_path ? std::string_view(entry.fts_path, entry.fts_pathlen) : std::string_view{};
+    const auto guest_path = UnmapAppDataPath(ctx, host_path);
+    const std::string_view guest_name = entry.fts_level == 0 && guest_path != host_path
+        ? std::string_view(guest_path).substr(guest_path.rfind('/') + 1)
+        : std::string_view(entry.fts_name, entry.fts_namelen);
+    const auto path = name + guest_name.size() + 1;
+    const auto stat = AlignUp(path + guest_path.size() + 1, 8);
     auto buffer = std::make_unique<GuestBuffer>(*ctx.dbt, stat + 128);
     const auto address = buffer->address;
     tree.snapshot.push_back(std::move(buffer));
@@ -437,8 +458,8 @@ uint64_t FileTreeEntry(wa_host_call_ctx_t& ctx, GuestFileTree& tree, const FTSEN
     mem.WriteWord(address + 6 * word, address + path);
     mem.Write<int32_t>(address + numeric, GuestErrno(entry.fts_errno));
     mem.Write<int32_t>(address + numeric + 4, -1);
-    mem.WriteWord(address + numeric + 8, entry.fts_pathlen);
-    mem.WriteWord(address + numeric + 8 + word, entry.fts_namelen);
+    mem.WriteWord(address + numeric + 8, guest_path.size());
+    mem.WriteWord(address + numeric + 8 + word, guest_name.size());
     mem.WriteWord(address + inode, entry.fts_ino);
     mem.WriteWord(address + inode + word, entry.fts_dev);
     mem.Write<uint32_t>(address + inode + 2 * word, entry.fts_nlink);
@@ -446,10 +467,9 @@ uint64_t FileTreeEntry(wa_host_call_ctx_t& ctx, GuestFileTree& tree, const FTSEN
     mem.Write<uint16_t>(address + level + 2, entry.fts_info);
     mem.Write<uint16_t>(address + level + 4, entry.fts_flags);
     mem.Write<uint16_t>(address + level + 6, entry.fts_instr);
-    mem.Write(address + name, entry.fts_name, entry.fts_namelen);
-    mem.Write<uint8_t>(address + name + entry.fts_namelen, 0);
-    mem.Write(address + path, entry.fts_path, entry.fts_pathlen);
-    mem.Write<uint8_t>(address + path + entry.fts_pathlen, 0);
+    mem.Write(address + name, guest_name.data(), guest_name.size());
+    mem.Write<uint8_t>(address + name + guest_name.size(), 0);
+    mem.Write(address + path, guest_path.c_str(), guest_path.size() + 1);
     if (entry.fts_level >= 0 && entry.fts_info != FTS_NS && entry.fts_statp && !(tree.options & FTS_NOSTAT)) {
         WriteStat(mem, address + stat, *entry.fts_statp);
         mem.WriteWord(address + stat_ptr, address + stat);
@@ -561,14 +581,16 @@ int VisitFile(const char* path, const struct stat* stat, int type, struct FTW* p
         }
         auto& dbt = *walk.ctx.dbt;
         const GuestMemory mem(walk.ctx);
-        const std::string_view full_path(path);
+        const auto guest = UnmapAppDataPath(walk.ctx, path);
+        const std::string_view full_path(guest);
         const auto prefix = std::min(walk.prefix, full_path.size());
         const auto name = full_path.substr(prefix);
         GuestBuffer guest_path(dbt, name.size() + 1), guest_stat(dbt, 128), guest_position(dbt, 8);
         mem.Write(guest_path.address, name.data(), name.size() + 1);
         const struct stat empty{};
         WriteStat(mem, guest_stat.address, stat && type != FTW_NS ? *stat : empty);
-        mem.Write<int32_t>(guest_position.address, std::max<int64_t>(0, position->base - int64_t(prefix)));
+        const auto base = name.rfind('/');
+        mem.Write<int32_t>(guest_position.address, base == name.npos ? 0 : base + 1);
         mem.Write<int32_t>(guest_position.address + 4, position->level);
         const uint64_t args[] = {guest_path.address, guest_stat.address,
                                  static_cast<uint64_t>(guest_type), guest_position.address};
@@ -588,7 +610,9 @@ void WalkFiles(wa_host_call_ctx_t& ctx) {
     if (flags & 8) // FTW_CHDIR changes the process-wide working directory on the host.
         return Fail(ctx, ENOTSUP);
     const auto path = Path(ctx, ctx.args[0]);
-    const auto prefix = path.size() - GuestMemory(ctx).String(ctx.args[0]).size();
+    const auto requested = GuestMemory(ctx).String(ctx.args[0]);
+    const auto prefix = !requested.empty() && requested.front() != '/' && !ctx.dbt->bionic->cwd.empty()
+        ? ctx.dbt->bionic->cwd.size() + 1 : 0;
     FileTreeWalk walk{ctx, prefix, {}};
     const auto previous = std::exchange(current_walk, &walk);
     const auto result = nftw(path.c_str(), VisitFile, static_cast<int32_t>(ctx.args[2]),
@@ -754,10 +778,11 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
     if constexpr (op == FilePath::Link)
         result = link(p, Path(ctx, ctx.args[1]).c_str());
     if constexpr (op == FilePath::Symlink)
-        result = symlink(mem.String(ctx.args[0]).c_str(), Path(ctx, ctx.args[1]).c_str());
+        result = symlink(MapAppDataPath(ctx, mem.String(ctx.args[0])).c_str(), Path(ctx, ctx.args[1]).c_str());
     if constexpr (op == FilePath::SymlinkAt) {
         const auto new_fd = AtFd(ctx, ctx.args[1]);
-        result = symlinkat(mem.String(ctx.args[0]).c_str(), new_fd, Path(ctx, ctx.args[2], new_fd).c_str());
+        result = symlinkat(MapAppDataPath(ctx, mem.String(ctx.args[0])).c_str(), new_fd,
+                           Path(ctx, ctx.args[2], new_fd).c_str());
     }
     if constexpr (op == FilePath::Chmod)
         result = chmod(p, ctx.args[1]);
@@ -788,9 +813,20 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         if constexpr (Checked)
             if (count > ctx.args[at ? 4 : 3]) throw GuestFault{WA_ERR_FAULT};
         std::vector<char> bytes(std::min<uint64_t>(count, kIoLimit));
+#ifndef __EMSCRIPTEN__
+        if (count && ctx.dbt->bionic->unmap_app_data_path && bytes.size() < PATH_MAX) bytes.resize(PATH_MAX);
+#endif
         result = readlinkat(fd, p, bytes.data(), bytes.size());
-        if (result > 0)
-            mem.Write(ctx.args[at ? 2 : 1], bytes.data(), result);
+        if (result > 0) {
+#ifndef __EMSCRIPTEN__
+            if (ctx.dbt->bionic->unmap_app_data_path) {
+                const auto target = UnmapAppDataPath(ctx, std::string_view(bytes.data(), result));
+                result = std::min<uint64_t>(count, target.size());
+                mem.Write(ctx.args[at ? 2 : 1], target.data(), result);
+            } else
+#endif
+                mem.Write(ctx.args[at ? 2 : 1], bytes.data(), result);
+        }
     }
     if constexpr (op == FilePath::Realpath || op == FilePath::Chdir) {
         if (const auto mounted = FindMountedFile(*ctx.dbt, path)) {
@@ -818,12 +854,13 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
                 return PosixResult(ctx, -1);
             if (!S_ISDIR(st.st_mode))
                 return Fail(ctx, ENOTDIR);
-            ctx.dbt->bionic->cwd = resolved.get();
+            ctx.dbt->bionic->cwd = UnmapAppDataPath(ctx, resolved.get());
         } else if (ctx.args[1]) {
-            mem.Write(ctx.args[1], resolved.get(), std::strlen(resolved.get()) + 1);
+            const auto guest = UnmapAppDataPath(ctx, resolved.get());
+            mem.Write(ctx.args[1], guest.c_str(), guest.size() + 1);
             ctx.ret0 = ctx.args[1];
         } else {
-            ctx.ret0 = CopyString(*ctx.dbt, resolved.get());
+            ctx.ret0 = CopyString(*ctx.dbt, UnmapAppDataPath(ctx, resolved.get()));
         }
         return;
     }
@@ -884,11 +921,14 @@ template<bool Suffix> void Mkstemp(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     auto path = Path(ctx, ctx.args[0]);
     const auto length = mem.String(ctx.args[0]).size();
-    const auto fd = Suffix ? mkstemps(path.data(), static_cast<int32_t>(ctx.args[1])) : mkstemp(path.data());
+    const auto suffix = Suffix ? static_cast<int32_t>(ctx.args[1]) : 0;
+    const auto fd = Suffix ? mkstemps(path.data(), suffix) : mkstemp(path.data());
     const auto guest = AdoptFd(*ctx.dbt, fd);
     PosixResult(ctx, guest);
-    if (guest >= 0)
-        mem.Write(ctx.args[0], path.c_str() + path.size() - length, length + 1);
+    if (guest >= 0) {
+        const size_t tail = 6 + suffix;
+        mem.Write(ctx.args[0] + length - tail, path.data() + path.size() - tail, 6);
+    }
 }
 
 void Mkdtemp(wa_host_call_ctx_t& ctx) {
@@ -899,7 +939,7 @@ void Mkdtemp(wa_host_call_ctx_t& ctx) {
         SetErrno(*ctx.dbt, GuestErrno(errno));
         return;
     }
-    mem.Write(ctx.args[0], path.c_str() + path.size() - length, length + 1);
+    mem.Write(ctx.args[0] + length - 6, path.data() + path.size() - 6, 6);
     ctx.ret0 = ctx.args[0];
 }
 
@@ -919,6 +959,7 @@ template<bool Legacy> void Tempnam(wa_host_call_ctx_t& ctx) {
         SetErrno(dbt, GuestErrno(errno));
         return;
     }
+    path = UnmapAppDataPath(ctx, path);
     if constexpr (Legacy) {
         auto address = ctx.args[0];
         if (!address) {

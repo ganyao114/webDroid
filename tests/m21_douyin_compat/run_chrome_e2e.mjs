@@ -581,6 +581,8 @@ function metrics(stats) {
   const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
+    'javaTier1Attempts', 'javaTier1Compiles', 'javaTier1Calls', 'javaTier1Bytes', 'javaTier1CompileMs',
+    'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions',
     'backend', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
     'bitmap_uploads', 'errors', 'unsupported', 'input_dropped', 'audio_error',
     'audio_frames', 'audio_sample_rate', 'inputEventsProcessed'];

@@ -3,7 +3,8 @@
 @@ -1096,10 +1096,8 @@
                  Thread.getDefaultUncaughtExceptionHandler();
              if (ueh != null) {
-                 ueh.uncaughtException(t, e);
+-                ueh.uncaughtException(t, e);
++                dispatchEmbeddedUncaughtException(ueh, t, e);
 -            } else if (!(e instanceof ThreadDeath)) {
 -                System.err.print("Exception in thread \""
 -                                 + t.getName() + "\" ");
@@ -13,9 +14,11 @@
              }
          }
      }
-@@ -1128,4 +1126,5 @@
+@@ -1128,4 +1126,7 @@
      public String toString() {
          return getClass().getName() + "[name=" + getName() + ",maxpri=" + maxPriority + "]";
      }
 +    private static native void reportEmbeddedUncaughtException(Throwable error);
++    private static native void dispatchEmbeddedUncaughtException(
++            Thread.UncaughtExceptionHandler handler, Thread thread, Throwable error);
  }

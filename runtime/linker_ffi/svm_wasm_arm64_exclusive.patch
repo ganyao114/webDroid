@@ -1,0 +1,38 @@
+--- a/compile.h
++++ b/compile.h
+@@ -49,6 +49,7 @@
+     bool check_slice_ticks = false;
+     // Standalone SoftMMU dispatch can use full guest addresses on a miss.
+     bool wide_softmmu_callbacks = false;
++    std::uintptr_t arm64_exclusive_callback = 0;
+     // A zero-cost block is a synthetic exit with no guest instructions.
+     std::vector<std::uint64_t> block_pcs;
+     bool relocatable_links = false;
+--- a/abi.h
++++ b/abi.h
+@@ -71,6 +71,7 @@
+ // Foreground numeric lambdas encode stable per-ISA IDs. ARM32 uses its
+ // numeric callback registry, and ARM64 has a single numeric callback.
+ inline constexpr std::uint64_t ForegroundArm64NumericId = 1;
++inline constexpr std::uint64_t ForegroundArm64ExclusiveId = 2;
+ 
+ constexpr bool PairedValueArguments(HostSymbol symbol) noexcept {
+     switch (symbol) {
+--- a/emit_calls.cpp
++++ b/emit_calls.cpp
+@@ -121,9 +121,12 @@
+             u64 id = 0;
+             if (options.guest_isa == GuestISA::Arm32)
+                 id = arm32::NumericCallbackIdentity(static_cast<std::uintptr_t>(callback));
+-            else if (options.guest_isa == GuestISA::Arm64 &&
+-                     callback == reinterpret_cast<std::uintptr_t>(&arm64::ExecuteNumeric))
+-                id = abi::ForegroundArm64NumericId;
++            else if (options.guest_isa == GuestISA::Arm64) {
++                if (callback == reinterpret_cast<std::uintptr_t>(&arm64::ExecuteNumeric))
++                    id = abi::ForegroundArm64NumericId;
++                else if (callback && callback == options.arm64_exclusive_callback)
++                    id = abi::ForegroundArm64ExclusiveId;
++            }
+             if (!id) Reject(CompileError::UnsupportedOperand);
+             I64(id);
+             ++words;

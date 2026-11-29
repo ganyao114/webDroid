@@ -1,0 +1,40 @@
+--- a/frameworks/base/core/java/android/text/format/DateFormat.java
++++ b/frameworks/base/core/java/android/text/format/DateFormat.java
+@@ -492,8 +492,8 @@
+         SpannableStringBuilder s = new SpannableStringBuilder(inFormat);
+         int count;
+ 
+-        DateFormatSymbols dfs = getIcuDateFormatSymbols(Locale.getDefault());
+-        String[] amPm = dfs.getAmPmStrings();
++        // Numeric formats do not need any ICU calendar symbols.
++        DateFormatSymbols dfs = null;
+ 
+         int len = inFormat.length();
+ 
+@@ -515,13 +515,15 @@
+             switch (c) {
+                 case 'A':
+                 case 'a':
+-                    replacement = amPm[inDate.get(Calendar.AM_PM) - Calendar.AM];
++                    if (dfs == null) dfs = getIcuDateFormatSymbols(Locale.getDefault());
++                    replacement = dfs.getAmPmStrings()[inDate.get(Calendar.AM_PM) - Calendar.AM];
+                     break;
+                 case 'd':
+                     replacement = zeroPad(inDate.get(Calendar.DATE), count);
+                     break;
+                 case 'c':
+                 case 'E':
++                    if (dfs == null) dfs = getIcuDateFormatSymbols(Locale.getDefault());
+                     replacement = getDayOfWeekString(dfs,
+                                                      inDate.get(Calendar.DAY_OF_WEEK), count, c);
+                     break;
+@@ -550,6 +552,9 @@
+                     break;
+                 case 'L':
+                 case 'M':
++                    if (dfs == null && count >= 3 && count <= 5) {
++                        dfs = getIcuDateFormatSymbols(Locale.getDefault());
++                    }
+                     replacement = getMonthString(dfs, inDate.get(Calendar.MONTH), count, c);
+                     break;
+                 case 'm':

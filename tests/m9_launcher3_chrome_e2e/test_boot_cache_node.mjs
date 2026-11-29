@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 
-import { CACHE_SCHEMA_VERSION, createBootCache, deriveApkKey } from '../../web/launcher/boot_cache.mjs';
+import { CACHE_SCHEMA_VERSION, JIT_FORMAT_VERSION, createBootCache, deriveApkKey } from '../../web/launcher/boot_cache.mjs';
 
 const packageName = 'org.wasmandroid.cachetest';
 const apk = new Uint8Array(32 * 1024);
@@ -192,7 +192,7 @@ test('JIT flush packs one record with uint64 keys and restores synchronous warm 
   assert.equal(database.records.size, 1);
   const record = new DataView(database.records.values().next().value);
   assert.equal(record.byteLength, 8 + 2 * (20 + wasm.byteLength));
-  assert.equal(record.getUint32(4, true), CACHE_SCHEMA_VERSION);
+  assert.equal(record.getUint32(4, true), JIT_FORMAT_VERSION);
   assert.equal(record.getBigUint64(8, true), pc);
   assert.equal(record.getBigUint64(16, true), hash);
   cold.close();
@@ -226,11 +226,12 @@ test('JIT loads reject stale keys, corrupt headers and truncated records', async
   stale.close();
 
   const [key, valid] = database.records.entries().next().value;
-  const badMagic = valid.slice(0), badVersion = valid.slice(0), badWasm = valid.slice(0);
+  const badMagic = valid.slice(0), badVersion = valid.slice(0), staleVersion = valid.slice(0), badWasm = valid.slice(0);
   new DataView(badMagic).setUint32(0, 0, true);
-  new DataView(badVersion).setUint32(4, CACHE_SCHEMA_VERSION + 1, true);
+  new DataView(badVersion).setUint32(4, JIT_FORMAT_VERSION + 1, true);
+  new DataView(staleVersion).setUint32(4, 1, true);
   new Uint8Array(badWasm)[28] = 1;
-  for (const bad of [badMagic, badVersion, badWasm, valid.slice(0, -1)]) {
+  for (const bad of [badMagic, badVersion, staleVersion, badWasm, valid.slice(0, -1)]) {
     database.records.set(key, bad);
     const cache = createBootCache(packageName, apk);
     await cache.ready;

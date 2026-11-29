@@ -930,6 +930,7 @@ std::string HybridJniBridge::OnLoad(uint64_t address) {
         const wa_guest_call_frame_t args{.gpr = {java_vm_, 0}};
         wa_guest_call_result_t result{};
         const auto status = dbt::CallInitializer(dbt_, address, args, result);
+        Vm().CheckProcessExit();
         std::string failure;
         if (Vm().exception) {
             failure = "JNI_OnLoad: " + Vm().ExceptionSummary();
@@ -1035,6 +1036,8 @@ std::optional<Value> HybridJniBridge::Invoke(interp::Method& method, Object* rec
         const auto registers = arguments.Frame();
         wa_guest_call_result_t result{};
         const auto status = dbt::CallJniMethod(dbt_, address, registers, result);
+        // The DBT call boundary translates host unwinds into status codes.
+        Vm().CheckProcessExit();
         if (Vm().exception) throw ManagedException{};
         if (status != WA_OK) Vm().Fail("Ljava/lang/UnsatisfiedLinkError;", CallFailure(dbt_, method.QualifiedName(), status));
         const char type = method.shorty.front();

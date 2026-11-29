@@ -127,6 +127,7 @@ public final class UiRuntime {
         private Resources.Theme theme;
         private final ArrayMap<String, ServiceInfo> services;
         private final ArrayList<String> manifestReceivers;
+        private final Manifest manifest;
         private final ArrayMap<ComponentName, RunningService> runningServices = new ArrayMap<>();
         private final ArrayMap<ServiceConnection, RunningService> connections = new ArrayMap<>();
         private boolean closing;
@@ -150,6 +151,7 @@ public final class UiRuntime {
 
         AppContext(Resources resources, ApplicationInfo info, Manifest manifest) {
             this.resources = resources; this.info = info;
+            this.manifest = manifest;
             info.dataDir = super.getDataDir().getPath();
             info.credentialProtectedDataDir = info.dataDir;
             services = manifest.services;
@@ -190,6 +192,13 @@ public final class UiRuntime {
         @Override public int getDisplayId() { return getDisplay().getDisplayId(); }
         @Override public String getPackageName() { return info.packageName; }
         @Override public Context getApplicationContext() { return application == null ? this : application; }
+        @Override public Context createPackageContext(String name, int flags)
+                throws PackageManager.NameNotFoundException {
+            if (!info.packageName.equals(name)) throw new PackageManager.NameNotFoundException(name);
+            return new ContextWrapper(this) {
+                @Override public boolean isRestricted() { return (flags & CONTEXT_RESTRICTED) != 0; }
+            };
+        }
         @Override public Context createConfigurationContext(Configuration override) {
             Resources configured = resources.withConfiguration(override);
             configuredResources.add(configured);
@@ -489,6 +498,7 @@ public final class UiRuntime {
             if (type == android.accounts.AccountManager.class) return ACCOUNT_SERVICE;
             if (type == android.bluetooth.BluetoothManager.class) return BLUETOOTH_SERVICE;
             if (type == android.net.wifi.WifiManager.class) return WIFI_SERVICE;
+            if (type == android.net.wifi.p2p.WifiP2pManager.class) return WIFI_P2P_SERVICE;
             if (type == android.telephony.TelephonyManager.class) return TELEPHONY_SERVICE;
             if (type == android.location.LocationManager.class) return LOCATION_SERVICE;
             if (type == android.hardware.camera2.CameraManager.class) return CAMERA_SERVICE;
@@ -608,24 +618,33 @@ public final class UiRuntime {
         final PackageInfo packageInfo = new PackageInfo();
         final ArrayMap<String, ServiceInfo> services = new ArrayMap<>();
         final ArrayList<String> receivers = new ArrayList<>();
+        final ArrayMap<String, ManifestActivity> activities = new ArrayMap<>();
         String application;
+        ManifestActivity launcher;
         String activity;
         String activityClass;
         int theme;
         int activityPrivateFlags;
+
+        ManifestActivity activity(String requested) {
+            ManifestActivity found = requested == null || requested.isEmpty()
+                    ? launcher : activities.get(fullName(info.packageName, requested));
+            if (found == null) throw new IllegalArgumentException("Activity absent from manifest " + requested);
+            return found;
+        }
     }
 
     private static final class ManifestActivity {
         final String name;
         final String className;
         final int theme;
-        final int privateFlags;
+        final int activityPrivateFlags;
 
         ManifestActivity(String name, String className, int theme, int privateFlags) {
             this.name = name;
             this.className = className;
             this.theme = theme;
-            this.privateFlags = privateFlags;
+            this.activityPrivateFlags = privateFlags;
         }
     }
 
@@ -645,6 +664,7 @@ public final class UiRuntime {
             frameHeight = height;
             frameDensity = density;
             Manifest manifest = readManifest(resources, apkPath, requested, withFramework ? 1 : 0);
+            ManifestActivity entry = manifest.activity(requested);
             manifest.info.nativeLibraryDir = nativeLibraryDir;
             manifest.info.uid = android.os.Process.myUid();
             AppContext app = new AppContext(resources, manifest.info, manifest);
@@ -660,10 +680,10 @@ public final class UiRuntime {
                 manager.installEmbeddedProviders(app.application);
             }
             ActivityThread.currentActivityThread().getInstrumentation().callApplicationOnCreate(app.application);
-            ComponentName component = new ComponentName(manifest.info.packageName, manifest.activity);
+            ComponentName component = new ComponentName(manifest.info.packageName, entry.name);
             Intent intent = Intent.makeMainActivity(component);
-            Activity activity = createActivity(app, manifest, intent);
-            activity.attachEmbedded(app, intent, manifest.theme, manifest.activityPrivateFlags);
+            Activity activity = createActivity(app, entry, intent);
+            activity.attachEmbedded(app, intent, entry.theme, entry.activityPrivateFlags);
             PhoneWindow window = activity.attachEmbeddedWindow();
             try (TypedArray attrs = activity.obtainStyledAttributes(
                     new int[] {android.R.attr.windowBackground})) {
@@ -697,13 +717,19 @@ public final class UiRuntime {
         }
     }
 
-    private static Activity createActivity(AppContext context, Manifest manifest, Intent intent) {
-        if (context.factory == AppComponentFactory.DEFAULT) return nativeCreateActivity(manifest.activityClass);
+    private static Activity createActivity(AppContext context, ManifestActivity entry, Intent intent) {
+        if (context.factory == AppComponentFactory.DEFAULT) return nativeCreateActivity(entry.className);
         try {
-            return context.factory.instantiateActivity(context.getClassLoader(), manifest.activityClass, intent);
+            return context.factory.instantiateActivity(context.getClassLoader(), entry.className, intent);
         } catch (ReflectiveOperationException error) {
-            throw new IllegalArgumentException("Cannot instantiate " + manifest.activityClass, error);
+            throw new IllegalArgumentException("Cannot instantiate " + entry.className, error);
         }
+    }
+
+    // The mounted APK belongs to this AppContext. Activity records contain only immutable
+    // manifest values and resource IDs, so configuration changes can reuse them.
+    private static ManifestActivity resolveActivity(AppContext app, String name) {
+        return app.manifest.activity(name);
     }
 
     private static Manifest readManifest(Resources res, String path, String requested, int baseIndex)
@@ -723,10 +749,8 @@ public final class UiRuntime {
                     ? xml.getAttributeValue(XmlValues.ANDROID, "versionName") : res.getString(versionName);
             result.info.setVersionCode(result.packageInfo.getLongVersionCode());
             result.info.sourceDir = result.info.publicSourceDir = path;
-            String desired = requested == null || requested.length() == 0 ? null : fullName(result.info.packageName, requested);
             ArrayMap<String, ManifestActivity> activities = new ArrayMap<>();
             Boolean backCallbackEnabled = null;
-            ManifestActivity selected = null;
             ManifestActivity fallback = null;
             for (int event = xml.next(); event != XmlPullParser.END_DOCUMENT; event = xml.next()) {
                 if (event != XmlPullParser.START_TAG) continue;
@@ -779,12 +803,13 @@ public final class UiRuntime {
                             ManifestActivity original = activities.get(fullName(result.info.packageName, target));
                             if (original == null) continue;
                             activity = new ManifestActivity(name, original.className,
-                                    theme == 0 ? original.theme : theme, original.privateFlags);
+                                    theme == 0 ? original.theme : theme, original.activityPrivateFlags);
                         }
                         if (!enabled) continue;
+                        result.activities.put(name, activity);
                         if (fallback == null) fallback = activity;
-                        if (name.equals(desired) || (desired == null && selected == null && isLauncherActivity(xml))) {
-                            selected = activity;
+                        if (result.launcher == null && isLauncherActivity(xml)) {
+                            result.launcher = activity;
                         }
                     } else if (enabled && "meta-data".equals(tag)) {
                         result.info.metaData = readMetadata(res, xml, result.info.metaData);
@@ -796,14 +821,14 @@ public final class UiRuntime {
                     }
                 }
             }
-            if (selected == null && desired == null) selected = fallback;
-            if (selected == null) throw new IllegalArgumentException("Activity absent from manifest " + requested);
+            if (result.launcher == null) result.launcher = fallback;
+            ManifestActivity entry = result.activity(requested);
+            result.activity = entry.name;
+            result.activityClass = entry.className;
+            result.theme = entry.theme;
+            result.activityPrivateFlags = entry.activityPrivateFlags;
             result.info.setEnableOnBackInvokedCallback(backCallbackEnabled != null
                     ? backCallbackEnabled : result.info.targetSdkVersion > Build.VERSION_CODES.VANILLA_ICE_CREAM);
-            result.activity = selected.name;
-            result.activityClass = selected.className;
-            result.theme = selected.theme;
-            result.activityPrivateFlags = selected.privateFlags;
         }
         return result;
     }
@@ -966,6 +991,7 @@ public final class UiRuntime {
         frameHeight = height;
         frameDensity = dpi;
         if (context != null && displayChanged) {
+            context.getDisplay().setEmbeddedDisplayMetrics(width, height, dpi);
             context.resources.updateDisplay(width, height, dpi);
             context.application.onConfigurationChanged(context.resources.getConfiguration());
             context.displays.dispatchDisplayChanged();

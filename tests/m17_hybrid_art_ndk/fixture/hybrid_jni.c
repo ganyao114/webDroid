@@ -482,6 +482,21 @@ static jboolean verify_abi(JNIEnv* env, jclass unused) {
     return count == 1 && !missing && reported && !consumed && dlclose(library) == 0;
 }
 
+static jboolean load_private_library(JNIEnv* env, jclass unused, jstring filename) {
+    const char* path = ENV(env, GetStringUTFChars, filename, NULL);
+    if (!path) return JNI_FALSE;
+    void* library = dlopen(path, RTLD_NOW);
+    const int removed = unlink(path);
+    ENV(env, ReleaseStringUTFChars, filename, path);
+    if (!library) {
+        __android_log_print(ANDROID_LOG_ERROR, "HybridJNI", "Cannot load the fixture ELF: %s", dlerror());
+        return JNI_FALSE;
+    }
+    int (*constructors)(void) = (int (*)(void))dlsym(library, "hybrid_constructor_count");
+    const int valid = removed == 0 && constructors && constructors() == 1;
+    return dlclose(library) == 0 && valid;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_wasmandroid_hybrid_HybridBridge_dynamicBanner(JNIEnv* env, jclass unused, jstring label, jint seed) {
     const char* prefix = ENV(env, GetStringUTFChars, label, NULL);
@@ -532,6 +547,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* unused) {
         {"readNativeBuffer", "()I", read_native_buffer},
         {"requirePositive", "(I)V", require_positive},
         {"verifyAbi", "()Z", verify_abi},
+        {"loadPrivateLibrary", "(Ljava/lang/String;)Z", load_private_library},
         {"editBitmap", "(Landroid/graphics/Bitmap;)Z", edit_bitmap},
         {"readAsset", "(Landroid/content/res/AssetManager;)Z", read_asset},
         {"postSurface", "(Landroid/view/Surface;Z)Z", post_surface},

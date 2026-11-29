@@ -1,0 +1,119 @@
+--- a/build_ir.h
++++ b/build_ir.h
+@@ -26,6 +26,8 @@
+     bool enable_apple_counter{};
+     bool mask_all_tbi{};
+     bool track_guest_addresses{};
++    // The embedding Wasm backend can execute scalar exclusives within a unit.
++    std::uintptr_t wasm_exclusive_callback{};
+ };
+ 
+ using runtime::frontend::BuildError;
+--- a/region.h
++++ b/region.h
+@@ -30,5 +30,6 @@
+                                DecodeTiming* = nullptr,
+                                ReadyEntryLookup = {},
+                               std::vector<std::uint64_t>* continuations = nullptr,
+-                              std::span<const std::uint64_t> entry_boundaries = {});
++                              std::span<const std::uint64_t> entry_boundaries = {},
++                              bool inline_exclusives = false);
+ }  // namespace swift::arm64
+--- a/region.cpp
++++ b/region.cpp
+@@ -1,4 +1,5 @@
+ #include "region.h"
++#include "state_service.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -161,7 +162,8 @@
+                                DecodeTiming* timing,
+                                ReadyEntryLookup ready,
+                               std::vector<std::uint64_t>* continuations,
+-                              std::span<const std::uint64_t> entry_boundaries) {
++                              std::span<const std::uint64_t> entry_boundaries,
++                              bool inline_exclusives) {
+     DecodedFunction out;
+     const auto fail = [&](DecodeError e, u64 pc) {
+         out.error = e;
+@@ -239,7 +241,8 @@
+             ++active.count;
+             out.decoded_bytes += 4;
+             active.end = pc + 4;
+-            if (inst.Boundary()) {
++            if (inst.Boundary() &&
++                !(inline_exclusives && detail::IsScalarExclusive(detail::StateRequest(inst.Word())))) {
+                 u64 target{};
+                 const auto flow = inst.Flow();
+                 if (flow == FlowKind::Conditional) {
+--- a/state_service.h
++++ b/state_service.h
+@@ -74,4 +74,9 @@
+     }
+     return request;
+ }
++inline bool IsScalarExclusive(const runtime::arm64::StateServiceRequest& request) noexcept {
++    using Kind = runtime::arm64::StateServiceKind;
++    return request.kind == Kind::ClearExclusive ||
++           (!request.pair && (request.kind == Kind::LoadExclusive || request.kind == Kind::StoreExclusive));
++}
+ }  // namespace swift::arm64::detail
+--- a/sink.h
++++ b/sink.h
+@@ -34,6 +34,16 @@
+         const auto r = Emit<runtime::ir::OpCode::BindLabel>(runtime::ir::Type::Void,
+                                                             {Operand::ValueOf(label)});
+         if (!r) throw Rejected{BuildError::IRRejected, r.error};
++    }
++
++    Value Exclusive(std::uintptr_t callback, std::uint32_t command, Value address, Value input) {
++        using namespace runtime::ir;
++        const auto result = Emit<OpCode::CallLambda>(
++                Type::U64,
++                {Operand::Lambda(), Operand::Immediate(callback, Type::U64),
++                 Operand::Immediate(command, Type::U64), Operand::ValueOf(address), Operand::ValueOf(input)});
++        if (!result) throw Rejected{BuildError::IRRejected, result.error};
++        return result.GetValue();
+     }
+ 
+     Value Helper(runtime::arm64::Numeric family,
+--- a/semantics_memory.inc
++++ b/semantics_memory.inc
+@@ -375,6 +375,22 @@
+ void VisitLoadStoreExclusive(const vixl::aarch64::Instruction* instr) override {
+     const auto request = StateRequest(instr->GetInstructionBits());
+     if (request.kind != runtime::arm64::StateServiceKind::None) {
++        if constexpr (requires { sink.Exclusive(0, 0, NativeValue{}, NativeValue{}); }) {
++            if (layout.wasm_exclusive_callback && !request.pair) {
++                const bool load = request.kind == runtime::arm64::StateServiceKind::LoadExclusive;
++                const auto base = ReadXRegister(request.address_register, Reg31IsStackPointer);
++                const auto input = load ? ImmValue(0, Type::U64) : ReadXRegister(request.first_register);
++                SetLocation(Input{Imm{current_pc}});
++                const Value result{sink.Exclusive(layout.wasm_exclusive_callback,
++                    runtime::arm64::EncodeStateService(request), base.raw, input.raw), Type::U64};
++                if (load) {
++                    WriteXRegister(request.first_register, result);
++                } else {
++                    WriteWRegister(request.status_register, result.WithView(Type::U32));
++                }
++                return;
++            }
++        }
+         RequestStateService(request);
+         return;
+     }
+--- a/semantics_control.inc
++++ b/semantics_control.inc
+@@ -201,6 +201,11 @@
+         return;
+     }
+     const auto request = StateRequest(word);
++    if (layout.wasm_exclusive_callback &&
++        request.kind == runtime::arm64::StateServiceKind::ClearExclusive) {
++        ClearReservation();
++        return;
++    }
+     if (request.kind != runtime::arm64::StateServiceKind::None) {
+         RequestStateService(request);
+         return;

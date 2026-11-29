@@ -1,5 +1,6 @@
 package org.wasmandroid.uismoke;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -13,7 +14,9 @@ public final class AudioTrackProbe {
         if (!condition) throw new AssertionError(detail);
     }
 
-    public static void verify() {
+    public static void verify(Context context) {
+        AudioManager manager = context.getSystemService(AudioManager.class);
+        check(manager.getActivePlaybackConfigurations().isEmpty(), "No track is playing initially");
         int size = AudioTrack.getMinBufferSize(44100, AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT);
         check(size > 882 && AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC) == 48000,
@@ -28,6 +31,10 @@ public final class AudioTrackProbe {
             for (int i = 0; i < samples.length; i++) samples[i] = 16384;
             check(mono.write(samples, 0, samples.length) == 439, "Queue shorts before play");
             mono.play();
+            var playing = manager.getActivePlaybackConfigurations();
+            check(playing.size() == 1 && playing.get(0).isActive()
+                    && playing.get(0).getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA,
+                    "The actual playing track appears in the configuration snapshot");
             check(mono.write(new byte[]{0, 64}, 0, 2, AudioTrack.WRITE_NON_BLOCKING) == 2,
                     "Write a little-endian PCM frame");
             ByteBuffer data = ByteBuffer.allocateDirect(6).order(ByteOrder.LITTLE_ENDIAN);
@@ -38,6 +45,8 @@ public final class AudioTrackProbe {
             check(mono.write(slice, 2, AudioTrack.WRITE_NON_BLOCKING) == 2 && slice.position() == 2,
                     "Write a sliced direct buffer and advance its position");
             mono.pause();
+            check(manager.getActivePlaybackConfigurations().isEmpty() && playing.size() == 1,
+                    "Pausing removes the active track and preserves the earlier snapshot");
             mono.flush();
             check(mono.getPlaybackHeadPosition() == 0, "Flush resets the paused playback head");
         } finally {

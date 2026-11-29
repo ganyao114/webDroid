@@ -1,6 +1,7 @@
 import { AppDataCache } from './app_data.mjs';
 
 export const CACHE_SCHEMA_VERSION = 1;
+export const JIT_FORMAT_VERSION = 2;
 
 const sampleBytes = 4096;
 const encoder = new TextEncoder();
@@ -58,7 +59,7 @@ function packJitChunk(entries, size) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   view.setUint32(0, jitMagic, true);
-  view.setUint32(4, CACHE_SCHEMA_VERSION, true);
+  view.setUint32(4, JIT_FORMAT_VERSION, true);
   let offset = jitHeaderBytes;
   for (const [key, wasm] of entries) {
     const [pc, hash] = key.split(':');
@@ -76,7 +77,7 @@ function unpackJitChunk(buffer) {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < jitHeaderBytes || buffer.byteLength > jitLimit)
     return null;
   const view = new DataView(buffer);
-  if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== CACHE_SCHEMA_VERSION) return null;
+  if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION) return null;
   const entries = new Map();
   for (let offset = jitHeaderBytes; offset < buffer.byteLength;) {
     if (buffer.byteLength - offset < jitEntryBytes) return null;
@@ -562,6 +563,7 @@ export function createBootCache(packageName, source, options = {}) {
     appDataRestoredFiles: 0, appDataRestoredBytes: 0, appDataSavedFiles: 0, appDataFlushes: 0, appDataErrors: 0,
   });
   const appData = options.appData && storage?.getDirectory ? new AppDataCache(storage, locks, packageName, stats) : undefined;
+  const storageEstimate = appData && storage.estimate?.().catch(() => undefined);
   const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
@@ -569,7 +571,11 @@ export function createBootCache(packageName, source, options = {}) {
     appData?.flush(module)]);
   let scheduled = false, timer, appDataTimer, savingAppData = false;
   return { jit, dex, dexClasses, stats, ready, flush,
-    hydrate: module => appData?.hydrate(module),
+    flushAppData: module => appData?.flush(module),
+    async hydrate(module) {
+      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate]);
+      module.waStorageEstimate = estimate;
+    },
     scheduleFlush(module) {
       if (!scheduled && (jit || dex)) {
         scheduled = true;

@@ -45,6 +45,7 @@ if(EMSCRIPTEN)
     target_compile_options(test_aosp17_ui_framework PRIVATE -fwasm-exceptions)
     target_link_options(test_aosp17_ui_framework PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1
         -sENVIRONMENT=node -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 -sALLOW_MEMORY_GROWTH=1
+        -sALLOW_TABLE_GROWTH=1
         -sSTACK_SIZE=2097152 "-sEXPORTED_RUNTIME_METHODS=FS,callMain")
     add_test(NAME m8_aosp17_ui_framework COMMAND "${WA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/run_wasm.mjs" "$<TARGET_FILE:test_aosp17_ui_framework>"

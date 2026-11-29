@@ -21,6 +21,7 @@ final class HybridBridge {
     static native int readNativeBuffer();
     static native void requirePositive(int input);
     static native boolean verifyAbi();
+    static native boolean loadPrivateLibrary(String path);
     static native boolean pollTimer();
     static native boolean protectImageData();
     static native boolean editBitmap(Bitmap bitmap);

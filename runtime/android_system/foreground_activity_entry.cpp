@@ -19,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -301,6 +302,25 @@ int32_t WebViewFileSize(uint64_t size, const uint8_t* out, size_t cap) {
     return static_cast<int32_t>(size);
 }
 
+#ifndef __EMSCRIPTEN__
+struct HostAppData {
+    void Create() {
+        auto directory = (std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+                          "wa-app-data-XXXXXX").string();
+        if (!mkdtemp(directory.data())) throw std::runtime_error("Cannot create private app data directory");
+        path = std::move(directory);
+    }
+
+    ~HostAppData() {
+        if (path.empty()) return;
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+
+    std::string path;
+};
+#endif
+
 struct Session {
     Session(int32_t width, int32_t height, int32_t dpi, const char* language)
         : display{.viewport_w = static_cast<uint32_t>(width),
@@ -452,18 +472,15 @@ struct Session {
                 }
             }
             auto* context = roots.Hold(RuntimeField("context", "Landroid/app/UiRuntime$AppContext;").ref());
-            auto* resources = roots.Hold(vm.CallVirtual(context, "getResources",
-                "()Landroid/content/res/Resources;").ref());
-            auto* path = roots.Hold(vm.NewString(package.mount->path()));
-            auto* manifest = roots.Hold(vm.CallStatic(kUiRuntime, "readManifest",
-                "(Landroid/content/res/Resources;Ljava/lang/String;Ljava/lang/String;I)Landroid/app/UiRuntime$Manifest;",
-                std::array{Value::Ref(resources), Value::Ref(path), Value::Ref(name), Value::Int(1)}).ref());
-            const auto theme = Member(manifest, "theme", "I");
-            const auto activity_flags = Member(manifest, "activityPrivateFlags", "I");
+            auto* manifest_activity = roots.Hold(vm.CallStatic(kUiRuntime, "resolveActivity",
+                "(Landroid/app/UiRuntime$AppContext;Ljava/lang/String;)Landroid/app/UiRuntime$ManifestActivity;",
+                std::array{Value::Ref(context), Value::Ref(name)}).ref());
+            const auto theme = Member(manifest_activity, "theme", "I");
+            const auto activity_flags = Member(manifest_activity, "activityPrivateFlags", "I");
             auto* next = roots.Hold(vm.CallStatic(kUiRuntime, "createActivity",
-                "(Landroid/app/UiRuntime$AppContext;Landroid/app/UiRuntime$Manifest;Landroid/content/Intent;)"
+                "(Landroid/app/UiRuntime$AppContext;Landroid/app/UiRuntime$ManifestActivity;Landroid/content/Intent;)"
                 "Landroid/app/Activity;",
-                std::array{Value::Ref(context), Value::Ref(manifest), Value::Ref(intent)}).ref());
+                std::array{Value::Ref(context), Value::Ref(manifest_activity), Value::Ref(intent)}).ref());
             const bool has_parent = (!cleared_current && !finish) || !activity_stack.empty();
             auto* root = roots.Hold(vm.CallVirtual(next, "attachEmbeddedRoot",
                 "(Landroid/content/Context;Landroid/content/Intent;IZI)Landroid/view/ViewRootImpl;",
@@ -708,6 +725,7 @@ struct Session {
                 ",\"versionCode\":" + std::to_string(manifest.version_code);
         }
         const auto native = vm.GetGuestNativeStats();
+        const auto tier1 = vm.GetTier1Stats();
         const auto loads = vm.GetMethodStats("Ljava/lang/System;", "loadLibrary", "(Ljava/lang/String;)V");
         state += ",\"nativeLoadCalls\":" + std::to_string(loads.invocations) +
             ",\"nativeLoadReturns\":" + std::to_string(loads.returned) +
@@ -715,7 +733,15 @@ struct Session {
             ",\"nativeLibraries\":" + std::to_string(native.libraries) +
             ",\"nativeHostCalls\":" + std::to_string(native.calls) +
             ",\"nativeCallbacks\":" + std::to_string(native.callbacks) +
-            ",\"nativeFileFaults\":" + std::to_string(native.file_faults);
+            ",\"nativeFileFaults\":" + std::to_string(native.file_faults) +
+            ",\"nativeJitTier0Exits\":" + std::to_string(native.jit_tier0_exits) +
+            ",\"nativeTier0Dispatches\":" + std::to_string(native.tier0_dispatches) +
+            ",\"nativeTier0Instructions\":" + std::to_string(native.tier0_instructions) +
+            ",\"javaTier1Attempts\":" + std::to_string(tier1.attempts) +
+            ",\"javaTier1Compiles\":" + std::to_string(tier1.compilations) +
+            ",\"javaTier1Calls\":" + std::to_string(tier1.calls) +
+            ",\"javaTier1Bytes\":" + std::to_string(tier1.compiled_bytes) +
+            ",\"javaTier1CompileMs\":" + std::to_string(tier1.compile_ms);
         if (boot_attempted) {
             if (boot_profile_json.empty()) boot_profile_json = DescribeBootProfile(boot_profile);
             state += ",\"bootProfile\":" + boot_profile_json;
@@ -733,7 +759,14 @@ struct Session {
     std::unique_ptr<MountedApk> framework_resources;
     std::map<std::string, Package, std::less<>> catalog;
     std::map<uint32_t, WebViewLayer> webviews;
-    Vm vm{wa::interp::Options{.gc_interval = 4096, .verify_dex = true, .capture_exception_stack = true,
+#ifndef __EMSCRIPTEN__
+    HostAppData app_data;
+#endif
+    Vm vm{wa::interp::Options{.gc_interval = 4096,
+#ifdef __EMSCRIPTEN__
+        .hotness_threshold = 256, .wasm_leaf_jit = true,
+#endif
+        .verify_dex = true, .capture_exception_stack = true,
         .sandboxed_files = true,
 #ifdef __EMSCRIPTEN__
         .browser_worker_scheduling = wa::dbt::BrowserSocketsEnabled(),
@@ -774,7 +807,7 @@ struct Session {
     std::string boot_profile_json;
     std::array<double, 120> frame_ms{};
     bool framework_loaded = false, fallback_loaded = false, boot_attempted = false, booted = false;
-    bool natives_registered = false;
+    bool natives_registered = false, process_exited = false;
     bool worker_pump = false;
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
@@ -872,6 +905,12 @@ int32_t Api(const char* operation, Call call) {
         }
         vm.ClearException();
         return WA_ERR_INVALID;
+    } catch (const wa::interp::GuestProcessExit& exit) {
+        session->process_exited = true;
+        session->booted = false;
+        session->vm.SyncGuestNativeFiles();
+        last_error = "Guest process exited with status " + std::to_string(exit.status) + exit.trace;
+        return WA_ERR_CANCELED;
     } catch (const std::bad_alloc&) {
         last_error = "Foreground process allocation failed";
 #ifdef __EMSCRIPTEN__
@@ -942,7 +981,7 @@ int32_t wa_system_app_create(int32_t width, int32_t height, int32_t dpi, const c
 }
 
 void wa_system_app_destroy() {
-    if (session && session->natives_registered) {
+    if (session && session->natives_registered && !session->process_exited) {
         Api("Destroy stopped foreground activities", [] {
             session->DestroyActivityStack();
             return WA_OK;
@@ -1084,13 +1123,17 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
     s.boot_attempted = true;
 
     s.vm.SetSystemProperty("org.wasmandroid.processName", process);
-#ifdef __EMSCRIPTEN__
     const auto& data_package = s.package_name;
     if (data_package.empty() || data_package.starts_with('.') || data_package.ends_with('.') ||
         data_package.contains("..") ||
         data_package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") != data_package.npos)
         return WA_ERR_INVALID;
-    s.vm.SetAppDataDirectory(std::string(kUserDataPath) + data_package);
+    const auto data_root = std::string(kUserDataPath) + data_package;
+#ifdef __EMSCRIPTEN__
+    s.vm.SetAppDataDirectory(data_root);
+#else
+    s.app_data.Create();
+    s.vm.SetAppDataDirectory(data_root, s.app_data.path);
 #endif
     MountProcessFiles(s.vm, process);
     s.vm.MountReadOnlyHostFile(apk_path);
@@ -1165,6 +1208,11 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         s.application_descriptor = Descriptor(s.application_class);
         s.ReadIcon(current);
     }
+#ifdef __EMSCRIPTEN__
+    // Give workers started by Application and the launcher activity their
+    // first turn before applying the startup redirect and publishing a frame.
+    if (wa::dbt::BrowserSocketsEnabled()) s.vm.RunReadyThreads();
+#endif
     const BootProfile::Scope first_frame(BootProfile::FirstFrame);
     const int32_t frame = s.Draw(0);
     if (frame != WA_OK) return frame;
@@ -1341,11 +1389,12 @@ int32_t wa_system_app_read_webview_file(uint32_t id, const char* url, uint8_t* o
             if (size > 0 && out) std::memcpy(out, bytes->data(), size);
             return size;
         }
-#ifdef __EMSCRIPTEN__
         // Native code can create symlinks. A WebView file must remain in the app's data directory.
+        const auto& vm = session->Jni().Vm();
+        if (!vm.IsAppDataPath(path)) return WA_ERR_NOENT;
         std::error_code error;
-        const auto resolved = std::filesystem::canonical(path, error).string();
-        const auto root = std::string(kUserDataPath) + session->package_name + '/';
+        const auto resolved = std::filesystem::canonical(vm.AppDataBackingPath(path), error).string();
+        const auto root = vm.AppDataBackingPath(vm.app_data_directory) + '/';
         if (error || !resolved.starts_with(root) || !std::filesystem::is_regular_file(resolved, error))
             return WA_ERR_NOENT;
         const auto length = std::filesystem::file_size(resolved, error);
@@ -1354,9 +1403,6 @@ int32_t wa_system_app_read_webview_file(uint32_t id, const char* url, uint8_t* o
         if (size <= 0 || !out) return size;
         const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(resolved.c_str(), "rb"), std::fclose);
         return file && std::fread(out, 1, size, file.get()) == static_cast<size_t>(size) ? size : WA_ERR_INTERNAL;
-#else
-        return WA_ERR_NOENT;
-#endif
     });
 }
 

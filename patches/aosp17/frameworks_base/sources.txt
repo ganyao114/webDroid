@@ -624,6 +624,7 @@ frameworks/base/media/java/android/media/AudioDeviceCallback.java
 frameworks/base/media/java/android/media/AudioDeviceInfo.java
 frameworks/base/media/java/android/media/AudioFormat.java
 frameworks/base/media/java/android/media/AudioManager.java
+frameworks/base/media/java/android/media/AudioPlaybackConfiguration.java
 frameworks/base/media/java/android/media/MediaDescription.java
 frameworks/base/media/java/android/media/MediaMetadata.java
 frameworks/base/media/java/android/media/Rating.java
@@ -1909,3 +1910,8 @@ patches/1199-embedded-audio-focus-request.patch
 patches/1200-embedded-render-node.patch
 patches/1201-embedded-zip-directory-fields.patch
 patches/1202-embedded-graphics-fonts.patch
+patches/1203-host-display-metrics.patch
+patches/1204-embedded-statvfs.patch
+patches/1205-lazy-date-format-symbols.patch
+patches/1206-embedded-package-context.patch
+patches/1207-embedded-audio-playback-callbacks.patch

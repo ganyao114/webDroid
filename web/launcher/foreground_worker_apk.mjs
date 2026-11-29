@@ -105,7 +105,7 @@ export class ForegroundWorkerApk {
       // Use the guest size of the displayed frame while a resize is in flight.
       viewport: () => this.#size,
       onPointerUp: (x, y, distance) => {
-        if (distance <= 12) this.#tap = { x, y, end: writer.ring.writeIndex };
+        this.#tap = distance <= 12 ? { x, y, end: writer.ring.writeIndex } : undefined;
       },
     });
     this.#input.editor.setAttribute('aria-label', 'Android text input');
@@ -142,12 +142,15 @@ export class ForegroundWorkerApk {
     }
     this.#webview.finishLayout(inputModal);
     this.#presentOverlays(canvas, overlays);
-    // Correlate the frame with the exact pointer-up cursor, including ring wraparound.
-    if (this.#tap && ((inputRead - this.#tap.end) | 0) >= 0) {
-      if (state.imeFocused) this.#input.focusIME(this.#tap.x, this.#tap.y);
+    const active = canvas.ownerDocument.activeElement;
+    if (!state.imeFocused && active === this.#input.editor) canvas.focus({ preventScroll: true });
+    if (active !== canvas && active !== this.#input.editor) {
+      this.#tap = undefined;
+    } else if (this.#tap && state.imeFocused && ((inputRead - this.#tap.end) | 0) >= 0) {
+      // Android can post the focus change after the tick that consumes the tap.
+      this.#input.focusIME(this.#tap.x, this.#tap.y);
       this.#tap = undefined;
     }
-    if (!state.imeFocused) this.#input.blurIME();
     if (!this.#ready) {
       this.#ready = true;
       this.options.onReady();

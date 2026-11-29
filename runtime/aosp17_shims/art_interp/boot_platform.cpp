@@ -1155,6 +1155,34 @@ void InstallSystem(Runtime& vm) {
   Class& runtime = cl.Define("Ljava/lang/Runtime;", kObject);
   auto& singleton = cl.AddField(runtime, "currentRuntime", runtime.descriptor, true);
   auto& shutting_down = cl.AddField(runtime, "shuttingDown", "Z", false);
+  cl.AddMethod(sys, "exit", "(I)V", art::kAccStatic | art::kAccPublic,
+      [&runtime, &singleton](Runtime& vm, Object*, Values args) {
+    vm.linker.Initialize(runtime);
+    return vm.Invoke(vm.linker.FindMethod(runtime, "exit", "(I)V", false), singleton.value.ref(), args);
+  });
+  cl.AddMethod(runtime, "exit", "(I)V", art::kAccPublic, [&runtime](Runtime& vm, Object* self, Values args) -> Value {
+    vm.CheckProcessExit();
+    std::string trace;
+    if (vm.options.capture_exception_stack) {
+      const auto* error = vm.uncaught_exception;
+      if (!error && vm.active_worker) error = vm.active_worker->uncaught;
+      if (error) {
+        trace = "\nUncaught guest exception: " + Runtime::DescribeException(error);
+        if (error->exception_stack) {
+          for (const auto& [method, pc] : *error->exception_stack) {
+            if (trace.size() >= 2048) break;
+            trace += "\n" + method->QualifiedName() + " @ dex pc " + std::to_string(pc);
+          }
+        }
+      }
+      for (auto* frame = vm.active_trace; frame && trace.size() < 4096; frame = frame->caller) {
+        trace += "\n" + frame->method->QualifiedName() + " @ dex pc " + std::to_string(*frame->dex_pc);
+      }
+    }
+    vm.Invoke(vm.linker.FindMethod(runtime, "runShutdownHooks", "()V", false), self, {});
+    vm.process_exit.emplace(args[0].i(), std::move(trace));
+    throw *vm.process_exit;
+  });
   cl.AddMethod(runtime, "<clinit>", "()V", art::kAccStatic, [&runtime, &singleton](Runtime& vm, Object*, Values) {
     singleton.value = Value::Ref(vm.heap.Allocate(vm, runtime));
     return Value{};
@@ -1291,6 +1319,13 @@ void InstallSystem(Runtime& vm) {
     if (!vm.gc_paused) vm.heap.Collect(vm);
     return Value{};
   });
+  const Builtin run_finalization = [](Runtime& vm, Object*, Values) {
+    auto& vm_runtime = vm.linker.Resolve("Ldalvik/system/VMRuntime;");
+    auto& method = vm.linker.FindMethod(vm_runtime, "runFinalization", "(J)V", true);
+    return vm.Invoke(method, nullptr, std::array{Value::Long(0)});
+  };
+  cl.AddMethod(runtime, "runFinalization", "()V", art::kAccPublic, run_finalization);
+  cl.AddMethod(sys, "runFinalization", "()V", art::kAccPublic | art::kAccStatic, run_finalization);
   InstallMath(cl, "Ljava/lang/Math;");
   InstallMath(cl, "Ljava/lang/StrictMath;");
 
@@ -1799,6 +1834,17 @@ const Field& InstallThread(Runtime& vm) {
       [](Runtime& vm, Object*, Values args) -> Value {
         vm.exception = &vm.NonNull(args[0].ref());
         throw ManagedException{};
+      });
+  cl.AddBootNative(kGroup, "dispatchEmbeddedUncaughtException",
+      "(Ljava/lang/Thread$UncaughtExceptionHandler;Ljava/lang/Thread;Ljava/lang/Throwable;)V",
+      [](Runtime& vm, Object*, Values args) {
+        struct Restore {
+          Object*& slot;
+          Object* previous;
+          ~Restore() { slot = previous; }
+        } restore{vm.uncaught_exception, std::exchange(vm.uncaught_exception, args[2].ref())};
+        return CallVirtual(vm, args[0].ref(), "uncaughtException",
+            "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", args.subspan(1));
       });
   cl.AddMethod(thread, "getUncaughtExceptionHandler", "()Ljava/lang/Thread$UncaughtExceptionHandler;", 0,
       [&exception_handler, &default_handler, get_group](Runtime& vm, Object* self, Values) {

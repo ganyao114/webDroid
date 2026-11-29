@@ -124,10 +124,12 @@ void AuxVal(wa_host_call_ctx_t& ctx) {
     case 16: // AT_HWCAP
         // Linux AArch64 HWCAP values for the floating-point, NEON and crypto
         // instructions supported by the guest decoder on both hosts.
+        // The EL0 ABI omits PACA/PACG and HWCAP2.BTI. PAC/AUT and BTI hints
+        // consequently leave canonical pointers and control flow unchanged.
         if (ctx.arch == WA_ARCH_ARM64) {
             constexpr auto fp = 1u << 0, asimd = 1u << 1, aes = 1u << 3,
-                           pmull = 1u << 4, sha1 = 1u << 5, sha2 = 1u << 6;
-            ctx.ret0 = fp | asimd | aes | pmull | sha1 | sha2;
+                           pmull = 1u << 4, sha1 = 1u << 5, sha2 = 1u << 6, crc32 = 1u << 7;
+            ctx.ret0 = fp | asimd | aes | pmull | sha1 | sha2 | crc32;
         }
         break;
     case 11:

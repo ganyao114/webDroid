@@ -897,6 +897,160 @@ void WarmJitUnit(wa::dbt::WasmJit& jit, uint64_t pc) {
     CHECK(false);
 }
 
+void TestArm64HintsAndBitOperations() {
+    using namespace wa::dbt;
+    constexpr uint64_t code = 0x200000;
+    constexpr uint32_t ret = 0xd65f03c0, nop = 0xd503201f;
+    using Function = std::array<uint32_t, 8>;
+    constexpr std::array instructions{
+        Function{0xd503245f, 0xd503233f, nop, 0xd503241f, 0xd503237f, 0xd50323ff, 0xd50323bf, ret},
+        Function{0x5ac00020, ret}, // rbit w0, w1
+        Function{0xdac00020, ret}, // rbit x0, x1
+        Function{0x5ac01020, ret}, // clz w0, w1
+        Function{0xdac01020, ret}, // clz x0, x1
+        Function{0x4f02e740, 0x6f00e400, 0x4e083c00, 0x4e183c01, ret}, // movi v0.2d, #0
+        Function{0x4f02e740, 0x4e083c00, 0x4e183c01, ret}, // movi v0.16b, #0x5a
+        Function{0xb3781c20, ret}, // bfi x0, x1, #8, #8
+        Function{0xd53bd040, ret}, // mrs x0, tpidr_el0
+        Function{0x90000000, ret}, // adrp x0, this page
+    };
+    const auto pc = [&](size_t i) { return code + sizeof(Function) * i; };
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), code, instructions);
+    const uint64_t thread_pointer = Call(dbt.get(), pc(8), {});
+    CHECK(thread_pointer != 0);
+    for (size_t i = 0; i < instructions.size(); ++i) WarmJitUnit(*dbt->wasm_jit, pc(i));
+    const auto before = DbtStats(dbt.get());
+    const auto exits_before = dbt->jit_tier0_exits;
+    const wa_guest_call_frame_t args{.gpr = {0x11223344, 0x0123456789abcdef}};
+    constexpr uint64_t fill = 0x5a5a5a5a5a5a5a5a;
+    const std::array<uint64_t, instructions.size()> expected{
+        args.gpr[0], 0xf7b3d591, 0xf7b3d591e6a2c480, 0, 7, 0, fill, 0x1122ef44, thread_pointer, code,
+    };
+    for (size_t i = 0; i < instructions.size(); ++i) {
+        wa_guest_call_result_t result{};
+        OK(wa_dbt_call_abi(dbt.get(), pc(i), &args, &result));
+        CHECK(result.gpr[0] == expected[i]);
+        if (i == 5 || i == 6) CHECK(result.gpr[1] == expected[i]);
+    }
+    CHECK(Call(dbt.get(), pc(3), {0, 0x100000000}) == 32);
+    CHECK(Call(dbt.get(), pc(4), {0, 0}) == 64);
+    const auto after = DbtStats(dbt.get());
+    CHECK(after.jit_entries - before.jit_entries == instructions.size() + 2);
+    CHECK(after.tier0_insns == before.tier0_insns && dbt->jit_tier0_exits == exits_before);
+}
+
+void TestArm64ExclusiveLowering() {
+    using namespace wa::dbt;
+    constexpr uint64_t code = 0x200000, data = 0x400000;
+    constexpr uint32_t ret = 0xd65f03c0, nop = 0xd503201f, clrex = 0xd503335f;
+    constexpr uint32_t move_loaded = 0xaa0303e0, move_status = 0x2a0403e1;
+    using Function = std::array<uint32_t, 6>;
+    constexpr uint64_t initial = 0x9988776655443322, replacement = 0xfedcba9876543210;
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    OK(wa_softmmu_map_anon(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
+    std::array<Function, 40> functions{};
+    const auto pc = [&](size_t i) { return code + sizeof(Function) * i; };
+    for (unsigned size = 0; size < 4; ++size) {
+        for (unsigned ordered = 0; ordered < 2; ++ordered) {
+            const uint32_t load = 0x085f7c03u | (size << 30) | (ordered << 15);
+            const uint32_t store = 0x08047c02u | (size << 30) | (ordered << 15);
+            auto variants = std::span{functions}.subspan((2 * size + ordered) * 5, 5);
+            variants[0] = {load, nop, store, move_loaded, move_status, ret};
+            variants[1] = {load, clrex, store, move_loaded, move_status, ret};
+            variants[2] = {load, 0xf9000402, store, move_loaded, move_status, ret}; // ordinary store clears
+            variants[3] = {load, nop, store | (5u << 5), move_loaded, move_status, ret}; // other address
+            variants[4] = {load, nop, store ^ (1u << 30), move_loaded, move_status, ret}; // other size
+        }
+    }
+    MapJitCode(mmu.get(), code, functions);
+    auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt));
+    for (size_t i = 0; i < functions.size(); ++i) WarmJitUnit(jit, pc(i));
+    const auto before = DbtStats(dbt.get());
+    const auto exits_before = dbt->jit_tier0_exits;
+    const wa_guest_call_frame_t args{.gpr = {data, 0, replacement, 0, 0, data + 16}};
+    for (size_t i = 0; i < functions.size(); ++i) {
+        const unsigned width = 8u << (i / 10);
+        const uint64_t mask = UINT64_MAX >> (64 - width);
+        OK(wa_softmmu_write(mmu.get(), data, &initial, sizeof(initial)));
+        OK(wa_softmmu_write(mmu.get(), data + 16, &initial, sizeof(initial)));
+        wa_guest_call_result_t result{};
+        OK(wa_dbt_call_abi(dbt.get(), pc(i), &args, &result));
+        const bool failed = i % 5 != 0;
+        CHECK(result.gpr[0] == (initial & mask) && result.gpr[1] == failed);
+        uint64_t actual{}, other{};
+        OK(wa_softmmu_read(mmu.get(), data, &actual, sizeof(actual)));
+        OK(wa_softmmu_read(mmu.get(), data + 16, &other, sizeof(other)));
+        CHECK(actual == (failed ? initial : (replacement & mask) | (initial & ~mask)) && other == initial);
+    }
+    const auto after = DbtStats(dbt.get());
+    CHECK(after.jit_entries - before.jit_entries == functions.size());
+    CHECK(after.tier0_insns == before.tier0_insns && dbt->jit_tier0_exits == exits_before);
+
+    auto misaligned = args;
+    ++misaligned.gpr[0];
+    wa_guest_call_result_t result{};
+    CHECK(wa_dbt_call_abi(dbt.get(), pc(30), &misaligned, &result) == WA_ERR_FAULT);
+    CHECK(dbt->last_pc == pc(30) && dbt->last_fault_address == data + 1);
+    OK(wa::softmmu::Protect(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ));
+    CHECK(wa_dbt_call_abi(dbt.get(), pc(30), &args, &result) == WA_ERR_FAULT);
+    CHECK(dbt->last_pc == pc(30) + 8 && dbt->last_fault_address == data);
+    OK(wa::softmmu::Protect(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
+
+    // Translate one half of the sequence, with the other half on a cold page.
+    constexpr uint64_t load_page = 0x220000, store_page = 0x240000;
+    MapJitCode(mmu.get(), load_page, std::array{0xc85ffc03u, Arm64Branch(load_page + 4, store_page)});
+    MapJitCode(mmu.get(), store_page, std::array{0xc804fc02u, move_loaded, move_status, ret});
+    for (const auto hot : {load_page, store_page}) {
+        dbt->wasm_jit = std::make_unique<WasmJit>(*dbt);
+        WarmJitUnit(*dbt->wasm_jit, hot);
+        OK(wa_softmmu_write(mmu.get(), data, &initial, sizeof(initial)));
+        const auto mixed = DbtStats(dbt.get());
+        OK(wa_dbt_call_abi(dbt.get(), load_page, &args, &result));
+        CHECK(result.gpr[0] == initial && result.gpr[1] == 0);
+        CHECK(DbtStats(dbt.get()).jit_entries == mixed.jit_entries + 1);
+        CHECK(DbtStats(dbt.get()).tier0_insns > mixed.tier0_insns);
+    }
+}
+
+void TestArm64Crc32() {
+    using namespace wa::dbt;
+    constexpr uint64_t code = 0x200000;
+    constexpr uint32_t seed = 0x98765432;
+    constexpr uint64_t input = 0x0ffedcba76543210;
+    using Function = std::array<uint32_t, 2>;
+    std::array<Function, 8> functions;
+    for (unsigned i = 0; i < functions.size(); ++i) {
+        const unsigned width = i % 4;
+        // CRC32{B,H,W,X} and CRC32C{B,H,W,X} w0, w0, w1/x1.
+        functions[i] = {0x1ac14000u | (uint32_t(width == 3) << 31) | (i << 10), 0xd65f03c0u};
+    }
+    const auto pc = [&](size_t i) { return code + sizeof(Function) * i; };
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    MapJitCode(mmu.get(), code, functions);
+    for (unsigned i = 0; i < functions.size(); ++i) {
+        uint32_t expected = seed;
+        const uint32_t polynomial = i < 4 ? 0xedb88320 : 0x82f63b78;
+        for (unsigned bit = 0; bit < (8u << (i % 4)); ++bit) {
+            const bool feedback = ((expected ^ (input >> bit)) & 1) != 0;
+            expected >>= 1;
+            if (feedback) expected ^= polynomial;
+        }
+        CHECK(Call(dbt.get(), pc(i), {seed, input}) == expected);
+        WarmJitUnit(*dbt->wasm_jit, pc(i));
+        const auto before = DbtStats(dbt.get());
+        CHECK(Call(dbt.get(), pc(i), {seed, input}) == expected);
+        const auto after = DbtStats(dbt.get());
+        CHECK(after.jit_entries == before.jit_entries + 1 && after.tier0_insns == before.tier0_insns);
+    }
+}
+
 void TestArm64FloatLowering() {
     using namespace wa::dbt;
     using swift::runtime::arm64::EvaluateBinaryFP;
@@ -1676,6 +1830,9 @@ int main(int argc, char** argv) {
     TestPersistentJitCache();
     TestJitRegionDensity();
     TestArm64ConditionalCompare();
+    TestArm64HintsAndBitOperations();
+    TestArm64ExclusiveLowering();
+    TestArm64Crc32();
     TestArm64FloatLowering();
     TestArm64ByteScan();
     TestDeadlineJitHeat();

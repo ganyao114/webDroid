@@ -1,0 +1,49 @@
+--- a/frameworks/base/core/java/android/view/Display.java
++++ b/frameworks/base/core/java/android/view/Display.java
+@@ -92,6 +92,7 @@
+     private final int mOwnerUid;
+     private final String mOwnerPackageName;
+     private final Resources mResources;
++    private final DisplayMetrics mHostMetrics = new DisplayMetrics();
+     private DisplayAdjustments mDisplayAdjustments;
+     private int mNavigationBarInset = -1;
+ 
+@@ -692,6 +693,7 @@
+     /** Creates the default logical display backed by the guest's host viewport. @hide */
+     public Display(Resources resources) {
+         mResources = Objects.requireNonNull(resources);
++        mHostMetrics.setTo(resources.getDisplayMetrics());
+         mDisplayId = DEFAULT_DISPLAY;
+         mDisplayInfo = new DisplayInfo();
+         mDisplayInfo.displayId = mDisplayId;
+@@ -709,6 +711,13 @@
+         mOwnerUid = mDisplayInfo.ownerUid;
+         mOwnerPackageName = mDisplayInfo.ownerPackageName;
+         updateDisplayInfoLocked();
++    }
++
++    /** Updates the logical display from the host independently of app resource overrides. @hide */
++    public synchronized void setEmbeddedDisplayMetrics(int width, int height, int densityDpi) {
++        mHostMetrics.widthPixels = width;
++        mHostMetrics.heightPixels = height;
++        mHostMetrics.densityDpi = densityDpi;
+     }
+ 
+     public int getNavigationBarInset() {
+@@ -2157,7 +2166,7 @@
+     }
+ 
+     private void updateDisplayInfoLocked() {
+-        final DisplayMetrics metrics = mResources.getDisplayMetrics();
++        final DisplayMetrics metrics = mHostMetrics;
+         final int width = metrics.widthPixels;
+         final int height = metrics.heightPixels;
+         final long frameInterval = Choreographer.frameIntervalNanos();
+@@ -2177,7 +2186,6 @@
+         mDisplayInfo.logicalHeight = mDisplayInfo.appHeight = height;
+         mDisplayInfo.smallestNominalAppWidth = mDisplayInfo.largestNominalAppWidth = width;
+         mDisplayInfo.smallestNominalAppHeight = mDisplayInfo.largestNominalAppHeight = height;
+-        // Resources.updateDisplay publishes the host viewport density in the configured metrics.
+         mDisplayInfo.logicalDensityDpi = metrics.densityDpi;
+         mDisplayInfo.physicalXDpi = metrics.xdpi;
+         mDisplayInfo.physicalYDpi = metrics.ydpi;

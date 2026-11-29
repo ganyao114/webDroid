@@ -50,6 +50,8 @@ class Value {
   float f() const { return std::bit_cast<float>(static_cast<uint32_t>(bits_)); }
   double d() const { return std::bit_cast<double>(bits_); }
   Object* ref() const { return ref_; }
+  static constexpr size_t BitsOffset() { return offsetof(Value, bits_); }
+  static constexpr size_t ReferenceOffset() { return offsetof(Value, ref_); }
 
  private:
   Value(uint64_t bits, Object* ref) : bits_(bits), ref_(ref) {}
@@ -71,6 +73,9 @@ struct GuestNativeStats {
   uint64_t calls = 0;
   uint64_t callbacks = 0;
   uint64_t file_faults = 0;
+  uint64_t jit_tier0_exits = 0;
+  uint64_t tier0_dispatches = 0;
+  uint64_t tier0_instructions = 0;
 };
 
 struct GuestNativeImage {
@@ -130,6 +135,7 @@ struct Options {
   size_t gc_interval = 1024;  // In allocations. Zero enables explicit collection only.
   uint64_t hotness_threshold = 0;
   InstallWasm install_wasm;
+  bool wasm_leaf_jit = false;
   bool verify_dex = true;  // Disable only for trusted, previously verified inputs.
   bool capture_exception_stack = false;
   bool sandboxed_files = false;
@@ -170,9 +176,23 @@ struct MethodStats {
   uint64_t returned = 0;
 };
 
+struct Tier1Stats {
+  uint64_t attempts = 0;
+  uint64_t compilations = 0;
+  uint64_t calls = 0;
+  size_t compiled_bytes = 0;
+  double compile_ms = 0;
+};
+
 // A Java exception is pending in the VM when this is propagated to the host.
 struct ManagedException {};
 struct ForegroundDispatchPaused {};
+
+// System.exit terminates the guest process without unwinding through Java handlers.
+struct GuestProcessExit {
+  int status;
+  std::string trace;
+};
 
 class Vm {
  public:
@@ -197,8 +217,8 @@ class Vm {
   void MountReadOnlyGeneratedFile(std::string_view path, FileSnapshot snapshot);
   // Opens a host-owned immutable file at the same guest path, without copying it.
   void MountReadOnlyHostFile(const std::string& path);
-  // Share the browser foreground app's private filesystem with its native code.
-  void SetAppDataDirectory(std::string path);
+  // Share app-private files with native code. An empty backing path uses the guest path.
+  void SetAppDataDirectory(std::string path, std::string backing = {});
   void SyncGuestNativeFiles() noexcept;
   // The view stays valid until the file changes or its generated contents are read again.
   std::optional<std::span<const uint8_t>> ReadGuestFile(std::string_view path) const;
@@ -208,6 +228,7 @@ class Vm {
   // A companion APK may reuse dependencies already indexed from the primary APK.
   void LoadApkDexFiles(const std::string& apk_path, bool fallback = false);
   DexStats GetDexStats() const;
+  Tier1Stats GetTier1Stats() const;
   std::string DexLocation(std::string_view descriptor) const;
   void RegisterResourceNatives();
   // Supply a typed adapter before RegisterNatives for additional JNI libraries.

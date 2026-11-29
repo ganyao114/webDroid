@@ -1481,6 +1481,50 @@ public final class SmokeActivity extends Activity {
         }
         return missing && notDirectory && file.delete() && dir.delete() ? 1 : 0;
     }
+    public static int verifyFreeSpace() throws android.system.ErrnoException {
+        File dir = new File(".");
+        long free = dir.getFreeSpace();
+        var space = android.system.Os.statvfs(dir.getPath());
+        return free > 0 && space.f_frsize > 0 && free <= space.f_blocks * space.f_frsize
+                && new File(dir, "missing-space-probe/missing").getFreeSpace() == 0L
+                && new File("invalid" + (char) 0 + "path").getFreeSpace() == 0L ? 1 : 0;
+    }
+    public static int verifyNumericDateFormat() {
+        var date = new java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"));
+        date.clear();
+        date.set(2024, 0, 2, 3, 4, 5);
+        return "2024-01-02T03:04:05".equals(android.text.format.DateFormat
+                .format("yyyy-MM-dd'T'HH:mm:ss", date).toString()) ? 1 : 0;
+    }
+    public static int verifyDisplayDensity() {
+        var display = active.getWindowManager().getDefaultDisplay();
+        var before = new android.util.DisplayMetrics();
+        display.getMetrics(before);
+        var resources = active.getResources();
+        var original = new android.content.res.Configuration(resources.getConfiguration());
+        var modified = new android.content.res.Configuration(original);
+        modified.densityDpi += 40;
+        resources.updateConfiguration(modified, resources.getDisplayMetrics());
+        try {
+            var after = new android.util.DisplayMetrics();
+            display.getMetrics(after);
+            return after.densityDpi == before.densityDpi
+                    && resources.getDisplayMetrics().densityDpi == modified.densityDpi ? 1 : 0;
+        } finally {
+            resources.updateConfiguration(original, resources.getDisplayMetrics());
+        }
+    }
+    public static int verifyPackageContext() throws android.content.pm.PackageManager.NameNotFoundException {
+        var local = active.createPackageContext(active.getPackageName(), Context.CONTEXT_RESTRICTED);
+        if (local == active || local.getAssets() != active.getApplicationContext().getAssets()
+                || !local.getPackageName().equals(active.getPackageName()) || !local.isRestricted()) return 0;
+        try {
+            active.createPackageContext("org.wasmandroid.missing", 0);
+            return 0;
+        } catch (android.content.pm.PackageManager.NameNotFoundException expected) {
+            return 1;
+        }
+    }
     public static int verifyPicture() {
         var picture = new android.graphics.Picture();
         var recording = picture.beginRecording(4, 3);

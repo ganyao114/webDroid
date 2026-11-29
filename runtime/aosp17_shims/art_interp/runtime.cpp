@@ -133,13 +133,9 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   MonitorGuard monitor_guard{*this, monitor};
 
   ++method.stats.invocations;
-  if (method.stats.invocations == options.hotness_threshold && options.install_wasm) Promote(method);
-  if (method.compiled) {
-    Value result = method.compiled(args);
-    ++method.stats.tier1_hits;
-    ++method.stats.returned;
-    return result;
-  }
+  if (method.stats.invocations == options.hotness_threshold &&
+      (options.wasm_leaf_jit || options.install_wasm)) Promote(method);
+  if (method.compiled) return InvokeCompiled(method, receiver, args);
   Value result;
   if (method.IsNative()) {
     result = jni->Invoke(method, receiver, args);
@@ -481,7 +477,7 @@ void Runtime::CheckpointNativeProgress() {
     Clock::time_point& due;
     ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(8); }
   } reset{next_native_checkpoint};
-  guest_native->RunReadyThreads(std::chrono::milliseconds(4), false, NativeWorkerMode::Checkpoint);
+  RunNativeWorkers(std::chrono::milliseconds(4), false, NativeWorkerMode::Checkpoint);
 }
 #endif
 
@@ -747,12 +743,19 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThre
     // A synchronous Java wait can otherwise enter another blocking JNI
     // callback while a native producer is ready to release the waiter.
     const auto wakes = worker_wake_order;
-    const auto wakeup = guest_native->RunReadyThreads(budget, true, NativeWorkerMode::Deadline);
+    const auto wakeup = RunNativeWorkers(budget, true, NativeWorkerMode::Deadline);
     if (wakeup || worker_wake_order != wakes)
       return wakeup.value_or(std::chrono::steady_clock::now());
   }
 #endif
-  return guest_native->RunReadyThreads(budget, allow_callbacks, NativeWorkerMode::All);
+  return RunNativeWorkers(budget, allow_callbacks, NativeWorkerMode::All);
+}
+
+std::optional<std::chrono::steady_clock::time_point> Runtime::RunNativeWorkers(
+    std::chrono::milliseconds budget, bool allow_callbacks, NativeWorkerMode mode) {
+  const auto next = guest_native->RunReadyThreads(budget, allow_callbacks, mode);
+  CheckProcessExit();
+  return next;
 }
 
 Value Runtime::DispatchMainMessage(Object& looper, Value now) {
@@ -1079,10 +1082,13 @@ void Runtime::Throw(Object* object) {
 }
 
 std::string Runtime::ExceptionSummary() const {
-  if (!exception) return {};
+  return DescribeException(exception);
+}
+
+std::string Runtime::DescribeException(const Object* thrown) {
   std::string description;
   std::unordered_set<const Object*> seen;
-  for (const Object* current = exception; current && seen.insert(current).second;
+  for (const Object* current = thrown; current && seen.insert(current).second;
        current = current->payload.ref()) {
     if (!description.empty()) description += " caused by ";
     description += current->type->descriptor;
@@ -1128,6 +1134,7 @@ void Vm::LoadApkDexFiles(const std::string& apk_path, bool fallback) {
   runtime_->linker.LoadApkDexFiles(apk_path, fallback);
 }
 DexStats Vm::GetDexStats() const { return runtime_->linker.GetDexStats(); }
+Tier1Stats Vm::GetTier1Stats() const { return runtime_->tier1; }
 std::string Vm::DexLocation(std::string_view descriptor) const {
   return runtime_->linker.DexLocation(descriptor);
 }
@@ -1245,7 +1252,7 @@ std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::
 }
 bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
   return runtime_->guest_native &&
-      runtime_->guest_native->RunReadyThreads(budget, true, NativeWorkerMode::ForegroundDeadline).has_value();
+      runtime_->RunNativeWorkers(budget, true, NativeWorkerMode::ForegroundDeadline).has_value();
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(std::chrono::milliseconds budget) {
   runtime_->RunReadyThreads(nullptr, nullptr, nullptr, std::chrono::steady_clock::now() + budget);

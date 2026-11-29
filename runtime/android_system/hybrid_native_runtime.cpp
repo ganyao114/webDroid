@@ -9,16 +9,22 @@
 #include "guest_zlib.h"
 #include "hybrid_jni_bridge.h"
 #include "gles_host_bridge.h"
+#include "android-base/unique_fd.h"
 #include "ziparchive/zip_archive.h"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace wa::system {
 namespace {
@@ -151,8 +157,14 @@ class HybridNativeRuntime {
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlclose", DlDispatch<&HybridNativeRuntime::DlClose>, this));
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlerror", DlDispatch<&HybridNativeRuntime::DlError>, this));
         if (jni) {
-#ifdef __EMSCRIPTEN__
             managed_ = &jni->Vm();
+#ifndef __EMSCRIPTEN__
+            if (!managed_->app_data_backing.empty()) {
+                dbt_->bionic->map_app_data_path = [vm = managed_](auto path) { return vm->AppDataBackingPath(path); };
+                dbt_->bionic->unmap_app_data_path = [vm = managed_](auto path) { return vm->AppDataGuestPath(path); };
+            }
+#endif
+#ifdef __EMSCRIPTEN__
             if (dbt_->bionic->browser_network) {
                 dbt_->bionic->pump_wait_media = [env = jni->Env(), dbt = dbt_.get()] {
                     auto* media = MediaCodecs::Find(env);
@@ -222,11 +234,12 @@ class HybridNativeRuntime {
     }
 
     interp::GuestNativeStats Stats() const {
-        wa_dbt_stats_t stats{};
+        std::lock_guard lock(dbt_->mutex);
+        const auto& stats = dbt_->stats;
         wa_softmmu_stats_t pages{};
-        wa_dbt_get_stats(dbt_.get(), &stats);
         wa_softmmu_get_stats(mmu_.get(), &pages);
-        return {Abi(arch_), load_order_.size(), stats.host_calls, stats.reverse_callbacks, pages.demand_file_faults};
+        return {Abi(arch_), load_order_.size(), stats.host_calls, stats.reverse_callbacks, pages.demand_file_faults,
+                dbt_->jit_tier0_exits, dbt_->tier0_dispatches, stats.tier0_insns};
     }
 
     interp::GuestNativeHeapStats HeapStats() const {
@@ -392,7 +405,8 @@ class HybridNativeRuntime {
             text << '\n';
         };
         for (const auto& image : dbt_->images) {
-            const auto path = apk_.path + "!/" + EntryName(arch_, image.filename);
+            const auto path = image.filename.starts_with('/') ? image.filename
+                : apk_.path + "!/" + EntryName(arch_, image.filename);
             for (const auto& mapping : image.mappings) {
                 const auto rounded = dbt::AlignUp(mapping.valid, WA_PAGE_SIZE);
                 if (rounded) range(mapping.address, rounded, mapping.offset, mapping.prot, path);
@@ -537,6 +551,8 @@ class HybridNativeRuntime {
         enum class JavaState { Uninitialized, Initializing, Ready, Failed };
         dbt::ElfInfo info;
         ApkEntryReader* file = nullptr;
+        android::base::unique_fd private_file;
+        uint64_t private_size = 0;
         uint64_t base = 0;
         uint32_t file_id = 0;
         std::string error, java_error;
@@ -565,10 +581,23 @@ class HybridNativeRuntime {
         const auto& runtime = *static_cast<const HybridNativeRuntime*>(self);
         const auto found = runtime.files_.find(id);
         if (found == runtime.files_.end()) return WA_ERR_NOENT;
-        return found->second->file->Read(output, count, offset);
+        const auto& library = *found->second;
+        return library.file ? library.file->Read(output, count, offset)
+                            : ReadPrivateElf(found->second, 0, output, count, offset);
     }
 
-    Library& LoadImage(std::string_view name) {
+    static int64_t ReadPrivateElf(void* user, uint32_t, void* output, size_t count, uint64_t offset) {
+        const auto& library = *static_cast<Library*>(user);
+        if (offset >= library.private_size) return 0;
+        count = std::min<uint64_t>(count, library.private_size - offset);
+        ssize_t result;
+        do {
+            result = pread(library.private_file.get(), output, count, static_cast<off_t>(offset));
+        } while (result < 0 && errno == EINTR);
+        return result < 0 ? WA_ERR_INTERNAL : result;
+    }
+
+    Library& LoadImage(std::string_view name, android::base::unique_fd private_file = {}, uint64_t size = 0) {
         const auto [it, inserted] = libraries_.try_emplace(std::string(name));
         auto& library = it->second;
         if (!inserted) return library;
@@ -576,6 +605,12 @@ class HybridNativeRuntime {
         // A pending entry distinguishes dependency cycles from a completed load.
         library.error = std::string(name) + ": cyclic ELF dependency";
         try {
+            if (private_file.ok()) {
+                library.private_file = std::move(private_file);
+                library.private_size = size;
+            } else {
+                library.file = &apk_.File(arch_, name);
+            }
             LoadNewImage(name, library);
         } catch (const std::exception& exception) {
             library.error = std::string(name) + ": " + exception.what();
@@ -584,16 +619,14 @@ class HybridNativeRuntime {
     }
 
     void LoadNewImage(std::string_view name, Library& library) {
-        const auto entry = apk_.Entry(arch_, name);
-        if (!entry) throw std::runtime_error("APK entry absent for " + std::string(Abi(arch_)));
         if (depth_ >= 64) throw std::runtime_error("Too many nested ELF dependencies");
         struct Depth {
             unsigned& depth;
             explicit Depth(unsigned& depth) : depth(depth) { ++depth; }
             ~Depth() { --depth; }
         } depth(depth_);
-        library.file = &apk_.File(arch_, name);
-        const auto image = library.file->Elf();
+        const auto image = library.file ? library.file->Elf() :
+            dbt::ElfFile(library.private_size, ReadPrivateElf, &library, 0);
         auto status = dbt::InspectElf(arch_, image, library.info);
         if (status != WA_OK) throw std::runtime_error(Error("Inspect ELF", status));
 
@@ -618,6 +651,7 @@ class HybridNativeRuntime {
         try {
             const LoadCounters counters(dbt_.get(), library);
             status = dbt::LoadElf(*dbt_, library.file_id, image, bias, name, library.base, &detail);
+            if (managed_) managed_->CheckProcessExit();
         } catch (...) {
             files_.erase(library.file_id);
             throw;
@@ -667,6 +701,32 @@ class HybridNativeRuntime {
         return handle;
     }
 
+    uint64_t OpenPrivateLibrary(const std::string& path) {
+        // Resolve links before opening, keeping native library loads inside this app's data directory.
+        const auto backing = managed_->AppDataBackingPath(path);
+        const auto backing_root = managed_->AppDataBackingPath(managed_->app_data_directory);
+        std::unique_ptr<char, decltype(&std::free)> root(
+            realpath(backing_root.c_str(), nullptr), std::free);
+        std::unique_ptr<char, decltype(&std::free)> resolved(realpath(backing.c_str(), nullptr), std::free);
+        if (!root || !resolved) return DlFailure("dlopen: library unavailable: " + path);
+        const std::string_view canonical(resolved.get());
+        const std::string_view directory(root.get());
+        if (!canonical.starts_with(directory) || canonical.size() <= directory.size() ||
+            canonical[directory.size()] != '/') return DlFailure("dlopen: unsupported library path " + path);
+        const auto name = managed_->AppDataGuestPath(canonical);
+        if (auto entry = libraries_.find(name); entry != libraries_.end()) {
+            const auto& library = entry->second;
+            return library.error.empty() ? OpenHandle(library.base, name) : DlFailure(library.error);
+        }
+        android::base::unique_fd fd(open(resolved.get(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        struct stat status{};
+        if (!fd.ok() || fstat(fd.get(), &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 ||
+            static_cast<uint64_t>(status.st_size) >= dbt::kHeapBase - kFirstImage)
+            return DlFailure("dlopen: invalid library file " + path);
+        const auto& library = LoadImage(name, std::move(fd), status.st_size);
+        return library.error.empty() ? OpenHandle(library.base, name) : DlFailure(library.error);
+    }
+
     uint64_t DlOpen(const wa_host_call_ctx_t& ctx) {
         if (!ctx.args[0]) return OpenHandle(0, {});
         const auto path = memory_.String(ctx.args[0]);
@@ -675,6 +735,8 @@ class HybridNativeRuntime {
         if (explicit_path) {
             if (auto request = ParseLibraryPath(apk_, path); request && request->abi == arch_) {
                 name = request->name;
+            } else if (managed_ && managed_->IsAppDataPath(path)) {
+                return OpenPrivateLibrary(path);
             } else if (path.starts_with("/system/lib/") || path.starts_with("/system/lib64/")) {
                 name = std::string_view(path).substr(path.rfind('/') + 1);
                 if (Virtual(name)) return OpenHandle(0, name);
@@ -729,9 +791,7 @@ class HybridNativeRuntime {
     }
 
     const ApkArchive& apk_;
-#ifdef __EMSCRIPTEN__
     interp::Runtime* managed_ = nullptr;
-#endif
     const wa_guest_arch_t arch_;
     std::map<std::string, Library, std::less<>> libraries_;
     std::map<uint32_t, Library*> files_;

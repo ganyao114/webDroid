@@ -10,6 +10,7 @@ import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.File;
 import java.nio.ByteBuffer;
 
 public final class HybridActivity extends Activity {
@@ -85,6 +86,10 @@ public final class HybridActivity extends Activity {
         check(HybridBridge.wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 0x700000002L,
                 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 0.25f) == 484.75, "JNI incoming stack arguments");
         check(HybridBridge.verifyAbi(), "JNI callback ABI");
+        File privateElf = new File(getFilesDir(), "guest-elf-fixture.so");
+        if (privateElf.isFile() && !HybridBridge.loadPrivateLibrary(privateElf.getPath())) {
+            throw new IllegalStateException("Dynamic loader could not read an ELF copied to app data");
+        }
         check(HybridBridge.pollTimer(), "NDK looper wakes for a timer descriptor");
         check(HybridBridge.protectImageData(), "mprotect changes the permissions of ELF data pages");
         Bitmap bitmap = Bitmap.createBitmap(2, 1, Bitmap.Config.ARGB_8888);

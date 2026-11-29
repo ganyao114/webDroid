@@ -268,7 +268,7 @@ constexpr RuntimeImport kRuntime[] = {
 static_assert(std::size(kRuntime) == Safepoint + 1);
 
 struct ModuleFunctions {
-  explicit ModuleFunctions(bool managed) : managed(managed) {}
+  ModuleFunctions(bool managed, bool leaf) : managed(managed), leaf(leaf) {}
 
   uint32_t FunctionIndex(uint32_t definition) const {
     return (managed ? std::size(kRuntime) : 0) + definition;
@@ -284,6 +284,7 @@ struct ModuleFunctions {
   }
 
   bool managed;
+  bool leaf;
   FunctionIndices indices;
   std::vector<Signature> methods;
   std::vector<Signature> types;
@@ -647,7 +648,8 @@ class CodeGeneratorWasm::FunctionEmitter final : public art::HGraphVisitor {
       if (module_.managed && IsSafepoint(inst) && !inst->IsSuspendCheck()) {
         EmitSafepoint(inst);
       } else {
-        if (!module_.managed && inst->GetType() == Type::kReference) {
+        if (!module_.managed && inst->GetType() == Type::kReference &&
+            !(module_.leaf && (inst->IsParameterValue() || inst->IsNullConstant() || inst->IsSelect()))) {
           VisitInstruction(inst);
         }
         Dispatch(inst);
@@ -1474,24 +1476,28 @@ std::vector<uint8_t> CodeGeneratorWasm::Compile(std::span<const WasmMethod> meth
   return CompileModule(methods, /*managed=*/false);
 }
 
+std::vector<uint8_t> CodeGeneratorWasm::CompileLeaf(const WasmMethod& method, const LeafAbi& abi) {
+  return CompileModule(std::span{&method, 1}, /*managed=*/false, &abi);
+}
+
 std::vector<uint8_t> CodeGeneratorWasm::CompileObjects(std::span<const WasmMethod> methods) {
   return CompileModule(methods, /*managed=*/true);
 }
 
 std::vector<uint8_t> CodeGeneratorWasm::CompileModule(std::span<const WasmMethod> methods,
-                                                       bool managed) {
+                                                       bool managed, const LeafAbi* leaf) {
   if (methods.empty() || methods.front().graph == nullptr) {
     throw std::invalid_argument("Wasm compilation needs at least one HGraph");
   }
   const art::DexFile& dex = methods.front().graph->GetDexFile();
-  ModuleFunctions context(managed);
+  ModuleFunctions context(managed, leaf != nullptr);
   std::unordered_set<std::string_view> names;
   context.methods.reserve(methods.size());
   for (const WasmMethod& method : methods) {
     if (method.graph == nullptr || &method.graph->GetDexFile() != &dex ||
         method.graph->GetMethodIdx() >= dex.NumMethodIds() ||
         !method.graph->IsInSsaForm() ||
-        (!managed && method.graph->GetInvokeType() != art::kStatic)) {
+        (!managed && !leaf && method.graph->GetInvokeType() != art::kStatic)) {
       throw std::invalid_argument("Wasm compilation requires compatible SSA graphs from one DEX");
     }
     if (!context.indices.emplace(method.graph->GetMethodIdx(), context.methods.size()).second ||
@@ -1525,6 +1531,14 @@ std::vector<uint8_t> CodeGeneratorWasm::CompileModule(std::span<const WasmMethod
       import(helper.name, 0);
       imports.Uleb(context.TypeIndex({helper.params, helper.result}));
     }
+  } else if (leaf) {
+    imports.Uleb(1);
+    imports.Name("env");
+    imports.Name("memory");
+    imports.Byte(2);  // Memory import.
+    imports.Byte(leaf->shared_memory ? 3 : 0);
+    imports.Uleb(1);
+    if (leaf->shared_memory) imports.Uleb(65536);
   }
 
   std::vector<Bytes> bodies;
@@ -1543,6 +1557,38 @@ std::vector<uint8_t> CodeGeneratorWasm::CompileModule(std::span<const WasmMethod
     function_types.Uleb(context.types.size());
     context.types.push_back({{Value::F64, Value::F64}, Value::F64});
     bodies.push_back(EmitFloatRemainder());
+  }
+  uint32_t leaf_entry = 0;
+  if (leaf) {
+    Bytes body;
+    body.Uleb(0);  // No locals.
+    const auto& graph = *methods.front().graph;
+    const bool has_receiver = graph.GetInvokeType() != art::kStatic;
+    const auto& signature = context.methods.front();
+    const std::string_view shorty = dex.GetMethodShorty(graph.GetMethodIdx());
+    if (has_receiver) body.Index(LocalGet, 0);
+    for (size_t i = 1; i < shorty.size(); ++i) {
+      const auto type = signature.params[i - 1 + has_receiver];
+      const bool wide = type == Value::I64 || type == Value::F64;
+      body.Index(LocalGet, 1);
+      // The four typed Wasm loads are adjacent in the binary encoding.
+      body.Byte(I32Load + (type == Value::I64 ? 1 : type == Value::F32 ? 2 : type == Value::F64 ? 3 : 0));
+      body.Uleb(wide ? 3 : 2);
+      body.Uleb((i - 1) * leaf->argument_size +
+                (shorty[i] == 'L' ? leaf->reference_offset : leaf->bits_offset));
+    }
+    body.Index(Call, 0);
+    switch (signature.result) {
+      case Value::F32: body.Byte(I32ReinterpretF32); [[fallthrough]];
+      case Value::I32: body.Byte(I64ExtendI32U); break;
+      case Value::F64: body.Byte(I64ReinterpretF64); break;
+      case Value::I64: break;
+      case Value::Void: body.Byte(I64Const); body.Sleb(0); break;
+    }
+    body.Byte(End);
+    function_types.Uleb(context.TypeIndex({{Value::I32, Value::I32}, Value::I64}));
+    leaf_entry = bodies.size();
+    bodies.push_back(std::move(body));
   }
 
   Bytes types, functions, exports, elements, code;
@@ -1573,7 +1619,7 @@ std::vector<uint8_t> CodeGeneratorWasm::CompileModule(std::span<const WasmMethod
     if (!managed || !methods[index].export_name.empty()) {
       exports.Name(methods[index].export_name);
       exports.Byte(0);  // Function export.
-      exports.Uleb(function);
+      exports.Uleb(leaf ? leaf_entry : function);
     }
     if (managed) {
       elements.Uleb(0);  // Active element segment in dispatch_table.
@@ -1586,7 +1632,7 @@ std::vector<uint8_t> CodeGeneratorWasm::CompileModule(std::span<const WasmMethod
 
   Bytes module{{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}};
   module.Section(1, types);
-  if (managed) {
+  if (managed || leaf) {
     module.Section(2, imports);
   }
   module.Section(3, functions);

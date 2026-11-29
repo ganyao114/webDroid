@@ -160,12 +160,11 @@ serveWorker({
       const source = measureApkReads(apkSize, read);
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
-      await cache.flush(module);
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;
       const scene = abi.scene;
       viewport = size;
       let display = size;
-      let replacedCanvas, state, labelSequence, labels = [];
+      let replacedCanvas, state, inputRead, labelSequence, labels = [];
       let layout = [], inputModal = false;
       compositor = await createSurfaceFlingerCompositor({
         module, scene, canvas, preferredBackend: backend, viewport: () => viewport,
@@ -190,7 +189,10 @@ serveWorker({
               display = { width, height, densityDpi };
               abi.resize(display);
             }
-            if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) state = abi.state();
+            if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) {
+              state = abi.state();
+              inputRead = compositor.input.ring.readIndex;
+            }
             scheduleWorkerPump();
           };
           if (guestWork || pendingTick) pendingTick = tick;
@@ -210,7 +212,7 @@ serveWorker({
           }
           self.postMessage({
             type: 'frame', labels, layout, inputModal, overlays,
-            inputRead: compositor.input.ring.readIndex,
+            inputRead,
             size: { width: packet.width, height: packet.height },
             state: { ...compositor.stats(), ...state, ...source.stats, ...cache.stats, bootHeapEndBytes,
               presentedFrames: compositor.frame,
@@ -259,7 +261,7 @@ serveWorker({
         abi.dispose();
         abi = undefined;
         // Java shutdown hooks and native unmaps can write private files.
-        await bootCache?.flush(module);
+        await bootCache?.flushAppData(module);
       }
     } finally {
       dispose();

@@ -518,7 +518,62 @@ void VerifyManagedInitialization(const char* upstream, const char* framework, co
     Require(vm.CallStatic(probe, "result", "()I").i() == 1,
             "Resuming a superclass initializer publishes its result once and resumes both readers");
 }
+
+void VerifyLeafTier(const char* upstream, const char* framework, const char* apk) {
+    constexpr auto probe = "Lorg/wasmandroid/uismoke/Tier1Probe;";
+    Vm vm({.gc_interval = 7, .hotness_threshold = 4, .wasm_leaf_jit = true,
+           .browser_worker_scheduling = true});
+    try {
+        vm.LoadDexFile(upstream);
+        vm.LoadFallbackDexFile(framework);
+        vm.LoadDexFile(std::string(apk) + "!classes.dex", ExtractDex(apk));
+        for (int turn = 0; turn < 12; ++turn) {
+            const std::array words{Value::Long(-1), Value::Int(turn)};
+            Require(vm.CallStatic(probe, "scalar", "(JI)J", words).bits() == (0xedcba9876543210fULL >> turn),
+                    "The compiled leaf preserves wide arguments and return values");
+            const std::array floats{Value::Float(-3.5f), Value::Double(2.25)};
+            Require(vm.CallStatic(probe, "floatLeaf", "(FD)F", floats).f() == -4.75f,
+                    "The compiled leaf preserves floating-point argument and result types");
+            Require(vm.CallStatic(probe, "verify", "()I").i() == 1,
+                    "Virtual and interface calls retain reference identity and synchronized fallback handles exceptions");
+            vm.Collect();
+        }
+        for (const auto& [name, signature] : {std::pair{"scalar", "(JI)J"}, std::pair{"floatLeaf", "(FD)F"}}) {
+            Require(vm.GetMethodStats(probe, name, signature).tier1_hits > 0, "Expected Wasm leaf execution");
+        }
+        Require(vm.GetLinkedVirtualMethodStats(probe, "select", "(Ljava/lang/Object;I)Ljava/lang/Object;").tier1_hits > 0,
+                "Expected Wasm instance leaf execution");
+        Require(vm.GetMethodStats(probe, "divide", "(I)I").tier1_hits == 0, "Synchronized code stays in Tier 0");
+        vm.CallStatic(probe, "startWorker", "()V");
+        vm.PumpManagedWorkers(std::chrono::milliseconds(1));
+        Require(vm.CallStatic(probe, "workerResult", "()I").i() == 0, "Managed loop yields at its deadline");
+        for (int i = 0; i < 200 && vm.CallStatic(probe, "workerResult", "()I").i() == 0; ++i)
+            vm.PumpManagedWorkers(std::chrono::milliseconds(2));
+        Require(vm.CallStatic(probe, "workerResult", "()I").i() == 1'409'965'408,
+                "Managed loop resumes without repeating compiled calls or updates");
+    } catch (const wa::interp::ManagedException&) {
+        throw std::runtime_error("Wasm leaf test: " + vm.ExceptionSummary());
+    }
+}
 #endif
+
+void VerifyProcessExit(const char* upstream, const char* framework, const char* apk) {
+    constexpr auto probe = "Lorg/wasmandroid/uismoke/Tier1Probe;";
+    Vm vm;
+    vm.LoadDexFile(upstream);
+    vm.LoadFallbackDexFile(framework);
+    vm.LoadDexFile(std::string(apk) + "!classes.dex", ExtractDex(apk));
+    try {
+        vm.CallStatic(probe, "exit", "()V");
+        Require(false, "System.exit returned to managed code");
+    } catch (const wa::interp::GuestProcessExit& exit) {
+        Require(exit.status == 17, "System.exit propagates the guest exit status");
+    } catch (const wa::interp::ManagedException&) {
+        throw std::runtime_error(vm.ExceptionSummary());
+    }
+    Require(vm.ReadStaticField(probe, "exitState", "I").i() == 2,
+            "System.exit runs the registered shutdown hook and skips Java exception handlers");
+}
 
 void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, const char* system_resources) {
     vm.LoadDexFile(upstream);
@@ -610,6 +665,8 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyWebp") == 1, "BitmapFactory decodes WebP bounds, color and transparency");
     Require(ReadInt(vm, "verifyNioPaths") == 1, "NIO directory and attribute operations share the guest file system");
     Require(ReadInt(vm, "verifyOsStat") == 1, "Android stat reports guest file metadata and typed path errors");
+    Require(ReadInt(vm, "verifyFreeSpace") == 1, "File space reports the backing volume and rejects invalid paths");
+    Require(ReadInt(vm, "verifyNumericDateFormat") == 1, "Numeric DateFormat works without ICU symbols");
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyRenderNode") == 1, "RenderNode records, transforms, clips, composites, and discards drawing");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
@@ -680,6 +737,8 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
                                .height = kHeight,
                                .framework_resource_apk = system_resources});
     Require(ReadInt(vm, "lifecycle") == 123, "Launch ran onCreate/onStart/onResume");
+    Require(ReadInt(vm, "verifyDisplayDensity") == 1, "Resource overrides leave the host display density stable");
+    Require(ReadInt(vm, "verifyPackageContext") == 1, "Package contexts use the mounted application identity");
     Require(ReadInt(vm, "verifyDelayedWorkerMessage") == 1, "HandlerThread delivers a delayed message before the first frame");
     Require(ReadInt(vm, "verifyResultReceiver") == 1, "Parcel ResultReceiver delivers results on its Handler");
     Require(ReadInt(vm, "verifyRunningTask") == 1, "ActivityManager reports the current embedded task");
@@ -704,9 +763,9 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
             vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", method, "(Landroid/content/Context;)V", args);
         }
         vm.CallStatic("Lorg/wasmandroid/uismoke/FontProbe;", "verify", "(Landroid/content/Context;)V", args);
+        vm.CallStatic("Lorg/wasmandroid/uismoke/AudioTrackProbe;", "verify", "(Landroid/content/Context;)V", args);
     }
     Require(ReadInt(vm, "verifyAudioFocusRequest") == 1, "AudioFocusRequest preserves and validates its builder settings");
-    vm.CallStatic("Lorg/wasmandroid/uismoke/AudioTrackProbe;", "verify", "()V");
     const auto* pcm = wa_guest_audio_ring();
     Require(pcm->sample_rate == 48000 && pcm->channels == 2 && pcm->write_pos == 482,
             "AudioTrack publishes resampled, interleaved stereo PCM");
@@ -925,7 +984,9 @@ int main(int argc, char** argv) {
     try {
 #ifdef __EMSCRIPTEN__
         VerifyManagedInitialization(argv[1], argv[2], argv[3]);
+        VerifyLeafTier(argv[1], argv[2], argv[3]);
 #endif
+        VerifyProcessExit(argv[1], argv[2], argv[3]);
         Run(vm, argv[1], argv[2], argv[3], argv[4]);
         return 0;
     } catch (const wa::interp::ManagedException&) {

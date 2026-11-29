@@ -102,6 +102,8 @@ struct wa_dbt {
     wa_softmmu_t* const mmu;
     mutable std::recursive_mutex mutex;
     wa_dbt_stats_t stats{};
+    uint64_t jit_tier0_exits = 0;
+    uint64_t tier0_dispatches = 0;
     std::vector<wa::dbt::HostSymbol> hosts;
     wa::dbt::StringMap<std::vector<size_t>> host_slots_by_name;
     std::vector<std::string_view> virtual_libraries;

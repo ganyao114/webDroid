@@ -126,7 +126,7 @@ struct Method {
   const art::dex::CodeItem* code = nullptr;
   Builtin builtin;
   NativeThunk native = nullptr;
-  CompiledMethod compiled;
+  std::function<Value(Object*, std::span<const Value>)> compiled;
   MethodStats stats;
   std::unique_ptr<MethodCodeCache> code_cache;
 
@@ -426,17 +426,33 @@ struct Runtime {
     if (call_depth >= 384) Fail("Ljava/lang/StackOverflowError;");
     if (!method.IsStatic()) NonNull(receiver);
     constexpr auto monitor = art::kAccSynchronized | art::kAccDeclaredSynchronized;
-    if (method.code && !method.compiled && !(method.flags & monitor) &&
-        (!method.IsStatic() || method.owner->init_state == InitState::Initialized) &&
-        (method.stats.invocations + 1 != options.hotness_threshold || !options.install_wasm)) {
-      CallDepth depth(call_depth);
-      ++method.stats.invocations;
-      ++method.stats.interpreted;
-      const Value result = Interpret(method, receiver, args);
-      ++method.stats.returned;
-      return result;
+    if (method.code && !(method.flags & monitor) &&
+        (!method.IsStatic() || method.owner->init_state == InitState::Initialized)) {
+      if (method.compiled) {
+        // A foreground leaf borrows arguments until it returns. There are no
+        // managed calls or safepoints inside it that can collect those references.
+        if (options.wasm_leaf_jit) {
+          ++method.stats.invocations;
+          return InvokeCompiled(method, receiver, args);
+        }
+      } else if (method.stats.invocations + 1 != options.hotness_threshold ||
+                 (!options.wasm_leaf_jit && !options.install_wasm)) {
+        CallDepth depth(call_depth);
+        ++method.stats.invocations;
+        ++method.stats.interpreted;
+        const Value result = Interpret(method, receiver, args);
+        ++method.stats.returned;
+        return result;
+      }
     }
     return InvokeSlow(method, receiver, args);
+  }
+  Value InvokeCompiled(Method& method, Object* receiver, std::span<const Value> args) {
+    Value result = method.compiled(receiver, args);
+    ++tier1.calls;
+    ++method.stats.tier1_hits;
+    ++method.stats.returned;
+    return result;
   }
   Value InvokeSlow(Method& method, Object* receiver, std::span<const Value> args);
   [[gnu::always_inline]] Value Interpret(Method& method, Object* receiver, std::span<const Value> args,
@@ -468,6 +484,8 @@ struct Runtime {
                        const Object* preferred_thread = nullptr);
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
       std::chrono::milliseconds budget = std::chrono::milliseconds(5), bool allow_callbacks = true);
+  std::optional<std::chrono::steady_clock::time_point> RunNativeWorkers(
+      std::chrono::milliseconds budget, bool allow_callbacks, NativeWorkerMode mode);
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   std::optional<int32_t> ObserveBrowserNetwork() const;
   void WaitUntil(std::chrono::steady_clock::time_point until, std::optional<int32_t> network_signal);
@@ -503,11 +521,18 @@ struct Runtime {
   [[noreturn]] void Fail(std::string_view type, std::string_view message = {}, Object* cause = nullptr);
   [[noreturn]] void Throw(Object* exception);
   std::string ExceptionSummary() const;
+  static std::string DescribeException(const Object* thrown);
   std::vector<std::string> ExceptionStackTrace() const;
 
   decltype(Options::system_properties) system_properties;
   decltype(Options::environment) environment;
   const Options options;
+  Tier1Stats tier1;
+  std::optional<GuestProcessExit> process_exit;
+  Object* uncaught_exception = nullptr;
+  void CheckProcessExit() const {
+    if (process_exit) [[unlikely]] throw *process_exit;
+  }
   HostAddressLookup host_address_lookup = nullptr;
   HostStreamSockets host_stream_sockets{};
   uint32_t target_sdk_version = 10'000;
@@ -548,11 +573,14 @@ struct Runtime {
     uint64_t Size() const;
   };
   std::string app_data_directory;
+  std::string app_data_backing;
   bool IsAppDataPath(std::string_view path) const {
     return !app_data_directory.empty() && path.starts_with(app_data_directory) &&
         (path.size() == app_data_directory.size() || path[app_data_directory.size()] == '/') &&
         !read_only_paths.contains(path);
   }
+  std::string AppDataBackingPath(std::string_view path) const;
+  std::string AppDataGuestPath(std::string_view path) const;
   // An empty pointer denotes a directory. Open descriptors keep unlinked files alive.
   std::map<std::string, std::shared_ptr<GuestFile>, std::less<>> guest_files{{"/", {}}};
   std::set<std::string, std::less<>> read_only_paths;

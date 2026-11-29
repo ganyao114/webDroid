@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Action, Input, Memory } from '../../web/surfaceflinger/abi.mjs';
 import { AndroidInputWriter } from '../../web/surfaceflinger/input_ime.mjs';
@@ -43,8 +43,14 @@ const withBytes = (bytes, use) => {
 };
 const withString = (value, use) => withBytes(encoder.encode(value + '\0'), use);
 
-async function run(abi, path) {
+async function run(abi, path, privateElf = false) {
   const apk = await readFile(path);
+  if (privateElf) {
+    const directory = '/data/user/0/com.wasmandroid.hybrid/files';
+    module.FS.mkdirTree(directory);
+    const math = await readFile(join(dirname(path), 'package', 'lib', abi, 'libhybrid_math.so'));
+    module.FS.writeFile(`${directory}/guest-elf-fixture.so`, math);
+  }
   withString('en-US', locale => call('create', 480, 800, 160, locale));
   try {
     withBytes(framework, (...args) => call('load_framework_dex', ...args));
@@ -53,7 +59,7 @@ async function run(abi, path) {
     withString(basename(path), name => withBytes(apk, (...args) => call('boot_apk', name, ...args, 0)));
     const boot = state();
     assert.equal(boot.nativeAbi, abi);
-    assert.equal(boot.nativeLibraries, 2);
+    assert.equal(boot.nativeLibraries, privateElf ? 3 : 2);
     assert.equal(boot.dexFiles, 2);
     assert(boot.nativeCallbacks > 0, JSON.stringify(boot));
     const profile = boot.bootProfile;
@@ -88,6 +94,7 @@ async function run(abi, path) {
 try {
   await run('arm64-v8a', arm64);
   await run('armeabi-v7a', arm32);
+  await run('arm64-v8a', arm64, true);
 } finally {
   module._free(scratch);
 }

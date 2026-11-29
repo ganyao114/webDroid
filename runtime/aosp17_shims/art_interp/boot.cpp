@@ -3208,9 +3208,12 @@ void InstallStrings(Runtime& vm) {
   }
   for (auto name : {"ROOT", "US", "ENGLISH", "UK", "CHINESE", "CHINA", "TAIWAN",
                     "SIMPLIFIED_CHINESE", "TRADITIONAL_CHINESE", "JAPANESE", "JAPAN",
-                    "KOREAN", "KOREA", "FRENCH", "FRANCE", "GERMAN", "GERMANY", "defaultLocale"}) {
+                    "KOREAN", "KOREA", "FRENCH", "FRANCE", "GERMAN", "GERMANY"}) {
     cl.AddField(locale, name, locale.descriptor, true);
   }
+  auto& default_locale = cl.AddField(locale, "defaultLocale", locale.descriptor, true);
+  auto& default_display = cl.AddField(locale, "defaultDisplayLocale", locale.descriptor, true);
+  auto& default_format = cl.AddField(locale, "defaultFormatLocale", locale.descriptor, true);
   const auto set_locale = [&locale](Runtime& vm, Object& obj, std::u16string_view lang,
                                     std::u16string_view country, std::u16string_view script = {},
                                     std::u16string_view variant = {}) {
@@ -3285,13 +3288,14 @@ void InstallStrings(Runtime& vm) {
       return self->fields[locale.fields.at(MemberKey(field, kString)).slot];
     });
   }
-  cl.AddMethod(locale, "getDefault", "()Ljava/util/Locale;", art::kAccStatic, [&locale](Runtime&, Object*, Values) {
-    return locale.fields.at(MemberKey("defaultLocale", locale.descriptor)).value;
+  cl.AddMethod(locale, "getDefault", "()Ljava/util/Locale;", art::kAccStatic, [&default_locale](Runtime&, Object*, Values) {
+    return default_locale.value;
   });
-  cl.AddMethod(locale, "setDefault", "(Ljava/util/Locale;)V", art::kAccStatic, [&locale](Runtime& vm, Object*, Values a) {
-    locale.fields.at(MemberKey("defaultLocale", locale.descriptor)).value = Value::Ref(&vm.NonNull(a[0].ref()));
-    return Value{};
-  });
+  cl.AddMethod(locale, "setDefault", "(Ljava/util/Locale;)V", art::kAccStatic,
+      [&default_locale, &default_display, &default_format](Runtime& vm, Object*, Values a) {
+        default_locale.value = default_display.value = default_format.value = Value::Ref(&vm.NonNull(a[0].ref()));
+        return Value{};
+      });
   cl.AddMethod(locale, "forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;", art::kAccStatic,
       [&locale, set_locale](Runtime& vm, Object*, Values a) {
         std::u16string tag = vm.NonNull(a[0].ref()).text;
@@ -4166,6 +4170,46 @@ void InstallUnicodeScript(ClassLinker& cl) {
       });
 }
 
+void InstallLocaleCategories(ClassLinker& cl) {
+  constexpr auto descriptor = "Ljava/util/Locale$Category;";
+  auto& category = cl.Define(descriptor, "Ljava/lang/Enum;", art::kAccEnum | art::kAccFinal);
+  auto& display = cl.AddField(category, "DISPLAY", descriptor, true);
+  auto& format = cl.AddField(category, "FORMAT", descriptor, true);
+  cl.AddMethod(category, "<clinit>", "()V", art::kAccStatic, [&category](Runtime& vm, Object*, Values) {
+    auto& ctor = vm.linker.FindMethod(*category.super, "<init>", "(Ljava/lang/String;I)V", false);
+    for (size_t i = 0; i < category.field_order.size(); ++i) {
+      auto& field = *category.field_order[i];
+      field.value = Value::Ref(vm.NewObject(category, ctor, std::array{StringValue(vm, field.name), Value::Int(i)}));
+    }
+    return Value{};
+  });
+  cl.AddMethod(category, "values", "()[Ljava/util/Locale$Category;", art::kAccStatic,
+      [&display, &format](Runtime& vm, Object*, Values) {
+        auto* values = vm.NewArray(vm.linker.Resolve("[Ljava/util/Locale$Category;"), 2);
+        values->elements[0] = display.value;
+        values->elements[1] = format.value;
+        return Value::Ref(values);
+      });
+  auto& locale = cl.Resolve("Ljava/util/Locale;");
+  auto& base = cl.FindField(locale, "defaultLocale", locale.descriptor, true);
+  auto& display_locale = cl.FindField(locale, "defaultDisplayLocale", locale.descriptor, true);
+  auto& format_locale = cl.FindField(locale, "defaultFormatLocale", locale.descriptor, true);
+  const auto select = [&display, &display_locale, &format_locale](Runtime& vm, Value value) -> Field& {
+    return &vm.NonNull(value.ref()) == display.value.ref() ? display_locale : format_locale;
+  };
+  cl.AddMethod(locale, "getDefault", "(Ljava/util/Locale$Category;)Ljava/util/Locale;", art::kAccStatic,
+      [select, &base](Runtime& vm, Object*, Values args) {
+        const auto selected = select(vm, args[0]).value;
+        return selected.ref() ? selected : base.value;
+      });
+  cl.AddMethod(locale, "setDefault", "(Ljava/util/Locale$Category;Ljava/util/Locale;)V", art::kAccStatic,
+      [select](Runtime& vm, Object*, Values args) {
+        auto& field = select(vm, args[0]);
+        field.value = Value::Ref(&vm.NonNull(args[1].ref()));
+        return Value{};
+      });
+}
+
 }  // namespace
 
 Value StackTraceArray(Runtime& vm, std::span<const Object::TraceFrame> trace) {
@@ -4251,10 +4295,19 @@ void Runtime::InstallBootClasses() {
   InstallChecksum(*this);
   InstallNumbers(*this);
   InstallEnumAndReferences(*this);
+  InstallLocaleCategories(linker);
   InstallUnicodeScript(linker);
   InstallCollections(*this);
   InstallPlatform(*this);
   auto& reflect_array = linker.Resolve("Ljava/lang/reflect/Array;");
+  linker.AddMethod(reflect_array, "get", "(Ljava/lang/Object;I)Ljava/lang/Object;", art::kAccStatic,
+      [](Runtime& vm, Object*, Values args) {
+        const auto& array = vm.NonNull(args[0].ref());
+        const auto* component = array.type->component;
+        if (!component) vm.Fail("Ljava/lang/IllegalArgumentException;", "Argument is not an array");
+        const auto value = vm.ArrayElement(array, args[1].i());
+        return component->IsPrimitive() ? BoxReflectivePrimitive(vm, value, component->kind) : value;
+      });
   linker.AddMethod(reflect_array, "set", "(Ljava/lang/Object;ILjava/lang/Object;)V", art::kAccStatic,
       [](Runtime& vm, Object*, Values args) {
         auto& array = vm.NonNull(args[0].ref());

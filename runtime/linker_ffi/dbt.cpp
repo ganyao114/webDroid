@@ -92,8 +92,9 @@ constexpr auto kIoPollInterval = std::chrono::milliseconds(2);
 constexpr auto kShortConditionWait = std::chrono::seconds(2);
 constexpr uint64_t kCallBudget = 10'000'000;
 constexpr uint64_t kInitializerBudget = 50'000'000;
-// Managed callers can synchronously initialize large native libraries and assets.
-constexpr uint64_t kJniMethodBudget = 500'000'000;
+// Keep the JNI watchdog finite while allowing a complete pass over large
+// compressed libraries. Browser scheduling still checks its slice deadline.
+constexpr uint64_t kJniMethodBudget = 2'000'000'000;
 constexpr unsigned kMaxCallDepth = 64;
 
 enum class JitCompilation { Enabled, ReadyOnly, Reactor };
@@ -1024,6 +1025,74 @@ struct Exclusive {
     }
 };
 
+#ifdef __EMSCRIPTEN__
+struct Arm64JitExclusive {
+    ExecutionMemory& memory;
+    Exclusive& monitor;
+    GuestCpu& cpu;
+
+    template<class Word>
+    bool ResidentAccess(const FastHostCall& host, bool load, uint64_t address, uint64_t value, uint64_t& result) {
+        auto& state = cpu.arm64;
+        if (!load && (!state.reservation_valid || monitor.address != address || monitor.size != sizeof(Word))) {
+            state.reservation_valid = 0;
+            result = 1;
+            return true;
+        }
+        if (address & (sizeof(Word) - 1)) return false;
+        const auto* bytes = host.ResidentRead(address, sizeof(Word));
+        if (!bytes) return false;
+        Word current;
+        std::memcpy(&current, bytes, sizeof(current));
+        if (load) {
+            monitor.address = address;
+            monitor.size = sizeof(Word);
+            monitor.observed = {};
+            std::memcpy(monitor.observed.data(), &current, sizeof(current));
+            state.reservation_valid = 1;
+            result = current;
+            return true;
+        }
+        Word expected;
+        std::memcpy(&expected, monitor.observed.data(), sizeof(expected));
+        if (current == expected) {
+            auto* writable = host.ResidentWrite(address, sizeof(Word));
+            if (!writable) return false;
+            const auto replacement = static_cast<Word>(value);
+            std::memcpy(writable, &replacement, sizeof(replacement));
+        }
+        state.reservation_valid = 0;
+        result = current != expected;
+        return true;
+    }
+
+    static int32_t Access(void* opaque, const FastHostCall& host, uint32_t command,
+                          uint64_t address, uint64_t value, uint64_t& result) {
+        using Kind = rt::arm64::StateServiceKind;
+        const auto request = rt::arm64::DecodeStateService(command);
+        if (request.pair || (request.kind != Kind::LoadExclusive && request.kind != Kind::StoreExclusive))
+            return WA_ERR_NOTSUP;
+        auto& access = *static_cast<Arm64JitExclusive*>(opaque);
+        const bool load = request.kind == Kind::LoadExclusive;
+        const auto resident = [&]<class Word>() {
+            return access.ResidentAccess<Word>(host, load, address, value, result);
+        };
+        switch (request.size_log2) {
+        case 0: if (resident.template operator()<uint8_t>()) return WA_OK; break;
+        case 1: if (resident.template operator()<uint16_t>()) return WA_OK; break;
+        case 2: if (resident.template operator()<uint32_t>()) return WA_OK; break;
+        case 3: if (resident.template operator()<uint64_t>()) return WA_OK; break;
+        default: return WA_ERR_NOTSUP;
+        }
+        // Build the register result in Wasm IR. Share the locked memory and
+        // reservation with Tier 0 for dispatches that split the pair.
+        return access.monitor.Access(access.memory, access.cpu.arm64, load,
+            address, 1u << request.size_log2, false, 0, 0, 0, [value](unsigned) { return value; },
+            [&](unsigned, uint64_t output) { result = output; });
+    }
+};
+#endif
+
 int32_t StateService(ExecutionMemory& memory, Exclusive& exclusive, Arm64State& state) {
     using Kind = rt::arm64::StateServiceKind;
     const auto request = rt::arm64::DecodeStateService(state.service_word);
@@ -1162,6 +1231,10 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         dbt.wasm_jit_unavailable = !dbt.wasm_jit;
     }
     auto* jit = dbt.wasm_jit.get();
+    Arm64JitExclusive jit_exclusive{memory, exclusive, cpu};
+    JitExclusiveAccess jit_exclusive_access;
+    if constexpr (std::is_same_v<State, Arm64State>)
+        jit_exclusive_access = {&jit_exclusive, Arm64JitExclusive::Access};
     memory.deadline_jit = thread.notification_deadline != kNoDeadline &&
                           thread.notification_deadline > Clock::now();
     memory.reactor_jit = compilation == JitCompilation::Reactor;
@@ -1234,7 +1307,8 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
             auto& locked = access();
             auto allowance = std::min(slice, thread.steps_left - release_at);
             if (deadline != kNoDeadline) allowance = std::min(allowance, kBrowserJitCheckInterval);
-            auto result = jit->Run(cpu, state.pc, static_cast<uint32_t>(allowance), locked, caller_wait);
+            auto result = jit->Run(cpu, state.pc, static_cast<uint32_t>(allowance), locked, caller_wait,
+                                   jit_exclusive_access);
             if (result.status != WA_OK) {
                 dbt.last_pc = GuestAddress<State>(state.pc);
                 dbt.last_fault_address = cpu.run.fault_address;
@@ -1265,6 +1339,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                     }
                 }
                 if (service || exit == rt::ExitValue(rt::NativeExit::UnsupportedAtomic)) {
+                    ++dbt.jit_tier0_exits;
                     interpreter_budget = 1;
                 } else if (exit == rt::ExitValue(rt::NativeExit::GuestEvents)) {
                     if (!slice || !thread.steps_left || !cpu.run.slice_ticks) continue;
@@ -1301,6 +1376,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                 return next;
             }
         }();
+        ++dbt.tier0_dispatches;
         thread.steps_left -= step.instructions;
         slice -= step.instructions;
         dbt.stats.insns_executed += step.instructions;
@@ -1756,7 +1832,7 @@ int32_t CompileUnit(wa_dbt& dbt, const WasmCodeRegion& code, wasm::CompileOption
 #endif
             return swift::arm32::BuildFunctionIR(region, key, layout, {}, target);
         }
-        const swift::arm64::StateLayout layout;
+        swift::arm64::StateLayout layout;
         options.guest_isa = rt::GuestISA::Arm64;
         options.pc_offset = layout.pc_offset;
         options.flags_offset = layout.flags_offset;
@@ -1770,8 +1846,10 @@ int32_t CompileUnit(wa_dbt& dbt, const WasmCodeRegion& code, wasm::CompileOption
         options.arm_fpsr_offset = layout.fpsr_offset;
 #ifdef __EMSCRIPTEN__
         if (foreground) {
+            options.arm64_exclusive_callback = reinterpret_cast<uintptr_t>(&Arm64JitExclusive::Access);
+            layout.wasm_exclusive_callback = options.arm64_exclusive_callback;
             return build_region(layout, [&](auto pages, auto pc, auto limits) {
-                return swift::arm64::DecodeFunction(pages, pc, limits, nullptr, ready);
+                return swift::arm64::DecodeFunction(pages, pc, limits, nullptr, ready, nullptr, {}, true);
             }, [](const auto& decoded, auto pages, auto layout, auto target) {
                 return swift::arm64::BuildDecodedIR(decoded.instructions, decoded.blocks, pages,
                     ir::Scope::Function, layout, target, nullptr, decoded.entry_block);

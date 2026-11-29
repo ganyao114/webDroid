@@ -10,7 +10,12 @@
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 namespace wa::interp {
 namespace {
@@ -67,6 +72,50 @@ constexpr int32_t kNotImplemented = 38;
   vm.Throw(vm.NewObject(type, ctor, args));
 }
 
+#ifdef __EMSCRIPTEN__
+EM_JS(int, ReadBrowserStorageEstimate, (double* result), {
+  if (typeof process === 'object' && process.versions?.node) return -1;
+  const estimate = Module['waStorageEstimate'];
+  if (!Number.isSafeInteger(estimate?.quota) || !Number.isSafeInteger(estimate?.usage)) return 0;
+  HEAPF64[result >>> 3] = estimate.quota;
+  HEAPF64[(result >>> 3) + 1] = Math.max(0, estimate.quota - estimate.usage);
+  return 1;
+});
+#endif
+
+int32_t StatGuestSpace(Runtime& vm, std::u16string_view name, struct statvfs& info) {
+  if (name.contains(u'\0')) return kInvalidArgument;
+  auto path = GuestPath(name);
+  if (path.empty()) return kNoEntry;
+  if (vm.IsAppDataPath(path)) {
+    path = vm.AppDataBackingPath(path);
+    if (name.ends_with(u'/') && path != "/") path += '/';
+  } else {
+    if (vm.options.sandboxed_files || path.starts_with("/data/") || path.starts_with("/storage/")) {
+      return kNoEntry;
+    }
+    path = EncodeUtf8(name, false);
+  }
+  const auto error = [] {
+    return errno == ENOTDIR ? kNotDirectory : errno == ENOENT ? kNoEntry : kIoError;
+  };
+#ifdef __EMSCRIPTEN__
+  double estimate[2]{};
+  const int browser = ReadBrowserStorageEstimate(estimate);
+  if (browser >= 0) {
+    struct stat entry{};
+    if (stat(path.c_str(), &entry) != 0) return error();
+    if (!browser) return kNotImplemented;
+    // The browser publishes bytes. Report the persistent volume in guest page units.
+    info.f_bsize = info.f_frsize = WA_PAGE_SIZE;
+    info.f_blocks = static_cast<uint64_t>(estimate[0] / WA_PAGE_SIZE);
+    info.f_bfree = info.f_bavail = static_cast<uint64_t>(estimate[1] / WA_PAGE_SIZE);
+    return 0;
+  }
+#endif
+  return statvfs(path.c_str(), &info) == 0 ? 0 : error();
+}
+
 Value StatGuestPath(Runtime& vm, Object* name, std::string_view operation) {
   if (!name) ThrowErrno(vm, operation, kBadAddress);
   if (name->text.contains(u'\0')) ThrowErrno(vm, operation, kInvalidArgument);
@@ -74,8 +123,10 @@ Value StatGuestPath(Runtime& vm, Object* name, std::string_view operation) {
   if (path.empty()) ThrowErrno(vm, operation, kNoEntry);
   struct stat host_stat{};
   const bool host = vm.IsAppDataPath(path);
-  if (host && (operation == "lstat" ? lstat(path.c_str(), &host_stat) : stat(path.c_str(), &host_stat))) {
-    ThrowErrno(vm, operation, errno == ENOTDIR ? kNotDirectory : kNoEntry);
+  if (host) {
+    const auto backing = vm.AppDataBackingPath(path);
+    if (operation == "lstat" ? lstat(backing.c_str(), &host_stat) : stat(backing.c_str(), &host_stat))
+      ThrowErrno(vm, operation, errno == ENOTDIR ? kNotDirectory : kNoEntry);
   }
   const auto entry = vm.guest_files.find(path);
   if (!host && entry == vm.guest_files.end()) {
@@ -139,7 +190,7 @@ bool IsReadOnlyPath(const Runtime& vm, std::string_view path) {
 
 bool CreateGuestFile(Runtime& vm, std::string_view path) {
   if (vm.IsAppDataPath(path)) {
-    const int fd = open(std::string(path).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    const int fd = open(vm.AppDataBackingPath(path).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     return fd >= 0 && close(fd) == 0;
   }
   if (vm.guest_files.contains(path)) return false;
@@ -171,8 +222,9 @@ bool MakeGuestDirectory(Runtime& vm, std::string_view path, bool parents) {
 bool MakeDirectory(Runtime& vm, std::string_view path, bool parents) {
   if (!vm.IsAppDataPath(path)) return MakeGuestDirectory(vm, path, parents);
   std::error_code error;
-  return parents ? std::filesystem::create_directories(path, error)
-                 : std::filesystem::create_directory(path, error);
+  const auto backing = vm.AppDataBackingPath(path);
+  return parents ? std::filesystem::create_directories(backing, error)
+                 : std::filesystem::create_directory(backing, error);
 }
 
 std::filesystem::file_type FileType(Runtime& vm, Object* self) {
@@ -181,7 +233,7 @@ std::filesystem::file_type FileType(Runtime& vm, Object* self) {
   if (path.empty()) return Type::not_found;
   if (vm.IsAppDataPath(path)) {
     std::error_code error;
-    const auto status = std::filesystem::status(path, error);
+    const auto status = std::filesystem::status(vm.AppDataBackingPath(path), error);
     return error ? Type::not_found : status.type();
   }
   const auto entry = vm.guest_files.find(path);
@@ -217,7 +269,8 @@ Value Open(Runtime& vm, Object* name_object, bool readable, bool writable, bool 
     int flags = writable ? (readable ? O_RDWR : O_WRONLY) | O_CREAT : O_RDONLY;
     if (truncate) flags |= O_TRUNC;
     // Preserve the trailing slash check done by the OS for regular files.
-    const auto filename = name.ends_with(u'/') ? path + '/' : path;
+    auto filename = vm.AppDataBackingPath(path);
+    if (name.ends_with(u'/')) filename += '/';
     backing->fd = open(filename.c_str(), flags, 0600);
     struct stat status{};
     if (backing->fd < 0 || fstat(backing->fd, &status) || !S_ISREG(status.st_mode)) {
@@ -612,10 +665,26 @@ uint64_t Runtime::FileHandle::Size() const {
   return fstat(backing->fd, &status) ? 0 : status.st_size;
 }
 
-void Vm::SetAppDataDirectory(std::string path) {
-  std::filesystem::create_directories(path);
+std::string Runtime::AppDataBackingPath(std::string_view path) const {
+  if (app_data_backing.empty() || !IsAppDataPath(path)) return std::string(path);
+  const auto normalized = std::filesystem::path(path).lexically_normal().string();
+  if (!IsAppDataPath(normalized)) return normalized;
+  return app_data_backing + normalized.substr(app_data_directory.size());
+}
+
+std::string Runtime::AppDataGuestPath(std::string_view path) const {
+  if (!app_data_backing.empty() && path.starts_with(app_data_backing) &&
+      (path.size() == app_data_backing.size() || path[app_data_backing.size()] == '/')) {
+    return app_data_directory + std::string(path.substr(app_data_backing.size()));
+  }
+  return std::string(path);
+}
+
+void Vm::SetAppDataDirectory(std::string path, std::string backing) {
+  std::filesystem::create_directories(backing.empty() ? path : backing);
   MakeGuestDirectory(*runtime_, path, true);
   runtime_->app_data_directory = std::move(path);
+  runtime_->app_data_backing = std::move(backing);
 }
 
 void Vm::SyncGuestNativeFiles() noexcept {
@@ -725,6 +794,20 @@ void InstallFiles(Runtime& vm) {
           return StatGuestPath(vm, args[0].ref(), operation);
         });
   }
+  cl.AddBootNative("Landroid/system/Os;", "statvfs", "(Ljava/lang/String;)Landroid/system/StructStatVfs;",
+      [](Runtime& vm, Object*, Values args) {
+        if (!args[0].ref()) ThrowErrno(vm, "statvfs", kBadAddress);
+        struct statvfs info{};
+        const int32_t error = StatGuestSpace(vm, args[0].ref()->text, info);
+        if (error) ThrowErrno(vm, "statvfs", error);
+        auto& type = vm.linker.Resolve("Landroid/system/StructStatVfs;");
+        auto& ctor = vm.linker.FindMethod(type, "<init>", "(JJJJJJJJJJJ)V", false);
+        const Value fields[]{Value::Long(info.f_bsize), Value::Long(info.f_frsize), Value::Long(info.f_blocks),
+            Value::Long(info.f_bfree), Value::Long(info.f_bavail), Value::Long(info.f_files),
+            Value::Long(info.f_ffree), Value::Long(info.f_favail), Value::Long(info.f_fsid),
+            Value::Long(info.f_flag), Value::Long(info.f_namemax)};
+        return Value::Ref(vm.NewObject(type, ctor, fields));
+      });
   cl.AddBootNative("Landroid/system/Os;", "strerror", "(I)Ljava/lang/String;",
       [](Runtime& vm, Object*, Values args) { return DescribeGuestErrno(vm, args[0].i()); });
   cl.AddBootNative("Landroid/system/Os;", "sysconf", "(I)J",
@@ -863,7 +946,8 @@ void InstallFiles(Runtime& vm) {
   for (const bool write : {false, true}) {
     cl.AddMethod(file, write ? "canWrite" : "canRead", "()Z", 0, [write](Runtime& vm, Object* self, Values) {
       const auto path = GuestPath(self->text);
-      if (vm.IsAppDataPath(path)) return Value::Int(access(path.c_str(), write ? W_OK : R_OK) == 0);
+      if (vm.IsAppDataPath(path))
+        return Value::Int(access(vm.AppDataBackingPath(path).c_str(), write ? W_OK : R_OK) == 0);
       if (vm.guest_files.contains(path)) return Value::Int(!write || !IsReadOnlyPath(vm, path));
       if (vm.options.sandboxed_files || path.empty() ||
           path.starts_with("/data/") || path.starts_with("/storage/")) return Value::Int(0);
@@ -872,6 +956,11 @@ void InstallFiles(Runtime& vm) {
   }
   cl.AddMethod(file, "createNewFile", "()Z", 0, [](Runtime& vm, Object* self, Values) {
     return Value::Int(CreateGuestFile(vm, GuestPath(self->text)));
+  });
+  cl.AddMethod(file, "getFreeSpace", "()J", art::kAccPublic, [](Runtime& vm, Object* self, Values) {
+    struct statvfs info{};
+    if (StatGuestSpace(vm, self->text, info) != 0 || !info.f_frsize) return Value::Long(0);
+    return Value::Long(std::min<uint64_t>(info.f_bfree, INT64_MAX / info.f_frsize) * info.f_frsize);
   });
   auto& next_temp_file = cl.AddField(file, "tempFileSequence", "J", true);
   const Builtin temp_file = [&file, &next_temp_file](Runtime& vm, Object*, Values a) {
@@ -887,7 +976,7 @@ void InstallFiles(Runtime& vm) {
         : property == vm.system_properties.end() ? "/tmp" : GuestPath(DecodeUtf8(property->second));
     const auto parent = vm.guest_files.find(directory);
     std::error_code error;
-    if (vm.IsAppDataPath(directory) ? !std::filesystem::is_directory(directory, error)
+    if (vm.IsAppDataPath(directory) ? !std::filesystem::is_directory(vm.AppDataBackingPath(directory), error)
                                     : parent == vm.guest_files.end() || parent->second) {
       vm.Fail("Ljava/io/IOException;", "Invalid temporary file directory");
     }
@@ -919,7 +1008,7 @@ void InstallFiles(Runtime& vm) {
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) {
       struct stat status{};
-      return Value::Long(stat(path.c_str(), &status) ? 0 : status.st_size);
+      return Value::Long(stat(vm.AppDataBackingPath(path).c_str(), &status) ? 0 : status.st_size);
     }
     const auto entry = vm.guest_files.find(path);
     return Value::Long(entry != vm.guest_files.end() && entry->second && !entry->second->snapshot
@@ -929,7 +1018,7 @@ void InstallFiles(Runtime& vm) {
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) {
       struct stat status{};
-      return Value::Long(stat(path.c_str(), &status) ? 0 : ModifiedMillis(status));
+      return Value::Long(stat(vm.AppDataBackingPath(path).c_str(), &status) ? 0 : ModifiedMillis(status));
     }
     const auto entry = vm.guest_files.find(path);
     return Value::Long(entry != vm.guest_files.end() && entry->second ? entry->second->last_modified : 0);
@@ -941,7 +1030,7 @@ void InstallFiles(Runtime& vm) {
     if (vm.IsAppDataPath(path)) {
       const timespec times[]{{0, UTIME_OMIT}, {static_cast<time_t>(time / 1000),
                                              static_cast<long>(time % 1000) * 1000000}};
-      return Value::Int(utimensat(AT_FDCWD, path.c_str(), times, 0) == 0);
+      return Value::Int(utimensat(AT_FDCWD, vm.AppDataBackingPath(path).c_str(), times, 0) == 0);
     }
     const auto entry = vm.guest_files.find(path);
     if (entry == vm.guest_files.end() || !entry->second || vm.read_only_paths.contains(path)) {
@@ -952,7 +1041,7 @@ void InstallFiles(Runtime& vm) {
   });
   cl.AddMethod(file, "delete", "()Z", 0, [](Runtime& vm, Object* self, Values) {
     const auto path = GuestPath(self->text);
-    if (vm.IsAppDataPath(path)) return Value::Int(std::remove(path.c_str()) == 0);
+    if (vm.IsAppDataPath(path)) return Value::Int(std::remove(vm.AppDataBackingPath(path).c_str()) == 0);
     const auto entry = vm.guest_files.find(path);
     if (entry == vm.guest_files.end() || path == "/" || vm.read_only_paths.contains(path)) return Value::Int(0);
     if (!entry->second) {
@@ -968,7 +1057,7 @@ void InstallFiles(Runtime& vm) {
     const auto target = GuestPath(vm.NonNull(args[0].ref()).text);
     if (vm.IsAppDataPath(path) || vm.IsAppDataPath(target)) {
       return Value::Int(vm.IsAppDataPath(path) && vm.IsAppDataPath(target) &&
-                        std::rename(path.c_str(), target.c_str()) == 0);
+                        std::rename(vm.AppDataBackingPath(path).c_str(), vm.AppDataBackingPath(target).c_str()) == 0);
     }
     const auto source = vm.guest_files.find(path);
     if (source == vm.guest_files.end() || !source->second || target.empty() ||
@@ -1000,9 +1089,10 @@ void InstallFiles(Runtime& vm) {
       if (!host && vm.options.sandboxed_files) return Value{};
       std::error_code error;
       const std::filesystem::directory_iterator end;
-      for (auto it = std::filesystem::directory_iterator(host ? path : EncodeUtf8(self->text, false), error);
+      const auto directory = host ? vm.AppDataBackingPath(path) : EncodeUtf8(self->text, false);
+      for (auto it = std::filesystem::directory_iterator(directory, error);
            !error && it != end; it.increment(error)) {
-        paths.push_back(it->path().string());
+        paths.push_back(host ? path + '/' + it->path().filename().string() : it->path().string());
       }
       if (error) return Value{};
     }

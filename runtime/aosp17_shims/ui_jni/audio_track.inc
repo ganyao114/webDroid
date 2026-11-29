@@ -72,8 +72,12 @@ struct AudioTrack {
 struct AudioTracks {
     jfieldID handle;
     jlong next_id = 1;
-    jint next_session = 1;
+    uint32_t next_session = 1;
     std::unordered_map<jlong, AudioTrack> tracks;
+
+    jint AllocateSession() {
+        return next_session <= INT32_MAX ? static_cast<jint>(next_session++) : -1;
+    }
 };
 
 namespace {
@@ -114,7 +118,8 @@ jint SetupTrack(JNIEnv* env, jobject owner, jobject, jobject, jintArray sample_r
         const auto size = mode == 0 ? capacity :
             std::max(capacity, static_cast<jint>(rate * kMinimumBufferMs / 1000));
         const auto track_id = store.next_id++;
-        if (!id) id = store.next_session++;
+        if (!id) id = store.AllocateSession();
+        if (id < 0) return kInvalidOperation;
         store.tracks.emplace(track_id, AudioTrack{
             .pcm = audio::PcmStream(audio::Backend::AudioTrack, rate, channels, encoding),
             .encoding = encoding, .sample_rate = rate, .session = id, .capacity = size,
@@ -429,6 +434,11 @@ void RegisterAudioTrack(interp::Vm& vm, State& state) {
     const auto handle = type ? env->GetFieldID(type, "mNativeTrackInJavaObj", "J") : nullptr;
     if (!handle) throw std::runtime_error("AudioTrack native peer handle is absent");
     state.audio_tracks = std::make_shared<AudioTracks>(AudioTracks{.handle = handle});
+    Register(vm, "android/media/AudioManager",
+        Method<+[](JNIEnv* env, jobject) -> jint {
+            const auto* state = GetState(env);
+            return state && state->audio_tracks ? state->audio_tracks->AllocateSession() : -1;
+        }>(vm, "generateAudioSessionId", "()I"));
 }
 
 void PumpAudio(State& state, bool pump_native_workers) {

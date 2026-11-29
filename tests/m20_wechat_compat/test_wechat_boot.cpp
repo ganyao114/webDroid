@@ -858,7 +858,7 @@ int main(int argc, char** argv) try {
         std::cout << "{\"event\":\"reporter_returned\"}\n";
     }), "Verify the delayed WeChat report task");
     capture("welcome.waf");
-    const std::initializer_list<std::string_view> welcome_labels{"Log In", "Sign Up", "语言"};
+    const std::initializer_list<std::string_view> welcome_labels{"Log In", "Sign Up", "English"};
     const std::initializer_list<std::string_view> language_labels{"English", "简体中文", "保存"};
     const std::initializer_list<std::string_view> login_labels{
         "Log In Via Mobile Number", "Mobile Number", kPhoneHint, "Other Login Options", "Accept and Continue"};
@@ -872,7 +872,7 @@ int main(int argc, char** argv) try {
     capture("language.waf");
     language = TapTo(language, "English", ticks, kLanguage, language_labels, 6);
     frame = TapTo(language, "保存", ticks, kWelcome, welcome_labels);
-    language = TapTo(frame, "语言", ticks, kLanguage, {"English", "简体中文"});
+    language = TapTo(frame, "English", ticks, kLanguage, {"English", "简体中文"});
     language = TapTo(language, "简体中文", ticks, kLanguage, {"English", "简体中文"}, 6);
     frame = BackTo(ticks, kWelcome, welcome_labels);
 
