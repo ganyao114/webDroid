@@ -54,13 +54,16 @@ struct CanvasTarget {
 
 CanvasTarget Canvas(JNIEnv* env, jlong id) {
     auto* state = GetState(env);
-    auto* canvas = Peer<CanvasData, &State::canvases>(env, id);
-    if (!state || !canvas) return {};
+    if (!state) return {};
+    auto* canvas = Peer<CanvasData, &State::canvases>(env, *state, id);
+    if (!canvas) return {};
     if (canvas->recording && state->canvas && canvas->serial != state->recording_serial) {
         canvas->serial = state->recording_serial;
         canvas->Reset();
     }
-    auto* bitmap = canvas->bitmap ? Bitmap(env, canvas->bitmap) : nullptr;
+    const auto* peer = canvas->bitmap
+        ? Peer<std::shared_ptr<BitmapData>, &State::bitmaps>(env, *state, canvas->bitmap) : nullptr;
+    auto* bitmap = peer ? peer->get() : nullptr;
     if (bitmap && bitmap->recycled) {
         Throw(env, "java/lang/IllegalStateException", "Canvas bitmap has been recycled");
         return {};
@@ -134,8 +137,7 @@ jint CanvasSaveCount(JNIEnv* env, jclass, jlong id) {
     const auto canvas = Canvas(env, id);
     return canvas ? canvas.data->stack.size() + 1 : 0;
 }
-jboolean RestoreCanvas(JNIEnv* env, jclass, jlong id) {
-    const auto canvas = Canvas(env, id);
+bool RestoreCanvasFrame(const CanvasTarget& canvas) {
     if (!canvas || canvas.data->stack.empty()) return false;
     if (const auto& backdrop = canvas.data->frame.backdrop; canvas.bitmap && backdrop) {
         auto& bitmap = *canvas.bitmap;
@@ -151,16 +153,22 @@ jboolean RestoreCanvas(JNIEnv* env, jclass, jlong id) {
     }
     canvas.data->frame = std::move(canvas.data->stack.back());
     canvas.data->stack.pop_back();
-    if (canvas.display) canvas.state->result = wa_canvas_restore(canvas.display);
+    if (canvas.display && canvas.state->result == WA_SF_OK)
+        canvas.state->result = wa_canvas_restore(canvas.display);
     return true;
 }
-void RestoreCanvasToCount(JNIEnv* env, jclass cls, jlong id, jint count) {
+jboolean RestoreCanvas(JNIEnv* env, jclass, jlong id) {
+    return RestoreCanvasFrame(Canvas(env, id));
+}
+void RestoreCanvasToCount(JNIEnv* env, jclass, jlong id, jint count) {
     if (count < 1) {
         Throw(env, "java/lang/IllegalArgumentException", "Canvas save count must be positive");
         return;
     }
-    for (jint depth = CanvasSaveCount(env, cls, id); depth > count; --depth)
-        if (!RestoreCanvas(env, cls, id)) break;
+    const auto canvas = Canvas(env, id);
+    if (!canvas) return;
+    while (canvas.data->stack.size() >= static_cast<size_t>(count))
+        RestoreCanvasFrame(canvas);
 }
 
 void EmitMatrix(const CanvasTarget& canvas, const Matrix9& m) {

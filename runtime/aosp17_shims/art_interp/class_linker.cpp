@@ -662,12 +662,14 @@ Class& ClassLinker::Define(std::string_view name, std::string_view super, uint32
 
 Field& ClassLinker::AddField(Class& cls, std::string_view name, std::string_view type,
                             bool is_static, Value initial) {
+  const bool reference_root = is_static && IsReference(type.front());
+  if (reference_root) TrackRoots(cls);
   auto [it, added] = cls.fields.emplace(MemberKey(name, type),
       Field{&cls, std::string(name), std::string(type), type.front(), is_static,
             is_static ? art::kAccStatic : 0u, 0, initial});
   if (!added) throw std::logic_error("Duplicate field " + cls.descriptor + "->" + std::string(name));
   cls.field_order.push_back(&it->second);
-  if (is_static && IsReference(type.front())) cls.static_references.push_back(&it->second);
+  if (reference_root) cls.static_references.push_back(&it->second);
   return it->second;
 }
 
@@ -776,6 +778,9 @@ void ClassLinker::Link(Class& cls) {
     if (cls.super) {
       cls.instance_slots = cls.super->instance_slots;
       cls.reference_slots = cls.super->reference_slots;
+      cls.superclasses = cls.super->superclasses;
+      cls.superclasses.push_back(cls.super);
+      if (!cls.IsInterface()) cls.virtual_methods = cls.super->virtual_methods;
     }
     if (cls.IsArray()) {
       cls.component = &Resolve(std::string_view(cls.descriptor).substr(1));
@@ -799,21 +804,22 @@ void ClassLinker::Link(Class& cls) {
       if (method.IsVirtual()) overrides.emplace(key, &method);
     }
 
-    std::vector<Class*> interfaces;
-    const auto add_interfaces = [&](auto&& self, const Class& current) -> void {
-      for (Class* iface : current.interfaces) {
-        if (std::ranges::find(interfaces, iface) == interfaces.end()) {
-          interfaces.push_back(iface);
-          self(self, *iface);
-        }
-      }
-    };
-    for (const Class* current = &cls; current; current = current->super) add_interfaces(add_interfaces, *current);
+    for (Class* iface : cls.interfaces) {
+      cls.all_interfaces.push_back(iface);
+      cls.all_interfaces.insert(cls.all_interfaces.end(), iface->all_interfaces.begin(), iface->all_interfaces.end());
+    }
+    if (cls.super) {
+      cls.all_interfaces.insert(cls.all_interfaces.end(), cls.super->all_interfaces.begin(),
+                                cls.super->all_interfaces.end());
+    }
+    std::ranges::sort(cls.all_interfaces);
+    const auto duplicates = std::ranges::unique(cls.all_interfaces);
+    cls.all_interfaces.erase(duplicates.begin(), duplicates.end());
 
     // Class methods take precedence. For interface defaults, retain only the most specific
     // declaration. An abstract redeclaration also shadows a less specific default.
     std::unordered_map<std::string_view, std::vector<Method*>> candidates;
-    for (Class* iface : interfaces) {
+    for (Class* iface : cls.all_interfaces) {
       for (auto& [key, declaration] : iface->methods) {
         if (declaration.IsVirtual()) candidates[key].push_back(&declaration);
       }
@@ -843,11 +849,30 @@ void ClassLinker::Link(Class& cls) {
     }
     cls.vtable.assign(overrides.begin(), overrides.end());
     std::ranges::sort(cls.vtable, {}, &Class::VirtualEntry::first);
+    if (!cls.IsInterface()) {
+      for (const auto& [key, target] : cls.vtable) {
+        if (!target || target->owner != &cls) continue;
+        const auto* inherited = cls.super ? cls.super->FindVirtual(key) : nullptr;
+        if (inherited && inherited->virtual_slot != SIZE_MAX) {
+          target->virtual_slot = inherited->virtual_slot;
+          cls.virtual_methods[target->virtual_slot] = target;
+        } else {
+          target->virtual_slot = cls.virtual_methods.size();
+          cls.virtual_methods.push_back(target);
+        }
+      }
+    }
+#ifdef __EMSCRIPTEN__
+    cls.jit_superclasses = cls.superclasses.data();
+    cls.jit_virtual_methods = cls.virtual_methods.data();
+    cls.jit_super_depth = cls.superclasses.size();
+#endif
     cls.link_state = LinkState::Linked;
     if (cls.dex) ++linked_dex_classes_;
   } catch (const ManagedException&) {
-    cls.failure = runtime_.exception;
     cls.link_state = LinkState::Failed;
+    TrackRoots(cls);
+    cls.failure = runtime_.exception;
     throw;
   } catch (...) {
     cls.link_state = LinkState::Failed;
@@ -905,6 +930,7 @@ void ClassLinker::Initialize(Class& cls) {
 #ifdef __EMSCRIPTEN__
   if (runtime_.options.browser_worker_scheduling && runtime_.current_thread_field &&
       runtime_.current_thread_field->value.ref()) {
+    TrackRoots(cls);
     cls.initialization_lock = runtime_.heap.Allocate(runtime_, Resolve("Ljava/lang/Object;"));
     runtime_.EnterMonitor(*cls.initialization_lock, std::nullopt);
   }
@@ -960,6 +986,7 @@ void ClassLinker::RunInitializer(Class& cls, std::span<Class* const> dependencie
       runtime_.exception = runtime_.MakeException("Ljava/lang/ExceptionInInitializerError;", cls.descriptor);
       runtime_.exception->payload = Value::Ref(cause);
     }
+    TrackRoots(cls);
     cls.failure = runtime_.exception;
     throw;
   } catch (...) {
@@ -1005,8 +1032,10 @@ Method& ClassLinker::VirtualMethod(Class& receiver, Method& method) {
   if (method.owner->IsInterface()) {
     const auto it = receiver.itable.find(&method);
     if (it != receiver.itable.end() && it->second) return *it->second;
-  } else {
-    if (auto* target = receiver.FindVirtual(MemberKey(method.name, method.signature))) return *target;
+  } else if (!receiver.IsInterface() && method.virtual_slot != SIZE_MAX) {
+    return *receiver.virtual_methods[method.virtual_slot];
+  } else if (auto* target = receiver.FindVirtual(MemberKey(method.name, method.signature))) {
+    return *target;
   }
   runtime_.Fail("Ljava/lang/AbstractMethodError;", method.QualifiedName());
 }
@@ -1033,27 +1062,25 @@ bool ClassLinker::IsAssignable(const Class& target, const Class& source) const {
   if (target.IsArray()) {
     return source.IsArray() && IsAssignable(*target.component, *source.component);
   }
-  if (!target.IsInterface()) {
-    for (const Class* cls = source.super; cls; cls = cls->super) {
-      if (cls == &target) return true;
-    }
-    return false;
-  }
-  for (const Class* cls = &source; cls; cls = cls->super) {
-    if (cls == &target) return true;
-    for (Class* iface : cls->interfaces) {
-      if (IsAssignable(target, *iface)) return true;
-    }
-  }
-  return false;
+  if (target.IsInterface()) return std::ranges::binary_search(source.all_interfaces, &target);
+  const auto depth = target.superclasses.size();
+  return depth < source.superclasses.size() && source.superclasses[depth] == &target;
+}
+
+void ClassLinker::TrackRoots(Class& cls) {
+  if (cls.roots_tracked) return;
+  rooted_classes_.push_back(&cls);
+  cls.roots_tracked = true;
 }
 
 void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark) const {
-  for (const auto& [name, cls] : classes_) {
-    mark(cls.mirror);
-    mark(cls.failure);
-    mark(cls.initialization_lock);
-    for (const Field* field : cls.static_references) mark(field->value.ref());
+  for (const auto* cls : rooted_classes_) {
+    if (cls->mirror) mark(cls->mirror);
+    if (cls->failure) mark(cls->failure);
+    if (cls->initialization_lock) mark(cls->initialization_lock);
+    for (const Field* field : cls->static_references) {
+      if (auto* value = field->value.ref()) mark(value);
+    }
   }
 }
 

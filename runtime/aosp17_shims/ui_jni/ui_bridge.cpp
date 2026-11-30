@@ -33,6 +33,7 @@ namespace wa::ui_jni::detail {
 namespace {
 
 thread_local std::unordered_map<JNIEnv*, State*> bindings;
+thread_local State* last_binding = nullptr;
 constexpr char kRuntime[] = "Landroid/app/UiRuntime;";
 constexpr char kPackageEntry[] = "android/content/pm/PackageManager$Entry";
 constexpr uint32_t kEmbeddedOverlayLayer = UINT32_MAX;
@@ -416,7 +417,7 @@ jstring LikelyScript(JNIEnv* env, jclass, jstring tag) {
 
 jlong Uptime(JNIEnv* env, jclass) {
     State* state = GetState(env);
-    return state ? static_cast<jlong>(state->ReadUptime(State::UptimeClock::now())) : 0;
+    return state ? static_cast<jlong>(state->ReadUptime()) : 0;
 }
 
 jlong FrameInterval(JNIEnv* env, jclass) {
@@ -520,9 +521,11 @@ std::string Utf8(JNIEnv* env, jstring text) {
 }
 
 State* GetState(JNIEnv* env) {
+    if (last_binding && last_binding->env == env)
+        return last_binding;
     auto it = bindings.find(env);
     if (it != bindings.end())
-        return it->second;
+        return last_binding = it->second;
     Throw(env, "java/lang/IllegalStateException", "UI JNI is not bound to this VM");
     return nullptr;
 }
@@ -596,14 +599,14 @@ int32_t State::Commit() {
     return status;
 }
 
-uint64_t State::ReadUptime(UptimeClock::time_point now) const {
+uint64_t State::ReadUptime() const {
     if (uptime_offset) return uptime_ns;
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(now - uptime_start).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(UptimeClock::now() - uptime_start).count();
 }
 
 uint64_t State::ObserveHostTime(uint64_t timestamp) {
     if (!uptime_offset) {
-        const auto startup = ReadUptime(UptimeClock::now());
+        const auto startup = ReadUptime();
         // Keep the first frame at or after startup, then follow the host frame clock.
         uptime_offset = startup - std::min(startup, timestamp);
     }
@@ -628,6 +631,8 @@ UiBridge::~UiBridge() {
         detail::ClearDocumentRequest(*state_);
         detail::UnregisterTextLayout(state_->env);
         detail::bindings.erase(state_->env);
+        if (detail::last_binding == state_.get())
+            detail::last_binding = nullptr;
     }
 }
 

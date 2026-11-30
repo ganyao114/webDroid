@@ -74,7 +74,7 @@ struct State {
     std::optional<uint64_t> uptime_offset;
     uint64_t last_frame_ns = 0;
     uint64_t interval_ns = 16'666'667;
-    uint64_t ReadUptime(UptimeClock::time_point now) const;
+    uint64_t ReadUptime() const;
     uint64_t ObserveHostTime(uint64_t timestamp);
     PackageCallbacks packages;
     FrameDecorator decorate_frame;

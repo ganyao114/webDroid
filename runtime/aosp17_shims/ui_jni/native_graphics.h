@@ -31,8 +31,11 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
     }
 
     T* Find(jlong handle) {
+        if (handle == last_handle_) return last_peer_;
         const auto it = peers_.find(handle);
-        return it == peers_.end() ? nullptr : &it->second.data;
+        if (it == peers_.end()) return nullptr;
+        last_handle_ = handle;
+        return last_peer_ = &it->second.data;
     }
 
     void Retain(JNIEnv* env, jobject peer, jlong handle) {
@@ -49,7 +52,13 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
         it->second.retained = true;
     }
 
-    void Erase(jlong handle) { peers_.erase(handle); }
+    void Erase(jlong handle) {
+        if (handle == last_handle_) {
+            last_handle_ = 0;
+            last_peer_ = nullptr;
+        }
+        peers_.erase(handle);
+    }
 
   private:
     struct Entry {
@@ -57,6 +66,8 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
         bool retained = false;
     };
     jlong next_ = 1;
+    jlong last_handle_ = 0;
+    T* last_peer_ = nullptr;
     std::unordered_map<jlong, Entry> peers_;
 };
 
@@ -286,12 +297,16 @@ GraphicsPeers<T>& Peers(State& state) {
 }
 
 template <class T, std::shared_ptr<GraphicsPeers<T>> State::*Storage>
-T* Peer(JNIEnv* env, jlong handle) {
-    auto* state = GetState(env);
-    if (!state) return nullptr;
-    if (const auto& store = state->*Storage) return store->Get(env, handle);
+T* Peer(JNIEnv* env, State& state, jlong handle) {
+    if (const auto& store = state.*Storage) return store->Get(env, handle);
     Throw(env, "java/lang/IllegalStateException", "Native graphics store is empty");
     return nullptr;
+}
+
+template <class T, std::shared_ptr<GraphicsPeers<T>> State::*Storage>
+T* Peer(JNIEnv* env, jlong handle) {
+    auto* state = GetState(env);
+    return state ? Peer<T, Storage>(env, *state, handle) : nullptr;
 }
 
 template <class T, std::shared_ptr<GraphicsPeers<T>> State::*Storage>

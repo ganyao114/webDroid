@@ -688,10 +688,16 @@ Object* JniBridge::Read(jobject ref) {
 
 jobject JniBridge::Local(Object* object) {
   if (!object) return nullptr;
-  auto ref = std::make_unique<JniReference>(JniReference{object, JNILocalRefType});
-  auto address = reinterpret_cast<jobject>(ref.get());
-  frames_[frame_depth_ - 1].push_back(std::move(ref));
-  return address;
+  auto& frame = frames_[frame_depth_ - 1];
+  LocalSlot* slot = frame.free;
+  if (slot) {
+    frame.free = slot->next_free;
+  } else {
+    if (frame.used == frame.slots.size()) frame.slots.emplace_back();
+    slot = &frame.slots[frame.used++];
+  }
+  slot->reference = {object, JNILocalRefType};
+  return reinterpret_cast<jobject>(&slot->reference);
 }
 
 jobject JniBridge::Global(Object* object) {
@@ -716,9 +722,13 @@ void JniBridge::DeleteLocal(jobject ref) {
   if (!ref) return;
   for (size_t depth = frame_depth_; depth > 0; --depth) {
     auto& frame = frames_[depth - 1];
-    auto it = std::ranges::find_if(frame, [&](const auto& entry) { return entry.get() == reinterpret_cast<JniReference*>(ref); });
-    if (it != frame.end()) {
-      frame.erase(it);
+    for (size_t i = 0; i < frame.used; ++i) {
+      auto& slot = frame.slots[i];
+      if (&slot.reference != reinterpret_cast<JniReference*>(ref)) continue;
+      if (slot.reference.object) {
+        slot.reference = {};
+        slot.next_free = std::exchange(frame.free, &slot);
+      }
       return;
     }
   }
@@ -739,12 +749,17 @@ void JniBridge::SweepNativePeers() {
 
 void JniBridge::PushFrame(size_t capacity) {
   if (frame_depth_ == frames_.size()) frames_.emplace_back();
-  frames_[frame_depth_].reserve(capacity);
+  auto& slots = frames_[frame_depth_].slots;
+  if (slots.size() < capacity) slots.resize(capacity);
   ++frame_depth_;
 }
 
 void JniBridge::RestoreFrameDepth(size_t depth) {
-  while (frame_depth_ > depth) frames_[--frame_depth_].clear();
+  while (frame_depth_ > depth) {
+    auto& frame = frames_[--frame_depth_];
+    frame.used = 0;
+    frame.free = nullptr;
+  }
 }
 
 jobject JniBridge::PopFrame(jobject keep) {
@@ -830,7 +845,10 @@ Value JniBridge::InvokePlatform(Method& method, Object* receiver, std::span<cons
 
 void JniBridge::VisitRoots(const std::function<void(Object*)>& mark) const {
   for (size_t depth = 0; depth < frame_depth_; ++depth) {
-    for (const auto& local : frames_[depth]) mark(local->object);
+    const auto& frame = frames_[depth];
+    for (size_t i = 0; i < frame.used; ++i) {
+      if (auto* object = frame.slots[i].reference.object) mark(object);
+    }
   }
   for (const auto& [handle, global] : globals_) mark(global->object);
 }

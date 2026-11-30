@@ -318,6 +318,7 @@ class NetBridge {
   #controls = [];
   #flushing = false;
   #terminated = false;
+  #nativeClientSignal;
   #bindings = new Map();
   #ephemeral = 49152;
 
@@ -341,6 +342,14 @@ class NetBridge {
   get connected() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.OPEN; }
 
   clientSignal() { return Atomics.load(this.signals, Signal.CLIENT); }
+
+  bindNativeClientSignal(memory, address) {
+    if (!(memory.buffer instanceof SharedArrayBuffer)) return false;
+    if (this.#nativeClientSignal) return true;
+    this.worker.postMessage({ nativeClientSignal: { memory, address } });
+    this.#nativeClientSignal = new Int32Array(memory.buffer, address, 1);
+    return true;
+  }
 
   waitForClientSignal(observed, timeout) {
     Atomics.wait(this.signals, Signal.CLIENT, observed, timeout);
@@ -523,11 +532,15 @@ class NetBridge {
 
   finishResolve(id) { this.#dns.delete(id); }
 
+  waitResolve(id, output, timeout) {
+    return this.wait(() => this.readResolve(id, output), timeout);
+  }
+
   resolve(host, port, family, output) {
     const id = this.startResolve(host, port, family);
     if (id < 0) return id;
     try {
-      return this.wait(() => this.readResolve(id, output), dnsTimeout);
+      return this.waitResolve(id, output, dnsTimeout);
     } finally {
       this.finishResolve(id);
     }
@@ -576,7 +589,7 @@ class NetBridge {
     if (this.#terminated) return;
     this.#terminated = true;
     this.#controls.length = 0;
-    closeNetworkTransport(this.signals);
+    closeNetworkTransport(this.signals, this.#nativeClientSignal);
     this.worker.terminate();
   }
 }

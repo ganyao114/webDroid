@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <net/if.h>
 #include <numbers>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -34,11 +36,9 @@
 #include <emscripten/heap.h>
 #elif defined(__APPLE__)
 #include <ifaddrs.h>
-#include <net/if.h>
 #include <mach/mach.h>
 #elif defined(__linux__)
 #include <ifaddrs.h>
-#include <net/if.h>
 #include <sys/sysinfo.h>
 #endif
 
@@ -46,6 +46,14 @@
 #include "software_raster.h"
 
 namespace wa::interp {
+
+#ifdef __EMSCRIPTEN__
+namespace {
+std::atomic<int32_t> browser_dns_signal{0};
+}
+
+int32_t BrowserDnsSignal() { return browser_dns_signal.load(std::memory_order_relaxed); }
+#endif
 
 struct StreamSocket {
   int fd = -1;
@@ -603,6 +611,102 @@ Value HostedInterfaceAddresses(Runtime& vm, Object*, Values) {
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+constexpr int kDnsPending = INT32_MIN;
+
+EM_JS(double, StartHostedDns, (const char* host, std::atomic<int32_t>* signal), {
+  const bridge = Module['waNetBridge'];
+  if (!bridge?.bindNativeClientSignal?.(wasmMemory, signal >>> 0)) return -2147483648;
+  return bridge.startResolve(UTF8ToString(host), 0, 0);
+});
+
+EM_JS(int, ReadHostedDns, (uint32_t request, char* output, size_t capacity), {
+  const bridge = Module['waNetBridge'];
+  bridge.pump();
+  return bridge.readResolve(request >>> 0, HEAPU8.subarray(output >>> 0, (output + capacity) >>> 0)) ??
+      -2147483648;
+});
+
+EM_JS(int, WaitHostedDns, (uint32_t request, char* output, size_t capacity, double timeout), {
+  return Module['waNetBridge'].waitResolve(request >>> 0,
+      HEAPU8.subarray(output >>> 0, (output + capacity) >>> 0), timeout);
+});
+
+EM_JS(void, FinishHostedDns, (uint32_t request), {
+  Module['waNetBridge'].finishResolve(request >>> 0);
+});
+
+int HostedDnsStatus(int result) {
+  // The bridge sends Linux errno values even when the resolver runs on macOS.
+  if (!result || result == -2) return EAI_NONAME;
+  if (result == -11 || result == -110) return EAI_AGAIN;
+  errno = result == -13 ? EACCES : result == -1 ? EPERM : EIO;
+  return EAI_SYSTEM;
+}
+
+std::optional<int> LookupBrowserAddress(Runtime& vm, const char* host, const addrinfo& hints, addrinfo** list) {
+  auto* worker = vm.active_worker;
+  if (!vm.options.browser_worker_scheduling || !worker || vm.current_thread_field->value.ref() != worker->thread)
+    return std::nullopt;
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  struct ReleaseRequest {
+    uint32_t& request;
+    bool suspended = false;
+    ~ReleaseRequest() {
+      if (request && !suspended) FinishHostedDns(std::exchange(request, 0));
+    }
+  } release{worker->dns_request};
+  if (!worker->dns_request) {
+    std::array<uint8_t, 16> numeric{};
+    if (inet_pton(AF_INET, host, numeric.data()) == 1 || inet_pton(AF_INET6, host, numeric.data()) == 1)
+      return std::nullopt;
+    const auto request = StartHostedDns(host, &browser_dns_signal);
+    if (request == kDnsPending) return std::nullopt;
+    if (request < 0) return HostedDnsStatus(static_cast<int>(request));
+    worker->dns_request = static_cast<uint32_t>(request);
+    worker->dns_deadline = Clock::now() + 30s;
+  }
+
+  // Sample before draining the ring so a DNS reply racing the drain wakes the
+  // saved Java frame. Other guest threads and UI frames can run in the meantime.
+  const auto observed = BrowserDnsSignal();
+  std::array<char, 32 * (INET6_ADDRSTRLEN + IF_NAMESIZE)> addresses;
+  const auto capacity = addresses.size() - 1;
+  auto length = ReadHostedDns(worker->dns_request, addresses.data(), capacity);
+  if (length == kDnsPending) {
+    const auto remaining = worker->dns_deadline - Clock::now();
+    if (remaining > Clock::duration::zero()) {
+      if (vm.SuspendWorkerForDns(worker->dns_deadline, observed)) {
+        release.suspended = true;
+        return 0;
+      }
+      // A JNI callback can leave native frames on the stack. Keep the
+      // synchronous ABI for that case and finish the same DNS request.
+      length = WaitHostedDns(worker->dns_request, addresses.data(), capacity,
+          std::chrono::duration<double, std::milli>(remaining).count());
+    } else {
+      length = -11;
+    }
+  }
+  if (length <= 0) return HostedDnsStatus(length);
+
+  addrinfo numeric = hints;
+  numeric.ai_flags = AI_NUMERICHOST;
+  addresses[length] = '\0';
+  auto** tail = list;
+  for (char* address = addresses.data(); address && address < addresses.data() + length;) {
+    char* end = std::strchr(address, '\n');
+    if (end) *end++ = '\0';
+    if (getaddrinfo(address, nullptr, &numeric, tail) == 0) {
+      while (*tail) tail = &(*tail)->ai_next;
+    }
+    address = end;
+  }
+  return *list ? 0 : EAI_NONAME;
+}
+#endif
+
 Value LookupInetAddress(Runtime& vm, Object* hostname, bool numeric, int32_t network) {
   constexpr auto unknown = "Ljava/net/UnknownHostException;";
   if (network != 0) vm.Fail(unknown, "The specified Android network is unavailable");
@@ -624,7 +728,13 @@ Value LookupInetAddress(Runtime& vm, Object* hostname, bool numeric, int32_t net
   hints.ai_flags = numeric ? AI_NUMERICHOST : AI_ADDRCONFIG;
   addrinfo* raw = nullptr;
   const auto lookup = vm.host_address_lookup ? vm.host_address_lookup : ::getaddrinfo;
+#ifdef __EMSCRIPTEN__
+  const auto browser_status = numeric ? std::nullopt : LookupBrowserAddress(vm, host.c_str(), hints, &raw);
+  if (vm.dex_exit == Runtime::DexExit::WorkerSuspended) return {};
+  const auto status = browser_status ? *browser_status : lookup(host.c_str(), nullptr, &hints, &raw);
+#else
   const auto status = lookup(host.c_str(), nullptr, &hints, &raw);
+#endif
   const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> list(raw, freeaddrinfo);
   if (status) {
     if (numeric) return {};
@@ -1534,7 +1644,7 @@ const Field& InstallThread(Runtime& vm) {
         return vm.DispatchMainMessage(vm.NonNull(args[0].ref()), args[1]);
       });
   cl.AddMethod(context, "suspendMainLooper", "()V", art::kAccStatic,
-      [](Runtime& vm, Object*, Values) -> Value { vm.SuspendMainLooper(); });
+      [](Runtime& vm, Object*, Values) { vm.SuspendMainLooper(); return Value{}; });
   cl.AddMethod(context, "canSuspendWorker", "()Z", art::kAccStatic, [](Runtime& vm, Object*, Values) {
     // A JNI callback may be nested under a Java worker and still have a native
     // frame on the stack. Its Looper can dispatch pending work without parking.
@@ -1544,7 +1654,9 @@ const Field& InstallThread(Runtime& vm) {
 #else
     if (vm.active_worker && vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
 #endif
-    return Value::Int(vm.worker_dispatch && vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1).has_value());
+    return Value::Int(vm.worker_dispatch &&
+        vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1, /*budget_preemption=*/false,
+                                  /*validate_only=*/true).has_value());
   });
   cl.AddMethod(context, "runReadyThreads", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) {
@@ -1557,7 +1669,11 @@ const Field& InstallThread(Runtime& vm) {
         return Value{};
       });
   cl.AddMethod(context, "yieldWorker", "()V", art::kAccStatic,
-      [](Runtime& vm, Object*, Values) -> Value { vm.SuspendWorker(0, false); });
+      [](Runtime& vm, Object*, Values) -> Value {
+        if (!vm.TrySuspendWorker(0, false, nullptr))
+          vm.Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
+        return {};
+      });
   cl.AddMethod(context, "postAtTime", "(Ljava/lang/Runnable;J)Z", art::kAccStatic,
       [&scheduler](Runtime& vm, Object*, Values args) {
         if (!scheduler.value.ref()) {
@@ -1632,7 +1748,7 @@ const Field& InstallThread(Runtime& vm) {
         } else if (time < 0) {
           return Value{};
         }
-        vm.TrySuspendWorker(delay_ns, false, nullptr, nullptr, 1, true);
+        if (vm.TrySuspendWorker(delay_ns, false, nullptr, nullptr, 1, true)) return Value{};
         // A synchronous wait can run a known dependency directly, even when
         // the Java stack crosses a class initializer or native call.
         auto* blocker = active.fields[park_blocker.slot].ref();
@@ -1649,8 +1765,8 @@ const Field& InstallThread(Runtime& vm) {
             : max_delay;
         const auto deadline = now + delay;
 #ifdef __EMSCRIPTEN__
-        if (vm.options.browser_worker_scheduling)
-          vm.TrySuspendMainDispatch(nullptr, deadline, true, 1, owner);
+        if (vm.options.browser_worker_scheduling && vm.TrySuspendMainDispatch(nullptr, deadline, true, 1, owner))
+          return Value{};
 #endif
         if (owner) {
           const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);
@@ -1739,7 +1855,7 @@ const Field& InstallThread(Runtime& vm) {
           return Value{};
         }
         const auto nanos = std::min<int64_t>(millis, INT64_MAX / 1'000'000) * 1'000'000;
-        vm.TrySuspendWorker(nanos, true, nullptr);
+        if (vm.TrySuspendWorker(nanos, true, nullptr)) return Value{};
         // Retain the caller's monitors and native frames while other workers run.
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
@@ -2429,7 +2545,7 @@ void InstallPlatform(Runtime& vm) {
   vm.linker.AddBootNative("Landroid/os/Looper;", "checkEmbeddedMainDispatch", "()V",
       [](Runtime& runtime, Object*, Values) -> Value {
         if (runtime.foreground_message_deadline && runtime.suspended_main_dispatch && !runtime.active_worker)
-          throw ForegroundDispatchPaused{};
+          runtime.dex_exit = Runtime::DexExit::ForegroundPaused;
         return {};
       });
 #if defined(__APPLE__) || defined(__linux__)

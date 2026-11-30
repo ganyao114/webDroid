@@ -118,9 +118,8 @@ Object* GcHeap::AllocateFromFreeList(Class& cls) {
 
 GcStats GcHeap::Collect(Runtime& runtime) {
   const auto mark = [&](Object* object) {
-    if (!object) return;
-    if (!object->type) throw std::logic_error("Dangling managed reference during GC");
-    if (object->marked) return;
+    if (!object || object->marked) return;
+    if (!object->type) [[unlikely]] throw std::logic_error("Dangling managed reference during GC");
     object->marked = true;
     if (object->weak_referent) weak_references_.push_back(object);
     const auto& type = *object->type;
@@ -135,8 +134,8 @@ GcStats GcHeap::Collect(Runtime& runtime) {
 
   for (const RootScope* scope = runtime.roots; scope; scope = scope->previous) {
     mark(scope->receiver);
-    for (Value value : scope->borrowed) mark(value.ref());
-    for (Value value : scope->values) mark(value.ref());
+    for (const Value& value : scope->borrowed) mark(value.ref());
+    for (const Value& value : scope->values) mark(value.ref());
   }
 #ifdef __EMSCRIPTEN__
   for (auto* trace = runtime.active_trace; trace; trace = trace->caller) {
@@ -150,31 +149,28 @@ GcStats GcHeap::Collect(Runtime& runtime) {
     }
   }
 #endif
-  for (const auto& loop : runtime.suspended_loops) {
-    for (const auto& frame : loop) {
-      for (Value value : frame.slots) mark(value.ref());
+  const auto mark_frames = [&](std::span<const Runtime::SuspendedFrame> frames) {
+    for (const auto& frame : frames) {
+      for (const auto& value : frame.slots) mark(value.ref());
+      for (const auto& monitor : frame.monitors) mark(monitor.ref());
+      mark(frame.method_monitor);
     }
-  }
+  };
+  for (const auto& loop : runtime.suspended_loops) mark_frames(loop);
+  mark_frames(runtime.pending_loop_frames);
   if (const auto& wait = runtime.suspended_main_dispatch) {
     mark(wait->thread);
     mark(wait->monitor);
     mark(wait->dependency);
-    for (const auto& frame : wait->frames) {
-      for (Value value : frame.slots) mark(value.ref());
-      for (Value monitor : frame.monitors) mark(monitor.ref());
-      mark(frame.method_monitor);
-    }
+    mark_frames(wait->frames);
   }
   for (const auto& worker : runtime.workers) {
     mark(worker.thread);
     mark(worker.monitor);
     mark(worker.acquire);
     mark(worker.uncaught);
-    for (const auto& frame : worker.frames) {
-      for (const auto slot : frame.slots) mark(slot.ref());
-      for (const auto monitor : frame.monitors) mark(monitor.ref());
-      mark(frame.method_monitor);
-    }
+    mark_frames(worker.frames);
+    if (worker.suspension) mark_frames(worker.suspension->frames);
   }
   for (Object* string : runtime.dex_literals) mark(string);
   runtime.linker.VisitRoots(mark);
@@ -219,7 +215,8 @@ GcStats GcHeap::Collect(Runtime& runtime) {
       *survivor++ = object;
       continue;
     }
-    *object = Object{};
+    std::destroy_at(object);
+    std::construct_at(object);
     object->next_free = free_;
     free_ = object;
   }

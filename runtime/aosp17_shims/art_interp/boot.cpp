@@ -12,6 +12,10 @@
 #include <thread>
 #include <unordered_set>
 
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
+
 #include "base/leb128.h"
 #include "base/sdk_version.h"
 #include "dex/code_item_accessors-inl.h"
@@ -68,6 +72,28 @@ std::optional<Encoding> FindEncoding(std::u16string_view name) {
 namespace {
 
 Value Void(Runtime&, Object*, Values) { return {}; }
+
+template<bool escape>
+size_t ScanJsonString(std::u16string_view text, size_t start, char16_t quote) {
+#ifdef __wasm_simd128__
+  const auto quotes = wasm_i16x8_splat(quote);
+  const auto backslashes = wasm_i16x8_splat(u'\\');
+  for (; text.size() - start >= 8; start += 8) {
+    const auto chars = wasm_v128_load(text.data() + start);
+    auto matches = wasm_v128_or(wasm_i16x8_eq(chars, quotes), wasm_i16x8_eq(chars, backslashes));
+    if constexpr (escape) {
+      matches = wasm_v128_or(matches, wasm_u16x8_le(chars, wasm_i16x8_splat(0x1f)));
+      matches = wasm_v128_or(matches, wasm_i16x8_eq(chars, wasm_i16x8_splat(u'/')));
+    }
+    if (const auto mask = wasm_i16x8_bitmask(matches)) return start + std::countr_zero(mask);
+  }
+#endif
+  for (; start < text.size(); ++start) {
+    const auto ch = text[start];
+    if (ch == quote || ch == u'\\' || (escape && (ch <= 0x1f || ch == u'/'))) break;
+  }
+  return start;
+}
 
 template<class Number> std::string NumberText(Number value) {
   char buffer[96];
@@ -327,16 +353,16 @@ const art::dex::AnnotationSetRefList* ParameterAnnotations(const Method& method)
   return nullptr;
 }
 
-Class& ClassForName(Runtime& vm, Object* object, bool initialize) {
+Value ClassForName(Runtime& vm, Object* object, bool initialize) {
   const std::string name = EncodeUtf8(vm.NonNull(object).text);
   std::string descriptor = name.starts_with('[') ? name : "L" + name + ";";
   std::ranges::replace(descriptor, '.', '/');
   if (name.find('/') != name.npos || !vm.linker.HasClass(descriptor)) {
-    vm.Fail("Ljava/lang/ClassNotFoundException;", name);
+    return vm.SetDexException("Ljava/lang/ClassNotFoundException;", name);
   }
   Class& cls = vm.linker.Resolve(descriptor);
   if (initialize) vm.linker.Initialize(cls);
-  return cls;
+  return Value::Ref(vm.ClassObject(cls));
 }
 
 bool IsPublic(const Method& method) {
@@ -878,7 +904,7 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
         } else {
           field = FindPublicField(owner, name);
         }
-        if (!field) vm.Fail("Ljava/lang/NoSuchFieldException;", name);
+        if (!field) return vm.SetDexException("Ljava/lang/NoSuchFieldException;", name);
         return Value::Ref(ReflectField(vm, *field));
       });
     linker.AddMethod(cls, declared ? "getDeclaredFields" : "getFields", "()[Ljava/lang/reflect/Field;", 0,
@@ -1000,7 +1026,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   };
   cl.AddMethod(loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;", art::kAccStatic, system_loader);
   cl.AddMethod(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", 0,
-      [](Runtime& vm, Object*, Values a) { return Value::Ref(vm.ClassObject(ClassForName(vm, a[0].ref(), false))); });
+      [](Runtime& vm, Object*, Values a) { return ClassForName(vm, a[0].ref(), false); });
   cl.AddMethod(loader, "getParent", "()Ljava/lang/ClassLoader;", 0,
       [&parent](Runtime&, Object* self, Values) { return self->fields[parent.slot]; });
   cl.AddMethod(loader, "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", 0,
@@ -1029,7 +1055,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         return type->dex ? system_loader(vm, nullptr, {}) : Value{};
       });
   const Builtin for_name = [](Runtime& vm, Object*, Values a) {
-    return Value::Ref(vm.ClassObject(ClassForName(vm, a[0].ref(), a.size() == 1 || a[1].i())));
+    return ClassForName(vm, a[0].ref(), a.size() == 1 || a[1].i());
   };
   cl.AddMethod(cls, "forName", "(Ljava/lang/String;)Ljava/lang/Class;", art::kAccStatic, for_name);
   cl.AddMethod(cls, "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;", art::kAccStatic, for_name);
@@ -1511,7 +1537,7 @@ void InstallObject(Runtime& vm) {
       }
       const auto duration = std::min<int64_t>(millis, (INT64_MAX - nanos) / 1'000'000) * 1'000'000 + nanos;
       const auto timeout = duration ? std::optional(duration) : std::nullopt;
-      vm.WaitOnMonitor(*self, timeout);
+      if (!vm.WaitOnMonitor(*self, timeout)) return Value{};
       if (vm.Invoke(vm.linker.FindMethod(thread, "interrupted", "()Z", true), nullptr, {}).i()) {
         vm.Fail("Ljava/lang/InterruptedException;");
       }
@@ -4288,19 +4314,14 @@ void Runtime::InstallBootClasses() {
         const auto start = static_cast<size_t>(args[1].i());
         if (start > text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
         const auto quote = static_cast<char16_t>(args[2].i());
-        const auto end = std::find_if(text.begin() + start, text.end(),
-                                      [quote](char16_t ch) { return ch == quote || ch == u'\\'; });
-        return Value::Int(static_cast<int32_t>(end - text.begin()));
+        return Value::Int(static_cast<int32_t>(ScanJsonString<false>(text, start, quote)));
       });
   linker.AddBootNative("Lorg/json/JSONStringer;", "findEscape", "(Ljava/lang/String;I)I",
       [](Runtime& vm, Object*, Values args) {
         const auto& text = vm.NonNull(args[0].ref()).text;
         const auto start = static_cast<size_t>(args[1].i());
         if (start > text.size()) vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
-        const auto end = std::find_if(text.begin() + start, text.end(), [](char16_t ch) {
-          return ch <= 0x1f || ch == u'"' || ch == u'\\' || ch == u'/';
-        });
-        return Value::Int(static_cast<int32_t>(end - text.begin()));
+        return Value::Int(static_cast<int32_t>(ScanJsonString<true>(text, start, u'"')));
       });
   InstallRegex(*this);
   InstallMessageDigest(*this);

@@ -31,19 +31,6 @@ auto ManagedTurnTime([[maybe_unused]] bool cpu_timed) {
   return Clock::now();
 }
 
-struct LoopSuspended {
-  std::vector<Runtime::SuspendedFrame> frames;
-};
-
-struct WorkerSuspended {
-  std::vector<Runtime::SuspendedFrame> frames;
-  std::optional<std::chrono::steady_clock::time_point> due;
-  bool interruptible;
-  Object* monitor;
-  Object* acquire;
-  bool parked = false;
-};
-
 struct MonitorGuard {
   Runtime& runtime;
   Runtime::MethodMonitor held;
@@ -141,7 +128,7 @@ void Runtime::SetEnvironment(std::string_view name, std::string_view value, bool
   }
 }
 
-Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Value> args) {
+Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Value> args, bool dex_caller) {
   const bool initializing = method.IsStatic() && method.owner->init_state != InitState::Initialized;
   const bool synchronized = (method.flags & (art::kAccSynchronized | art::kAccDeclaredSynchronized)) != 0;
   RootScope pinned(*this, args, receiver);
@@ -149,7 +136,7 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   CallDepth depth(call_depth);
   Object* monitor = nullptr;
   if (synchronized) {
-    monitor = pinned.Hold(method.IsStatic() ? ClassObject(*method.owner) : receiver);
+    monitor = method.IsStatic() ? ClassObject(*method.owner) : receiver;
     EnterMonitor(*monitor, 1);
   }
   MonitorGuard monitor_guard{*this, monitor};
@@ -164,7 +151,11 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
     } else if (ShouldPromoteDex(method, method.stats.invocations)) {
       PromoteDexWasm(method, /*immediate=*/false);
     }
-    if (method.jit_slot) return InvokeDexWasm(method, receiver, args);
+    if (method.jit_slot) {
+      const auto result = InvokeDexWasm(method, receiver, args);
+      if (!dex_caller) PropagateDexExit();
+      return result;
+    }
   }
 #endif
   if (method.stats.invocations == options.hotness_threshold && options.install_wasm) Promote(method);
@@ -180,12 +171,14 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
     ++method.stats.interpreted;
     result = Interpret(method, receiver, args);
   }
-  ++method.stats.returned;
+  if (dex_exit == DexExit::Returned) ++method.stats.returned;
+  if (!dex_caller) PropagateDexExit();
   return result;
 }
 
 std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFrames(
-    const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames, bool budget_preemption) {
+    const LoopDispatch& dispatch, bool allow_monitors, size_t native_frames, bool budget_preemption,
+    bool validate_only) {
   if (native_frames > call_depth) return std::nullopt;
   if (call_depth - native_frames <= dispatch.depth) return std::nullopt;
   if (!active_trace || active_trace->depth != call_depth - native_frames) return std::nullopt;
@@ -199,7 +192,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   // Validate the stack before copying registers. A JNI caller may attempt to
   // park repeatedly with an unsuspendable native frame below its Java callback.
   std::vector<CapturedFrame> captures;
-  captures.reserve(call_depth - native_frames - dispatch.depth);
+  if (!validate_only) captures.reserve(call_depth - native_frames - dispatch.depth);
   size_t depth = call_depth - native_frames + 1;
   auto* held = method_monitor;
   auto* reflection = reflection_call;
@@ -217,14 +210,14 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     while (held && held->depth > depth) held = held->caller;
     auto* monitor = held && held->depth == depth ? held->object : nullptr;
     if (!allow_monitors && (monitor || !frame->Monitors().empty())) return std::nullopt;
-    captures.push_back({frame, monitor});
+    if (!validate_only) captures.push_back({frame, monitor});
     if (frame->method->name == "<clinit>") {
       // A class initializer returns to the instruction that triggered it.
       // Capture only when that instruction has a managed continuation.
       if (&dispatch != worker_dispatch || !initializer || initializer->type != frame->method->owner ||
           initializer->depth != depth - 1 || !frame->caller || frame->caller == dispatch.boundary ||
           frame->caller->depth != depth - 1) return std::nullopt;
-      captures.back().initializer = initializer;
+      if (!validate_only) captures.back().initializer = initializer;
       do {
         if (!initializer->type->initialization_lock) return std::nullopt;
         initializer = initializer->caller;
@@ -232,12 +225,14 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     }
     while (reflection && reflection->depth >= depth) reflection = reflection->caller;
     if (reflection && reflection->depth > dispatch.depth && reflection->depth == depth - 1) {
-      captures.back().reflected_return = reflection->return_type;
-      captures.back().proxy_return = reflection->proxy_method;
+      if (!validate_only) {
+        captures.back().reflected_return = reflection->return_type;
+        captures.back().proxy_return = reflection->proxy_method;
+      }
       --depth;
     }
   }
-  if (captures.empty() || depth != dispatch.depth + 1) return std::nullopt;
+  if (depth != dispatch.depth + 1) return std::nullopt;
   std::vector<SuspendedFrame> frames;
   frames.reserve(captures.size());
   for (auto it = captures.rbegin(); it != captures.rend(); ++it) {
@@ -269,16 +264,20 @@ bool Runtime::UnwindingSuspendedDispatch() const {
   return unwinding_main_wait || (active_worker && active_worker->unwinding_for_suspend);
 }
 
-[[noreturn]] void Runtime::SuspendMainLooper() {
+void Runtime::SuspendMainLooper() {
   if (!loop_dispatch) Fail("Ljava/lang/IllegalStateException;", "Main Looper dispatch is unavailable");
   auto frames = CaptureSuspendedFrames(*loop_dispatch, false, 1);
   if (!frames) Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
-  throw LoopSuspended{std::move(*frames)};
+  pending_loop_frames = std::move(*frames);
+  dex_exit = DexExit::LoopSuspended;
 }
 
-Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames) {
+Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames, bool dex_caller) {
   if (frames.empty()) {
-    if (exception) throw ManagedException{};
+    if (exception) {
+      dex_exit = DexExit::Exception;
+      if (!dex_caller) PropagateDexExit();
+    }
     return {}; // The suspended park or sleep completed.
   }
   const auto& frame = frames.front();
@@ -288,7 +287,9 @@ Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames) {
       EnterMonitor(*frame.method_monitor, std::nullopt);
     MonitorGuard monitor_guard{*this, frame.method_monitor};
     const auto result = Interpret(*frame.method, nullptr, {}, frames);
-    ++frame.method->stats.returned;
+    if (!dex_caller || frame.reflected_return || frame.proxy_return || !frame.initializers.empty())
+      PropagateDexExit();
+    if (dex_exit == DexExit::Returned) ++frame.method->stats.returned;
     return result;
   };
   if (!frame.initializers.empty()) {
@@ -361,13 +362,16 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
   if (!current_thread_field->value.ref()) linker.Initialize(*current_thread_field->owner);
   while (monitor.monitor_depth && !HoldsMonitor(monitor)) {
     if (native_frames) {
-      TrySuspendWorker(0, false, nullptr, &monitor, *native_frames);
-      TrySuspendMainDispatch(&monitor, Clock::time_point::max(), false, *native_frames);
+      if (TrySuspendWorker(0, false, nullptr, &monitor, *native_frames) ||
+          TrySuspendMainDispatch(&monitor, Clock::time_point::max(), false, *native_frames)) ThrowDexExit();
     }
     const auto owner = std::ranges::find(workers, monitor.monitor_owner, &Worker::thread);
-    if (owner != workers.end() && owner->RunnableAt(Clock::now())) {
-      RunReadyThreads(nullptr, nullptr, &monitor, Clock::now() + kManagedWaitSlice);
-      if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
+    if (owner != workers.end()) {
+      const auto now = Clock::now();
+      if (owner->RunnableAt(now)) {
+        RunReadyThreads(nullptr, nullptr, &monitor, now + kManagedWaitSlice);
+        if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
+      }
     }
     const auto network_signal = ObserveBrowserNetwork();
     const auto native_wakeup = RunReadyNativeThreads();
@@ -422,6 +426,9 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::NextThreadWakeup()
   std::optional<std::chrono::steady_clock::time_point> next;
   for (const auto& worker : workers) {
     if (worker.running || worker.finished || !worker.due || (worker.acquire && worker.acquire->monitor_depth)) continue;
+#ifdef __EMSCRIPTEN__
+    if (worker.NetworkChanged()) return std::chrono::steady_clock::time_point::min();
+#endif
     if (!next || *worker.due < *next) next = worker.due;
   }
   return next;
@@ -488,16 +495,16 @@ void Runtime::DrawWhileWorkerWaits() {
 }
 #endif
 
-void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
+bool Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                                Object* acquire, size_t native_frames, bool parked) {
-  if (!worker_dispatch) return;
+  if (!worker_dispatch) return false;
 #ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && current_thread_field->value.ref() != active_worker->thread) return;
+  if (options.browser_worker_scheduling && current_thread_field->value.ref() != active_worker->thread) return false;
 #else
-  if (current_thread_field->value.ref() != active_worker->thread) return;
+  if (current_thread_field->value.ref() != active_worker->thread) return false;
 #endif
   auto frames = CaptureSuspendedFrames(*worker_dispatch, true, native_frames);
-  if (!frames) return;
+  if (!frames) return false;
   using Clock = std::chrono::steady_clock;
   std::optional<Clock::time_point> due;
   if (delay_ns) {
@@ -506,9 +513,28 @@ void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
     due = now + std::min(delay, Clock::time_point::max() - now);
   }
   frames->back().repeat_instruction = acquire != nullptr;
+  SaveWorkerSuspension({std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor, parked});
+  return true;
+}
+
+void Runtime::SaveWorkerSuspension(WorkerSuspension suspension) {
   active_worker->unwinding_for_suspend = true;
-  active_worker->releasing = monitor;
-  throw WorkerSuspended{std::move(*frames), due, interruptible, monitor, acquire ? acquire : monitor, parked};
+  active_worker->releasing = suspension.monitor;
+  active_worker->suspension.emplace(std::move(suspension));
+  dex_exit = DexExit::WorkerSuspended;
+}
+
+void Runtime::Worker::ApplySuspension() {
+  auto& saved = *suspension;
+  frames = std::move(saved.frames);
+  due = saved.due;
+  interruptible = saved.interruptible;
+  parked = saved.parked;
+  monitor = saved.monitor;
+  acquire = saved.acquire;
+  suspension.reset();
+  unwinding_for_suspend = false;
+  releasing = nullptr;
 }
 
 void Runtime::CheckForegroundBudget() {
@@ -526,8 +552,8 @@ void Runtime::CheckForegroundBudget() {
   if (budget_expired && worker_dispatch) {
     if (auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 0, true)) {
       frames->back().repeat_instruction = true;
-      active_worker->unwinding_for_suspend = true;
-      throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
+      SaveWorkerSuspension({std::move(*frames), Clock::time_point::min()});
+      return;
     }
   }
   if (budget_expired && options.browser_worker_scheduling && !active_worker && loop_dispatch) {
@@ -538,26 +564,36 @@ void Runtime::CheckForegroundBudget() {
       suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), nullptr,
           current_thread_field->value.ref(), Clock::time_point::min(), 0, true});
       unwinding_main_wait = true;
-      throw ForegroundDispatchPaused{};
+      dex_exit = DexExit::ForegroundPaused;
+      return;
     }
   }
   // Native and locked frames can stay on the stack after a managed budget expires.
-  CheckpointNativeProgress();
+  CheckpointNativeProgress(now);
 #else
   if (ManagedTurnTime(worker_uses_cpu_time) < worker_deadline ||
       current_thread_field->value.ref() != active_worker->thread) return;
   if (auto frames = CaptureSuspendedFrames(*worker_dispatch, false, 0, true)) {
     frames->back().repeat_instruction = true;
-    active_worker->unwinding_for_suspend = true;
-    throw WorkerSuspended{std::move(*frames), Clock::time_point::min(), false, nullptr, nullptr};
+    SaveWorkerSuspension({std::move(*frames), Clock::time_point::min()});
   }
 #endif
 }
 
 #ifdef __EMSCRIPTEN__
-void Runtime::CheckpointNativeProgress() {
+bool Runtime::SuspendWorkerForDns(std::chrono::steady_clock::time_point deadline, int32_t observed) {
+  if (!worker_dispatch) return false;
+  auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 1);
+  if (!frames) return false;
+  frames->back().repeat_instruction = true;
+  active_worker->dns_observed = observed;
+  SaveWorkerSuspension({std::move(*frames), deadline});
+  return true;
+}
+
+void Runtime::CheckpointNativeProgress(std::chrono::steady_clock::time_point now) {
   using Clock = std::chrono::steady_clock;
-  if (!guest_native || !options.browser_worker_scheduling || Clock::now() < next_native_checkpoint) return;
+  if (!guest_native || !options.browser_worker_scheduling || now < next_native_checkpoint) return;
   next_native_checkpoint = Clock::time_point::max();
   struct ResetCheckpoint {
     Clock::time_point& due;
@@ -567,16 +603,11 @@ void Runtime::CheckpointNativeProgress() {
 }
 #endif
 
-[[noreturn]] void Runtime::SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor) {
-  TrySuspendWorker(delay_ns, interruptible, monitor);
-  Fail("Ljava/lang/IllegalStateException;", "Cannot suspend across a native or locked frame");
-}
-
-void Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
+bool Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                                      bool waiting, size_t native_frames, Object* dependency) {
-  if (!foreground_message_deadline || !loop_dispatch || active_worker || attached_native_callbacks) return;
+  if (!foreground_message_deadline || !loop_dispatch || active_worker || attached_native_callbacks) return false;
   auto frames = CaptureSuspendedFrames(*loop_dispatch, true, native_frames);
-  if (!frames) return;
+  if (!frames) return false;
   frames->back().repeat_instruction = !waiting;
   suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), monitor,
       current_thread_field->value.ref(), deadline, waiting && monitor ? monitor->monitor_depth : 0, !waiting,
@@ -586,17 +617,18 @@ void Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock:
     monitor->monitor_owner = nullptr;
   }
   unwinding_main_wait = true;
-  throw ForegroundDispatchPaused{};
+  dex_exit = DexExit::ForegroundPaused;
+  return true;
 }
 
-void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
-  TrySuspendWorker(timeout, true, &monitor);
+bool Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
+  if (TrySuspendWorker(timeout, true, &monitor)) return false;
   using Clock = std::chrono::steady_clock;
   const auto start = Clock::now();
   const auto deadline = timeout ? start + std::min(Clock::time_point::max() - start,
       std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(*timeout)))
       : Clock::time_point::max();
-  TrySuspendMainDispatch(&monitor, deadline, true, 1);
+  if (TrySuspendMainDispatch(&monitor, deadline, true, 1)) return false;
   auto* thread = current_thread_field->value.ref();
 
   // A native caller keeps its stack while the other guest threads run.
@@ -630,6 +662,7 @@ void Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
   monitor_wait = wait.previous;
   EnterMonitor(monitor, std::nullopt);
   monitor.monitor_depth = restore.depth;
+  return true;
 }
 
 void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_flag,
@@ -648,11 +681,9 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
 #ifdef __EMSCRIPTEN__
   bound_turn |= options.browser_worker_scheduling && (active_worker || attached_native_callbacks);
 #endif
-  if (deadline == Clock::time_point::max() && bound_turn) {
-    deadline = Clock::now() + kManagedWaitSlice;
-  }
-  const bool bounded = deadline != Clock::time_point::max();
   const auto now = Clock::now();
+  if (deadline == Clock::time_point::max() && bound_turn) deadline = now + kManagedWaitSlice;
+  const bool bounded = deadline != Clock::time_point::max();
   const LoopDispatch dispatch{active_trace, call_depth};
   const Value* locked_caller_permit = nullptr;
   if (park_permit) {
@@ -731,7 +762,8 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     }
   }
   for (auto worker = first; remaining; worker = advance(worker), --remaining) {
-    if (bounded && ManagedTurnTime(cpu_timed) >= deadline) break;
+    const auto turn_time = bounded ? ManagedTurnTime(cpu_timed) : now;
+    if (turn_time >= deadline) break;
     if (worker == signaled && !resume_signaled) continue;
     // A nested scheduler turn belongs to its own caller. An outer waiter
     // that has been notified cannot stop this worker's dependencies.
@@ -739,7 +771,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     if ((park_permit && park_permit->i()) || (interrupt_flag && interrupt_flag->i())) break;
     if (awaited_monitor && !awaited_monitor->monitor_depth) break;
 #ifdef __EMSCRIPTEN__
-    if (!worker->RunnableAt(options.browser_worker_scheduling && bounded ? Clock::now() : now)) continue;
+    if (!worker->RunnableAt(options.browser_worker_scheduling ? turn_time : now)) continue;
 #else
     if (!worker->RunnableAt(now)) continue;
 #endif
@@ -792,17 +824,26 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
             worker->thread->fields[flag.slot] = {};
             exception = MakeException("Ljava/lang/InterruptedException;", {});
           }
-          ResumeSuspendedLoop(worker->frames);
+          ResumeSuspendedLoop(worker->frames, /*dex_caller=*/true);
         } else {
           auto* runnable = worker->thread;
           auto& run = linker.VirtualMethod(*runnable->type, default_run);
           if (&run == &default_run) {
             const auto& target = linker.FindField(thread, "target", "Ljava/lang/Runnable;", false);
-            if (auto* task = runnable->fields[target.slot].ref()) CallVirtual(*this, task, "run", "()V");
+            if (auto* task = runnable->fields[target.slot].ref()) {
+              auto& task_run = linker.FindMethod(*task->type, "run", "()V", false);
+              Invoke<true>(linker.VirtualMethod(*task->type, task_run), task, {});
+            }
           } else {
-            Invoke(run, runnable, {});
+            Invoke<true>(run, runnable, {});
           }
         }
+        if (dex_exit == DexExit::WorkerSuspended) {
+          dex_exit = DexExit::Returned;
+          worker->ApplySuspension();
+          continue;
+        }
+        PropagateDexExit();
       } catch (const ManagedException&) {
         if (!worker->uncaught) {
           worker->uncaught = std::exchange(exception, nullptr);
@@ -823,15 +864,8 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
         std::fprintf(stderr, "Uncaught guest worker exception: %s\n", ExceptionSummary().c_str());
       }
       worker->finished = true;
-    } catch (WorkerSuspended& suspended) {
-      worker->unwinding_for_suspend = false;
-      worker->releasing = nullptr;
-      worker->frames = std::move(suspended.frames);
-      worker->due = suspended.due;
-      worker->interruptible = suspended.interruptible;
-      worker->parked = suspended.parked;
-      worker->monitor = suspended.monitor;
-      worker->acquire = suspended.acquire;
+    } catch (const WorkerSuspended&) {
+      worker->ApplySuspension();
     } catch (...) {
       worker->finished = true;
       throw;
@@ -849,8 +883,8 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThre
     // callback while a native producer is ready to release the waiter.
     const auto wakes = worker_wake_order;
     const auto wakeup = RunNativeWorkers(budget, true, NativeWorkerMode::Deadline);
-    if (wakeup || worker_wake_order != wakes)
-      return wakeup.value_or(std::chrono::steady_clock::now());
+    if (wakeup) return wakeup;
+    if (worker_wake_order != wakes) return std::chrono::steady_clock::now();
   }
 #endif
   return RunNativeWorkers(budget, allow_callbacks, NativeWorkerMode::All);
@@ -883,16 +917,31 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
       runtime.unwinding_main_wait = false;
     }
   } reset{*this};
+  const auto finish_dispatch = [&](Value result) {
+    if (dex_exit == DexExit::ForegroundPaused) {
+      dex_exit = DexExit::Returned;
+      return Value::Int(0);
+    }
+    if (dex_exit == DexExit::LoopSuspended) {
+      dex_exit = DexExit::Returned;
+      suspended_loops.push_back(std::move(pending_loop_frames));
+      return Value::Int(1);
+    }
+    PropagateDexExit();
+    return result;
+  };
   try {
     try {
       if (suspended_main_dispatch) {
         auto& wait = *suspended_main_dispatch;
         if ((!wait.ready && Clock::now() < wait.deadline) || (wait.monitor && wait.monitor->monitor_depth))
-          throw ForegroundDispatchPaused{};
+          return Value::Int(0);
         RootScope roots(*this, {}, wait.thread);
         roots.Hold(wait.monitor);
         for (const auto& frame : wait.frames) {
-          for (Value value : frame.slots) roots.Hold(value);
+          for (const auto& value : frame.slots) {
+            if (auto* object = value.ref()) roots.Hold(object);
+          }
           for (Value monitor : frame.monitors) roots.Hold(monitor);
           roots.Hold(frame.method_monitor);
         }
@@ -905,10 +954,10 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
         }
         auto frames = std::move(wait.frames);
         suspended_main_dispatch.reset();
-        return ResumeSuspendedLoop(frames);
+        return finish_dispatch(ResumeSuspendedLoop(frames, /*dex_caller=*/true));
       }
       auto& method = linker.FindMethod(*looper.type, "loopOnce", "(Landroid/os/Looper;JI)Z", true);
-      return Invoke(method, nullptr, std::array{Value::Ref(&looper), now, Value::Int(-1)});
+      return finish_dispatch(Invoke<true>(method, nullptr, std::array{Value::Ref(&looper), now, Value::Int(-1)}));
     } catch (const ManagedException&) {
       // Feed the failure to the innermost suspended Looper.loop invocation first.
       while (!suspended_loops.empty()) {
@@ -928,8 +977,8 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
       }
       throw;
     }
-  } catch (LoopSuspended& suspended) {
-    suspended_loops.push_back(std::move(suspended.frames));
+  } catch (const LoopSuspended&) {
+    suspended_loops.push_back(std::move(pending_loop_frames));
     return Value::Int(1);
   } catch (const ForegroundDispatchPaused&) {
     // Let dispatchDueMessages restore the Looper and thread before yielding the frame.
@@ -995,6 +1044,7 @@ Object* Runtime::InternLiteral(std::u16string text) {
 
 Object* Runtime::ClassObject(Class& cls) {
   if (!cls.mirror) {
+    linker.TrackRoots(cls);
     cls.mirror = heap.Allocate(*this, linker.Resolve("Ljava/lang/Class;"));
     cls.mirror->represented_class = &cls;
   }
@@ -1241,7 +1291,13 @@ void Runtime::Fail(std::string_view type, std::string_view message, Object* caus
   throw ManagedException{};
 }
 
-void Runtime::Throw(Object* object) {
+Value Runtime::SetDexException(std::string_view type, std::string_view message) {
+  exception = MakeException(type, message);
+  dex_exit = DexExit::Exception;
+  return {};
+}
+
+void Runtime::SetDexException(Object* object) {
   Object& thrown = NonNull(object);
   if (!linker.IsAssignable(linker.Resolve("Ljava/lang/Throwable;"), *thrown.type)) {
     Fail("Ljava/lang/VerifyError;", "Expected a Throwable");
@@ -1251,7 +1307,22 @@ void Runtime::Throw(Object* object) {
     thrown.stack_at_construction = false;
   }
   exception = &thrown;
-  throw ManagedException{};
+  dex_exit = DexExit::Exception;
+}
+
+void Runtime::Throw(Object* object) {
+  SetDexException(object);
+  ThrowDexExit();
+}
+
+void Runtime::ThrowDexExit() {
+  switch (std::exchange(dex_exit, DexExit::Returned)) {
+    case DexExit::Exception: throw ManagedException{};
+    case DexExit::WorkerSuspended: throw WorkerSuspended{};
+    case DexExit::ForegroundPaused: throw ForegroundDispatchPaused{};
+    case DexExit::LoopSuspended: throw LoopSuspended{};
+    case DexExit::Returned: std::unreachable();
+  }
 }
 
 std::string Runtime::ExceptionSummary() const {

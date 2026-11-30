@@ -302,7 +302,7 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
   if (!target) target = ResolveInvoke(runtime, caller, insn, op, receiver, cache);
   const size_t count = target->shorty.size() - 1;
   size_t pos = receiver ? 1 : 0;
-  if (count == 0 && pos == registers.size()) return runtime.Invoke(*target, receiver, {});
+  if (count == 0 && pos == registers.size()) return runtime.Invoke<true>(*target, receiver, {});
   if (count == 1 && pos + 1 == registers.size() && !IsWide(target->shorty[1])) {
     const std::array arg{f.Read(registers[pos], target->shorty[1])};
     // Executor overrides can wrap a FutureTask before the upstream pool sees
@@ -310,7 +310,7 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
     if (receiver && target->name == "execute" && target->signature == "(Ljava/lang/Runnable;)V" &&
         target->owner->descriptor != "Ljava/util/concurrent/ThreadPoolExecutor;")
       RememberExecutorSubmission(receiver, arg[0].ref());
-    return runtime.Invoke(*target, receiver, arg);
+    return runtime.Invoke<true>(*target, receiver, arg);
   }
   std::array<Value, I::kMaxVarArgRegs> local;
   std::vector<Value> overflow(count > local.size() ? count : 0);
@@ -325,7 +325,7 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
     pos += words;
   }
   if (pos != registers.size()) runtime.Fail("Ljava/lang/VerifyError;", "Excess invoke registers");
-  return runtime.Invoke(*target, receiver, args);
+  return runtime.Invoke<true>(*target, receiver, args);
 }
 
 [[gnu::noinline]] Field* ResolveField(Runtime& runtime, const art::DexFile& dex, uint16_t index,
@@ -464,7 +464,7 @@ void ExecuteObjectInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFi
       FillArray(runtime, runtime.NonNull(f.Reg(insn.VRegA_31t()).ref()),
                 PayloadAt(runtime, code, pc + insn.VRegB_31t(), I::kArrayDataSignature));
       break;
-    case I::THROW: runtime.Throw(f.Reg(insn.VRegA_11x()).ref());
+    case I::THROW: runtime.SetDexException(f.Reg(insn.VRegA_11x()).ref()); break;
     default: std::unreachable();
   }
 }
@@ -767,7 +767,9 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
   const bool count_hot_backedges = UsesDexWasmJit() && !method.jit_attempted;
 #endif
   const auto checkpoint = [&] {
-    if (bounded && (++worker_checkpoints & checkpoint_mask) == 0) CheckForegroundBudget();
+    if (!bounded || (++worker_checkpoints & checkpoint_mask) != 0) return false;
+    CheckForegroundBudget();
+    return dex_exit != DexExit::Returned;
   };
   const auto branch_target = [&](int32_t offset) {
     if (offset <= 0) {
@@ -778,7 +780,7 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
         if (ShouldPromoteDex(method, method.stats.invocations)) PromoteDexWasm(method);
       }
 #endif
-      checkpoint();
+      if (checkpoint()) return UINT32_MAX;
     }
     return pc + offset;
   };
@@ -787,16 +789,21 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
       if (!suspended.empty()) {
         const auto caller = std::exchange(suspended, {});
         if (caller.size() > 1 || !caller.front().repeat_instruction) {
-          const auto result = ResumeSuspendedLoop(caller.subspan(1));
+          const auto result = ResumeSuspendedLoop(caller.subspan(1), /*dex_caller=*/true);
+          if (dex_exit == DexExit::Exception) goto handle_exception;
+          if (dex_exit != DexExit::Returned) return {};
           if (!caller.front().repeat_after_child) {
             pc += widths[pc];
             if (HasMoveResultAt(code, pc)) f.Result() = result;
           }
         }
       }
-      if (entry_checkpoint) checkpoint();
+      if (entry_checkpoint && checkpoint()) return {};
       for (;;) {
-        if (pc >= size || widths[pc] == 0) Fail("Ljava/lang/VerifyError;", "Invalid DEX instruction address");
+        if (pc >= size || widths[pc] == 0) {
+          if (dex_exit != DexExit::Returned) return {};
+          Fail("Ljava/lang/VerifyError;", "Invalid DEX instruction address");
+        }
         const uint16_t* address = insns + pc;
         const uint8_t op = static_cast<uint8_t>(*address);
         const I& insn = *I::At(address);
@@ -832,10 +839,11 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
           case I::CONST_WIDE_HIGH16: f.SetWide(insn.VRegA_21h(), Value::Bits(uint64_t{insn.VRegB_21h()} << 48)); break;
           case I::CONST_STRING ... I::THROW:
             ExecuteObjectInstruction(*this, f, dex, code, pc, insn, IsMemberAccess(op) ? member() : nullptr);
+            if (op == I::THROW) goto handle_exception;
             break;
           case I::GOTO:
             next = branch_target(insn.VRegA_10t());
-            if (!cache.char_array_scans.empty()) {
+            if (next != UINT32_MAX && !cache.char_array_scans.empty()) {
               const auto scan = std::ranges::find(cache.char_array_scans, pc,
                                                  &MethodCodeCache::CharArrayScan::backedge);
               if (scan != cache.char_array_scans.end()) AdvanceCharArrayScan(f, *scan);
@@ -883,6 +891,10 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
               const InvokeRegisters registers(insn, op >= I::INVOKE_VIRTUAL_RANGE);
               result = InvokeInstruction(*this, f, method, insn, op, registers, nullptr);
             }
+            if (dex_exit != DexExit::Returned) [[unlikely]] {
+              if (dex_exit == DexExit::Exception) goto handle_exception;
+              return {};
+            }
             if (HasMoveResultAt(code, next)) f.Result() = result;
             break;
           }
@@ -908,9 +920,14 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
         pc = next;
       }
     } catch (const ManagedException&) {
-      if (options.capture_exception_stack) AppendExceptionFrame(method, pc);
-      f.Result() = {};
-      if (!FindDexHandler(*this, f, dex, code, pc)) throw;
+    }
+  handle_exception:
+    dex_exit = DexExit::Returned;
+    if (options.capture_exception_stack) AppendExceptionFrame(method, pc);
+    f.Result() = {};
+    if (!FindDexHandler(*this, f, dex, code, pc)) {
+      dex_exit = DexExit::Exception;
+      return {};
     }
   }
 }

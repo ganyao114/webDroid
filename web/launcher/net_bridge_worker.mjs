@@ -1,21 +1,29 @@
-import { BridgeState, FrameRing, Signal, closeNetworkTransport, frameOverhead, maxConnections, readFrame, wake,
-  windowBytes } from './net_bridge_protocol.mjs';
+import { BridgeState, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxConnections, readFrame, wake,
+  wakeClient, windowBytes } from './net_bridge_protocol.mjs';
 
 const webSocketHighWater = 512 * 1024;
 const pendingLimit = maxConnections * windowBytes * 2;
+const advancesDns = frame => frame[0] === Net.DNS_RESULT || frame[0] === Net.ERROR;
 
-export async function runNetworkWorker({ url, control, commands, events }) {
+export async function runNetworkWorker({ url, control, commands, events }, port = globalThis.self) {
   const signals = new Int32Array(control);
   const outgoing = new FrameRing(commands);
   const incoming = new FrameRing(events);
   const pending = [];
   let queuedBytes = 0;
-  let socket;
+  let socket, nativeSignal;
   const work = () => wake(signals, Signal.WORKER);
-  const publish = () => wake(signals, Signal.CLIENT);
-  const stop = () => closeNetworkTransport(signals);
+  const publish = dns => wakeClient(signals, dns ? nativeSignal : undefined);
+  const stop = () => closeNetworkTransport(signals, nativeSignal);
+  const bindSignal = ({ data }) => {
+    const binding = data.nativeClientSignal;
+    if (!binding) return;
+    nativeSignal = new Int32Array(binding.memory.buffer, binding.address, 1);
+    publish(true);
+  };
 
   try {
+    port?.addEventListener('message', bindSignal);
     socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
     socket.onopen = () => {
@@ -32,7 +40,7 @@ export async function runNetworkWorker({ url, control, commands, events }) {
         stop();
         return;
       }
-      if (!pending.length && incoming.write(frame)) publish();
+      if (!pending.length && incoming.write(frame)) publish(advancesDns(frame));
       else {
         pending.push(frame);
         queuedBytes += frame.byteLength + frameOverhead;
@@ -44,8 +52,11 @@ export async function runNetworkWorker({ url, control, commands, events }) {
       const notified = Atomics.load(signals, Signal.WORKER);
       let moved = false;
       let received = 0;
+      let dns = false;
       while (received < pending.length && incoming.write(pending[received])) {
-        queuedBytes -= pending[received++].byteLength + frameOverhead;
+        const frame = pending[received++];
+        dns ||= advancesDns(frame);
+        queuedBytes -= frame.byteLength + frameOverhead;
         moved = true;
       }
       if (received) pending.splice(0, received);
@@ -57,7 +68,7 @@ export async function runNetworkWorker({ url, control, commands, events }) {
           moved = true;
         }
       }
-      if (moved) publish();
+      if (moved) publish(dns);
       if (Atomics.load(signals, Signal.STATE) === BridgeState.CLOSED) break;
       // The socket needs its event loop while WASM waits on the other side.
       // WebSocket has no drain event, so check its bufferedAmount after backpressure.
@@ -65,6 +76,7 @@ export async function runNetworkWorker({ url, control, commands, events }) {
       await Atomics.waitAsync(signals, Signal.WORKER, notified, retry).value;
     }
   } finally {
+    port?.removeEventListener('message', bindSignal);
     stop();
     socket?.close();
   }

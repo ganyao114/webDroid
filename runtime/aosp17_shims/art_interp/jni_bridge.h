@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <thread>
 
 #include "runtime_internal.h"
@@ -49,12 +50,22 @@ class JniBridge {
  private:
   struct Environment : JNIEnv { JniBridge& bridge; };
   struct VirtualMachine : JavaVM { JniBridge& bridge; };
+  struct LocalSlot {
+    JniReference reference{};
+    LocalSlot* next_free = nullptr;
+  };
+  struct LocalRefs {
+    // JNI handles keep their addresses when the frame grows.
+    std::deque<LocalSlot> slots;
+    size_t used = 0;
+    LocalSlot* free = nullptr;
+  };
 
   Runtime& runtime_;
   const std::thread::id owner_thread_ = std::this_thread::get_id();
   Environment env_;
   VirtualMachine vm_;
-  std::vector<std::vector<std::unique_ptr<JniReference>>> frames_;
+  std::deque<LocalRefs> frames_;
   size_t frame_depth_ = 0;
   std::unordered_map<JniReference*, std::unique_ptr<JniReference>> globals_, weak_globals_;
   std::unordered_multimap<Object*, std::shared_ptr<void>> native_peers_;

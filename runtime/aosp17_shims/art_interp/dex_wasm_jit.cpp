@@ -24,6 +24,7 @@ static_assert(std::is_standard_layout_v<Value>);
 static_assert(std::is_standard_layout_v<Object>);
 
 using I = art::Instruction;
+using DexExit = Runtime::DexExit;
 
 enum class Status : int32_t { Returned, Unwind, Interpret, Checkpoint };
 
@@ -41,15 +42,21 @@ decltype(auto) WithShadow(DexWasmFrame& frame, Operation run) {
 template<class Operation>
 int32_t Bridge(DexWasmFrame* frame, uint32_t pc, Operation run) noexcept {
   frame->pc = pc;
+  auto& vm = *frame->runtime;
   try {
     run();
-    return static_cast<int32_t>(Status::Returned);
+    if (vm.dex_exit == DexExit::Returned) return static_cast<int32_t>(Status::Returned);
   } catch (const ManagedException&) {
-    frame->runtime->jit_managed_exception = true;
-    frame->runtime->jit_unwind = std::current_exception();
+    vm.dex_exit = DexExit::Exception;
+  } catch (const WorkerSuspended&) {
+    vm.dex_exit = DexExit::WorkerSuspended;
+  } catch (const ForegroundDispatchPaused&) {
+    vm.dex_exit = DexExit::ForegroundPaused;
+  } catch (const LoopSuspended&) {
+    vm.dex_exit = DexExit::LoopSuspended;
   } catch (...) {
-    frame->runtime->jit_managed_exception = false;
-    frame->runtime->jit_unwind = std::current_exception();
+    vm.dex_exit = DexExit::Returned;
+    vm.jit_unwind = std::current_exception();
   }
   return static_cast<int32_t>(Status::Unwind);
 }
@@ -69,7 +76,7 @@ Value InterpretWasmFrame(DexWasmFrame& frame) {
 
 void TraceWasmUnwind(DexWasmFrame& frame) {
   auto& vm = *frame.runtime;
-  if (vm.jit_managed_exception && vm.options.capture_exception_stack &&
+  if (vm.dex_exit == DexExit::Exception && vm.options.capture_exception_stack &&
       !(frame.flags & DexWasmFrame::kExceptionTraced)) {
     vm.AppendExceptionFrame(frame.Target(), frame.pc);
   }
@@ -99,7 +106,7 @@ EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_checkpoint(DexWasmFrame* frame, uint32_t
 
 EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_catch(DexWasmFrame* frame, uint32_t pc) {
   auto& vm = *frame->runtime;
-  if (!vm.jit_managed_exception || !vm.exception || vm.UnwindingSuspendedDispatch() || vm.process_exit) return -1;
+  if (vm.dex_exit != DexExit::Exception || !vm.exception || vm.UnwindingSuspendedDispatch() || vm.process_exit) return -1;
   try {
     TraceWasmUnwind(*frame);
     frame->flags |= DexWasmFrame::kExceptionTraced;
@@ -109,18 +116,15 @@ EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_catch(DexWasmFrame* frame, uint32_t pc) 
           shadow.Result() = {};
           return FindDexHandler(vm, shadow, *method.owner->dex, method.code_cache->code, handler_pc);
         })) return -1;
-    vm.jit_unwind = nullptr;
-    vm.jit_managed_exception = false;
+    vm.dex_exit = DexExit::Returned;
     frame->flags &= ~DexWasmFrame::kExceptionTraced;
     const auto& handlers = method.jit_entry->handlers;
     const auto handler = std::ranges::lower_bound(handlers, handler_pc, {}, &std::pair<uint32_t, uint32_t>::first);
     return handler->second;
   } catch (const ManagedException&) {
-    vm.jit_managed_exception = true;
-    vm.jit_unwind = std::current_exception();
     return -1;
   } catch (...) {
-    vm.jit_managed_exception = false;
+    vm.dex_exit = DexExit::Returned;
     vm.jit_unwind = std::current_exception();
     return -1;
   }
@@ -132,6 +136,7 @@ EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_resume_fast(DexWasmFrame* frame, uint32_
     Runtime::CallDepth depth(vm.call_depth);
     ++target->stats.invocations;
     const auto result = vm.ResumeDexWasmFast(*target, vm.jit_throw_pc, status == static_cast<int32_t>(Status::Checkpoint));
+    if (vm.dex_exit != DexExit::Returned) return;
     ++vm.tier1.calls;
     ++target->stats.tier1_hits;
     ++target->stats.returned;
@@ -148,7 +153,7 @@ EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_finish_managed(DexWasmFrame* frame, int3
     try {
       TraceWasmUnwind(*frame);
     } catch (...) {
-      frame->runtime->jit_managed_exception = false;
+      frame->runtime->dex_exit = DexExit::Returned;
       frame->runtime->jit_unwind = std::current_exception();
     }
   }
@@ -245,7 +250,7 @@ enum WasmOp : uint8_t {
   StoreI32 = 0x36, StoreI64 = 0x37, Store8 = 0x3a, Store16 = 0x3b,
   ConstI32 = 0x41, ConstI64 = 0x42,
   I32Eqz = 0x45, I32Eq = 0x46, I32Ne = 0x47, I32LtS = 0x48, I32LtU = 0x49,
-  I32GtS = 0x4a, I32GtU = 0x4b, I32LeS = 0x4c, I32GeS = 0x4e,
+  I32GtS = 0x4a, I32GtU = 0x4b, I32LeS = 0x4c, I32LeU = 0x4d, I32GeS = 0x4e,
   I64Eqz = 0x50, I64Eq = 0x51, I64LtS = 0x53, I64GtS = 0x55,
   F32Ne = 0x5c, F32Lt = 0x5d, F32Gt = 0x5e, F32Le = 0x5f, F32Ge = 0x60,
   F64Ne = 0x62, F64Lt = 0x63, F64Gt = 0x64, F64Le = 0x65, F64Ge = 0x66,
@@ -596,7 +601,6 @@ struct SwitchCases {
 
 struct FieldAccess {
   Field* resolved;
-  Class* receiver;
   char type;
   uint32_t reg;
   bool is_static, is_put;
@@ -747,6 +751,7 @@ class Compiler : private WasmWriter {
   bool EmitDirectInvoke(uint32_t pc, const InvokeSite& site);
   bool EmitInlinedInvoke(uint32_t pc, const InvokeSite& site);
   void EmitOperation(uint32_t pc, std::optional<Operand> result);
+  void GuardClassLayout(uint32_t receiver_class, const Class& owner);
   void EmitSlowInvoke(uint32_t pc);
   void LoadResult(uint32_t slots, uint32_t result_index);
 
@@ -891,7 +896,7 @@ std::optional<FieldAccess> Compiler::ReadField(uint32_t pc, const I& insn) const
   if (field_index >= dex_.NumFieldIds()) return {};
   const char type = dex_.GetFieldTypeDescriptorView(field_index).front();
   const auto& member = cache_.members[cache_.site_indices[pc]];
-  return FieldAccess{static_cast<Field*>(member.resolved), member.receiver, type,
+  return FieldAccess{static_cast<Field*>(member.resolved), type,
                      is_static ? insn.VRegA_21c() : insn.VRegA_22c(), is_static,
                      is_static ? op >= I::SPUT : op >= I::IPUT};
 }
@@ -1887,10 +1892,31 @@ void Compiler::EmitOperation(uint32_t pc, std::optional<Operand> result) {
   definitions_in_slots_ |= nested_ == instruction_nesting_;
 }
 
+void Compiler::GuardClassLayout(uint32_t receiver_class, const Class& owner) {
+  Begin(Block);
+  Get(receiver_class);
+  Int(Address(&owner));
+  Op(I32Eq);
+  BranchTo(BrIf, 0);
+  Get(receiver_class);
+  Load(MemberOffset(owner, &Class::jit_super_depth));
+  Int(owner.jit_super_depth);
+  Op(I32LeU);
+  BranchTo(BrIf, 1);
+  Get(receiver_class);
+  Load(MemberOffset(owner, &Class::jit_superclasses));
+  Load(owner.jit_super_depth * sizeof(Class*));
+  Int(Address(&owner));
+  Op(I32Ne);
+  BranchTo(BrIf, 1);
+  Close();
+}
+
 void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
   const Operand value{field.reg, field.type};
   const auto result = field.is_put ? std::nullopt : std::optional(value);
-  if (!field.resolved || (field.is_static && field.resolved->owner->init_state != InitState::Initialized)) {
+  if (!field.resolved || (field.is_static ? field.resolved->owner->init_state != InitState::Initialized
+                                        : field.resolved->owner->IsInterface())) {
     EmitOperation(pc, result);
     return;
   }
@@ -1900,8 +1926,6 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
     Int(Address(&field.resolved->value));
     Set(kTemp0);
   } else {
-    // Recheck the receiver layout before using the resolved instance slot.
-    // Unseen subclasses take the resolver path, including incompatible receivers.
     Begin(Block);
     Begin(Block);
     Read(insn.VRegB_22c(), 'L');
@@ -1909,23 +1933,8 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
     Op(I32Eqz);
     BranchTo(BrIf, 0);
     ObjectClass(kTemp0);
-    Tee(kTemp1);
-    const auto owner = Address(field.resolved->owner);
-    Int(owner);
-    Op(I32Eq);
-    Get(kTemp1);
-    Load(MemberOffset(*method_.owner, &Class::super));
-    Int(owner);
-    Op(I32Eq);
-    Op(I32Or);
-    if (field.receiver && field.receiver != field.resolved->owner) {
-      Get(kTemp1);
-      Int(Address(field.receiver));
-      Op(I32Eq);
-      Op(I32Or);
-    }
-    Op(I32Eqz);
-    BranchTo(BrIf, 0);
+    Set(kTemp1);
+    GuardClassLayout(kTemp1, *field.resolved->owner);
     Get(kTemp0);
     Load(offsetof(Object, jit_fields_data));
     Set(kTemp0);
@@ -2523,6 +2532,9 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
     return method && method->code && !(method->flags & kFastExcluded) && !method->IsNative() && !method->IsAbstract();
   };
   const bool polymorphic = !is_static && site.cache.receivers[1].receiver;
+  const auto* declaration = site.cache.declaration;
+  const bool use_vtable = site.op == I::INVOKE_VIRTUAL && declaration &&
+      declaration->virtual_slot != SIZE_MAX && !site.cache.owner->IsInterface();
   if (known && !eligible(known) && !polymorphic) return false;
   if (polymorphic && std::ranges::none_of(site.cache.receivers, [&](const auto& entry) {
         return eligible(entry.target);
@@ -2574,16 +2586,24 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
     Tee(kTemp0);
     guard_nonzero();
     ObjectClass(kTemp0);
-    if (polymorphic) {
+    if (use_vtable) {
+      Set(kTemp0);
+      GuardClassLayout(kTemp0, *site.cache.owner);
+      Get(kTemp0);
+      Load(MemberOffset(*site.cache.owner, &Class::jit_virtual_methods));
+      Load(declaration->virtual_slot * sizeof(Method*));
+      Set(kCallee);
+    } else if (polymorphic) {
       Set(kTemp0);
       Begin(Block);
       for (const auto& entry : site.cache.receivers) {
-        if (!eligible(entry.target)) continue;
         Get(kTemp0);
-        Int(Address(entry.receiver));
+        Int(Address(&entry.receiver));
+        Load(0);
         Op(I32Eq);
         Begin(If);
-        Int(Address(entry.target));
+        Int(Address(&entry.target));
+        Load(0);
         Set(kCallee);
         BranchTo(Br, 1);
         Close();
@@ -3371,11 +3391,12 @@ Value Runtime::InvokeDexWasm(Method& method, Object* receiver, std::span<const V
     if (status == Status::Unwind) {
       auto pending = std::exchange(jit_unwind, nullptr);
       TraceWasmUnwind(frame);
-      jit_managed_exception = false;
-      std::rethrow_exception(pending);
+      if (pending) std::rethrow_exception(pending);
+      return {};
     }
     result = status == Status::Interpret ? InterpretWasmFrame(frame) : shadow.Result();
   }
+  if (dex_exit != DexExit::Returned) return {};
   ++tier1.calls;
   ++method.stats.tier1_hits;
   ++method.stats.returned;

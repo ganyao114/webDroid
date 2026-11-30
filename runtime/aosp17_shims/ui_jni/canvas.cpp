@@ -174,6 +174,13 @@ std::optional<Matrix9> Inverse(const Matrix9& m) {
 
 wa_rect_t MapRect(const Matrix9& m, wa_rect_t rect) {
     const auto [l, t, r, b] = rect;
+    if (m[1] == 0 && m[3] == 0 && m[6] == 0 && m[7] == 0 && m[8] == 1 &&
+        std::isfinite(l) && std::isfinite(t) && std::isfinite(r) && std::isfinite(b) &&
+        std::isfinite(m[0]) && std::isfinite(m[2]) && std::isfinite(m[4]) && std::isfinite(m[5])) {
+        const auto left = m[0] * l + m[2], right = m[0] * r + m[2];
+        const auto top = m[4] * t + m[5], bottom = m[4] * b + m[5];
+        return {std::min(left, right), std::min(top, bottom), std::max(left, right), std::max(top, bottom)};
+    }
     const auto a = MapPoint(m, l, t), c = MapPoint(m, r, t);
     const auto d = MapPoint(m, l, b), e = MapPoint(m, r, b);
     return {std::min({a[0], c[0], d[0], e[0]}), std::min({a[1], c[1], d[1], e[1]}),

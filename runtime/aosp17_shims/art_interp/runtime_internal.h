@@ -28,8 +28,11 @@ struct Class;
 struct Method;
 class ShadowFrame;
 class JniBridge;
+struct WorkerSuspended {};
+struct LoopSuspended {};
 #ifdef __EMSCRIPTEN__
 struct DexWasmFrame;
+int32_t BrowserDnsSignal();
 #endif
 
 using Builtin = std::function<Value(Runtime&, Object*, std::span<const Value>)>;
@@ -156,6 +159,7 @@ struct Method {
   std::function<Value(Object*, std::span<const Value>)> compiled;
   MethodStats stats;
   std::unique_ptr<MethodCodeCache> code_cache;
+  size_t virtual_slot = SIZE_MAX;  // Index into a non-interface receiver's dispatch table.
 #ifdef __EMSCRIPTEN__
   uint32_t jit_slot = 0;
   DexWasmEntry* jit_entry = nullptr;  // Owned by code_cache once installed.
@@ -199,6 +203,8 @@ struct Class {
   Class* super = nullptr;
   Class* component = nullptr;
   std::vector<Class*> interfaces;
+  std::vector<const Class*> superclasses;  // From Object to the immediate superclass.
+  std::vector<Class*> all_interfaces;
   LinkState link_state = LinkState::Unlinked;
   InitState init_state = InitState::Uninitialized;
   Object* initialization_lock = nullptr;
@@ -213,9 +219,16 @@ struct Class {
   // Keys refer to the owning class's declared method keys. Subclasses keep
   // only changes to the inherited table, including a null to hide a default.
   std::vector<VirtualEntry> vtable;
+  std::vector<Method*> virtual_methods;
+#ifdef __EMSCRIPTEN__
+  const Class* const* jit_superclasses = nullptr;
+  Method* const* jit_virtual_methods = nullptr;
+  uint32_t jit_super_depth = 0;
+#endif
   std::unordered_map<Method*, Method*> itable;
   Object* mirror = nullptr;
   Object* failure = nullptr;
+  bool roots_tracked = false;
 
   bool IsArray() const { return kind == '['; }
   bool IsPrimitiveArray() const { return primitive_array_shift != kNotPrimitiveArray; }
@@ -384,6 +397,7 @@ class ClassLinker {
   Method& VirtualMethod(Class& receiver, Method& method);
   Field& FindField(Class& cls, std::string_view name, std::string_view type, bool is_static);
   bool IsAssignable(const Class& target, const Class& source) const;
+  void TrackRoots(Class& cls);
   void VisitRoots(const std::function<void(Object*)>& mark) const;
 
  private:
@@ -444,6 +458,7 @@ class ClassLinker {
   std::vector<std::string> apk_paths_;
   std::vector<DexIndex> dex_indices_;
   std::unordered_map<std::string, Class, DescriptorHash, std::equal_to<>> classes_;
+  std::vector<Class*> rooted_classes_;
   std::map<std::string, std::map<std::string, Builtin>, std::less<>> boot_natives_;
   size_t linked_dex_classes_ = 0;
 };
@@ -493,6 +508,7 @@ struct Runtime {
   explicit Runtime(Options options);
   ~Runtime();
   void InstallBootClasses();
+  enum class DexExit : uint8_t { Returned, Exception, WorkerSuspended, ForegroundPaused, LoopSuspended };
   struct CallDepth {
     size_t& depth;
     explicit CallDepth(size_t& depth) : depth(depth) { ++depth; }
@@ -546,6 +562,7 @@ struct Runtime {
     }
     return BoxReflectionResult(result, type);
   }
+  template<bool dex_caller = false>
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
     if (args.size() + 1 != method.shorty.size())
       Fail("Ljava/lang/VerifyError;", "Wrong argument count for " + method.QualifiedName());
@@ -558,7 +575,9 @@ struct Runtime {
       if (method.jit_slot && inline_caches) {
         CallDepth depth(call_depth);
         ++method.stats.invocations;
-        return InvokeDexWasm(method, receiver, args);
+        const Value result = InvokeDexWasm(method, receiver, args);
+        if constexpr (!dex_caller) PropagateDexExit();
+        return result;
       }
 #endif
       if (!method.compiled && !ShouldPromoteOnInvoke(method)) {
@@ -566,11 +585,12 @@ struct Runtime {
         ++method.stats.invocations;
         ++method.stats.interpreted;
         const Value result = Interpret(method, receiver, args);
-        ++method.stats.returned;
+        if (dex_exit == DexExit::Returned) ++method.stats.returned;
+        if constexpr (!dex_caller) PropagateDexExit();
         return result;
       }
     }
-    return InvokeSlow(method, receiver, args);
+    return InvokeSlow(method, receiver, args, dex_caller);
   }
   Value InvokeCompiled(Method& method, Object* receiver, std::span<const Value> args) {
     Value result = method.compiled(receiver, args);
@@ -579,7 +599,14 @@ struct Runtime {
     ++method.stats.returned;
     return result;
   }
-  Value InvokeSlow(Method& method, Object* receiver, std::span<const Value> args);
+  Value InvokeSlow(Method& method, Object* receiver, std::span<const Value> args, bool dex_caller);
+  void SetDexException(Object* throwable);
+  Value SetDexException(std::string_view type, std::string_view message);
+  [[noreturn, gnu::noinline]] void ThrowDexExit();
+  void PropagateDexExit() {
+    if (dex_exit != DexExit::Returned) [[unlikely]] ThrowDexExit();
+  }
+  DexExit dex_exit = DexExit::Returned;
   bool ShouldPromoteOnInvoke(const Method& method) const {
 #ifdef __EMSCRIPTEN__
     if (UsesDexWasmJit()) {
@@ -603,9 +630,9 @@ struct Runtime {
   MethodCodeCache& GetCodeCache(Method& method);
   Value InterpretFrame(Method& method, ShadowFrame& frame, uint32_t& pc,
                        std::span<const SuspendedFrame> suspended, bool entry_checkpoint = true);
-  Value ResumeSuspendedLoop(std::span<const SuspendedFrame> frames);
+  Value ResumeSuspendedLoop(std::span<const SuspendedFrame> frames, bool dex_caller = false);
   Value DispatchMainMessage(Object& looper, Value now);
-  [[noreturn]] void SuspendMainLooper();
+  void SuspendMainLooper();
   void StartThread(Object* thread);
   bool HasThread(const Object* thread) const;
   bool WakeThread(Object* thread, bool interrupt);
@@ -615,7 +642,7 @@ struct Runtime {
   void ExitMonitor(Object& monitor);
   void UnwindFrameMonitor(Object& monitor);
   void NotifyWaiters(Object& monitor, bool all);
-  void WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
+  bool WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
   static constexpr auto kManagedWaitSlice = std::chrono::milliseconds(2);
   void RunReadyThreads(const Value* park_permit = nullptr, const Value* interrupt_flag = nullptr,
                        const Object* awaited_monitor = nullptr,
@@ -628,8 +655,6 @@ struct Runtime {
   std::optional<std::chrono::steady_clock::time_point> NextThreadWakeup() const;
   std::optional<int32_t> ObserveBrowserNetwork() const;
   void WaitUntil(std::chrono::steady_clock::time_point until, std::optional<int32_t> network_signal);
-  [[noreturn]] void SuspendWorker(std::optional<int64_t> delay_ns, bool interruptible,
-                                  Object* monitor = nullptr);
   void Promote(Method& method);
   Object* AllocateUninitialized(Class& type);
   Object* NewObject(Class& cls, Method& constructor, std::span<const Value> args);
@@ -779,11 +804,12 @@ struct Runtime {
   };
   const LoopDispatch* loop_dispatch = nullptr;
   std::vector<std::vector<SuspendedFrame>> suspended_loops;
+  std::vector<SuspendedFrame> pending_loop_frames;
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
-      bool allow_monitors, size_t native_frames, bool budget_preemption = false);
-  void TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
+      bool allow_monitors, size_t native_frames, bool budget_preemption = false, bool validate_only = false);
+  bool TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                               bool waiting, size_t native_frames, Object* dependency = nullptr);
-  void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
+  bool TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
   bool HasForegroundBudget() const {
@@ -799,7 +825,8 @@ struct Runtime {
   std::function<void()> waiting_worker_frame_draw;
   bool drawing_waiting_worker_frame = false;
   void DrawWhileWorkerWaits();
-  void CheckpointNativeProgress();
+  void CheckpointNativeProgress(std::chrono::steady_clock::time_point now);
+  bool SuspendWorkerForDns(std::chrono::steady_clock::time_point deadline, int32_t observed);
   bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
   bool ShouldPromoteDex(const Method& method, uint64_t invocations) const;
   void PromoteDexWasm(Method& method, bool immediate = true);
@@ -813,7 +840,6 @@ struct Runtime {
   Value ResumeDexWasmFast(Method& method, uint32_t pc, bool checkpoint);
   void ReleaseDexWasm();
   std::exception_ptr jit_unwind;
-  bool jit_managed_exception = false;
   uint32_t jit_dispatch_slot = 0;
   double jit_compile_limit_ms = std::numeric_limits<double>::infinity();
   std::chrono::steady_clock::time_point foreground_jit_deadline = std::chrono::steady_clock::time_point::max();
@@ -846,6 +872,15 @@ struct Runtime {
   };
   std::optional<SuspendedMainDispatch> suspended_main_dispatch;
   bool unwinding_main_wait = false;
+  struct WorkerSuspension {
+    std::vector<SuspendedFrame> frames;
+    std::optional<std::chrono::steady_clock::time_point> due;
+    bool interruptible = false;
+    Object* monitor = nullptr;
+    Object* acquire = nullptr;
+    bool parked = false;
+  };
+  void SaveWorkerSuspension(WorkerSuspension suspension);
   struct Worker {
     Object* thread;
     uint64_t wake_order = 0;
@@ -861,10 +896,23 @@ struct Runtime {
     Object* uncaught = nullptr;
     bool unwinding_for_suspend = false;
     const Object* releasing = nullptr;
+    std::optional<WorkerSuspension> suspension;
+#ifdef __EMSCRIPTEN__
+    uint32_t dns_request = 0;
+    int32_t dns_observed = 0;
+    std::chrono::steady_clock::time_point dns_deadline;
+    bool NetworkChanged() const { return dns_request && BrowserDnsSignal() != dns_observed; }
+#endif
 
     bool RunnableAt(std::chrono::steady_clock::time_point now) const {
-      return !running && !finished && due && *due <= now && (!acquire || !acquire->monitor_depth);
+      return !running && !finished && due && (!acquire || !acquire->monitor_depth) &&
+          (*due <= now
+#ifdef __EMSCRIPTEN__
+           || NetworkChanged()
+#endif
+          );
     }
+    void ApplySuspension();
   };
   std::list<Worker> workers;
   std::list<Worker>::iterator next_worker = workers.end();
