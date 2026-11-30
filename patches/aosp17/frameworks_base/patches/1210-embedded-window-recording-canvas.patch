@@ -1,0 +1,83 @@
+--- a/frameworks/base/graphics/java/android/graphics/Picture.java
++++ b/frameworks/base/graphics/java/android/graphics/Picture.java
+@@ -247,6 +247,11 @@
+             mDensity = 0;
+         }
+ 
++        PictureCanvas(int width, int height, int density) {
++            super(width, height, density);
++            mPicture = null;
++        }
++
+         void detach() {
+             super.setBitmap(null);
+         }
+@@ -258,7 +263,7 @@
+ 
+         @Override
+         public void drawPicture(Picture picture) {
+-            if (mPicture == picture) {
++            if (mPicture != null && mPicture == picture) {
+                 throw new RuntimeException("Cannot draw a picture into its recording canvas");
+             }
+             super.drawPicture(picture);
+--- a/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
++++ b/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
+@@ -25,6 +25,13 @@
+     private final int mWidth;
+     private final int mHeight;
+ 
++    /** @hide Records directly into the host window's display list. */
++    public RecordingCanvas(int width, int height, int density) {
++        super(width, height, density);
++        mWidth = Math.max(0, width);
++        mHeight = Math.max(0, height);
++    }
++
+     RecordingCanvas(RenderNode node, Picture picture, Bitmap bitmap, int width, int height) {
+         super(picture, bitmap);
+         mNode = node;
+@@ -41,12 +48,13 @@
+ 
+     @Override
+     public boolean isHardwareAccelerated() {
+-        return mNode != null;
++        return mNode != null || super.isHardwareAccelerated();
+     }
+ 
+     @Override
+     public void setDensity(int density) {
+-        // Recording uses pixel coordinates without density scaling.
++        if (super.isHardwareAccelerated()) super.setDensity(density);
++        // RenderNode pictures use pixel coordinates without density scaling.
+     }
+ 
+     @Override
+@@ -71,7 +79,7 @@
+ 
+     @Override
+     public void drawRenderNode(RenderNode node) {
+-        if (mNode == node) {
++        if (mNode != null && mNode == node) {
+             throw new IllegalArgumentException("Cannot draw a RenderNode into its recording canvas");
+         }
+         super.drawRenderNode(node);
+--- a/frameworks/base/core/java/android/view/ViewRootImpl.java
++++ b/frameworks/base/core/java/android/view/ViewRootImpl.java
+@@ -24,6 +24,7 @@
+ import android.content.Context;
+ import android.graphics.Canvas;
+ import android.graphics.Matrix;
++import android.graphics.RecordingCanvas;
+ import android.graphics.Rect;
+ import android.graphics.RectF;
+ import android.graphics.Region;
+@@ -181,7 +182,7 @@
+             mHeight = height;
+             mDensity = density;
+             mWinFrame.set(0, 0, width, height);
+-            mCanvas = new Canvas(width, height, density);
++            mCanvas = new RecordingCanvas(width, height, density);
+             requestLayout();
+             requestApplyInsets();
+         }

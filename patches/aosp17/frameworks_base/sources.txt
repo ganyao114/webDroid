@@ -214,12 +214,39 @@ frameworks/base/core/java/android/widget/Toast.java
 frameworks/base/core/java/android/widget/WrapperListAdapter.java
 
 # Embedded widgets and input method client
+frameworks/base/core/java/android/os/CancellationSignalBeamer.java
+frameworks/base/core/java/android/view/ContentInfo.java
+frameworks/base/core/java/android/view/inputmethod/BaseInputConnection.java
+frameworks/base/core/java/android/view/inputmethod/CancellableHandwritingGesture.java
 frameworks/base/core/java/android/view/inputmethod/InputMethodManager.java
 frameworks/base/core/java/android/view/inputmethod/CompletionInfo.java
+frameworks/base/core/java/android/view/inputmethod/CorrectionInfo.java
 frameworks/base/core/java/android/view/inputmethod/CursorAnchorInfo.java
+frameworks/base/core/java/android/view/inputmethod/DeleteGesture.java
+frameworks/base/core/java/android/view/inputmethod/DeleteRangeGesture.java
 frameworks/base/core/java/android/view/inputmethod/EditorBoundsInfo.java
+frameworks/base/core/java/android/view/inputmethod/EditorInfo.java
+frameworks/base/core/java/android/view/inputmethod/ExtractedText.java
+frameworks/base/core/java/android/view/inputmethod/ExtractedTextRequest.java
+frameworks/base/core/java/android/view/inputmethod/HandwritingGesture.java
+frameworks/base/core/java/android/view/inputmethod/InputConnection.java
+frameworks/base/core/java/android/view/inputmethod/InputConnectionWrapper.java
+frameworks/base/core/java/android/view/inputmethod/InputContentInfo.java
+frameworks/base/core/java/android/view/inputmethod/InsertGesture.java
+frameworks/base/core/java/android/view/inputmethod/InsertModeGesture.java
+frameworks/base/core/java/android/view/inputmethod/JoinOrSplitGesture.java
+frameworks/base/core/java/android/view/inputmethod/ParcelableHandwritingGesture.java
+frameworks/base/core/java/android/view/inputmethod/PreviewableHandwritingGesture.java
+frameworks/base/core/java/android/view/inputmethod/RemoveSpaceGesture.java
+frameworks/base/core/java/android/view/inputmethod/SelectGesture.java
+frameworks/base/core/java/android/view/inputmethod/SelectRangeGesture.java
 frameworks/base/core/java/android/view/inputmethod/SparseRectFArray.java
+frameworks/base/core/java/android/view/inputmethod/SurroundingText.java
 frameworks/base/core/java/android/view/inputmethod/TextAppearanceInfo.java
+frameworks/base/core/java/android/view/inputmethod/TextAttribute.java
+frameworks/base/core/java/android/view/inputmethod/TextBoundsInfo.java
+frameworks/base/core/java/android/view/inputmethod/TextBoundsInfoResult.java
+frameworks/base/core/java/android/view/inputmethod/TextSnapshot.java
 frameworks/base/core/java/android/widget/RemoteCollectionItemsAdapter.java
 frameworks/base/core/java/android/widget/RemoteViews.java
 
@@ -1526,6 +1553,7 @@ frameworks/base/core/java/android/view/inputmethod/flags.aconfig
 frameworks/base/core/java/android/widget/flags/flags.aconfig
 
 [aidl]
+frameworks/base/core/java/com/android/internal/inputmethod/IInputContentUriToken.aidl
 frameworks/base/core/java/android/os/ICancellationSignal.aidl
 frameworks/base/core/java/android/content/UriRelativeFilterGroupParcel.aidl
 frameworks/base/core/java/android/content/UriRelativeFilterParcel.aidl
@@ -1821,6 +1849,8 @@ patches/1093-hashtable-jdk17.patch
 patches/1094-apache-http-network-boundary.patch
 patches/1095-embedded-dom-parser.patch
 patches/1096-embedded-phone-text-direction.patch
+patches/1170-embedded-editor-input-connection.patch
+patches/1171-cache-window-insets.patch
 patches/1053-embedded-dex-class-loader.patch
 patches/1097-embedded-empty-iterator.patch
 patches/1098-embedded-file-observer.patch
@@ -1917,3 +1947,5 @@ patches/1205-lazy-date-format-symbols.patch
 patches/1206-embedded-package-context.patch
 patches/1207-embedded-audio-playback-callbacks.patch
 patches/1208-gainmap-sdk-annotation.patch
+patches/1209-themed-resource-cache-lock-order.patch
+patches/1210-embedded-window-recording-canvas.patch

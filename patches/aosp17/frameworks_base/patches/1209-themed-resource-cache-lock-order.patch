@@ -1,0 +1,117 @@
+--- a/frameworks/base/core/java/android/content/res/Resources.java
++++ b/frameworks/base/core/java/android/content/res/Resources.java
+@@ -1681,11 +1681,15 @@
+         @UnsupportedAppUsage
+         private ResourcesImpl.ThemeImpl mThemeImpl;
+ 
++        @GuardedBy("mLock")
++        private ThemeKey mResourceCacheKey;
++
+         private Theme() {
+         }
+ 
+         void setImpl(ResourcesImpl.ThemeImpl impl) {
+             synchronized (mLock) {
++                mResourceCacheKey = null;
+                 mThemeImpl = impl;
+             }
+         }
+@@ -1709,6 +1713,7 @@
+          */
+         public void applyStyle(int resId, boolean force) {
+             synchronized (mLock) {
++                mResourceCacheKey = null;
+                 mThemeImpl.applyStyle(resId, force);
+             }
+         }
+@@ -1725,6 +1730,7 @@
+         public void setTo(Theme other) {
+             synchronized (mLock) {
+                 synchronized (other.mLock) {
++                    mResourceCacheKey = null;
+                     mThemeImpl.setTo(other.mThemeImpl);
+                 }
+             }
+@@ -1981,6 +1987,18 @@
+         public ThemeKey getKey() {
+             synchronized (mLock) {
+                 return mThemeImpl.getKey();
++            }
++        }
++
++        ThemeKey getResourceCacheKey() {
++            synchronized (mLock) {
++                if (mResourceCacheKey == null) {
++                    // Cache keys must keep their values across theme mutations.
++                    final ThemeKey snapshot = new ThemeKey();
++                    snapshot.setTo(mThemeImpl.getKey());
++                    mResourceCacheKey = snapshot;
++                }
++                return mResourceCacheKey;
+             }
+         }
+ 
+--- a/frameworks/base/core/java/android/content/res/ThemedResourceCache.java
++++ b/frameworks/base/core/java/android/content/res/ThemedResourceCache.java
+@@ -72,12 +72,15 @@
+             return;
+         }
+ 
++        // Resolve the theme before taking the cache monitor. Resource inflation can
++        // acquire the cache while the caller is already holding the theme lock.
++        final ThemeKey themeKey = usesTheme && theme != null ? theme.getResourceCacheKey() : null;
+         synchronized (this) {
+             final LongSparseArray<WeakReference<T>> entries;
+             if (!usesTheme) {
+                 entries = getUnthemedLocked(true);
+             } else {
+-                entries = getThemedLocked(theme, true);
++                entries = getThemedLocked(themeKey, true);
+             }
+             if (entries != null
+                     && ((generation == mGeneration) || (generation == UNDEFINED_GENERATION)))  {
+@@ -108,8 +111,9 @@
+         // exclusive, so we'll give priority to whichever one we think we'll
+         // hit first. Since most of the framework drawables are themed, that's
+         // probably going to be the themed cache.
++        final ThemeKey themeKey = theme == null ? null : theme.getResourceCacheKey();
+         synchronized (this) {
+-            final LongSparseArray<WeakReference<T>> themedEntries = getThemedLocked(theme, false);
++            final LongSparseArray<WeakReference<T>> themedEntries = getThemedLocked(themeKey, false);
+             if (themedEntries != null) {
+                 final WeakReference<T> themedEntry = themedEntries.get(key);
+                 if (themedEntry != null) {
+@@ -158,15 +162,15 @@
+      * Returns the cached data for the specified theme, optionally creating a
+      * new entry if one does not already exist.
+      *
+-     * @param t the theme for which to return cached data
++     * @param key the snapshot of the theme for which to return cached data
+      * @param create {@code true} to create an entry if one does not already
+      *               exist, {@code false} otherwise
+      * @return the cached data for the theme, or {@code null} if the cache is
+      *         empty and {@code create} was {@code false}
+      */
+     @Nullable
+-    private LongSparseArray<WeakReference<T>> getThemedLocked(@Nullable Theme t, boolean create) {
+-        if (t == null) {
++    private LongSparseArray<WeakReference<T>> getThemedLocked(@Nullable ThemeKey key, boolean create) {
++        if (key == null) {
+             if (mNullThemedEntries == null && create) {
+                 mNullThemedEntries = new LongSparseArray<>(1);
+             }
+@@ -181,13 +185,11 @@
+             }
+         }
+ 
+-        final ThemeKey key = t.getKey();
+         LongSparseArray<WeakReference<T>> cache = mThemedEntries.get(key);
+         if (cache == null && create) {
+             cache = new LongSparseArray<>(1);
+ 
+-            final ThemeKey keyClone = key.clone();
+-            mThemedEntries.put(keyClone, cache);
++            mThemedEntries.put(key, cache);
+         }
+ 
+         return cache;

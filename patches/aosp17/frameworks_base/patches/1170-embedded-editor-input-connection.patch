@@ -1,0 +1,199 @@
+--- a/frameworks/base/core/java/android/view/inputmethod/EditorInfo.java
++++ b/frameworks/base/core/java/android/view/inputmethod/EditorInfo.java
+@@ -17,12 +17,6 @@
+ package android.view.inputmethod;
+ 
+ import static android.Manifest.permission.INTERACT_ACROSS_USERS_FULL;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.FIELD_ID;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.IME_OPTIONS;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.INPUT_TYPE;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.PACKAGE_NAME;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.PRIVATE_IME_OPTIONS;
+-import static android.internal.perfetto.protos.Editorinfo.EditorInfoProto.TARGET_INPUT_METHOD_USER_ID;
+ import static android.view.inputmethod.Flags.FLAG_EDITORINFO_HANDWRITING_ENABLED;
+ import static android.view.inputmethod.Flags.FLAG_PUBLIC_AUTOFILL_ID_IN_EDITORINFO;
+ 
+@@ -43,14 +37,12 @@
+ import android.text.InputType;
+ import android.text.TextUtils;
+ import android.util.Printer;
+-import android.util.proto.ProtoOutputStream;
+ import android.view.MotionEvent;
+ import android.view.MotionEvent.ToolType;
+ import android.view.View;
+ import android.view.autofill.AutofillId;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+-import com.android.internal.inputmethod.InputMethodDebug;
+ import com.android.internal.util.ArrayUtils;
+ import com.android.internal.util.Preconditions;
+ 
+@@ -1261,26 +1253,6 @@
+     }
+ 
+     /**
+-     * Export the state of {@link EditorInfo} into a protocol buffer output stream.
+-     *
+-     * @param proto Stream to write the state to
+-     * @param fieldId FieldId of ViewRootImpl as defined in the parent message
+-     * @hide
+-     */
+-    public void dumpDebug(ProtoOutputStream proto, long fieldId) {
+-        final long token = proto.start(fieldId);
+-        proto.write(INPUT_TYPE, inputType);
+-        proto.write(IME_OPTIONS, imeOptions);
+-        proto.write(PRIVATE_IME_OPTIONS, privateImeOptions);
+-        proto.write(PACKAGE_NAME, packageName);
+-        proto.write(FIELD_ID, this.fieldId);
+-        if (targetInputMethodUser != null) {
+-            proto.write(TARGET_INPUT_METHOD_USER_ID, targetInputMethodUser.getIdentifier());
+-        }
+-        proto.end(token);
+-    }
+-
+-    /**
+      * Write debug output of this object.
+      */
+     public void dump(Printer pw, String prefix) {
+@@ -1310,11 +1282,9 @@
+         }
+         pw.println(prefix + "hintLocales=" + hintLocales);
+         pw.println(prefix + "supportedHandwritingGestureTypes="
+-                + InputMethodDebug.handwritingGestureTypeFlagsToString(
+-                        mSupportedHandwritingGestureTypes));
++                + Integer.toHexString(mSupportedHandwritingGestureTypes));
+         pw.println(prefix + "supportedHandwritingGesturePreviewTypes="
+-                + InputMethodDebug.handwritingGestureTypeFlagsToString(
+-                        mSupportedHandwritingGesturePreviewTypes));
++                + Integer.toHexString(mSupportedHandwritingGesturePreviewTypes));
+         pw.println(prefix + "isStylusHandwritingEnabled=" + mIsStylusHandwritingEnabled);
+         pw.println(prefix + "writingToolsEnabled=" + mWritingToolsEnabled);
+         pw.println(prefix + "contentMimeTypes=" + Arrays.toString(contentMimeTypes));
+--- a/frameworks/base/core/java/android/view/inputmethod/BaseInputConnection.java
++++ b/frameworks/base/core/java/android/view/inputmethod/BaseInputConnection.java
+@@ -869,12 +869,7 @@
+ 
+     private void ensureDefaultComposingSpans() {
+         if (mDefaultComposingSpans == null) {
+-            Context context;
+-            if (mTargetView != null) {
+-                context = mTargetView.getContext();
+-            } else {
+-                context = mIMM.getFallbackContextFromServedView();
+-            }
++            Context context = mTargetView != null ? mTargetView.getContext() : null;
+             if (context != null) {
+                 TypedArray ta = context.getTheme()
+                         .obtainStyledAttributes(new int[] {
+--- a/frameworks/base/core/java/android/widget/TextView.java
++++ b/frameworks/base/core/java/android/widget/TextView.java
+@@ -204,6 +204,7 @@
+ import android.view.inputmethod.DeleteGesture;
+ import android.view.inputmethod.DeleteRangeGesture;
+ import android.view.inputmethod.EditorBoundsInfo;
++import android.view.inputmethod.BaseInputConnection;
+ import android.view.inputmethod.EditorInfo;
+ import android.view.inputmethod.ExtractedText;
+ import android.view.inputmethod.ExtractedTextRequest;
+@@ -1108,6 +1109,65 @@
+     }
+ 
+     private static final Object IME_COMPOSING_SPAN = new NoCopySpan.Concrete();
++
++    @Override
++    public InputConnection onCreateInputConnection(EditorInfo info) {
++        final Editable text = getEditableText();
++        if (text == null || !isEnabled() || !onCheckIsTextEditor()) return null;
++
++        final InputConnection connection = new BaseInputConnection(this, true) {
++            @Override
++            public Editable getEditable() { return getEditableText(); }
++
++            @Override
++            public boolean beginBatchEdit() {
++                TextView.this.beginBatchEdit();
++                return true;
++            }
++
++            @Override
++            public boolean endBatchEdit() {
++                TextView.this.endBatchEdit();
++                return true;
++            }
++
++            @Override
++            public boolean performEditorAction(int actionCode) {
++                onEditorAction(actionCode);
++                return true;
++            }
++
++            @Override
++            public boolean performContextMenuAction(int id) {
++                return onTextContextMenuItem(id);
++            }
++        };
++
++        info.packageName = getContext().getPackageName();
++        info.fieldId = getId();
++        info.inputType = getInputType();
++        info.imeOptions = getImeOptions();
++        if ((info.imeOptions & EditorInfo.IME_MASK_ACTION) == EditorInfo.IME_ACTION_UNSPECIFIED) {
++            info.imeOptions |= EditorInfo.IME_ACTION_DONE;
++        }
++        if (isMultilineInputType(info.inputType)) info.imeOptions |= EditorInfo.IME_FLAG_NO_ENTER_ACTION;
++
++        final EditingState.InputContentType options = mEditor.mInputContentType;
++        if (options != null) {
++            info.privateImeOptions = options.privateImeOptions;
++            info.actionLabel = options.imeActionLabel;
++            info.actionId = options.imeActionId;
++            info.extras = options.extras;
++            info.hintLocales = options.imeHintLocales;
++        }
++        info.hintText = getHint();
++        info.initialSelStart = getSelectionStart();
++        info.initialSelEnd = getSelectionEnd();
++        info.initialCapsMode = connection.getCursorCapsMode(info.inputType);
++        info.setInitialSurroundingText(text);
++        info.contentMimeTypes = getReceiveContentMimeTypes();
++        return connection;
++    }
+ 
+     /** @hide Applies browser IME updates to the same Editable observed by TextWatchers. */
+     @Override
+--- a/frameworks/base/core/java/android/view/inputmethod/InsertGesture.java
++++ b/frameworks/base/core/java/android/view/inputmethod/InsertGesture.java
+@@ -17,13 +17,12 @@
+ package android.view.inputmethod;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
+ import android.annotation.SuppressLint;
+ import android.graphics.PointF;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.widget.TextView;
+-
+-import androidx.annotation.Nullable;
+ 
+ import java.util.Objects;
+ 
+--- a/frameworks/base/core/java/android/view/inputmethod/InsertModeGesture.java
++++ b/frameworks/base/core/java/android/view/inputmethod/InsertModeGesture.java
+@@ -17,6 +17,7 @@
+ package android.view.inputmethod;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
+ import android.annotation.SuppressLint;
+ import android.graphics.PointF;
+ import android.os.CancellationSignal;
+@@ -24,8 +25,6 @@
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.widget.TextView;
+-
+-import androidx.annotation.Nullable;
+ 
+ import java.util.Objects;
+ 

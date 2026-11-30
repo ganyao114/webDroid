@@ -601,7 +601,7 @@
  /**
   * {@code SimpleDateFormat} is a concrete class for formatting and
   * parsing dates in a locale-sensitive manner. It allows for formatting
-@@ -476,2642 +452,236 @@
+@@ -476,2642 +452,241 @@
   * @since 1.1
   */
  public class SimpleDateFormat extends DateFormat {
@@ -802,13 +802,18 @@
 +        return pattern;
 +    }
 +
++    private static boolean isPatternLetter(char c) {
++        // SimpleDateFormat reserves only ASCII letters for pattern fields.
++        return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z';
++    }
++
 +    public void applyPattern(String pattern) {
 +        Objects.requireNonNull(pattern, "pattern");
 +        boolean quoted = false;
 +        for (int i = 0; i < pattern.length(); ++i) {
 +            char c = pattern.charAt(i);
 +            if (c == '\'') quoted = !quoted;
-+            else if (!quoted && Character.isLetter(c) && "yMdEHhKkmsSaZz".indexOf(c) < 0) {
++            else if (!quoted && isPatternLetter(c) && "yMdEHhKkmsSaZz".indexOf(c) < 0) {
 +                throw new IllegalArgumentException("Illegal pattern character '" + c + "'");
 +            }
 +        }
@@ -855,7 +860,7 @@
 +                }
 +                continue;
 +            }
-+            if (quoted || !Character.isLetter(c)) {
++            if (quoted || !isPatternLetter(c)) {
 +                buffer.append(c);
 +                continue;
 +            }
@@ -1133,7 +1138,7 @@
 +                }
 +                ++i;
 +            }
-+            if (quoted || !Character.isLetter(c)) {
++            if (quoted || !isPatternLetter(c)) {
 +                if (index >= text.length() || text.charAt(index) != c) return invalid(pos, index);
 +                ++index;
 +                continue;

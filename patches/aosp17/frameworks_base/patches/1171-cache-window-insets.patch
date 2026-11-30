@@ -1,0 +1,28 @@
+--- a/frameworks/base/core/java/android/view/WindowInsets.java
++++ b/frameworks/base/core/java/android/view/WindowInsets.java
+@@ -116,6 +116,9 @@
+     @InsetsType
+     private final int mCompatInsetsTypes;
+     private final boolean mCompatIgnoreVisibility;
++
++    // A dispatch carries the same immutable WindowInsets through many views.
++    @Nullable private Insets mSystemWindowInsets;
+ 
+     /**
+      * A {@link WindowInsets} instance for which {@link #isConsumed()} returns {@code true}.
+@@ -361,6 +364,7 @@
+     @Deprecated
+     @NonNull
+     public Insets getSystemWindowInsets() {
++        if (mSystemWindowInsets != null) return mSystemWindowInsets;
+         Insets result = mCompatIgnoreVisibility
+                 ? getInsetsIgnoringVisibility(mCompatInsetsTypes & ~ime())
+                 : getInsets(mCompatInsetsTypes);
+@@ -369,6 +373,7 @@
+         if ((mCompatInsetsTypes & ime()) != 0 && mCompatIgnoreVisibility) {
+             result = Insets.max(result, getInsets(ime()));
+         }
++        mSystemWindowInsets = result;
+         return result;
+     }
+ 
