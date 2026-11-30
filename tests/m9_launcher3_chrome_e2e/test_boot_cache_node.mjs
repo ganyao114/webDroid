@@ -288,7 +288,8 @@ function loadDex(cache) {
   const heap = new Uint8Array(new SharedArrayBuffer(64));
   assert(cache.dex.begin(dexFiles.length));
   let pointer = 4;
-  for (const [index, [number, bytes]] of dexFiles.entries()) {
+  // Lazy resolution can materialize a later APK shard before an earlier one.
+  for (const [index, [number, bytes]] of [...dexFiles.entries()].reverse()) {
     const target = heap.subarray(pointer, pointer + bytes.byteLength);
     const crc = crc32(bytes);
     // ART checks the ZIP CRC and DEX verifier before recording a hit.
@@ -336,6 +337,28 @@ test('OPFS DEX bundles round-trip and reject a different APK fingerprint', async
   assert.equal(changed.stats.dexCacheHits, 0);
   assert.equal(changed.stats.dexCacheMisses, 2);
   changed.close();
+});
+
+test('OPFS saves DEX shards that materialize after the first frame', async t => {
+  const disk = opfs();
+  installStorage(t, undefined, disk.navigator);
+  const cache = createBootCache(packageName, apk, { dex: true });
+  t.after(() => cache.close());
+  await cache.ready;
+
+  const module = {};
+  cache.scheduleFlush(module);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(disk.files.size, 0);
+
+  Object.assign(module, loadDex(cache));
+  cache.scheduleFlush(module);
+  await new Promise(resolve => setImmediate(resolve));
+  const warm = createBootCache(packageName, apk, { dex: true });
+  t.after(() => warm.close());
+  await warm.ready;
+  loadDex(warm);
+  assert.equal(warm.stats.dexCacheHits, dexFiles.length);
 });
 
 test('OPFS DEX cache falls back and repairs corrupt headers, entry tables and payloads', async t => {

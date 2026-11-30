@@ -1,8 +1,25 @@
 import { Action, Ime, Input, INPUT_CAPACITY, INPUT_SIZE, INPUT_TEXT_SIZE, Ring, encoder } from './abi.mjs';
 
 export class AndroidInputWriter {
-  constructor(memory, pointer) {
+  #wakeOnWrite;
+  #signal;
+
+  constructor(memory, pointer, { wakeOnWrite = false } = {}) {
     this.ring = new Ring(memory, pointer, INPUT_CAPACITY, INPUT_SIZE);
+    this.#wakeOnWrite = wakeOnWrite;
+  }
+
+  get #writeSignal() {
+    const { buffer } = this.ring.memory.refresh();
+    if (this.#signal?.buffer !== buffer) this.#signal = new Int32Array(buffer, this.ring.index * 4, 1);
+    return this.#signal;
+  }
+
+  waitForWrite(index) { return Atomics.waitAsync(this.#writeSignal, 0, index).value; }
+
+  #publish(count) {
+    this.ring.publish(count);
+    if (this.#wakeOnWrite) Atomics.notify(this.#writeSignal, 0);
   }
 
   write(kind, action, time, pointerId = 0, keycode = 0, meta = 0,
@@ -10,7 +27,7 @@ export class AndroidInputWriter {
     const index = this.ring.reserve();
     if (index === -1) return false;
     this.store(index, kind, action, time, pointerId, keycode, meta, x, y, dx, dy, vx, vy, 0, 0);
-    this.ring.publish();
+    this.#publish(1);
     return true;
   }
 
@@ -20,7 +37,7 @@ export class AndroidInputWriter {
     if (index === -1) return false;
     this.store(index, Input.KEY, Action.DOWN, time, 0, keycode, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     this.store(index + 1, Input.KEY, Action.UP, time, 0, keycode, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    this.ring.publish(2);
+    this.#publish(2);
     return true;
   }
 
@@ -66,7 +83,7 @@ export class AndroidInputWriter {
       this.ring.memory.bytes.set(bytes.subarray(start, end), p + 56);
       start = end;
     }
-    this.ring.publish(ends.length);
+    this.#publish(ends.length);
     return true;
   }
 }

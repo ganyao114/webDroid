@@ -351,7 +351,7 @@ class DexCache {
       this.closeReader();
     }
     this.#size += length;
-    if (this.#size <= maxDexBundleBytes && this.locks) this.#entries.push({ number, crc, pointer, length });
+    if (this.#size <= maxDexBundleBytes && this.locks) this.#entries.push({ number, crc, pointer, length, hit });
   }
 
   closeReader() {
@@ -360,10 +360,15 @@ class DexCache {
     this.#access = this.#cached = undefined;
   }
 
+  get readyToFlush() {
+    return !this.#closed && this.#expected > 0 && this.#entries.length === this.#expected;
+  }
+
   flush(heap) {
-    if (this.#closed || !this.#expected || this.#entries.length !== this.#expected) return this.#flush;
-    const entries = this.#entries;
+    if (!this.readyToFlush) return this.#flush;
+    const entries = this.#entries.sort((a, b) => a.number - b.number);
     this.#entries = [];
+    this.closeReader();
     return this.#flush = this.#save(heap, entries).catch(() => {});
   }
 
@@ -374,7 +379,7 @@ class DexCache {
     await this.locks.request(dexDirectory, async () => {
       if (this.#closed) return;
       const directory = await root.getDirectoryHandle(dexDirectory, { create: true });
-      if (!this.stats.dexCacheMisses) {
+      if (entries.every(entry => entry.hit)) {
         // Refresh the file's mtime for LRU without rewriting its payload.
         const file = await directory.getFileHandle(name);
         const access = await file.createSyncAccessHandle();
@@ -528,6 +533,9 @@ export function createBootCache(packageName, source, options = {}) {
   }
   const start = performance.now();
   const dexStorage = options.dex && storage?.getDirectory ? storage : undefined;
+  // DEX bundles contain APK bytes and the full APK class directory. The VM
+  // validates their formats and ZIP entries before linking against the active
+  // framework. Native JIT entries also key on the code generator's ABI version.
   const key = indexedDB || dexStorage
     ? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
     : null;
@@ -567,6 +575,10 @@ export function createBootCache(packageName, source, options = {}) {
       if (!scheduled && (jit || dex || dexClasses)) {
         scheduled = true;
         timer = setTimeout(() => void flushBoot(module), 0);
+      } else if (dex?.readyToFlush) {
+        // Lazy DEX resolution can finish long after the first frame. Commit
+        // the verified shards while the tab is open so reload can reuse them.
+        void dex.flush(() => module.HEAPU8);
       }
       if (appData && appDataTimer === undefined) appDataTimer = setInterval(async () => {
         // Each commit replaces the archive. Batch ordinary app files across

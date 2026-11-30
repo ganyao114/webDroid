@@ -89,7 +89,7 @@ export class ForegroundWorkerApk {
       host.addEventListener(event, () => audio.unlock(), { capture: true, signal });
     }
     const shared = new Memory({ HEAPU8: new Uint8Array(memory) });
-    const writer = new AndroidInputWriter(shared, input);
+    const writer = new AndroidInputWriter(shared, input, { wakeOnWrite: true });
     this.#webview = new BrowserIframeWebViewProvider(shared, webviewRequests, webviewEvents, host, {
       readFile: (id, url) => worker.request('readWebViewFile', { id, url }),
     });
@@ -130,11 +130,11 @@ export class ForegroundWorkerApk {
     document.defaultView.addEventListener('pagehide', flushAppData, { signal });
   }
 
-  #receive({ type, state, labels, size, inputRead, layout, inputModal, overlays, message }, canvas) {
+  #receive({ type, state, snapshot, labels, size, inputRead, layout, inputModal, overlays, message }, canvas) {
     if (type === 'error') this.options.onError(new Error(message));
     if (type !== 'frame') return;
-    this.#state = { ...state, surfaceWidth: size.width, surfaceHeight: size.height };
-    this.#labels = labels;
+    this.#state = { ...this.#state, ...snapshot, ...state, surfaceWidth: size.width, surfaceHeight: size.height };
+    if (labels) this.#labels = labels;
     if (size.width !== this.#size.width || size.height !== this.#size.height)
       centerForegroundSurface(this.#host, this.options.viewport(), size);
     this.#size = size;

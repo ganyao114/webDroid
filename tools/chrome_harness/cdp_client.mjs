@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -97,8 +97,17 @@ export class CdpClient extends EventEmitter {
   }
 }
 
-export async function launchChrome({ buildDir, chromePath = DEFAULT_CHROME, headless = true, extraFlags = [] }) {
-  const profile = await mkdtemp(join(buildDir, 'chrome-m0-'));
+export async function launchChrome({ buildDir, chromePath = DEFAULT_CHROME, headless = true, extraFlags = [], profileSeed }) {
+  const profile = await mkdtemp(join(process.env.WA_CHROME_PROFILE_DIR ?? buildDir, 'chrome-m0-'));
+  if (profileSeed) {
+    try {
+      await cp(join(profileSeed, 'Default'), join(profile, 'Default'), { recursive: true });
+      await cp(join(profileSeed, 'Local State'), join(profile, 'Local State'));
+    } catch (error) {
+      await rm(profile, { recursive: true, force: true });
+      throw error;
+    }
+  }
   const flags = [
     '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking',

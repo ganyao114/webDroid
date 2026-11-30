@@ -9,10 +9,13 @@ import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 import { sceneLabels } from './scene_labels.mjs';
 
-let abi, compositor, access, bootCache, netBridge, viewport, state, startedAt, workerTimer;
-let workerMessage, workerMessageId = 0, pumping = false, guestWork, pendingTick;
+let abi, compositor, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
+let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
+let pumping = false, guestWork, pendingTick = false;
 const noWorkerWakeup = 0x7fffffff;
+const frameInterval = 1000 / 60;
 let pendingPump = noWorkerWakeup;
+let lastTick = -Infinity;
 const workerPumpChannel = new MessageChannel();
 const yieldChannel = new MessageChannel();
 let resumeGuest;
@@ -30,12 +33,24 @@ function stopWorkerPump() {
   pumping = false;
   clearTimeout(workerTimer);
   workerTimer = undefined;
+  workerTimerAt = Infinity;
   workerMessage = undefined;
-  pendingTick = undefined;
+  pendingTick = false;
   pendingPump = noWorkerWakeup;
 }
 
-function runGuest(work) {
+function hasPendingInput() {
+  const { ring } = compositor.input;
+  return ring.writeIndex !== ring.readIndex;
+}
+
+function runTick() {
+  pendingTick = false;
+  lastTick = performance.now();
+  runGuest(tickGuest);
+}
+
+function runGuest(work, workerTurn = false) {
   // A JNI call can keep a native stack live across a browser turn. Keep
   // guest execution serialized while the compositor presents committed frames.
   guestWork = work().catch(error => {
@@ -46,13 +61,9 @@ function runGuest(work) {
     guestWork = undefined;
     const delay = pendingPump;
     pendingPump = noWorkerWakeup;
-    // A slow tick can leave another tick queued every turn. Give due worker
-    // work a turn between ticks so network and managed callbacks can progress.
-    if (pendingTick && pumping && (work === pumpGuestWorkers || delay !== 0)) {
-      const tick = pendingTick;
-      pendingTick = undefined;
-      runGuest(tick);
-    }
+    // Give a due frame the next turn after a worker slice, and give runnable
+    // workers a turn between frames even when input and vsync are both busy.
+    if (pumping && pendingTick && (workerTurn || delay !== 0)) runTick();
     scheduleWorkerPump(delay);
   });
 }
@@ -66,12 +77,13 @@ async function pumpGuestWorkers() {
 
 function pumpWorkers() {
   workerTimer = undefined;
+  workerTimerAt = Infinity;
   if (!pumping) return;
   if (guestWork) {
     pendingPump = 0;
     return;
   }
-  runGuest(pumpGuestWorkers);
+  runGuest(pumpGuestWorkers, true);
 }
 
 workerPumpChannel.port1.onmessage = ({ data }) => {
@@ -90,10 +102,29 @@ function scheduleWorkerPump(delay = 0) {
   if (delay <= 0) {
     clearTimeout(workerTimer);
     workerTimer = undefined;
+    workerTimerAt = Infinity;
     workerMessage = ++workerMessageId;
     workerPumpChannel.port2.postMessage(workerMessage);
-  } else if (workerTimer === undefined) {
-    workerTimer = setTimeout(pumpWorkers, delay);
+  } else {
+    const due = performance.now() + delay;
+    if (due < workerTimerAt) {
+      clearTimeout(workerTimer);
+      workerTimerAt = due;
+      workerTimer = setTimeout(pumpWorkers, delay);
+    }
+  }
+}
+
+async function watchInput(input) {
+  if (!(input.ring.memory.buffer instanceof SharedArrayBuffer)) return;
+  let write = input.ring.writeIndex;
+  while (pumping && compositor?.input === input) {
+    if (hasPendingInput() && !frameInfo.mainThreadWaiting && performance.now() - lastTick >= frameInterval) {
+      pendingTick = true;
+      if (!guestWork) runTick();
+    }
+    await input.waitForWrite(write);
+    write = input.ring.writeIndex;
   }
 }
 
@@ -120,7 +151,7 @@ function dispose() {
     } finally {
       netBridge?.close();
       access?.close();
-      compositor = abi = access = netBridge = state = undefined;
+      compositor = abi = access = netBridge = state = frameInfo = tickGuest = undefined;
     }
   }
 }
@@ -166,11 +197,31 @@ serveWorker({
       viewport = size;
       let display = foregroundViewport(size, started.state.orientation);
       state = started.state;
-      let replacedCanvas, inputRead, labelSequence, labels = [];
+      frameInfo = abi.frameInfo();
+      let replacedCanvas, labelSequence, labels, sentState, refreshedAt = -Infinity;
+      let activityRevision = frameInfo.activityRevision;
       let layout = [], inputModal = false;
+      tickGuest = async () => {
+        const { width, height, dpi: densityDpi } = compositor;
+        if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
+          display = { width, height, densityDpi };
+          abi.resize(display);
+        }
+        if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) {
+          frameInfo = abi.frameInfo();
+          const now = performance.now();
+          if (frameInfo.activityRevision !== activityRevision || now - refreshedAt >= 200) {
+            state = abi.state();
+            activityRevision = frameInfo.activityRevision;
+            refreshedAt = now;
+          }
+        }
+        // A frame can wake Java, native threads, or media even after an idle pump.
+        scheduleWorkerPump();
+      };
       compositor = await createSurfaceFlingerCompositor({
         module, scene, canvas, preferredBackend: backend,
-        viewport: () => foregroundViewport(viewport, state.orientation),
+        viewport: () => foregroundViewport(viewport, frameInfo.orientation),
         webviewLayout: {
           layout(...geometry) {
             layout.push(geometry);
@@ -186,26 +237,21 @@ serveWorker({
         },
         onVsync() {
           layout = [];
-          const tick = async () => {
-            const { width, height, dpi: densityDpi } = compositor;
-            if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
-              display = { width, height, densityDpi };
-              abi.resize(display);
-            }
-            if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) {
-              state = abi.state();
-              inputRead = compositor.input.ring.readIndex;
-            }
-            scheduleWorkerPump();
-          };
-          if (guestWork || pendingTick) pendingTick = tick;
-          else runGuest(tick);
+          // An input wake can already have run the tick for this presentation.
+          if (performance.now() - lastTick < frameInterval / 2) return;
+          pendingTick = true;
+          if (!guestWork) runTick();
         },
         onPresented(packet, planeOrder, output, usedOutputs) {
           if (!state) return;
+          frameInfo = abi.frameInfo();
+          const stats = compositor.stats();
+          let nextLabels;
           if (packet.sequence !== labelSequence) {
-            labels = sceneLabels(module, scene);
             labelSequence = packet.sequence;
+            const found = sceneLabels(module, scene);
+            if (!labels || labels.length !== found.length || labels.some(({ text, x, y }, i) =>
+              found[i].text !== text || found[i].x !== x || found[i].y !== y)) nextLabels = labels = found;
           }
           const overlays = [];
           if (replacedCanvas) overlays.push({ plane: 0, order: 0, image: replacedCanvas.transferToImageBitmap() });
@@ -214,14 +260,17 @@ serveWorker({
               image: output[plane].transferToImageBitmap() });
           }
           self.postMessage({
-            type: 'frame', labels, layout, inputModal, overlays,
-            inputRead,
+            type: 'frame', labels: nextLabels, layout, inputModal, overlays,
+            inputRead: frameInfo.inputEventsProcessed,
             size: { width: packet.width, height: packet.height },
-            state: { ...compositor.stats(), ...state, ...source.stats, ...cache.stats, bootHeapEndBytes,
+            snapshot: state !== sentState ? state : undefined,
+            state: { ...stats, ...frameInfo, ...source.stats, ...cache.stats, bootHeapEndBytes,
+              sceneSequence: packet.sequence,
               presentedFrames: compositor.frame,
               freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
           }, overlays.map(({ image }) => image));
-          cache.scheduleFlush(module, () => state.videoActive || compositor.codec.playing);
+          sentState = state;
+          cache.scheduleFlush(module, () => frameInfo.videoActive || compositor.codec.playing);
         },
       });
       void watchNetwork(netBridge);
@@ -236,8 +285,10 @@ serveWorker({
   },
   start({ timeOrigin }) {
     startedAt = timeOrigin - performance.timeOrigin;
-    compositor.start();
     pumping = true;
+    lastTick = -Infinity;
+    compositor.start();
+    void watchInput(compositor.input);
     scheduleWorkerPump();
   },
   resize({ size }) { viewport = size; },

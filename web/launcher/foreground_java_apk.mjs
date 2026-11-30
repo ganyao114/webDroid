@@ -8,6 +8,7 @@ import { sceneLabels } from './scene_labels.mjs';
 
 const textCapacity = 16 * 1024;
 const busy = -16;
+const orientations = ['flexible', 'portrait', 'landscape'];
 
 function withBytes(module, bytes, call) {
   if (!(bytes instanceof Uint8Array) || !bytes.byteLength) throw new TypeError('Expected nonempty APK input');
@@ -147,6 +148,18 @@ export class ForegroundActivityAbi {
   async pumpWorkersAsync() {
     if (!this.module._wa_system_app_pump_workers_async) return this.pumpWorkers();
     return this.#check('pump_workers', await this.#call('pump_workers_async'));
+  }
+
+  frameInfo() {
+    const p = this.#scratch;
+    this.#check('frame_info', this.#call('frame_info', p));
+    const memory = this.memory.refresh();
+    const flags = memory.u32(p);
+    return {
+      finishing: !!(flags & 1), imeFocused: !!(flags & 2), videoActive: !!(flags & 4),
+      mainThreadWaiting: !!(flags & 8), orientation: orientations[memory.u32(p + 4)],
+      inputEventsProcessed: memory.u32(p + 8), frames: memory.u32(p + 12), activityRevision: memory.u32(p + 16),
+    };
   }
 
   sendBack() { return this.#check('send_back', this.#call('send_back')) === 1; }
