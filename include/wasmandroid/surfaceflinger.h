@@ -89,6 +89,8 @@ int32_t wa_sf_set_layer(wa_sf_t *sf, const wa_sf_layer_desc_t *desc);
 int32_t wa_sf_remove_layer(wa_sf_t *sf, uint32_t layer_id);
 /* BUSY leaves the transaction open for retry. Other commit errors abort it. */
 int32_t wa_sf_commit(wa_sf_t *sf);
+/* A compositor retaining its last image can opt out of identical scene publications. */
+void wa_sf_retain_identical_frames(wa_sf_t *sf);
 void wa_sf_abort(wa_sf_t *sf);
 /* A reader must release each acquired packet before it can be reused. */
 const wa_sf_frame_packet_t *wa_sf_frame_acquire(wa_sf_t *sf);
@@ -185,6 +187,7 @@ typedef struct wa_bitmap_view {
     uint32_t bitmap_id, width, height, stride, generation, byte_size;
 } wa_bitmap_view_t;
 wa_bitmap_store_t *wa_sf_bitmaps(wa_sf_t *sf);
+uint32_t wa_bitmap_generation(const wa_bitmap_store_t *store);
 int32_t wa_bitmap_put(wa_bitmap_store_t *store, uint32_t id, uint32_t width, uint32_t height,
                       uint32_t stride, const void *rgba);
 int32_t wa_bitmap_remove(wa_bitmap_store_t *store, uint32_t id);

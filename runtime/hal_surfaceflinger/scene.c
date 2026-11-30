@@ -161,6 +161,28 @@ static int scene_order(const wa_layer_state_t *layers, uint8_t *order) {
     return size == count ? (int)size : WA_SF_INVALID;
 }
 
+static int scene_unchanged(const wa_sf_t *sf, const wa_frame_storage_t *previous,
+                           const uint8_t *order, uint32_t count) {
+    const wa_sf_frame_packet_t *header = &previous->header;
+    if (header->viewport_w != sf->viewport_w || header->viewport_h != sf->viewport_h ||
+        header->density_dpi != sf->density_dpi || header->layer_count != count)
+        return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned slot = order[i];
+        const wa_layer_state_t *next = &sf->staged[slot];
+        const wa_sf_frame_layer_t *old = &previous->layers[i];
+        if (memcmp(&old->desc, &next->desc, sizeof(old->desc)) || old->list_size != next->size)
+            return 0;
+        if (next->size && memcmp(wa_sf_frame_list(header, old), sf->lists[slot][next->bank], next->size))
+            return 0;
+    }
+    return 1;
+}
+
+void wa_sf_retain_identical_frames(wa_sf_t *sf) {
+    if (sf) wa_atomic_store(&sf->retain_identical_frames, 1);
+}
+
 int32_t wa_sf_commit(wa_sf_t *sf) {
     if (!sf || !sf->in_transaction)
         return WA_SF_STATE;
@@ -177,6 +199,13 @@ int32_t wa_sf_commit(wa_sf_t *sf) {
         return count;
     }
     uint32_t published = wa_atomic_load(&sf->published);
+    // A redraw can reproduce the same display list while an independent video
+    // or bitmap resource advances. Keep the snapshot and its sequence in that case.
+    if (published != UINT32_MAX && wa_atomic_load(&sf->retain_identical_frames) &&
+        scene_unchanged(sf, &sf->frames[published], order, (uint32_t)count)) {
+        sf->in_transaction = 0;
+        return WA_SF_OK;
+    }
     uint32_t index = published == UINT32_MAX ? 0 : published ^ 1u;
     uint32_t unlocked = 0;
     if (!__atomic_compare_exchange_n(&sf->frame_locks[index], &unlocked, WA_EXCLUSIVE, 0,
@@ -254,6 +283,10 @@ wa_bitmap_store_t *wa_sf_bitmaps(wa_sf_t *sf) {
     return sf ? &sf->bitmaps : NULL;
 }
 
+uint32_t wa_bitmap_generation(const wa_bitmap_store_t *store) {
+    return store ? wa_atomic_load(&store->generation) : 0;
+}
+
 static int bitmap_index(const wa_bitmap_store_t *store, uint32_t id) {
     for (uint32_t i = 0; i < WA_BITMAP_SLOTS; ++i)
         if ((!store->entries[i] && !id) || (store->entries[i] && store->entries[i]->bitmap_id == id))
@@ -303,14 +336,15 @@ int32_t wa_bitmap_put(wa_bitmap_store_t *store, uint32_t id, uint32_t width, uin
             if (!view) {
                 result = WA_SF_NOMEM;
             } else {
-                store->generation = wa_next_generation(store->generation);
-                *view = (wa_bitmap_view_t){id, width, height, width * 4, store->generation, size};
+                const uint32_t generation = wa_next_generation(wa_bitmap_generation(store));
+                *view = (wa_bitmap_view_t){id, width, height, width * 4, generation, size};
                 uint8_t *dst = (uint8_t *)(view + 1);
                 const uint8_t *src = rgba;
                 for (uint32_t y = 0; y < height; ++y)
                     memcpy(dst + (size_t)y * view->stride, src + (size_t)y * stride, view->stride);
                 store->entries[slot] = view;
                 store->bytes = used + size;
+                wa_atomic_store(&store->generation, generation);
                 free(old);
             }
         }
@@ -329,6 +363,7 @@ int32_t wa_bitmap_remove(wa_bitmap_store_t *store, uint32_t id) {
         store->bytes -= store->entries[slot]->byte_size;
         free(store->entries[slot]);
         store->entries[slot] = NULL;
+        wa_atomic_store(&store->generation, wa_next_generation(wa_bitmap_generation(store)));
     }
     wa_atomic_store(&store->lock, 0);
     return WA_SF_OK;

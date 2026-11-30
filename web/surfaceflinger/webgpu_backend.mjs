@@ -239,10 +239,10 @@ class WebGPUBackend {
     }
   }
 
-  render(data, width, height, outputs) {
+  render(data, width, height, outputs, rebuilt = true, resized = true) {
     const w = this.canvas.width, h = this.canvas.height;
     this.resize(w, h);
-    this.prepare(data, width, height, w, h);
+    if (rebuilt || resized) this.prepare(data, width, height, w, h);
     let blurs = 0;
     for (let i = 0; i < data.batchCount; ++i) {
       const radius = data.batches[i].blur;
@@ -255,7 +255,7 @@ class WebGPUBackend {
       this.blurData[p + this.blurStride + 1] = step / height;
       ++blurs;
     }
-    if (blurs) {
+    if (blurs && (rebuilt || resized)) {
       this.ensureBlur();
       this.device.queue.writeBuffer(this.blurUniform, 0, this.blurData, 0, blurs * 2 * this.blurStride);
     }

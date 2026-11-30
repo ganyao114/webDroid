@@ -16,6 +16,7 @@ const advanceWords = 1 + ascii.length + 5;
 const argbCSS = value => '#' + ((value << 8 | value >>> 24) >>> 0).toString(16).padStart(8, '0');
 
 const embeddedFonts = new Map();
+export let fontRevision = 0;
 let nextFontFace = families.length;
 let fontMeasure;
 
@@ -69,7 +70,7 @@ globalThis.waSurfaceFonts = {
       const name = `Android Font ${id}`;
       const style = italic ? 'italic' : 'normal';
       const font = new FontFace(name, data, { weight: String(weight), style });
-      font.loaded.catch(() => {});
+      void font.loaded.then(() => { ++fontRevision; }, () => {});
       if (font.status === 'error') return 0;
       globalThis.fonts.add(font);
       embeddedFonts.set(id, { font, name, style });
@@ -80,8 +81,11 @@ globalThis.waSurfaceFonts = {
   },
   remove(id) {
     const entry = embeddedFonts.get(id);
-    if (entry) globalThis.fonts.delete(entry.font);
-    embeddedFonts.delete(id);
+    if (entry) {
+      globalThis.fonts.delete(entry.font);
+      embeddedFonts.delete(id);
+      ++fontRevision;
+    }
   },
   measure(id, text, size, weight) {
     if (embeddedFonts.get(id)?.font.status !== 'loaded') return undefined;

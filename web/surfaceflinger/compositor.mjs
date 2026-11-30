@@ -1,6 +1,6 @@
 import { Memory, writeVsync } from './abi.mjs';
 import { loadAospRoboto } from './atlas_cache.mjs';
-import { DisplayListRenderer } from './display_list.mjs';
+import { DisplayListRenderer, TextureUpdate } from './display_list.mjs';
 import { AndroidInputWriter } from './input_ime.mjs';
 import { MediaCodecBridge } from './mediacodec_bridge.mjs';
 import { BrowserIframeWebViewProvider } from './webview_iframe.mjs';
@@ -21,7 +21,7 @@ function replacementCanvas(canvas) {
 
 export async function createSurfaceFlingerCompositor({
   module, scene, canvas, webviewHost, webviewMethods, readWebViewFile, onVsync, onError = console.error,
-  webviewLayout, createOverlayCanvas, onPresented, onCanvasChanged, viewport,
+  webviewLayout, createOverlayCanvas, onPresented, onCanvasChanged, onCodecProgress, viewport,
   preferredBackend = 'auto', maxPixelRatio = 2,
 }) {
   await loadAospRoboto(canvas.ownerDocument ?? globalThis.document);
@@ -47,7 +47,7 @@ export async function createSurfaceFlingerCompositor({
   }
   const compositor = new SurfaceFlingerCompositor({
     module, scene, canvas, backend, webviewHost, webviewMethods, readWebViewFile, webviewLayout,
-    createOverlayCanvas, onPresented, onVsync, viewport,
+    createOverlayCanvas, onPresented, onVsync, onCodecProgress, viewport,
     onError, onCanvasChanged, maxPixelRatio, fallbackReason,
   });
   if (canvas !== inputCanvas) onCanvasChanged?.(canvas);
@@ -56,7 +56,7 @@ export async function createSurfaceFlingerCompositor({
 
 class SurfaceFlingerCompositor {
   constructor({ module, scene, canvas, backend, webviewHost, webviewMethods, readWebViewFile, onVsync, viewport,
-                webviewLayout, createOverlayCanvas, onPresented, onError, onCanvasChanged, maxPixelRatio,
+                webviewLayout, createOverlayCanvas, onPresented, onError, onCanvasChanged, onCodecProgress, maxPixelRatio,
                 fallbackReason }) {
     this.module = module;
     this.scene = scene;
@@ -71,6 +71,7 @@ class SurfaceFlingerCompositor {
     this.maxPixelRatio = maxPixelRatio;
     this.fallbackReason = fallbackReason;
     this.vsyncFrame = this.frame = this.width = this.height = this.dpi = 0;
+    this.drawnFrames = 0;
     this.next = NaN;
     this.id = 0;
     this.closed = this.running = false;
@@ -80,9 +81,11 @@ class SurfaceFlingerCompositor {
     this.webviewHost = webviewHost;
     this.createOverlayCanvas = createOverlayCanvas;
     this.frames = new Float64Array(historySize);
+    module._wa_sf_retain_identical_frames?.(scene);
     const codecRequests = module._wa_sf_active_codec_requests
       ? () => module._wa_sf_active_codec_requests(scene) : module._wa_sf_codec_requests(scene);
     this.codec = new MediaCodecBridge(this.memory, codecRequests, module._wa_sf_codec_events(scene));
+    this.codec.onProgress = onCodecProgress;
     this.webview = webviewHost && new BrowserIframeWebViewProvider(this.memory,
       module._wa_sf_webview_requests(scene), module._wa_sf_webview_events(scene), webviewHost,
       { methods: webviewMethods, readFile: readWebViewFile });
@@ -170,11 +173,24 @@ class SurfaceFlingerCompositor {
     const p = this.module._wa_sf_frame_acquire(this.scene);
     if (!p) return false;
     try {
-      const data = this.renderer.build(p, this.scale);
-      this.syncOutputs(data);
-      this.drawCalls = this.backend.render(data, data.packet.width, data.packet.height, this.output);
+      const data = this.renderer;
+      const packet = data.packet.read(p);
+      const geometry = data.geometryChanged(packet, this.scale)
+        ? TextureUpdate.GEOMETRY : data.textures.refresh();
+      const rebuilt = geometry === TextureUpdate.GEOMETRY;
+      const resized = this.outputWidth !== this.canvas.width || this.outputHeight !== this.canvas.height;
+      const drawn = resized || geometry !== TextureUpdate.UNCHANGED;
+      if (rebuilt) data.build(p, this.scale);
+      if (drawn) {
+        if (rebuilt || resized) this.syncOutputs(data);
+        this.drawCalls = this.backend.render(data, packet.width, packet.height, this.output, rebuilt, resized);
+        this.outputWidth = this.canvas.width;
+        this.outputHeight = this.canvas.height;
+        ++this.drawnFrames;
+      }
+      // The host display continues presenting the retained canvas on its vsyncs.
       this.frames[this.frame++ % historySize] = time;
-      this.onPresented?.(data.packet, data.planeOrder, this.output, this.usedOutputs);
+      this.onPresented?.(packet, data.planeOrder, this.output, this.usedOutputs, drawn);
     } finally {
       this.module._wa_sf_frame_release(this.scene, p);
     }
@@ -253,6 +269,7 @@ class SurfaceFlingerCompositor {
       backend: this.backend.name, fallback_reason: this.fallbackReason, frames: intervals.length,
       avg_fps: elapsed ? intervals.length * 1000 / elapsed : 0,
       p95_frame_ms: intervals[Math.max(0, Math.ceil(intervals.length * 0.95) - 1)] ?? 0,
+      drawnFrames: this.drawnFrames,
       atlas_hits: atlas.hits, atlas_rasterizations: atlas.rasterizations, atlas_uploads: atlas.uploads,
       bitmap_uploads: this.renderer.textures.bitmapUploads,
       draw_calls: this.drawCalls, input_dropped: this.input.ring.dropped,

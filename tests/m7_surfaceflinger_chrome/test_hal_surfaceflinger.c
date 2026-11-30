@@ -114,6 +114,13 @@ static void scene_test(wa_sf_t *sf) {
     CHECK(wa_sf_frame_layers(second)[1].list_generation == 1);
     check_records(second, wa_sf_frame_layers(second) + 1);
 
+    wa_sf_retain_identical_frames(sf);
+    CHECK(!wa_sf_begin(sf, 800, 600, 240));
+    CHECK(!wa_sf_set_layer(sf, &c) && !wa_sf_commit(sf));
+    const wa_sf_frame_packet_t *retained = wa_sf_frame_acquire(sf);
+    CHECK(retained == second && retained->sequence == 2);
+    wa_sf_frame_release(sf, retained);
+
     CHECK(!wa_sf_begin(sf, 800, 600, 240));
     CHECK(!wa_sf_remove_layer(sf, 11));
     CHECK(wa_sf_commit(sf) == WA_SF_BUSY);
@@ -202,6 +209,7 @@ static void bitmap_and_feedback_test(wa_sf_t *sf) {
     CHECK(view && view->stride == 8 && view->byte_size == 16);
     CHECK(wa_bitmap_pixels(view)[8] == 8 && wa_bitmap_remove(store, 17) == WA_SF_BUSY);
     uint32_t generation = view->generation;
+    CHECK(wa_bitmap_generation(store) == generation);
     wa_bitmap_release(store, view);
     CHECK(!wa_bitmap_put(store, 17, 2, 2, 12, pixels));
     view = wa_bitmap_acquire(store, 17);
@@ -211,8 +219,11 @@ static void bitmap_and_feedback_test(wa_sf_t *sf) {
     CHECK(!wa_bitmap_put(store, 17, 2, 2, 12, pixels));
     view = wa_bitmap_acquire(store, 17);
     CHECK(view && view->generation != generation && wa_bitmap_pixels(view)[1] == 22);
+    generation = view->generation;
+    CHECK(wa_bitmap_generation(store) == generation);
     wa_bitmap_release(store, view);
     CHECK(!wa_bitmap_remove(store, 17) && !wa_bitmap_acquire(store, 17));
+    CHECK(wa_bitmap_generation(store) != generation);
 
     wa_sf_vsync_state_t expected = {0x123456789abeefull, 33, 940, 620, 240}, read;
     wa_sf_vsync_write(wa_sf_vsync(sf), &expected);

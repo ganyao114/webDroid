@@ -63,6 +63,7 @@ export class BrowserIframeWebViewProvider {
     this.methods = new Set(methods);
     this.readFile = readFile;
     this.views = new Map();
+    this.revision = 0;
   }
 
   report(id, status, request, value = '') {
@@ -105,6 +106,7 @@ export class BrowserIframeWebViewProvider {
     });
     const state = { id, layerId, frame, port: null, ready: false, pending: [], outstanding: new Set() };
     this.views.set(id, state);
+    ++this.revision;
     frame.addEventListener('load', () => {
       if (this.views.get(id) !== state) return;
       const withTitle = state.title ? `${source}\0${state.title}` : source;
@@ -210,6 +212,7 @@ export class BrowserIframeWebViewProvider {
     if (!state) return;
     this.disconnect(state, 'WebView closed');
     this.views.delete(id);
+    ++this.revision;
     state.frame.remove();
   }
 

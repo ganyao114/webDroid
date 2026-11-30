@@ -1,17 +1,17 @@
 import { checkedRecordSize, Flag, FramePacket, Op, Surface, MAX_LAYERS } from './abi.mjs';
-import { AtlasCache } from './atlas_cache.mjs';
+import { AtlasCache, fontRevision } from './atlas_cache.mjs';
 import { CLIP_FLOATS, CLIPS_PER_ROW, INSTANCE_FLOATS } from './shaders.mjs';
 
 const Kind = Object.freeze({ SOLID: 0, GRADIENT: 1, SHADOW: 2, IMAGE: 3, RGBA: 4, BACKDROP: 5 });
 const radians = Math.PI / 180;
 const identity = Float64Array.of(1, 0, 0, 1, 0, 0);
 
-function translate(m, x, y) {
+export function translate(m, x, y) {
   m[4] += m[0] * x + m[2] * y;
   m[5] += m[1] * x + m[3] * y;
 }
 
-function compose(out, m, a, b, c, d, x, y) {
+export function compose(out, m, a, b, c, d, x, y) {
   const a0 = m[0], b0 = m[1], c0 = m[2], d0 = m[3];
   out[4] = a0 * x + c0 * y + m[4];
   out[5] = b0 * x + d0 * y + m[5];
@@ -21,7 +21,7 @@ function compose(out, m, a, b, c, d, x, y) {
   out[3] = b0 * c + d0 * d;
 }
 
-function bounds(out, m, x, y, w, h) {
+export function bounds(out, m, x, y, w, h) {
   const l = m[0] * x + m[2] * y + m[4], t = m[1] * x + m[3] * y + m[5];
   const dx = m[0] * w, dy = m[1] * w, ex = m[2] * h, ey = m[3] * h;
   out[0] = l + Math.min(0, dx) + Math.min(0, ex);
@@ -50,6 +50,8 @@ function unpackColor(data, p, color, opacity) {
   data[p + 3] = alpha;
 }
 
+export const TextureUpdate = Object.freeze({ UNCHANGED: 0, IMAGE: 1, GEOMETRY: 2 });
+
 export class TextureSources {
   constructor(backend, memory, scene, codec) {
     this.backend = backend;
@@ -63,28 +65,48 @@ export class TextureSources {
     this.frame = 0;
     this.bitmapUploads = 0;
     this.videoUploads = 0;
+    this.externalRevision = 0;
+    this.bitmapRefs = new Map();
+    this.videoRefs = new Map();
+    this.externalRefs = new Map();
   }
 
   register(id, source, generation) {
+    const previous = this.external.get(id);
     if (!source) {
-      this.external.delete(id);
+      if (this.external.delete(id)) ++this.externalRevision;
       return;
     }
+    if (previous?.source === source && previous.generation === generation) return;
     this.external.set(id, { source, generation });
+    ++this.externalRevision;
   }
 
   registerHandle(id, handle, width, height, straightAlpha, flipY) {
     if (!handle) {
-      this.external.delete(id);
+      if (this.external.delete(id)) ++this.externalRevision;
       return;
     }
     this.external.set(id, {
       texture: this.backend.wrapTexture(handle, width, height), straightAlpha, flipY,
       owner: this.backend,
     });
+    ++this.externalRevision;
+  }
+
+  bitmapGeneration() {
+    return this.module._wa_bitmap_generation?.(this.bitmaps);
   }
 
   begin() {
+    this.bitmapRefs.clear();
+    this.videoRefs.clear();
+    this.externalRefs.clear();
+    this.handlesInUse = false;
+    this.bitmapMissing = false;
+    this.lastBitmapGeneration = this.bitmapGeneration();
+    this.lastVideoRevision = this.codec?.serial;
+    this.lastExternalRevision = this.externalRevision;
     ++this.frame;
     if (this.frame % 120) return;
     for (const [key, entry] of this.cached) {
@@ -111,8 +133,15 @@ export class TextureSources {
   }
 
   bitmap(id) {
+    const texture = this.readBitmap(id);
+    this.bitmapRefs.set(id, texture);
+    this.bitmapMissing ||= !texture;
+    return texture;
+  }
+
+  readBitmap(id, refresh = false) {
     const old = this.cached.get(id);
-    if (old?.frame === this.frame) return old.texture;
+    if (!refresh && old?.frame === this.frame) return old.texture;
     const p = this.module._wa_bitmap_acquire(this.bitmaps, id) >>> 0;
     if (!p) return null;
     const m = this.memory.refresh();
@@ -135,6 +164,13 @@ export class TextureSources {
   }
 
   source(id, video) {
+    const entry = this.readSource(id, video);
+    (video ? this.videoRefs : this.externalRefs).set(id, entry?.texture);
+    this.handlesInUse ||= Boolean(entry?.owner);
+    return entry;
+  }
+
+  readSource(id, video) {
     const key = id + (video ? 0x200000000 : 0x100000000);
     const source = video ? this.codec?.latest(id) : this.external.get(id);
     if (source?.texture) return source.owner === this.backend ? source : null;
@@ -153,6 +189,37 @@ export class TextureSources {
       if (video) ++this.videoUploads;
     }
     return entry;
+  }
+
+  refresh() {
+    let dirty = this.handlesInUse;
+    if (this.bitmapRefs.size) {
+      const generation = this.bitmapGeneration();
+      if (generation === undefined || generation !== this.lastBitmapGeneration || this.bitmapMissing) {
+        const uploads = this.bitmapUploads;
+        for (const [id, texture] of this.bitmapRefs) {
+          if (this.readBitmap(id, true) !== texture) return TextureUpdate.GEOMETRY;
+        }
+        this.lastBitmapGeneration = generation;
+        dirty ||= uploads !== this.bitmapUploads;
+      }
+    }
+    if (this.videoRefs.size && this.lastVideoRevision !== this.codec?.serial) {
+      const uploads = this.videoUploads;
+      for (const [id, texture] of this.videoRefs) {
+        if (this.readSource(id, true)?.texture !== texture) return TextureUpdate.GEOMETRY;
+      }
+      this.lastVideoRevision = this.codec.serial;
+      dirty ||= uploads !== this.videoUploads;
+    }
+    if (this.externalRefs.size && this.lastExternalRevision !== this.externalRevision) {
+      for (const [id, texture] of this.externalRefs) {
+        if (this.readSource(id, false)?.texture !== texture) return TextureUpdate.GEOMETRY;
+      }
+      this.lastExternalRevision = this.externalRevision;
+      dirty = true;
+    }
+    return dirty ? TextureUpdate.IMAGE : TextureUpdate.UNCHANGED;
   }
 
   dispose() {
@@ -464,6 +531,10 @@ export class DisplayListRenderer {
     this.layerIds.clear();
     this.atlas.beginFrame();
     this.textures.begin();
+    this.builtSequence = packet.sequence;
+    this.builtFontRevision = fontRevision;
+    this.webviewRevision = this.webview?.revision;
+    this.webview?.beginLayout?.();
     let inputModal = false;
     for (let i = 0; i < packet.count; ++i) {
       const p = packet.layer(i);
@@ -530,6 +601,11 @@ export class DisplayListRenderer {
     }
     this.webview?.finishLayout(inputModal);
     return this;
+  }
+
+  geometryChanged(packet, scale) {
+    return this.builtSequence !== packet.sequence || this.scale !== scale ||
+      this.builtFontRevision !== fontRevision || this.webviewRevision !== this.webview?.revision;
   }
 
   cssClip(mat, w, h, clip) {

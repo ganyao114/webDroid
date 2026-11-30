@@ -208,15 +208,9 @@ class WebGL2Backend {
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
 
-  render(data, width, height, outputs) {
+  prepare(data) {
     const { gl } = this;
-    const w = this.canvas.width, h = this.canvas.height;
-    if (gl.isContextLost()) throw new Error('WebGL2 context lost');
-    this.resize(w, h);
-    const multiple = data.batchCount && data.batches[data.batchCount - 1].plane > 0;
-    if (multiple && !this.base) this.base = this.target(w, h);
     const used = data.count * INSTANCE_FLOATS;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     if (this.bufferFloats === undefined || this.bufferFloats < used) {
       this.bufferFloats = Math.max(8192, 2 ** Math.ceil(Math.log2(Math.max(1, used))));
       gl.bufferData(gl.ARRAY_BUFFER, this.bufferFloats * 4, gl.STREAM_DRAW);
@@ -232,6 +226,21 @@ class WebGL2Backend {
       gl.bindTexture(gl.TEXTURE_2D, this.clips.handle);
     }
     if (rows) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_WIDTH, rows, gl.RGBA, gl.FLOAT, data.clips);
+  }
+
+  render(data, width, height, outputs, rebuilt = true, resized = true) {
+    const { gl } = this;
+    const w = this.canvas.width, h = this.canvas.height;
+    if (gl.isContextLost()) throw new Error('WebGL2 context lost');
+    this.resize(w, h);
+    const multiple = data.batchCount && data.batches[data.batchCount - 1].plane > 0;
+    if (multiple && !this.base) this.base = this.target(w, h);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
+    if (rebuilt || resized) this.prepare(data);
+    else {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.clips.handle);
+    }
     gl.activeTexture(gl.TEXTURE0);
     this.clearScene();
     gl.uniform4f(this.viewLocation, width, height, width / w, height / h);

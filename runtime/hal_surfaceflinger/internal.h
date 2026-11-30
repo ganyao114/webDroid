@@ -42,7 +42,7 @@ struct wa_sf {
     uint32_t published, frame_locks[2], sequence;
     uint32_t viewport_w, viewport_h, density_dpi;
     int32_t txn_error;
-    uint32_t in_transaction;
+    uint32_t in_transaction, retain_identical_frames;
     wa_layer_state_t committed[WA_SF_MAX_LAYERS], staged[WA_SF_MAX_LAYERS];
     // Recording banks are allocated on first use. Published frame packets
     // own copies and retain their fixed wire layout.
