@@ -24,6 +24,8 @@ typedef enum wa_status {
     WA_ERR_TIMEDOUT = -110,  // ETIMEDOUT
     WA_ERR_NOTSUP = -95,     // EOPNOTSUPP
     WA_ERR_OVERFLOW = -75,   // EOVERFLOW
+    WA_ERR_PERM = -1,        // EPERM
+    WA_ERR_DEADLK = -35,     // EDEADLK
     WA_ERR_CANCELED = -125,  // ECANCELED
     WA_ERR_INTERNAL = -1000,
 } wa_status_t;

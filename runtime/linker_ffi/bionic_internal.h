@@ -91,6 +91,7 @@ struct GuestWait {
     Deadline deadline = kNoDeadline;
     bool ready = false;
     int error = 0;
+    uint64_t reacquire_mutex = 0;
 #ifdef __EMSCRIPTEN__
     uint64_t wake_dependency = 0;
     bool short_condition = false;
@@ -98,12 +99,6 @@ struct GuestWait {
     bool resume_after_call = false;
 #endif
 };
-struct CondWait {
-    uint64_t condition = 0, mutex = 0;
-    int result = 0;
-    bool reacquiring = false;
-};
-
 struct GuestCpu;
 struct NativeLooper;
 struct GuestSignalStack {
@@ -112,6 +107,11 @@ struct GuestSignalStack {
 };
 
 struct GuestThread {
+    GuestThread() = default;
+    ~GuestThread();
+    GuestThread(const GuestThread&) = delete;
+    GuestThread& operator=(const GuestThread&) = delete;
+
     uint64_t id = 1;
     uint64_t stack_base = 0, stack_size = 1 << 20, active_sp = 0, steps_left = 0;
     bool owns_stack = true;
@@ -152,7 +152,7 @@ struct GuestThread {
     bool needs_first_turn = false;
 #endif
     GuestWait wait;
-    CondWait cond_wait;
+    wa_kern_wait_t kern_wait{};
     std::map<uint32_t, uint64_t> tls_keys;
     std::map<uint64_t, uint64_t> emutls;
     std::set<uint64_t> initialized_tls;
@@ -164,25 +164,6 @@ struct GuestThread {
     std::shared_ptr<GuestCpu> cpu;
 };
 
-struct GuestMutex {
-    uint64_t owner = 0;
-    unsigned depth = 0;
-#ifdef __EMSCRIPTEN__
-    uint64_t handoff = 0;
-    uint64_t SchedulingOwner() const { return owner ? owner : handoff; }
-#endif
-};
-struct GuestRwlock {
-    uint64_t writer = 0;
-    std::map<uint64_t, unsigned> readers;
-};
-struct GuestSemaphore {
-    unsigned count = 0;
-};
-struct GuestBarrier {
-    uint32_t count;
-    uint32_t arrived = 0;
-};
 struct GuestEvent {
     int notification = -1;
     uint64_t id = 0, count = 0;
@@ -283,10 +264,6 @@ struct BionicState {
     unsigned expedited_slices = 0;
     bool signaled_pending = false;
     std::map<uint32_t, uint64_t> keys;
-    std::map<uint64_t, GuestMutex> mutexes;
-    std::map<uint64_t, GuestRwlock> rwlocks;
-    std::map<uint64_t, GuestSemaphore> semaphores;
-    std::map<uint64_t, GuestBarrier> barriers;
     std::map<uint64_t, uint64_t> once_owners;
     std::map<int, GuestDescriptor> descriptors{
         {0, {0, false, {}}}, {1, {1, false, {}}}, {2, {2, false, {}}}};
@@ -380,6 +357,7 @@ template <void (*Function)(wa_host_call_ctx_t&)> int32_t Dispatch(wa_host_call_c
 
 void Register(wa_dbt& dbt, std::string_view library, std::span<const Builtin> bindings);
 void RegisterPthread(wa_dbt& dbt);
+void RegisterTimedPthread(wa_dbt& dbt);
 void RegisterStdio(wa_dbt& dbt);
 void RegisterLocale(wa_dbt& dbt);
 void RegisterPosix(wa_dbt& dbt);
@@ -426,6 +404,9 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
+void ResetKernWait(wa_dbt& dbt, GuestThread& thread);
+void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, bool notified, bool expire = false);
+void FutexSyscall(wa_host_call_ctx_t& ctx, bool time64);
 enum class WorkerSelection { Any, Expedited, Io, Deadline };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);

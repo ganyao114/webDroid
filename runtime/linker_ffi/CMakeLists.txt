@@ -15,7 +15,7 @@ add_library(wa_linker_ffi STATIC
     bionic_stdio.cpp bionic_scan.cpp bionic_locale.cpp bionic_string.cpp bionic_math.cpp
     bionic_posix.cpp bionic_fd.cpp bionic_files.cpp bionic_mmap.cpp bionic_network.cpp bionic_gles.cpp
     bionic_opensles.cpp android_looper.cpp)
-target_link_libraries(wa_linker_ffi PUBLIC wa_softmmu
+target_link_libraries(wa_linker_ffi PUBLIC wa_libkern wa_softmmu
     PRIVATE svm_base svm_arm32_ir svm_arm64_ir svm_ir_optimize svm_wasm wa_guest_audio)
 target_include_directories(wa_linker_ffi PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../softmmu_opfs")
 if(EMSCRIPTEN)

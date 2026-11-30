@@ -85,7 +85,7 @@ uint8_t* FastHostCall::Resident(uint64_t address, uint64_t size, bool write) con
     if (CheckMappedAccess(&dbt, address, size, permission) != WA_OK) return nullptr;
     // A page may be resident without having been accessed by generated code.
     // FillIotlb never faults a page in, breaks COW, or permits a code write.
-    memory.FillIotlb(tlb, address, size, permission);
+    memory.FillIotlb(tlb, address, size, permission, true);
     return tlb.Resident(address, size, write);
 }
 
@@ -105,7 +105,7 @@ bool FastHostCall::ReadU32(uint64_t address, uint32_t& word) const noexcept {
     if (CheckMappedAccess(&dbt, address, sizeof(word), WA_PROT_READ) != WA_OK) return false;
     const auto access = memory.Read(address, {reinterpret_cast<uint8_t*>(&word), sizeof(word)}, WA_PROT_READ);
     if (access.status != WA_OK) return false;
-    memory.FillIotlb(tlb, address, sizeof(word), WA_PROT_READ);
+    memory.FillIotlb(tlb, address, sizeof(word), WA_PROT_READ, true);
     return true;
 }
 
@@ -395,7 +395,7 @@ void Transfer(GuestCpu& cpu, uint64_t address, std::span<uint8_t> read,
     const auto other = writing ? WA_PROT_READ : WA_PROT_WRITE;
     const auto permissions = permission |
         (CheckMappedAccess(&active.dbt, address, size, other) == WA_OK ? other : 0);
-    active.memory.FillIotlb(active.tlb, address, size, permissions);
+    active.memory.FillIotlb(active.tlb, address, size, permissions, true);
 }
 
 template <typename T> T ReadMmu(GuestCpu& cpu, uint64_t address) {

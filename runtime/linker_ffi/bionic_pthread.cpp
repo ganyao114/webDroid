@@ -1,8 +1,19 @@
 #include "bionic_internal.h"
+#include "softmmu_internal.h"
 
 #include <cerrno>
 #include <climits>
 #include <utility>
+
+#ifdef __EMSCRIPTEN__
+// The standalone reactor imports its clock. Emscripten DBT executables can
+// use their libc clock directly, including the unshared Node test modules.
+extern "C" __attribute__((weak)) int64_t host_clock_ns(int32_t realtime) {
+    timespec now{};
+    clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+    return int64_t{now.tv_sec} * 1'000'000'000 + now.tv_nsec;
+}
+#endif
 
 namespace wa::dbt {
 namespace {
@@ -20,13 +31,78 @@ void ErrorResult(wa_host_call_ctx_t& ctx, int error) {
     ctx.ret0 = Error(error);
 }
 
-bool Occupied(const wa_dbt& dbt, WaitKind kind, uint64_t address) {
-    const auto waiting = [=](const GuestThread& thread) {
-        return thread.wait.kind == kind && thread.wait.address == address;
+// Kernel status codes use Android's negative errno values.
+uint64_t PthreadResult(int32_t status) {
+    return static_cast<uint64_t>(-status);
+}
+
+int64_t KernTimeout(Deadline deadline) {
+    if (deadline == kNoDeadline) return -1;
+    const auto now = Clock::now();
+    return deadline > now ? duration_cast<nanoseconds>(deadline - now).count() : 0;
+}
+
+int32_t DiscardKernWait(wa_kern_wait_t& wait, uint64_t* mutex = nullptr) {
+    while (wait._state) {
+        const auto status = wa_kern_wait_cancel(&wait);
+        if (status == WA_ERR_AGAIN) continue;
+        if (status == WA_ERR_BUSY) {
+            if (mutex) wa_kern_wait_poll(&wait, mutex, 0);
+            return wa_kern_wait_resume(&wait);
+        }
+        break;
+    }
+    return WA_ERR_CANCELED;
+}
+
+int32_t AwaitKernWait(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
+    auto& thread = *dbt.running;
+    if (thread.wait.kind != WaitKind::None &&
+        (thread.wait.kind != kind || thread.wait.address != address)) return WA_ERR_DEADLK;
+    const auto error = Park(dbt, kind, address, deadline);
+    const auto status = wa_kern_wait_resume(&thread.kern_wait);
+    if (status != WA_ERR_AGAIN) return status;
+    // The cooperative scheduler can detect a deadlock without a kernel wake.
+    const auto discarded = DiscardKernWait(thread.kern_wait);
+    return discarded == WA_ERR_CANCELED && error ? -error : discarded;
+}
+
+Deadline TimespecDeadline(int64_t sec, int64_t ns, bool monotonic, bool relative = false) {
+    if (ns < 0 || ns >= 1'000'000'000 || (relative && sec < 0))
+        throw std::invalid_argument("timespec");
+    if (sec < 0) return Deadline::min();
+    if (sec > (nanoseconds::max().count() - ns) / 1'000'000'000) return kNoDeadline;
+    const auto requested = seconds(sec) + nanoseconds(ns);
+    if (monotonic && !relative) return Deadline(duration_cast<Clock::duration>(requested));
+    const auto delay = relative ? requested : requested - system_clock::now().time_since_epoch();
+    const auto now = Clock::now();
+    if (delay <= nanoseconds::zero()) return now;
+    return now + std::min(duration_cast<Clock::duration>(delay), kNoDeadline - now);
+}
+
+void RefreshKernWaits(wa_dbt& dbt, WaitKind kind, std::optional<uint64_t> address = std::nullopt) {
+    const auto refresh = [&](GuestThread& thread) {
+        if (thread.wait.kind == kind && (!address || thread.wait.address == *address))
+            RefreshKernWait(dbt, thread, true);
     };
-    return waiting(dbt.bionic->main) ||
-           std::ranges::any_of(dbt.bionic->threads,
-                               [&](const auto& entry) { return waiting(entry.second); });
+    refresh(dbt.bionic->main);
+    for (auto& [id, thread] : dbt.bionic->threads) refresh(thread);
+}
+
+void RefreshMutexHandoff(wa_dbt& dbt, uint64_t owner) {
+    if (owner && owner != dbt.running->id) {
+        if (auto* thread = FindThread(dbt, owner)) RefreshKernWait(dbt, *thread, true);
+    }
+}
+
+void SyscallError(wa_host_call_ctx_t& ctx, int32_t status) {
+    SetErrno(*ctx.dbt, -status);
+    ctx.ret0 = UINT64_MAX;
+}
+
+int32_t LoadFutexWord(void* context, uint64_t, uint32_t* value) {
+    *value = __atomic_load_n(static_cast<const uint32_t*>(context), __ATOMIC_ACQUIRE);
+    return WA_OK;
 }
 
 void Reset(GuestMemory mem, uint64_t address, size_t size) {
@@ -223,81 +299,77 @@ void Exit(wa_host_call_ctx_t& ctx) {
     throw GuestFault{kThreadExited};
 }
 
-enum class Mutex { Init, Destroy, Lock, Try, Unlock };
-std::optional<int> TryAcquireMutex(wa_dbt& dbt, uint64_t address, uint32_t flags, bool try_only) {
-    if (flags == kDestroyed)
-        return Error(EINVAL);
-    auto& mutex = dbt.bionic->mutexes[address];
-    const auto self = dbt.running->id;
-    if (!mutex.owner) {
-#ifdef __EMSCRIPTEN__
-        if (mutex.handoff && mutex.handoff != self) {
-            const auto* waiter = FindThread(dbt, mutex.handoff);
-            // A guest can unlock and relock in the same CPU slice. Grant the
-            // woken waiter the next acquisition, provided it can resume.
-            if (waiter && !waiter->running && !waiter->exited &&
-                !(dbt.defer_callbacks && waiter->callback_deferred) &&
-                waiter->wait.kind == WaitKind::Mutex && waiter->wait.address == address && waiter->wait.ready) {
-                return try_only ? std::optional{Error(EBUSY)} : std::nullopt;
-            }
-        }
-#endif
-        dbt.running->wait = {};
-        mutex = {self, 1};
-        ++dbt.running->owned_mutexes;
-        return 0;
-    }
-    if (mutex.owner == self && ((flags >> 14) & 3) == 1) {
-        if (mutex.depth == 0x800)
-            return Error(EAGAIN);
-        ++mutex.depth;
-        return 0;
-    }
-    if (try_only) return Error(EBUSY);
-    if (mutex.owner == self) return Error(EDEADLK);
-    return std::nullopt;
+enum class Mutex { Init, Destroy, Lock, Timed, Try, Unlock };
+
+uint32_t MutexType(uint32_t flags) {
+    return (flags >> 14) & 3;
 }
 
-int LockMutex(wa_dbt& dbt, GuestMemory mem, uint64_t address, bool try_only) {
+int32_t TryMutex(wa_dbt& dbt, uint64_t key, uint32_t type) {
+    // The Bionic mutex word reserves 11 bits for recursive acquisitions.
+    constexpr uint32_t depth_limit = 0x800;
+    uint32_t depth = 0;
+    const auto status = wa_kern_mutex_trylock_depth(key, dbt.running->id, type, depth_limit, &depth);
+    if (status == WA_OK && depth == 1) ++dbt.running->owned_mutexes;
+    if (status == WA_ERR_AGAIN) return WA_ERR_BUSY;
+    return status == WA_ERR_OVERFLOW ? WA_ERR_AGAIN : status;
+}
+
+int32_t LockMutex(wa_dbt& dbt, GuestMemory mem, uint64_t address, uint64_t timeout, bool try_only) {
+    auto& thread = *dbt.running;
+    if (thread.kern_wait._state) {
+        const auto status = AwaitKernWait(dbt, WaitKind::Mutex, address, thread.wait.deadline);
+        if (status == WA_OK) ++thread.owned_mutexes;
+        return status;
+    }
     const auto flags = mem.Read<uint32_t>(address);
-    for (;;) {
-        if (auto status = TryAcquireMutex(dbt, address, flags, try_only)) return *status;
-        if (const auto error = Park(dbt, WaitKind::Mutex, address))
-            return error;
+    if (flags == kDestroyed) return WA_ERR_INVALID;
+    const auto key = SyncKey(dbt, address);
+    const auto type = MutexType(flags);
+    const auto immediate = TryMutex(dbt, key, type);
+    if (immediate != WA_ERR_BUSY || try_only) return immediate;
+    if (wa_kern_mutex_owner(key) == thread.id) return WA_ERR_DEADLK;
+    auto deadline = kNoDeadline;
+    if (timeout) {
+        try {
+            deadline = GuestDeadline(mem, timeout, false);
+        } catch (const std::invalid_argument&) {
+            return WA_ERR_INVALID;
+        }
     }
+    auto result = wa_kern_mutex_lock(key, thread.id, type, KernTimeout(deadline), &thread.kern_wait);
+    if (thread.kern_wait._state) result = AwaitKernWait(dbt, WaitKind::Mutex, address, deadline);
+    if (result == WA_OK) ++thread.owned_mutexes;
+    return result;
 }
 
-int UnlockMutex(wa_dbt& dbt, uint64_t address) {
-    auto& mutexes = dbt.bionic->mutexes;
-    const auto it = mutexes.find(address);
-    if (it == mutexes.end() || it->second.owner != dbt.running->id)
-        return Error(EPERM);
-    if (!--it->second.depth) {
+int32_t UnlockMutex(wa_dbt& dbt, uint64_t address) {
+    const auto self = dbt.running->id;
+    uint64_t next_owner = 0;
+    const auto status = wa_kern_mutex_unlock_owner(SyncKey(dbt, address), self, &next_owner);
+    if (status != WA_OK) return status;
+    if (next_owner != self) {
         --dbt.running->owned_mutexes;
-        it->second.owner = 0;
-#ifdef __EMSCRIPTEN__
-        if (dbt.bionic->browser_network) {
-            it->second.handoff = Wake(dbt, WaitKind::Mutex, address, false);
-            return 0;
-        }
-#endif
-        Wake(dbt, WaitKind::Mutex, address);
+        RefreshMutexHandoff(dbt, next_owner);
     }
-    return 0;
+    return WA_OK;
 }
 
 #ifdef __EMSCRIPTEN__
 template <bool TryOnly> bool FastLockMutex(FastHostCall& call) {
     uint32_t flags;
     if (!call.ReadU32(call.args[0], flags)) return false;
-    const auto status = TryAcquireMutex(call.dbt, call.args[0], flags, TryOnly);
-    if (!status) return false;
-    call.result = *status;
+    const auto status = flags == kDestroyed ? WA_ERR_INVALID :
+        TryMutex(call.dbt, SyncKey(call.dbt, call.args[0]), MutexType(flags));
+    if (status == WA_ERR_BUSY && !TryOnly) return false;
+    call.result = PthreadResult(status);
     return true;
 }
 
 bool FastUnlockMutex(FastHostCall& call) {
-    call.result = UnlockMutex(call.dbt, call.args[0]);
+    const auto status = UnlockMutex(call.dbt, call.args[0]);
+    if (status == WA_ERR_AGAIN || status == WA_ERR_INVALID) return false;
+    call.result = PthreadResult(status);
     return true;
 }
 
@@ -310,30 +382,31 @@ bool FastSelf(FastHostCall& call) {
 template <Mutex op> void MutexCall(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
-    const auto address = ctx.args[0];
-    if constexpr (op == Mutex::Lock || op == Mutex::Try) {
-        ctx.ret0 = LockMutex(dbt, mem, address, op == Mutex::Try);
+    const auto address = ctx.args[0], key = SyncKey(dbt, address);
+    if constexpr (op == Mutex::Lock || op == Mutex::Timed || op == Mutex::Try) {
+        ctx.ret0 = PthreadResult(LockMutex(dbt, mem, address, op == Mutex::Timed ? ctx.args[1] : 0,
+                                           op == Mutex::Try));
     } else if constexpr (op == Mutex::Unlock) {
-        ctx.ret0 = UnlockMutex(dbt, address);
+        auto status = UnlockMutex(dbt, address);
+        if (status == WA_ERR_INVALID && mem.Read<uint32_t>(address) != kDestroyed) status = WA_ERR_PERM;
+        ctx.ret0 = PthreadResult(status);
     } else {
-        auto& mutexes = dbt.bionic->mutexes;
-        if (const auto it = mutexes.find(address); it != mutexes.end() && it->second.owner)
-            return ErrorResult(ctx, EBUSY);
-        if (Occupied(dbt, WaitKind::Mutex, address))
-            return ErrorResult(ctx, EBUSY);
+        if constexpr (op == Mutex::Destroy) {
+            if (mem.Read<uint32_t>(address) == kDestroyed) return ErrorResult(ctx, EINVAL);
+        }
+        const auto status = wa_kern_mutex_destroy(key);
+        if (status != WA_OK) {
+            ctx.ret0 = PthreadResult(status);
+            return;
+        }
         if constexpr (op == Mutex::Init) {
             const auto attr = ctx.args[1] ? mem.Read<uint32_t>(ctx.args[1]) : 0;
             Reset(mem, address, mem.width() == 8 ? 40 : 4);
             mem.Write<uint32_t>(address, (attr & 3) << 14);
-        } else {
-            if (mem.Read<uint32_t>(address) == kDestroyed)
-                return ErrorResult(ctx, EINVAL);
-            // Finalizers in another DSO can still use an unlocked static mutex.
-            // The process releases its guest memory after all exit handlers return.
-            if (!dbt.bionic->finalizing_process)
-                mem.Write<uint32_t>(address, kDestroyed);
+        } else if (!dbt.bionic->finalizing_process) {
+            // Other DSOs can still use static mutexes during process finalization.
+            mem.Write<uint32_t>(address, kDestroyed);
         }
-        mutexes.erase(address);
     }
 }
 
@@ -342,7 +415,7 @@ template <SmallAttr op> void SmallAttributes(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto address = ctx.args[0];
     if constexpr (op == SmallAttr::Init || op == SmallAttr::Destroy)
-        mem.WriteWord(address, op == SmallAttr::Init ? 0 : kDestroyed);
+        mem.Write<uint32_t>(address, op == SmallAttr::Init ? 0 : kDestroyed);
     else {
         const auto value = ctx.args[1];
         if (value > (op == SmallAttr::SetType ? 2 : 1))
@@ -354,26 +427,38 @@ template <SmallAttr op> void SmallAttributes(wa_host_call_ctx_t& ctx) {
 enum class Cond { Init, Destroy, Wait, Timed, Signal, Broadcast };
 template <Cond op> void Condition(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& current = *dbt.running;
+    auto& thread = *dbt.running;
     const GuestMemory mem(ctx);
-    const auto condition = ctx.args[0];
+    const auto address = ctx.args[0], key = SyncKey(dbt, address);
     if constexpr (op == Cond::Init) {
+        const auto status = wa_kern_cond_destroy(key);
+        if (status != WA_OK) {
+            ctx.ret0 = PthreadResult(status);
+            return;
+        }
         const auto flags = ctx.args[1] ? mem.Read<uint32_t>(ctx.args[1]) : 0;
-        Reset(mem, condition, mem.width() == 8 ? 48 : 4);
-        mem.Write<uint32_t>(condition, flags);
+        Reset(mem, address, mem.width() == 8 ? 48 : 4);
+        mem.Write<uint32_t>(address, flags);
     } else {
-        const auto flags = mem.Read<uint32_t>(condition);
-        if (flags == kDestroyed)
-            return ErrorResult(ctx, EINVAL);
+        if constexpr (op == Cond::Wait || op == Cond::Timed) {
+            if (thread.kern_wait._state) {
+                const auto status = AwaitKernWait(dbt, WaitKind::Cond, address, thread.wait.deadline);
+                if (status == WA_OK || status == WA_ERR_TIMEDOUT) ++thread.owned_mutexes;
+                ctx.ret0 = PthreadResult(status);
+                return;
+            }
+        }
+        const auto flags = mem.Read<uint32_t>(address);
+        if (flags == kDestroyed) return ErrorResult(ctx, EINVAL);
         if constexpr (op == Cond::Destroy) {
-            if (Occupied(dbt, WaitKind::Cond, condition))
-                return ErrorResult(ctx, EBUSY);
-            mem.Write<uint32_t>(condition, kDestroyed);
+            const auto status = wa_kern_cond_destroy(key);
+            if (status == WA_OK) mem.Write<uint32_t>(address, kDestroyed);
+            ctx.ret0 = PthreadResult(status);
         } else if constexpr (op == Cond::Signal || op == Cond::Broadcast) {
-            Wake(dbt, WaitKind::Cond, condition, op == Cond::Broadcast);
+            const auto status = op == Cond::Signal ? wa_kern_cond_signal(key) : wa_kern_cond_broadcast(key);
+            if (status > 0) RefreshKernWaits(dbt, WaitKind::Cond, address);
+            if (status < 0) ctx.ret0 = PthreadResult(status);
         } else {
-            auto& waiting = current.cond_wait;
-            const auto mutex = ctx.args[1];
             auto deadline = kNoDeadline;
             if constexpr (op == Cond::Timed) {
                 try {
@@ -382,70 +467,71 @@ template <Cond op> void Condition(wa_host_call_ctx_t& ctx) {
                     return ErrorResult(ctx, EINVAL);
                 }
             }
-            if (!waiting.condition) {
-                if (const auto error = UnlockMutex(dbt, mutex)) {
-                    ctx.ret0 = error;
-                    return;
-                }
-                waiting = {condition, mutex};
+            const auto mutex = SyncKey(dbt, ctx.args[1]);
+            auto status = wa_kern_cond_wait(key, mutex, thread.id, KernTimeout(deadline), &thread.kern_wait);
+            if (thread.kern_wait._state) {
+                --thread.owned_mutexes;
+                RefreshMutexHandoff(dbt, wa_kern_mutex_owner(mutex));
+                status = AwaitKernWait(dbt, WaitKind::Cond, address, deadline);
+                if (status == WA_OK || status == WA_ERR_TIMEDOUT) ++thread.owned_mutexes;
             }
-            if (!waiting.reacquiring) {
-                waiting.result = Park(dbt, WaitKind::Cond, condition, deadline);
-                waiting.reacquiring = true;
-            }
-            const auto lock_error = LockMutex(dbt, mem, waiting.mutex, false);
-            ctx.ret0 = lock_error ? lock_error : waiting.result;
-            waiting = {};
+            ctx.ret0 = PthreadResult(status);
         }
     }
 }
 
-enum class Rw { Init, Destroy, Read, TryRead, Write, TryWrite, Unlock };
+enum class Rw { Init, Destroy, Read, TryRead, TimedRead, Write, TryWrite, TimedWrite, Unlock };
 template <Rw op> void ReadWriteLock(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    auto& thread = *dbt.running;
     const GuestMemory mem(ctx);
-    const auto address = ctx.args[0], self = dbt.running->id;
-    auto& locks = dbt.bionic->rwlocks;
+    const auto address = ctx.args[0], key = SyncKey(dbt, address);
     if constexpr (op == Rw::Init) {
-        if (const auto it = locks.find(address);
-            it != locks.end() && (it->second.writer || !it->second.readers.empty()))
-            return ErrorResult(ctx, EBUSY);
-        Reset(mem, address, mem.width() == 8 ? 56 : 40);
-        locks.erase(address);
+        const auto status = wa_kern_rwlock_destroy(key);
+        if (status == WA_OK) Reset(mem, address, mem.width() == 8 ? 56 : 40);
+        ctx.ret0 = PthreadResult(status);
     } else {
-        if (mem.Read<uint32_t>(address) == kDestroyed)
-            return ErrorResult(ctx, EINVAL);
-        auto& lock = locks[address];
+        if (thread.kern_wait._state && thread.wait.kind == WaitKind::Rwlock) {
+            ctx.ret0 = PthreadResult(AwaitKernWait(dbt, WaitKind::Rwlock, address, thread.wait.deadline));
+            return;
+        }
+        if (mem.Read<uint32_t>(address) == kDestroyed) return ErrorResult(ctx, EINVAL);
         if constexpr (op == Rw::Destroy) {
-            if (lock.writer || !lock.readers.empty() || Occupied(dbt, WaitKind::Rwlock, address))
-                return ErrorResult(ctx, EBUSY);
-            mem.Write<uint32_t>(address, kDestroyed);
-            locks.erase(address);
+            const auto status = wa_kern_rwlock_destroy(key);
+            if (status == WA_OK) mem.Write<uint32_t>(address, kDestroyed);
+            ctx.ret0 = PthreadResult(status);
         } else if constexpr (op == Rw::Unlock) {
-            if (lock.writer == self)
-                lock.writer = 0;
-            else if (auto it = lock.readers.find(self); it == lock.readers.end())
-                return ErrorResult(ctx, EPERM);
-            else if (!--it->second)
-                lock.readers.erase(it);
-            Wake(dbt, WaitKind::Rwlock, address);
+            auto status = wa_kern_rwlock_unlock(key, thread.id);
+            if (status == WA_OK) RefreshKernWaits(dbt, WaitKind::Rwlock, address);
+            if (status == WA_ERR_INVALID) status = WA_ERR_PERM;
+            ctx.ret0 = PthreadResult(status);
         } else {
-            constexpr bool write = op == Rw::Write || op == Rw::TryWrite;
-            while (lock.writer || (write && !lock.readers.empty())) {
-                if constexpr (op == Rw::TryRead || op == Rw::TryWrite)
-                    return ErrorResult(ctx, EBUSY);
-                if (lock.writer == self || (write && lock.readers.contains(self)))
-                    return ErrorResult(ctx, EDEADLK);
-                if (const auto error = Park(dbt, WaitKind::Rwlock, address)) {
-                    ctx.ret0 = error;
-                    return;
+            constexpr bool write = op == Rw::Write || op == Rw::TryWrite || op == Rw::TimedWrite;
+            if constexpr (op == Rw::TryRead || op == Rw::TryWrite) {
+                const auto status = write ? wa_kern_rwlock_trywrlock(key, thread.id) :
+                                            wa_kern_rwlock_tryrdlock_owned(key, thread.id);
+                ctx.ret0 = PthreadResult(status == WA_ERR_AGAIN ? WA_ERR_BUSY : status);
+            } else {
+                auto deadline = kNoDeadline;
+                if constexpr (op == Rw::TimedRead || op == Rw::TimedWrite) {
+                    const auto status = write ? wa_kern_rwlock_trywrlock(key, thread.id) :
+                                                wa_kern_rwlock_tryrdlock_owned(key, thread.id);
+                    if (status == WA_OK) return;
+                    if (status != WA_ERR_AGAIN) {
+                        ctx.ret0 = PthreadResult(status);
+                        return;
+                    }
+                    try {
+                        deadline = GuestDeadline(mem, ctx.args[1], false);
+                    } catch (const std::invalid_argument&) {
+                        return ErrorResult(ctx, EINVAL);
+                    }
                 }
+                auto status = write ? wa_kern_rwlock_wrlock(key, thread.id, KernTimeout(deadline), &thread.kern_wait)
+                                    : wa_kern_rwlock_rdlock_owned(key, thread.id, KernTimeout(deadline), &thread.kern_wait);
+                if (thread.kern_wait._state) status = AwaitKernWait(dbt, WaitKind::Rwlock, address, deadline);
+                ctx.ret0 = PthreadResult(status);
             }
-            dbt.running->wait = {};
-            if constexpr (write)
-                lock.writer = self;
-            else
-                ++lock.readers[self];
         }
     }
 }
@@ -550,54 +636,53 @@ template <bool Push> void Cleanup(wa_host_call_ctx_t& ctx) {
 enum class Sem { Init, Destroy, Wait, Try, Timed, Post, Get };
 template <Sem op> void Semaphore(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    const auto address = ctx.args[0];
+    auto& thread = *dbt.running;
+    const auto address = ctx.args[0], key = SyncKey(dbt, address);
     const GuestMemory mem(ctx);
-    auto& semaphores = dbt.bionic->semaphores;
+    int32_t status;
     if constexpr (op == Sem::Init) {
-        if (ctx.args[1])
-            return Fail(ctx, ENOTSUP);
-        if (ctx.args[2] > INT_MAX)
-            return Fail(ctx, EINVAL);
-        Reset(mem, address, mem.width() == 8 ? 16 : 4);
-        semaphores[address].count = ctx.args[2];
-        return;
-    }
-    const auto it = semaphores.find(address);
-    if (it == semaphores.end())
-        return Fail(ctx, EINVAL);
-    auto& count = it->second.count;
-    if constexpr (op == Sem::Destroy) {
-        if (Occupied(dbt, WaitKind::Sem, address))
-            return Fail(ctx, EBUSY);
-        semaphores.erase(it);
-    } else if constexpr (op == Sem::Post) {
-        if (count == INT_MAX)
-            return Fail(ctx, EOVERFLOW);
-        ++count;
-        Wake(dbt, WaitKind::Sem, address, false);
-    } else if constexpr (op == Sem::Get) {
-        mem.Write<int32_t>(ctx.args[1], count);
-    } else {
-        while (!count) {
-            if constexpr (op == Sem::Try)
-                return Fail(ctx, EAGAIN);
-            auto deadline = kNoDeadline;
-            if constexpr (op == Sem::Timed) {
-                try {
-                    deadline = GuestDeadline(mem, ctx.args[1], false);
-                } catch (const std::invalid_argument&) {
-                    return Fail(ctx, EINVAL);
-                }
-            }
-            if (const auto error = Park(dbt, WaitKind::Sem, address, deadline)) {
-                SetErrno(dbt, error);
-                ctx.ret0 = UINT64_MAX;
-                return;
+        if (ctx.args[1]) return Fail(ctx, ENOTSUP);
+        if (ctx.args[2] > INT_MAX) return Fail(ctx, EINVAL);
+        status = wa_kern_sem_init_limit(key, ctx.args[2], INT_MAX);
+        if (status == WA_OK) {
+            try {
+                Reset(mem, address, mem.width() == 8 ? 16 : 4);
+            } catch (...) {
+                wa_kern_sem_destroy(key);
+                throw;
             }
         }
-        dbt.running->wait = {};
-        --count;
+    } else if constexpr (op == Sem::Destroy) {
+        status = wa_kern_sem_destroy(key);
+    } else if constexpr (op == Sem::Post) {
+        status = wa_kern_sem_post(key);
+        if (status == WA_OK) RefreshKernWaits(dbt, WaitKind::Sem, address);
+    } else if constexpr (op == Sem::Get) {
+        uint32_t value = 0;
+        status = wa_kern_sem_getvalue(key, &value);
+        if (status == WA_OK) mem.Write<int32_t>(ctx.args[1], value);
+    } else if constexpr (op == Sem::Try) {
+        status = wa_kern_sem_trywait(key);
+    } else if (thread.kern_wait._state) {
+        status = AwaitKernWait(dbt, WaitKind::Sem, address, thread.wait.deadline);
+    } else {
+        auto deadline = kNoDeadline;
+        if constexpr (op == Sem::Timed) {
+            status = wa_kern_sem_trywait(key);
+            if (status != WA_ERR_AGAIN) {
+                if (status != WA_OK) SyscallError(ctx, status);
+                return;
+            }
+            try {
+                deadline = GuestDeadline(mem, ctx.args[1], false);
+            } catch (const std::invalid_argument&) {
+                return Fail(ctx, EINVAL);
+            }
+        }
+        status = wa_kern_sem_wait(key, KernTimeout(deadline), &thread.kern_wait);
+        if (thread.kern_wait._state) status = AwaitKernWait(dbt, WaitKind::Sem, address, deadline);
     }
+    if (status != WA_OK) SyscallError(ctx, status);
 }
 
 enum class Sleep { Nano, Micro, Seconds };
@@ -657,33 +742,24 @@ void SchedYield(wa_host_call_ctx_t& ctx) {
 enum class Barrier { Init, Destroy, Wait };
 template <Barrier op> void ThreadBarrier(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    const auto address = ctx.args[0];
-    auto& barriers = dbt.bionic->barriers;
-    const auto found = barriers.find(address);
+    auto& thread = *dbt.running;
+    const auto address = ctx.args[0], key = SyncKey(dbt, address);
+    int32_t status;
     if constexpr (op == Barrier::Init) {
-        const auto count = static_cast<uint32_t>(ctx.args[2]);
-        if (!address || !count || ctx.args[2] > UINT32_MAX) return ErrorResult(ctx, EINVAL);
-        if (found != barriers.end()) return ErrorResult(ctx, EBUSY);
+        if (!address || !ctx.args[2] || ctx.args[2] > UINT32_MAX) return ErrorResult(ctx, EINVAL);
         if (ctx.args[1] && GuestMemory(ctx).Read<uint32_t>(ctx.args[1])) return ErrorResult(ctx, ENOTSUP);
-        barriers.try_emplace(address, GuestBarrier{count});
+        status = wa_kern_barrier_init(key, static_cast<uint32_t>(ctx.args[2]));
+    } else if constexpr (op == Barrier::Destroy) {
+        status = wa_kern_barrier_destroy(key);
     } else {
-        if (found == barriers.end()) return ErrorResult(ctx, EINVAL);
-        if constexpr (op == Barrier::Destroy) {
-            if (Occupied(dbt, WaitKind::Barrier, address)) return ErrorResult(ctx, EBUSY);
-            barriers.erase(found);
-        } else {
-            auto& barrier = found->second;
-            const bool fresh = dbt.running->wait.kind != WaitKind::Barrier;
-            if (fresh && ++barrier.arrived == barrier.count) {
-                barrier.arrived = 0;
-                Wake(dbt, WaitKind::Barrier, address);
-                ctx.ret0 = UINT64_MAX; // PTHREAD_BARRIER_SERIAL_THREAD.
-            } else {
-                ctx.ret0 = Park(dbt, WaitKind::Barrier, address);
-                if (ctx.ret0 && barrier.arrived) --barrier.arrived;
-            }
+        if (!thread.kern_wait._state) {
+            status = wa_kern_barrier_wait(key, &thread.kern_wait);
+            if (status == WA_KERN_BARRIER_SERIAL_THREAD)
+                RefreshKernWaits(dbt, WaitKind::Barrier, address);
         }
+        if (thread.kern_wait._state) status = AwaitKernWait(dbt, WaitKind::Barrier, address, kNoDeadline);
     }
+    ctx.ret0 = PthreadResult(status); // A serial Bionic barrier return is -1.
 }
 
 void GetScheduler(wa_host_call_ctx_t& ctx) {
@@ -725,6 +801,125 @@ void Name(wa_host_call_ctx_t& ctx) {
 
 } // namespace
 
+GuestThread::~GuestThread() { DiscardKernWait(kern_wait); }
+
+void ResetKernWait(wa_dbt& dbt, GuestThread& thread) {
+    if (!thread.kern_wait._state) return;
+    uint64_t mutex = 0;
+    const auto status = DiscardKernWait(thread.kern_wait, &mutex);
+    if (status == WA_OK || (status == WA_ERR_TIMEDOUT && mutex)) {
+        const auto key = SyncKey(dbt, thread.wait.address);
+        if (thread.wait.kind == WaitKind::Mutex || mutex) {
+            const auto lock = mutex ? mutex : key;
+            uint64_t owner;
+            do {
+                if (wa_kern_mutex_unlock_owner(lock, thread.id, &owner) != WA_OK) break;
+                if (owner != thread.id) RefreshMutexHandoff(dbt, owner);
+            } while (owner == thread.id);
+        } else if (thread.wait.kind == WaitKind::Rwlock) {
+            wa_kern_rwlock_unlock(key, thread.id);
+            RefreshKernWaits(dbt, WaitKind::Rwlock, thread.wait.address);
+        } else if (thread.wait.kind == WaitKind::Sem) {
+            wa_kern_sem_post(key);
+            RefreshKernWaits(dbt, WaitKind::Sem, thread.wait.address);
+        }
+    }
+    thread.wait = {};
+}
+
+void FutexSyscall(wa_host_call_ctx_t& ctx, bool time64) {
+    auto& dbt = *ctx.dbt;
+    auto& thread = *dbt.running;
+    const GuestMemory mem(ctx);
+    const auto address = ctx.args[1], key = SyncKey(dbt, address);
+    const auto command = ctx.args[2] & 127;
+    if (address & 3) return Fail(ctx, EINVAL);
+    if (address >= softmmu::AddressLimit(dbt.arch)) return Fail(ctx, EFAULT);
+    if (command == 1) { // FUTEX_WAKE
+        const auto count = static_cast<int32_t>(ctx.args[3]);
+        if (count < 0) return Fail(ctx, EINVAL);
+        const auto status = wa_kern_futex_wake(key, count);
+        if (status < 0) return SyscallError(ctx, status);
+        if (status) RefreshKernWaits(dbt, WaitKind::Futex);
+        ctx.ret0 = status;
+        return;
+    }
+    if (command != 0 && command != 3 && command != 4 && command != 9 && command != 10)
+        return Fail(ctx, ENOSYS);
+
+    if (thread.kern_wait._state && (command == 0 || command == 9)) {
+        const auto status = AwaitKernWait(dbt, WaitKind::Futex, address, thread.wait.deadline);
+        if (status < 0) SyscallError(ctx, status);
+        return;
+    }
+
+    CallReader args(ctx);
+    for (int i = 0; i < 4; ++i) args.Next();
+    const auto arg4 = args.Next();
+    uint64_t target = 0;
+    uint32_t arg6 = 0;
+    if (command != 0) target = args.Next();
+    if (command == 4 || command == 9 || command == 10) arg6 = args.Next();
+
+    const auto bitset = command == 9 || command == 10 ? arg6 : UINT32_MAX;
+    if (!bitset) return Fail(ctx, EINVAL);
+    const auto pin_word = [&](softmmu::CpuAccess& cpu, const uint32_t*& word) {
+        const auto status = CheckMappedAccess(&dbt, address, sizeof(uint32_t), WA_PROT_READ);
+        return status == WA_OK ? cpu.FutexWord(address, word).status : status;
+    };
+
+    int32_t status;
+    if (command == 0 || command == 9) { // FUTEX_WAIT, FUTEX_WAIT_BITSET
+        auto deadline = kNoDeadline;
+        if (arg4) {
+            const auto sec = time64 ? mem.Read<int64_t>(arg4) : SignedWord(mem, mem.ReadWord(arg4));
+            const auto ns = time64 ? mem.Read<int64_t>(arg4 + 8) : SignedWord(mem, mem.ReadWord(arg4 + mem.width()));
+            if (sec < 0) return Fail(ctx, EINVAL);
+            try {
+                deadline = TimespecDeadline(sec, ns, !(ctx.args[2] & 256), command == 0);
+            } catch (const std::invalid_argument&) {
+                return Fail(ctx, EINVAL);
+            }
+        }
+        {
+            softmmu::CpuAccess cpu(ctx.mmu);
+            const uint32_t* word;
+            status = pin_word(cpu, word);
+            if (status == WA_OK) {
+                status = wa_kern_futex_wait_bitset(key, ctx.args[3], bitset, LoadFutexWord,
+                                                  const_cast<uint32_t*>(word), KernTimeout(deadline),
+                                                  &thread.kern_wait);
+            }
+        }
+        if (thread.kern_wait._state) status = AwaitKernWait(dbt, WaitKind::Futex, address, deadline);
+    } else {
+        const auto count = static_cast<int32_t>(ctx.args[3]);
+        if (count < 0) return Fail(ctx, EINVAL);
+        if (command == 10) { // FUTEX_WAKE_BITSET
+            status = wa_kern_futex_wake_bitset(key, count, bitset);
+        } else { // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE
+            const auto moved = static_cast<int32_t>(arg4);
+            if (moved < 0 || (target & 3)) return Fail(ctx, EINVAL);
+            if (target >= softmmu::AddressLimit(dbt.arch)) return Fail(ctx, EFAULT);
+            const auto destination = SyncKey(dbt, target);
+            if (command == 3) {
+                status = wa_kern_futex_requeue(key, destination, count, moved);
+            } else {
+                softmmu::CpuAccess cpu(ctx.mmu);
+                const uint32_t* word;
+                status = pin_word(cpu, word);
+                if (status == WA_OK) {
+                    status = wa_kern_futex_cmp_requeue(key, destination, count, moved, arg6,
+                                                       LoadFutexWord, const_cast<uint32_t*>(word));
+                }
+            }
+        }
+        if (status > 0) RefreshKernWaits(dbt, WaitKind::Futex);
+    }
+    if (status < 0) return SyscallError(ctx, status);
+    ctx.ret0 = status;
+}
+
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id) {
     if (id == dbt.bionic->main.id)
         return &dbt.bionic->main;
@@ -749,6 +944,34 @@ void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread) {
     }
 }
 #endif
+
+void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, [[maybe_unused]] bool notified, bool expire) {
+    auto& wait = thread.wait;
+    if (!thread.kern_wait._state || wait.kind == WaitKind::None || wait.ready) return;
+    uint64_t mutex = 0;
+    const auto status = wa_kern_wait_poll(&thread.kern_wait, &mutex, expire);
+#ifdef __EMSCRIPTEN__
+    const bool signaled = notified && mutex && !wait.reacquire_mutex;
+    if (signaled) {
+        if (wait.short_condition) ++dbt.bionic->condition_wakes;
+        if (wait.reactor_condition && dbt.running != &thread) {
+            thread.network_wait_producer = dbt.running->id;
+            thread.network_condition = wait.address;
+        }
+        NoteWorkerWake(dbt, thread);
+    }
+#endif
+    wait.reacquire_mutex = mutex;
+    if (status == WA_ERR_AGAIN) return;
+    wait.ready = true;
+    wait.error = -status;
+    if (status == WA_OK) {
+        dbt.bionic->signaled_pending = true;
+#ifdef __EMSCRIPTEN__
+        if (notified && !signaled) NoteWorkerWake(dbt, thread);
+#endif
+    }
+}
 
 uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
     const auto wake = [&](GuestThread& thread) {
@@ -794,17 +1017,7 @@ uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic) {
     const auto sec = SignedWord(mem, mem.ReadWord(address));
     const auto ns = SignedWord(mem, mem.ReadWord(address + mem.width()));
-    if (ns < 0 || ns >= 1'000'000'000)
-        throw std::invalid_argument("timespec");
-    if (sec < 0)
-        return Deadline::min();
-    if (sec > 8'000'000'000)
-        return kNoDeadline;
-    const auto requested = seconds(sec) + nanoseconds(ns);
-    if (monotonic)
-        return Deadline(duration_cast<Clock::duration>(requested));
-    const auto now = system_clock::now().time_since_epoch();
-    return requested <= now ? Deadline::min() : Clock::now() + (requested - now);
+    return TimespecDeadline(sec, ns, monotonic);
 }
 
 void RunThreadDestructors(wa_dbt& dbt) {
@@ -928,6 +1141,15 @@ void RegisterPthread(wa_dbt& dbt) {
     RegisterFastHost(dbt, "pthread_self", FastSelf);
     RegisterFastHost(dbt, "pthread_getspecific", FastGetSpecific);
 #endif
+}
+
+void RegisterTimedPthread(wa_dbt& dbt) {
+    const Builtin shims[] = {
+        {"pthread_mutex_timedlock", Dispatch<MutexCall<Mutex::Timed>>},
+        {"pthread_rwlock_timedrdlock", Dispatch<ReadWriteLock<Rw::TimedRead>>},
+        {"pthread_rwlock_timedwrlock", Dispatch<ReadWriteLock<Rw::TimedWrite>>},
+    };
+    Register(dbt, "libc.so", shims);
 }
 
 } // namespace wa::dbt

@@ -1,6 +1,7 @@
 #include "bionic_internal.h"
 #include "softmmu_internal.h"
 
+#include <bit>
 #include <cerrno>
 #include <new>
 #include <utility>
@@ -91,16 +92,15 @@ GuestHeap::Arena* GuestHeap::AddArena(wa_dbt& dbt, size_t index) {
     uint64_t address = 0;
     try {
         auto arena = std::make_unique<Arena>(index);
-        address = AllocateGuest(dbt, kArenaSize, kArenaSize);
+        address = AllocatePagesLocked(dbt, kArenaSize, kArenaSize, kHeapProtection, false);
         if (!address) return nullptr;
-        dbt.allocations.at(address).heap = false;
         arena->base = address;
         auto* added = arena.get();
         arenas_.emplace(address >> kArenaShift, std::move(arena));
         available_[index] = added;
         return added;
     } catch (const std::bad_alloc&) {
-        FreeGuest(dbt, address);
+        FreeLocked(dbt, address, false);
         return nullptr;
     }
 }
@@ -121,9 +121,15 @@ void GuestHeap::ReturnSlot(Slot slot) {
 }
 
 uint64_t GuestHeap::Allocate(wa_dbt& dbt, uint64_t size, uint64_t alignment, bool zero) {
+    std::lock_guard lock(mutex_);
+    return AllocateLocked(dbt, size, alignment, zero);
+}
+
+uint64_t GuestHeap::AllocateLocked(wa_dbt& dbt, uint64_t size, uint64_t alignment, bool zero) {
     if (!std::has_single_bit(alignment)) return 0;
     const auto index = Class(size);
-    if (alignment > 16 || index == kSizes.size()) return AllocateGuest(dbt, size, alignment);
+    if (alignment > 16 || index == kSizes.size())
+        return AllocatePagesLocked(dbt, size, alignment, kHeapProtection, true);
     auto slot = NextSlot(size);
     if (!slot) {
         auto* arena = AddArena(dbt, index);
@@ -142,6 +148,12 @@ uint64_t GuestHeap::Allocate(wa_dbt& dbt, uint64_t size, uint64_t alignment, boo
 
 bool GuestHeap::Free(wa_dbt& dbt, uint64_t address, bool heap_only) {
     if (!address) return true;
+    std::lock_guard lock(mutex_);
+    return FreeLocked(dbt, address, heap_only);
+}
+
+bool GuestHeap::FreeLocked(wa_dbt& dbt, uint64_t address, bool heap_only) {
+    if (!address) return true;
     if (const auto slot = FindSlot(address)) {
         ReturnSlot(slot);
         return true;
@@ -149,23 +161,25 @@ bool GuestHeap::Free(wa_dbt& dbt, uint64_t address, bool heap_only) {
     // The first slot has the same address as its arena's backing mapping.
     if (address >= kHeapBase && address < kHeapLimit && arenas_.contains(address >> kArenaShift))
         return false;
-    const auto allocation = dbt.allocations.find(address);
-    if (allocation == dbt.allocations.end() || (heap_only && !allocation->second.heap))
+    const auto allocation = allocations_.find(address);
+    if (allocation == allocations_.end() || (heap_only && !allocation->second.heap))
         return false;
     const auto size = allocation->second.mapped_size;
     softmmu::Unmap(dbt.mmu, address, size);
-    dbt.allocations.erase(allocation);
+    allocations_.erase(allocation);
     ReturnRange(address, size);
     return true;
 }
 
-uint64_t GuestHeap::UsableSize(const wa_dbt& dbt, uint64_t address) {
+uint64_t GuestHeap::UsableSize(uint64_t address) {
+    std::lock_guard lock(mutex_);
     if (const auto slot = FindSlot(address)) return slot.arena->capacity;
-    const auto found = dbt.allocations.find(address);
-    return found != dbt.allocations.end() && found->second.heap ? found->second.size : 0;
+    const auto found = allocations_.find(address);
+    return found != allocations_.end() && found->second.heap ? found->second.size : 0;
 }
 
 int32_t GuestHeap::Reallocate(wa_dbt& dbt, uint64_t address, uint64_t size, uint64_t& result) {
+    std::lock_guard lock(mutex_);
     result = 0;
     uint64_t old_size = 0;
     if (address) {
@@ -177,20 +191,17 @@ int32_t GuestHeap::Reallocate(wa_dbt& dbt, uint64_t address, uint64_t size, uint
             }
             old_size = slot.State() - 1;
         } else {
-            const auto found = dbt.allocations.find(address);
-            if (found == dbt.allocations.end() || !found->second.heap) return WA_ERR_FAULT;
+            const auto found = allocations_.find(address);
+            if (found == allocations_.end() || !found->second.heap) return WA_ERR_FAULT;
             old_size = found->second.size;
         }
         if (!size) {
-            FreeGuest(dbt, address);
+            FreeLocked(dbt, address, true);
             return WA_OK;
         }
     }
-    const auto replacement = AllocateGuestHeap(dbt, size);
-    if (!replacement) {
-        SetErrno(dbt, GuestErrno(ENOMEM));
-        return WA_OK;
-    }
+    const auto replacement = AllocateLocked(dbt, size, 16, false);
+    if (!replacement) return WA_ERR_NOMEM;
     const auto bytes = std::min(old_size, size);
     std::array<uint8_t, WA_PAGE_SIZE> buffer;
     for (uint64_t copied = 0; copied < bytes;) {
@@ -199,12 +210,12 @@ int32_t GuestHeap::Reallocate(wa_dbt& dbt, uint64_t address, uint64_t size, uint
         if (status == WA_OK)
             status = wa_softmmu_write(dbt.mmu, replacement + copied, buffer.data(), count);
         if (status != WA_OK) {
-            FreeGuest(dbt, replacement);
+            FreeLocked(dbt, replacement, true);
             return status;
         }
         copied += count;
     }
-    FreeGuest(dbt, address);
+    FreeLocked(dbt, address, true);
     result = replacement;
     return WA_OK;
 }
@@ -281,17 +292,24 @@ int32_t GuestHeap::MapPages(wa_dbt& dbt, uint64_t address, uint64_t size, uint64
     const auto status = softmmu::MapAnon(dbt.mmu, address, mapped_size, prot, conflict);
     if (status != WA_OK) return status;
     try {
-        dbt.allocations.emplace(address, GuestAllocation{size_t(mapped_size), size_t(size), heap});
+        allocations_.emplace(address, Allocation{size_t(mapped_size), size_t(size), heap});
         TakeRange(address, mapped_size);
     } catch (const std::bad_alloc&) {
-        dbt.allocations.erase(address);
+        allocations_.erase(address);
         softmmu::Unmap(dbt.mmu, address, mapped_size);
         return WA_ERR_NOMEM;
     }
     return WA_OK;
 }
 
-uint64_t GuestHeap::AllocatePages(wa_dbt& dbt, uint64_t size, uint64_t alignment, uint32_t prot) {
+uint64_t GuestHeap::AllocatePages(wa_dbt& dbt, uint64_t size, uint64_t alignment, uint32_t prot,
+                                  bool heap) {
+    std::lock_guard lock(mutex_);
+    return AllocatePagesLocked(dbt, size, alignment, prot, heap);
+}
+
+uint64_t GuestHeap::AllocatePagesLocked(wa_dbt& dbt, uint64_t size, uint64_t alignment, uint32_t prot,
+                                        bool heap) {
     if (size > kHeapLimit - kHeapBase || !std::has_single_bit(alignment) ||
         alignment > kHeapLimit - kHeapBase) return 0;
     alignment = std::max<uint64_t>(alignment, WA_PAGE_SIZE);
@@ -303,7 +321,7 @@ uint64_t GuestHeap::AllocatePages(wa_dbt& dbt, uint64_t size, uint64_t alignment
         const auto last = base + length - mapped_size;
         for (auto address = AlignUp(base, alignment); address <= last;) {
             uint64_t conflict;
-            const auto status = MapPages(dbt, address, size, mapped_size, prot, true, &conflict);
+            const auto status = MapPages(dbt, address, size, mapped_size, prot, heap, &conflict);
             if (status == WA_OK) return address;
             if (status != WA_ERR_EXIST) return 0;
             address = AlignUp(conflict + WA_PAGE_SIZE, alignment);
@@ -313,12 +331,45 @@ uint64_t GuestHeap::AllocatePages(wa_dbt& dbt, uint64_t size, uint64_t alignment
 }
 
 int32_t GuestHeap::MapPagesAt(wa_dbt& dbt, uint64_t address, uint64_t size, uint32_t prot) {
+    std::lock_guard lock(mutex_);
     const auto mapped_size = AlignUp(size, WA_PAGE_SIZE);
     auto range = ranges_.upper_bound(address);
     if (range == ranges_.begin()) return WA_ERR_EXIST;
     --range;
     if (address + mapped_size > range->first + range->second) return WA_ERR_EXIST;
     return MapPages(dbt, address, size, mapped_size, prot, false);
+}
+
+bool GuestHeap::ContainsMappedRange(uint64_t address, uint64_t size) const {
+    std::lock_guard lock(mutex_);
+    const auto it = allocations_.upper_bound(address);
+    if (it == allocations_.begin()) return false;
+    const auto& [base, range] = *std::prev(it);
+    const auto offset = address - base;
+    return offset < range.mapped_size && size <= range.mapped_size - offset;
+}
+
+bool GuestHeap::ContainsPageAllocation(uint64_t address) const {
+    std::lock_guard lock(mutex_);
+    return allocations_.contains(address);
+}
+
+GuestHeap::PageStats GuestHeap::GetPageStats() const {
+    std::lock_guard lock(mutex_);
+    PageStats stats;
+    for (const auto& [address, allocation] : allocations_) {
+        stats.mapped += allocation.mapped_size;
+        if (!allocation.heap) continue;
+        stats.heap_reserved += allocation.mapped_size;
+        stats.heap_allocated += allocation.size;
+    }
+    return stats;
+}
+
+void GuestHeap::UnmapAll(wa_dbt& dbt) {
+    std::lock_guard lock(mutex_);
+    for (const auto& [address, allocation] : allocations_)
+        softmmu::Unmap(dbt.mmu, address, allocation.mapped_size);
 }
 
 uint64_t AllocateGuest(wa_dbt& dbt, uint64_t size, uint64_t alignment, uint32_t prot) {
@@ -333,6 +384,8 @@ void FreeGuest(wa_dbt& dbt, uint64_t address) { dbt.heap.Free(dbt, address, fals
 
 #ifdef __EMSCRIPTEN__
 bool GuestHeap::FastAllocate(FastHostCall& call, uint64_t size, bool zero) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     const auto slot = NextSlot(size);
     if (!slot) return false;
     const auto address = slot.Address();
@@ -348,6 +401,8 @@ bool GuestHeap::FastAllocate(FastHostCall& call, uint64_t size, bool zero) {
 
 bool GuestHeap::FastFree(FastHostCall& call) {
     if (!call.args[0]) return true;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     const auto slot = FindSlot(call.args[0]);
     if (!slot) return false;
     ReturnSlot(slot);
@@ -356,6 +411,8 @@ bool GuestHeap::FastFree(FastHostCall& call) {
 
 bool GuestHeap::FastUsableSize(FastHostCall& call) {
     if (!call.args[0]) return true;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     const auto slot = FindSlot(call.args[0]);
     if (!slot) return false;
     call.result = slot.arena->capacity;
@@ -366,6 +423,8 @@ bool GuestHeap::FastReallocate(FastHostCall& call) {
     const auto address = call.args[0], size = call.args[1];
     if (!address) return FastAllocate(call, size, false);
     if (!size) return FastFree(call);
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     const auto old = FindSlot(address);
     if (!old) return false;
     if (size <= old.arena->capacity) {
@@ -411,12 +470,15 @@ int32_t Free(wa_host_call_ctx_t* ctx, void*) {
 }
 
 int32_t UsableSize(wa_host_call_ctx_t* ctx, void*) {
-    ctx->ret0 = ctx->dbt->heap.UsableSize(*ctx->dbt, ctx->args[0]);
+    ctx->ret0 = ctx->dbt->heap.UsableSize(ctx->args[0]);
     return WA_OK;
 }
 
 int32_t Realloc(wa_host_call_ctx_t* ctx, void*) {
-    return ctx->dbt->heap.Reallocate(*ctx->dbt, ctx->args[0], ctx->args[1], ctx->ret0);
+    const auto status = ctx->dbt->heap.Reallocate(*ctx->dbt, ctx->args[0], ctx->args[1], ctx->ret0);
+    if (status != WA_ERR_NOMEM) return status;
+    SetErrno(*ctx->dbt, GuestErrno(ENOMEM));
+    return WA_OK;
 }
 
 void New(wa_host_call_ctx_t& ctx) { ctx.ret0 = AllocateGuestHeap(*ctx.dbt, ctx.args[0]); }

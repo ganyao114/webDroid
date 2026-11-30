@@ -1,4 +1,8 @@
+if(NOT TARGET wa_libkern)
+    add_subdirectory(../libkern-wasm libkern)
+endif()
 add_library(wa_softmmu STATIC softmmu.cpp)
+target_link_libraries(wa_softmmu PUBLIC wa_libkern)
 target_include_directories(wa_softmmu PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
 target_compile_features(wa_softmmu PUBLIC cxx_std_20)
 if(EMSCRIPTEN)

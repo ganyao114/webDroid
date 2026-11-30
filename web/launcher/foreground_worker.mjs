@@ -188,6 +188,7 @@ serveWorker({
         Promise.race([cache.ready.catch(() => {}), cacheBudget]),
         netBridge.ready(),
       ]);
+      module._wa_kern_set_ui_thread(1);
       await cache.hydrate(module);
       module.waNetBridge = netBridge;
       const source = measureApkReads(apkSize, read);

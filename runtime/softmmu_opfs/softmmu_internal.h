@@ -13,7 +13,8 @@ inline constexpr uint64_t kArm64AddressLimit = uint64_t{1} << 48;
 inline constexpr uint64_t AddressLimit(wa_guest_arch_t arch) {
     return arch == WA_ARCH_ARM64 ? kArm64AddressLimit : kAddressLimit;
 }
-using PageBytes = std::array<uint8_t, WA_PAGE_SIZE>;
+struct alignas(uint64_t) PageBytes : std::array<uint8_t, WA_PAGE_SIZE> {};
+struct Entry;
 
 struct Access {
     int32_t status = WA_OK;
@@ -39,13 +40,18 @@ struct Iotlb {
 
     const uint32_t* ReadDirectory() const { return read_directory_.data(); }
     const uint32_t* WriteDirectory() const { return write_directory_.data(); }
-    // Valid while the owning CPU holds the MMU lock. A miss has no side effects.
+    // Valid while the owning CPU holds the shared MMU lock. A miss has no side effects.
     uint8_t* Resident(uint64_t address, uint64_t size, bool write) const noexcept;
+
+  private:
+    friend struct ::wa_softmmu;
+    friend class CpuAccess;
+    // Invalidation takes place under the MMU's writer lock. Only this TLB's
+    // CPU can populate it under the reader lock.
     void Invalidate(uint32_t first, uint32_t end) noexcept;
     void Set(uint32_t page, uint32_t offset, uint32_t permissions) noexcept;
     Iotlb* next = nullptr;
 
-  private:
     wa_softmmu_t* mmu_;
     using Offsets = std::array<uint32_t, kSlabEntries>;
     struct Slab { Offsets read, write; };
@@ -55,8 +61,8 @@ struct Iotlb {
 };
 #endif
 
-// Hold the MMU lock while the CPU uses resident pages. Release it before a
-// callback that can take the lock, change mappings, or run another CPU.
+// Pin mappings while the CPU uses resident pages. A fault can temporarily
+// drop the shared lock. Release the batch before a structural host call.
 class CpuAccess {
   public:
     explicit CpuAccess(wa_softmmu_t* mmu);
@@ -66,15 +72,30 @@ class CpuAccess {
 
     Access Read(uint64_t address, std::span<uint8_t> bytes, uint32_t permission) noexcept;
     Access Write(uint64_t address, std::span<const uint8_t> bytes) noexcept;
-    // A successful lookup pins the returned page for this batch.
+    Access FutexWord(uint64_t address, const uint32_t*& word) noexcept;
+    // A successful lookup pins the page until MappingEpoch changes or the batch ends.
     Access ExecutablePage(uint64_t address, const PageBytes*& page) noexcept;
-#ifdef __EMSCRIPTEN__
+    uint64_t MappingEpoch() const noexcept { return mapping_epoch_; }
     uint64_t CodeGeneration() const noexcept;
-    void FillIotlb(Iotlb& tlb, uint64_t address, size_t size, uint32_t permissions) noexcept;
+#ifdef __EMSCRIPTEN__
+    void FillIotlb(Iotlb& tlb, uint64_t address, size_t size, uint32_t permissions,
+                   bool resident_only = false) noexcept;
 #endif
 
   private:
+    template <typename Fault> Access WithWriter(Fault&& fault);
+    template <typename Byte> Access Transfer(uint64_t address, std::span<Byte> bytes,
+                                             uint32_t permission) noexcept;
+    Entry* Translate(uint32_t page);
+
     wa_softmmu_t* mmu_;
+    struct Translation {
+        uint32_t page;
+        Entry* entry;
+    };
+    std::array<Translation, 256> translations_;
+    std::array<uint64_t, 4> valid_translations_{};
+    uint64_t mapping_epoch_ = 0;
     PageBytes* writable_page_ = nullptr;
     uint64_t writable_base_ = 0;
     bool writable_page_readable_ = false;

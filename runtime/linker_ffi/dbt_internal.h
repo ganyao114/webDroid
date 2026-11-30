@@ -74,12 +74,6 @@ struct ImportLibrary {
 // leaves its image list unchanged.
 using ImportScope = std::vector<ImportLibrary>;
 
-struct GuestAllocation {
-    size_t mapped_size;
-    size_t size;
-    bool heap = true;
-};
-
 struct ExitHandler {
     uint64_t function;
     uint64_t argument;
@@ -110,7 +104,6 @@ struct wa_dbt {
     std::vector<std::string_view> virtual_libraries;
     std::vector<wa::dbt::LoadedImage> images;
     std::vector<wa::dbt::ExitHandler> exit_handlers;
-    std::map<uint64_t, wa::dbt::GuestAllocation> allocations;
     wa::dbt::GuestHeap heap;
     std::unique_ptr<wa::dbt::BionicState> bionic;
 #ifdef __EMSCRIPTEN__
@@ -119,6 +112,7 @@ struct wa_dbt {
     bool wasm_jit_unavailable = false;
 #endif
     wa::dbt::GuestThread* running;
+    const uint16_t sync_domain;
     bool defer_callbacks = false;
     uint64_t next_tls_id = 1, next_tls_offset = 64;
     uint64_t image_loads = 0, image_unloads = 0;
@@ -129,6 +123,11 @@ struct wa_dbt {
 };
 
 namespace wa::dbt {
+
+inline constexpr uint64_t kSyncDomainMask = 0xffff000000000000ULL;
+inline uint64_t SyncKey(const wa_dbt& dbt, uint64_t address) {
+    return (uint64_t{dbt.sync_domain} << 48) | (address & ~kSyncDomainMask);
+}
 
 void RegisterBuiltins(wa_dbt& dbt);
 int32_t CallInitializer(wa_dbt& dbt, uint64_t entry);

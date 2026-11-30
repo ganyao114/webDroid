@@ -65,7 +65,7 @@ endif()
 if(EMSCRIPTEN)
     set(runtime_methods HEAPU8,wasmMemory)
     set(exports
-        _malloc _free _wa_dbt_free_buffer
+        _malloc _free _wa_dbt_free_buffer _wa_kern_set_ui_thread
         _wa_system_load _wa_system_destroy _wa_system_demo_init _wa_system_demo_render_frame
         _wa_system_demo_generate_audio _wa_system_bind_audio _wa_system_map_memory
         _wa_system_read_memory _wa_system_read_pixels _wa_system_compile _wa_system_get_stats

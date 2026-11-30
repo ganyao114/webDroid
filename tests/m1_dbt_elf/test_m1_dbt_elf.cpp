@@ -742,6 +742,8 @@ void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output)
     Write(source.get(), scratch, message);
     CHECK(Call(dbt.get(), Find(dbt.get(), "wa_libc_roundtrip"), {scratch, sizeof(message) - 1}) ==
           sizeof(message));
+    CHECK(Call(dbt.get(), Find(dbt.get(), "wa_sync_futex")) == 0);
+    CHECK(Call(dbt.get(), Find(dbt.get(), "wa_sync_timed_condition")) == 0);
 #ifdef __EMSCRIPTEN__
     if (arch == WA_ARCH_ARM64) {
         wa::BootProfile profile;

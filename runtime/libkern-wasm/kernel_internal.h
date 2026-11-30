@@ -46,6 +46,72 @@ private:
     uint32_t state_ = 0;
 };
 
+// A writer reserves the lock before draining the existing readers. Only
+// contended paths enter the futex, whose UI-thread guard avoids atomic waits.
+class SharedMutex {
+public:
+    bool try_lock() {
+        uint32_t unlocked = 0;
+        return atomic(state_).compare_exchange_strong(unlocked, kWriter, std::memory_order_acquire);
+    }
+
+    void lock_shared() {
+        auto state = atomic(state_);
+        auto observed = state.load(std::memory_order_relaxed);
+        for (;;) {
+            if (!(observed & kWriter)) {
+                if (state.compare_exchange_weak(observed, observed + 1, std::memory_order_acquire,
+                                                std::memory_order_relaxed)) return;
+            } else {
+                wait(observed);
+                observed = state.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void unlock_shared() {
+        if (atomic(state_).fetch_sub(1, std::memory_order_release) == (kWriter | kWaiters | 1u))
+            wa_futex_wake(&state_, INT32_MAX);
+    }
+
+    void lock() {
+        auto state = atomic(state_);
+        auto observed = state.load(std::memory_order_relaxed);
+        for (;;) {
+            if (!(observed & kWriter)) {
+                if (state.compare_exchange_weak(observed, observed | kWriter, std::memory_order_acquire,
+                                                std::memory_order_relaxed)) break;
+            } else {
+                wait(observed);
+                observed = state.load(std::memory_order_relaxed);
+            }
+        }
+        while (observed & kReaders) {
+            wait(observed | kWriter);
+            observed = state.load(std::memory_order_acquire);
+        }
+    }
+
+    void unlock() {
+        if (atomic(state_).exchange(0, std::memory_order_release) & kWaiters)
+            wa_futex_wake(&state_, INT32_MAX);
+    }
+
+private:
+    void wait(uint32_t observed) {
+        if (wa_kern_is_ui_thread()) return;
+        if (!(observed & kWaiters) &&
+            !atomic(state_).compare_exchange_strong(observed, observed | kWaiters,
+                                                     std::memory_order_relaxed)) return;
+        wa_futex_wait(&state_, observed | kWaiters, -1);
+    }
+
+    static constexpr uint32_t kWriter = 1u << 31;
+    static constexpr uint32_t kWaiters = 1u << 30;
+    static constexpr uint32_t kReaders = kWaiters - 1;
+    uint32_t state_ = 0;
+};
+
 inline bool lock_for_role(std::unique_lock<FutexMutex>& lock) {
     if (wa_kern_is_ui_thread()) {
         return lock.try_lock();

@@ -1,10 +1,14 @@
 #include <arm_neon.h>
+#include <errno.h>
+#include <linux/futex.h>
 #include <malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 extern uint32_t wa_fixture_route(uint32_t first, uint32_t second);
 // Bypass the NDK's inline ctype implementation to exercise the host symbol.
@@ -212,4 +216,62 @@ int wa_run_sliced_worker(uint32_t iterations) {
     if (pthread_create(&worker, NULL, RunWorker, argument))
         return 0;
     return pthread_join(worker, &result) == 0 && result == argument;
+}
+
+static uint32_t futex_source = 42, futex_destination;
+
+static void* WaitForFutex(void* mask) {
+    const long status = syscall(SYS_futex, &futex_source, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+                                42, NULL, NULL, (uintptr_t)mask);
+    return status == 0 ? mask : NULL;
+}
+
+int wa_sync_futex(void) {
+    const struct timespec expired = {0, 0};
+    if (syscall(SYS_futex, &futex_source, FUTEX_WAIT, 41, NULL) != -1 || errno != EAGAIN)
+        return 1;
+    if (syscall(SYS_futex, &futex_source, FUTEX_WAIT, 42, &expired) != -1 || errno != ETIMEDOUT)
+        return 2;
+    if (syscall(SYS_futex, &futex_source, FUTEX_WAIT_BITSET, 42, NULL, NULL, 0) != -1 || errno != EINVAL)
+        return 3;
+
+    pthread_t one, two, four;
+    if (pthread_create(&one, NULL, WaitForFutex, (void*)1) ||
+        pthread_create(&two, NULL, WaitForFutex, (void*)2) ||
+        pthread_create(&four, NULL, WaitForFutex, (void*)4))
+        return 4;
+
+    if (syscall(SYS_futex, &futex_source, FUTEX_WAKE_BITSET, 3, NULL, NULL, 2) != 1 ||
+        syscall(SYS_futex, &futex_source, FUTEX_CMP_REQUEUE, 1, 1, &futex_destination, 41) != -1 ||
+        errno != EAGAIN)
+        return 5;
+    if (syscall(SYS_futex, &futex_source, FUTEX_CMP_REQUEUE, 0, 1, &futex_destination, 42) != 1 ||
+        syscall(SYS_futex, &futex_source, FUTEX_REQUEUE, 0, 1, &futex_destination) != 1 ||
+        syscall(SYS_futex, &futex_source, FUTEX_WAKE, 3) != 0)
+        return 6;
+    if (syscall(SYS_futex, &futex_destination, FUTEX_WAKE_BITSET, 2, NULL, NULL, 1) != 1 ||
+        syscall(SYS_futex, &futex_destination, FUTEX_WAKE, 2) != 1)
+        return 7;
+
+    void* result;
+    if (pthread_join(one, &result) || result != (void*)1 ||
+        pthread_join(two, &result) || result != (void*)2 ||
+        pthread_join(four, &result) || result != (void*)4)
+        return 8;
+    return 0;
+}
+
+int wa_sync_timed_condition(void) {
+    const struct timespec expired = {0, 0};
+    pthread_condattr_t mono;
+    pthread_cond_t condition;
+    pthread_cond_t realtime = PTHREAD_COND_INITIALIZER;
+    pthread_mutex_t mutex = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+    return pthread_condattr_init(&mono) || pthread_condattr_setclock(&mono, CLOCK_MONOTONIC) ||
+           pthread_cond_init(&condition, &mono) || pthread_condattr_destroy(&mono) ||
+           pthread_mutex_lock(&mutex) ||
+           pthread_cond_timedwait(&condition, &mutex, &expired) != ETIMEDOUT ||
+           pthread_cond_timedwait(&realtime, &mutex, &expired) != ETIMEDOUT ||
+           pthread_mutex_unlock(&mutex) || pthread_mutex_destroy(&mutex) ||
+           pthread_cond_destroy(&condition) || pthread_cond_destroy(&realtime);
 }

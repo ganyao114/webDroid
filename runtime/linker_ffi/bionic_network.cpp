@@ -1097,7 +1097,7 @@ void GetHostByName(wa_host_call_ctx_t& ctx) {
 void FreeAddrInfo(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto next = AlignUp(20, mem.width()) + 2 * mem.width();
-    for (auto address = ctx.args[0]; address && ctx.dbt->allocations.contains(address);) {
+    for (auto address = ctx.args[0]; address && ctx.dbt->heap.ContainsPageAllocation(address);) {
         const auto link = mem.ReadWord(address + next);
         FreeGuest(*ctx.dbt, address);
         address = link;

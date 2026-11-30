@@ -19,7 +19,7 @@ target_include_directories(wa_libkern PUBLIC
 )
 
 if(EMSCRIPTEN)
-    target_compile_options(wa_libkern PRIVATE -O3 -sSHARED_MEMORY=1 -matomics -mbulk-memory -msimd128)
+    target_compile_options(wa_libkern PRIVATE -O3 -matomics -mbulk-memory -msimd128)
     # The raw M0 reactor hosts only the wa imports. Keep dlmalloc's contended
     # yield on the existing worker futex path for that reactor.
     target_link_options(wa_libkern INTERFACE

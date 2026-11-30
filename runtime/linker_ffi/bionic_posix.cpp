@@ -188,6 +188,24 @@ template <bool Posix> void AlignedAllocate(wa_host_call_ctx_t& ctx) {
         ctx.ret0 = address;
 }
 
+#ifdef __EMSCRIPTEN__
+template <bool Posix> bool FastAlignedAllocate(FastHostCall& call) {
+    const auto alignment = call.args[Posix ? 1 : 0], size = call.args[Posix ? 2 : 1];
+    if (alignment > 16 || !std::has_single_bit(alignment)) return false;
+    if constexpr (!Posix) {
+        return call.dbt.heap.FastAllocate(call, size, false);
+    } else {
+        const auto width = call.dbt.arch == WA_ARCH_ARM64 ? 8u : 4u;
+        if (alignment < width) return false;
+        auto* out = call.ResidentWrite(call.args[0], width);
+        if (!out || !call.dbt.heap.FastAllocate(call, size, false)) return false;
+        std::memcpy(out, &call.result, width);
+        call.result = 0;
+        return true;
+    }
+}
+#endif
+
 void GetTime(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto now = std::time(nullptr);
@@ -474,8 +492,7 @@ void SystemInfo(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto address = ctx.args[0];
     const auto word = mem.width();
-    uint64_t used = 0;
-    for (const auto& [base, allocation] : ctx.dbt->allocations) used += allocation.mapped_size;
+    const auto used = ctx.dbt->heap.GetPageStats().mapped;
     constexpr uint64_t total = UINT64_C(65536) * WA_PAGE_SIZE;
     const std::array<uint8_t, 112> empty{};
     mem.Write(address, empty.data(), word == 8 ? 112 : 64);
@@ -1096,62 +1113,9 @@ void Syscall(wa_host_call_ctx_t& ctx) {
     if (number == (arm ? 20 : 172))
         return Pid(ctx);
     if (HandleTimerFdSyscall(ctx, number)) return;
-    if (number != (arm ? 240 : 98))
-        return Fail(ctx, ENOSYS);
-    const GuestMemory mem(ctx);
-    const auto address = ctx.args[1], command = ctx.args[2] & 127;
-    if (address & 3)
-        return Fail(ctx, EINVAL);
-    if (command == 1 || command == 10) {
-        const auto wake = [&](GuestThread& thread) {
-            auto& wait = thread.wait;
-            if (ctx.ret0 < ctx.args[3] && wait.kind == WaitKind::Futex && wait.address == address &&
-                !wait.ready) {
-                wait.ready = true;
-                dbt.bionic->signaled_pending = true;
-#ifdef __EMSCRIPTEN__
-                if (dbt.bionic->browser_network) {
-                    NoteWorkerWake(dbt, thread);
-                }
-#endif
-                ++ctx.ret0;
-            }
-        };
-        wake(dbt.bionic->main);
-        for (auto& [id, thread] : dbt.bionic->threads)
-            wake(thread);
-        return;
-    }
-    if (command != 0 && command != 9)
-        return Fail(ctx, ENOSYS);
-    if (dbt.running->wait.kind != WaitKind::Futex &&
-        mem.Read<uint32_t>(address) != uint32_t(ctx.args[3]))
-        return Fail(ctx, EAGAIN);
-    CallReader args(ctx);
-    for (int i = 0; i < 4; ++i)
-        args.Next();
-    const auto timeout = args.Next();
-    auto deadline = kNoDeadline;
-    if (timeout) {
-        try {
-            if (command == 9) {
-                deadline = GuestDeadline(mem, timeout, !(ctx.args[2] & 256));
-            } else {
-                const auto sec = SignedWord(mem, mem.ReadWord(timeout));
-                const auto nsec = SignedWord(mem, mem.ReadWord(timeout + mem.width()));
-                if (sec < 0 || nsec < 0 || nsec >= 1000000000)
-                    return Fail(ctx, EINVAL);
-                deadline =
-                    Clock::now() + seconds(std::min<int64_t>(sec, 1000000000)) + nanoseconds(nsec);
-            }
-        } catch (const std::invalid_argument&) {
-            return Fail(ctx, EINVAL);
-        }
-    }
-    if (const auto error = Park(dbt, WaitKind::Futex, address, deadline)) {
-        SetErrno(dbt, error);
-        ctx.ret0 = UINT64_MAX;
-    }
+    if (number == (arm ? 240 : 98) || (arm && number == 422))
+        return FutexSyscall(ctx, arm && number == 422);
+    Fail(ctx, ENOSYS);
 }
 
 } // namespace
@@ -1362,6 +1326,9 @@ void RegisterPosix(wa_dbt& dbt) {
     Register(dbt, "libc.so", c);
 #ifdef __EMSCRIPTEN__
     RegisterFastHost(dbt, "__errno", FastErrno);
+    RegisterFastHost(dbt, "posix_memalign", FastAlignedAllocate<true>);
+    RegisterFastHost(dbt, "memalign", FastAlignedAllocate<false>);
+    RegisterFastHost(dbt, "aligned_alloc", FastAlignedAllocate<false>);
 #endif
     RegisterGuestJumps(dbt);
 }

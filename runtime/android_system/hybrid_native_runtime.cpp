@@ -244,14 +244,8 @@ class HybridNativeRuntime {
     }
 
     interp::GuestNativeHeapStats HeapStats() const {
-        std::lock_guard lock(dbt_->mutex);
-        interp::GuestNativeHeapStats stats;
-        for (const auto& [base, allocation] : dbt_->allocations) {
-            if (!allocation.heap) continue;
-            stats.reserved += allocation.mapped_size;
-            stats.allocated += allocation.size;
-        }
-        return stats;
+        const auto stats = dbt_->heap.GetPageStats();
+        return {stats.heap_reserved, stats.heap_allocated};
     }
 
 #ifdef __EMSCRIPTEN__

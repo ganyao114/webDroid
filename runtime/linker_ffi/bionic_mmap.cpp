@@ -218,8 +218,7 @@ template <bool Wide> void Map(wa_host_call_ctx_t& ctx) {
             address = hint;
         }
     } else {
-        address = AllocateGuest(dbt, size, WA_PAGE_SIZE, kReadWriteExecute);
-        if (address) dbt.allocations.at(address).heap = false;
+        address = dbt.heap.AllocatePages(dbt, size, WA_PAGE_SIZE, kReadWriteExecute, false);
     }
     if (!address)
         return Fail(ctx, ENOMEM);
@@ -331,12 +330,7 @@ void Advise(wa_host_call_ctx_t& ctx) {
                                                        ctx.args[2] == 4));
     }
     // These hints do not change guest-visible bytes. SoftMMU controls residency.
-    const auto allocation = dbt->allocations.upper_bound(address);
-    if (allocation != dbt->allocations.begin()) {
-        const auto& [base, range] = *std::prev(allocation);
-        const auto end = base + range.mapped_size;
-        if (address < end && length <= end - address) return;
-    }
+    if (dbt->heap.ContainsMappedRange(address, length)) return;
     if (length && !Mapped(*dbt, address, length)) return Fail(ctx, ENOMEM);
 }
 
@@ -390,10 +384,10 @@ void Remap(wa_host_call_ctx_t& ctx) {
     }
     if (!flags)
         return Fail(ctx, ENOMEM);
-    const auto replacement = AllocateGuest(dbt, new_pages, WA_PAGE_SIZE, kReadWriteExecute);
+    const auto replacement = dbt.heap.AllocatePages(dbt, new_pages, WA_PAGE_SIZE,
+                                                      kReadWriteExecute, false);
     if (!replacement)
         return Fail(ctx, ENOMEM);
-    dbt.allocations.at(replacement).heap = false;
     try {
         auto& state = *dbt.bionic;
         state.map_allocations.emplace(replacement, new_pages);

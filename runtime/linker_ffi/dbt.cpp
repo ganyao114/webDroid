@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -33,15 +34,38 @@
 #include <thread>
 #include <utility>
 
+namespace {
+
+constinit std::atomic<uint32_t> next_sync_domain{1};
+constinit std::array<std::atomic<bool>, UINT16_MAX + 1> sync_domains{};
+
+uint16_t AcquireSyncDomain() {
+    auto start = next_sync_domain.load(std::memory_order_relaxed);
+    const auto next = [](uint32_t domain) { return domain == UINT16_MAX ? 1u : domain + 1; };
+    while (!next_sync_domain.compare_exchange_weak(start, next(start), std::memory_order_relaxed)) {}
+    auto candidate = start;
+    do {
+        bool free = false;
+        if (sync_domains[candidate].compare_exchange_strong(free, true, std::memory_order_acquire))
+            return static_cast<uint16_t>(candidate);
+        candidate = next(candidate);
+    } while (candidate != start);
+    throw std::bad_alloc();
+}
+
+} // namespace
+
 wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
-    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()), running(&bionic->main) {
+    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()), running(&bionic->main),
+      sync_domain(AcquireSyncDomain()) {
 #ifdef __EMSCRIPTEN__
     bionic->browser_network = wa::dbt::BrowserSocketsEnabled();
 #endif
 }
 wa_dbt::~wa_dbt() {
-    for (const auto& [address, allocation] : allocations)
-        wa::softmmu::Unmap(mmu, address, allocation.mapped_size);
+    while (wa_kern_sync_destroy_namespace(wa::dbt::kSyncDomainMask, wa::dbt::SyncKey(*this, 0)) == WA_ERR_AGAIN) {}
+    sync_domains[sync_domain].store(false, std::memory_order_release);
+    heap.UnmapAll(*this);
     const auto unmap_stack = [&](const wa::dbt::GuestThread& thread) {
         if (thread.owns_stack && thread.stack_base)
             wa::softmmu::Unmap(mmu, thread.stack_base - WA_PAGE_SIZE, thread.stack_size + WA_PAGE_SIZE);
@@ -163,6 +187,7 @@ struct ExecutionMemory {
     wa::softmmu::CpuAccess* batch = nullptr;
     const wa::softmmu::PageBytes* code_page = nullptr;
     uint64_t code_base = 0;
+    uint64_t code_epoch = 0;
     uint64_t fast_instructions = 0;
     size_t blocks_executed = 0;
 #ifdef __EMSCRIPTEN__
@@ -275,7 +300,7 @@ struct ExecutionMemory {
 
     bool FetchArm64(uint64_t pc, uint32_t& word) {
         const auto base = AlignDown(pc, WA_PAGE_SIZE);
-        if (!code_page || code_base != base) {
+        if (!code_page || code_base != base || code_epoch != batch->MappingEpoch()) {
             const auto status = Check(pc, sizeof(word), WA_PROT_EXEC);
             const auto access = status == WA_OK ? batch->ExecutablePage(pc, code_page) :
                 wa::softmmu::Access{status, pc};
@@ -284,6 +309,7 @@ struct ExecutionMemory {
                 return false;
             }
             code_base = base;
+            code_epoch = batch->MappingEpoch();
         }
         std::memcpy(&word, code_page->data() + (pc - base), sizeof(word));
         return true;
@@ -1521,6 +1547,16 @@ bool ExpireWaits(wa_dbt& dbt) {
             timed_condition = true;
 #endif
         if (wait.ready) return;
+        if (thread.kern_wait._state) {
+            RefreshKernWait(dbt, thread, false, !wait.reacquire_mutex && wait.deadline <= now);
+            if (!wait.ready && wait.deadline > now && wait.deadline != kNoDeadline &&
+#ifdef __EMSCRIPTEN__
+                !state.browser_network &&
+#endif
+                wait.kind == WaitKind::Cond && wait.deadline - now <= kShortConditionWait)
+                timed_condition = true;
+            return;
+        }
 #ifdef __EMSCRIPTEN__
         if (probe && wait.kind == WaitKind::Dns && BrowserDnsReady(thread.dns_request)) {
             wait.ready = true;
@@ -1560,6 +1596,7 @@ bool ExpireWaits(wa_dbt& dbt) {
 }
 
 Deadline NextWaitCheck(const GuestWait& wait, Deadline now) {
+    if (wait.reacquire_mutex) return kNoDeadline;
     return IsPollWait(wait.kind) || wait.kind == WaitKind::Dns
         ? std::min(wait.deadline, now + kIoPollInterval) : wait.deadline;
 }
@@ -1615,6 +1652,7 @@ bool SleepUntilProgress(wa_dbt& dbt) {
     if (deadline == kNoDeadline) return false;
 #ifdef __EMSCRIPTEN__
     if (state.browser_network) WaitForBrowserNetwork(observed, deadline);
+    else if (wa_kern_is_ui_thread()) YieldToBrowserIfNeeded();
     else
 #endif
     if (deadline > now) std::this_thread::sleep_until(deadline);
@@ -1728,8 +1766,8 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
             }
         }
         thread.resumable = false;
+        ResetKernWait(dbt, thread);
         thread.wait = {};
-        thread.cond_wait = {};
         if (status == kThreadExited) {
             result.gpr[0] = thread.result;
             return WA_OK;
@@ -1941,6 +1979,7 @@ int32_t wa::dbt::StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine,
 }
 
 void wa::dbt::ReleaseThread(wa_dbt& dbt, GuestThread& thread) {
+    ResetKernWait(dbt, thread);
 #ifdef __EMSCRIPTEN__
     if (const auto request = std::exchange(thread.dns_request, 0)) CancelBrowserDns(request);
 #endif
@@ -2063,12 +2102,12 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             if (thread.running || blocked.ready) break;
             if (blocked.kind == WaitKind::Join) {
                 worker = state.threads.find(blocked.address);
+            } else if (blocked.reacquire_mutex) {
+                worker = state.threads.find(wa_kern_mutex_owner(blocked.reacquire_mutex));
             } else if (blocked.kind == WaitKind::Cond && blocked.wake_dependency) {
                 worker = state.threads.find(blocked.wake_dependency);
             } else if (blocked.kind == WaitKind::Mutex) {
-                const auto mutex = state.mutexes.find(blocked.address);
-                if (mutex == state.mutexes.end()) break;
-                worker = state.threads.find(mutex->second.SchedulingOwner());
+                worker = state.threads.find(wa_kern_mutex_owner(SyncKey(dbt, blocked.address)));
             } else {
                 break;
             }
@@ -2081,9 +2120,10 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         uint64_t id = 0;
         if (caller_wait->kind == WaitKind::Join) {
             id = caller_wait->address;
+        } else if (caller_wait->reacquire_mutex) {
+            id = wa_kern_mutex_owner(caller_wait->reacquire_mutex);
         } else if (caller_wait->kind == WaitKind::Mutex) {
-            const auto mutex = state.mutexes.find(caller_wait->address);
-            if (mutex != state.mutexes.end()) id = mutex->second.SchedulingOwner();
+            id = wa_kern_mutex_owner(SyncKey(dbt, caller_wait->address));
         }
         const auto worker = resolve_worker(id);
         if (reactor_pending && worker != state.threads.end() && IsReactorBackgroundWorker(worker->second))
@@ -2384,8 +2424,8 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         thread.io_burst_slices = 0;
         if (status == kThreadParked) return true;
         thread.resumable = false;
+        ResetKernWait(dbt, thread);
         thread.wait = {};
-        thread.cond_wait = {};
         thread.status = status == kThreadExited ? WA_OK : status;
         if (status == WA_OK) {
             wa_guest_call_result_t result{};

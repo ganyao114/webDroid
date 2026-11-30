@@ -204,6 +204,76 @@ void test_sync_stress() {
     CHECK(wa_kern_rwlock_destroy(rwlock) == WA_OK);
 }
 
+void test_sync_namespaces() {
+    constexpr uint64_t mask = 0xffff000000000000;
+    constexpr uint64_t first = 0x42ull << 48, second = 0x43ull << 48;
+    constexpr uint64_t mutex = first + 4, cond = first + 8, sem = first + 12;
+    constexpr uint64_t rwlock = first + 16, barrier = first + 20, futex = first + 24;
+    constexpr auto normal = WA_KERN_MUTEX_NORMAL, errorcheck = WA_KERN_MUTEX_ERRORCHECK;
+    CHECK(wa_kern_mutex_owner(mutex) == 0);
+    CHECK(wa_kern_mutex_trylock(mutex, 1, errorcheck) == WA_OK);
+    CHECK(wa_kern_mutex_owner(mutex) == 1);
+    CHECK(wa_kern_mutex_lock(mutex, 1, errorcheck, -1, nullptr) == WA_ERR_DEADLK);
+    CHECK(wa_kern_mutex_unlock(mutex, 2) == WA_ERR_PERM);
+
+    wa_kern_wait_t granted{}, pending{}, waiting_cond{}, waiting_sem{}, waiting_rw{};
+    wa_kern_wait_t waiting_barrier{}, waiting_futex{};
+    CHECK(wa_kern_mutex_lock(mutex, 2, errorcheck, -1, &granted) == WA_ERR_AGAIN);
+    CHECK(wa_kern_mutex_lock(mutex, 3, errorcheck, -1, &pending) == WA_ERR_AGAIN);
+    CHECK(wa_kern_mutex_unlock(mutex, 1) == WA_OK);
+    CHECK(wa_kern_mutex_owner(mutex) == 2);
+    CHECK(wa_kern_mutex_trylock(mutex, 4, errorcheck) == WA_ERR_AGAIN);
+    CHECK(wa_kern_wait_resume(&granted) == WA_OK);
+
+    CHECK(wa_kern_mutex_trylock(second + 4, 1, normal) == WA_OK);
+    CHECK(wa_kern_cond_wait(cond, second + 4, 1, -1, &waiting_cond) == WA_ERR_AGAIN);
+    CHECK(wa_kern_mutex_destroy(second + 4) == WA_ERR_BUSY);
+    CHECK(wa_kern_mutex_trylock(second + 4, 4, normal) == WA_OK);
+    CHECK(wa_kern_sem_init(sem, 0) == WA_OK);
+    CHECK(wa_kern_sem_wait(sem, -1, &waiting_sem) == WA_ERR_AGAIN);
+    CHECK(wa_kern_rwlock_tryrdlock_owned(rwlock, 1) == WA_OK);
+    CHECK(wa_kern_rwlock_unlock(rwlock, 2) == WA_ERR_INVALID);
+    CHECK(wa_kern_rwlock_wrlock(rwlock, 1, -1, nullptr) == WA_ERR_DEADLK);
+    CHECK(wa_kern_rwlock_wrlock(rwlock, 2, -1, &waiting_rw) == WA_ERR_AGAIN);
+    CHECK(wa_kern_barrier_init(barrier, 2) == WA_OK);
+    CHECK(wa_kern_barrier_wait(barrier, &waiting_barrier) == WA_ERR_AGAIN);
+    uint32_t word = 0;
+    CHECK(wa_kern_futex_wait_word(futex, &word, 0, -1, &waiting_futex) == WA_ERR_AGAIN);
+
+    CHECK(wa_kern_sync_destroy_namespace(mask, first) == WA_OK);
+    CHECK(wa_kern_mutex_owner(mutex) == 0 && wa_kern_mutex_owner(second + 4) == 4);
+    for (auto* wait : {&pending, &waiting_cond, &waiting_sem, &waiting_rw, &waiting_barrier, &waiting_futex}) {
+        CHECK(wa_kern_wait_resume(wait) == WA_ERR_CANCELED && !wait->_state);
+    }
+    CHECK(wa_kern_sem_init(sem, 1) == WA_OK && wa_kern_sem_destroy(sem) == WA_OK);
+    CHECK(wa_kern_barrier_init(barrier, 1) == WA_OK && wa_kern_barrier_destroy(barrier) == WA_OK);
+    CHECK(wa_kern_mutex_trylock(mutex, 1, normal) == WA_OK);
+    CHECK(wa_kern_mutex_unlock(mutex, 1) == WA_OK && wa_kern_mutex_destroy(mutex) == WA_OK);
+    CHECK(wa_kern_mutex_unlock(second + 4, 4) == WA_OK);
+    CHECK(wa_kern_mutex_destroy(second + 4) == WA_OK);
+}
+
+void test_futex_bitsets() {
+    constexpr uint64_t from = 0x8000, to = from + 4;
+    uint32_t word = 42;
+    const auto load = [](void* context, uint64_t, uint32_t* value) -> int32_t {
+        *value = std::atomic_ref(*static_cast<uint32_t*>(context)).load(std::memory_order_acquire);
+        return WA_OK;
+    };
+    wa_kern_wait_t one{}, two{}, four{};
+    CHECK(wa_kern_futex_wait_bitset(from, 42, 0, load, &word, -1, &one) == WA_ERR_INVALID);
+    CHECK(wa_kern_futex_wait_bitset(from, 42, 1, load, &word, -1, &one) == WA_ERR_AGAIN);
+    CHECK(wa_kern_futex_wait_bitset(from, 42, 2, load, &word, -1, &two) == WA_ERR_AGAIN);
+    CHECK(wa_kern_futex_wait_bitset(from, 42, 4, load, &word, -1, &four) == WA_ERR_AGAIN);
+    CHECK(wa_kern_futex_wake_bitset(from, 3, 2) == 1 && wa_kern_wait_resume(&two) == WA_OK);
+    CHECK(wa_kern_futex_cmp_requeue(from, to, 1, 1, 41, load, &word) == WA_ERR_AGAIN);
+    CHECK(wa_kern_wait_poll(&one, nullptr, 0) == WA_ERR_AGAIN);
+    CHECK(wa_kern_futex_cmp_requeue(from, to, 1, 1, 42, load, &word) == 2);
+    CHECK(wa_kern_wait_resume(&one) == WA_OK);
+    CHECK(wa_kern_futex_wake(from, 1) == 0 && wa_kern_futex_wake_bitset(to, 1, 1) == 0);
+    CHECK(wa_kern_futex_wake_bitset(to, 1, 4) == 1 && wa_kern_wait_resume(&four) == WA_OK);
+}
+
 void test_epoll() {
     const auto ep = wa_epoll_create(0);
     const auto eventfd = wa_eventfd(0, 0x800);
@@ -699,6 +769,8 @@ int main() {
     test_futex();
     test_cooperative_sync();
     test_sync_stress();
+    test_sync_namespaces();
+    test_futex_bitsets();
     test_epoll();
     test_fd_scale();
     test_timer_and_external_fds();

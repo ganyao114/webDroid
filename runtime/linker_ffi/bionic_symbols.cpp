@@ -242,6 +242,7 @@ void RegisterSupplementalBuiltins(wa_dbt& dbt) {
     RegisterGraphics(dbt);
     RegisterOpenSl(dbt);
     RegisterNativeLooper(dbt);
+    RegisterTimedPthread(dbt);
 }
 
 } // namespace wa::dbt
