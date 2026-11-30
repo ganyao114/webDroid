@@ -123,9 +123,9 @@ if(EMSCRIPTEN)
             _wa_system_app_read_webview_file
             _wa_system_sf_init _wa_system_sf_ctx _wa_system_sf_destroy
             _wa_sf_create _wa_sf_destroy _wa_sf_begin _wa_sf_set_layer _wa_sf_remove_layer
-            _wa_sf_commit _wa_sf_abort _wa_sf_frame_acquire _wa_sf_frame_release
+            _wa_sf_commit _wa_sf_abort _wa_sf_frame_acquire _wa_sf_frame_release _wa_sf_retain_identical_frames
             _wa_sf_frame_layers _wa_sf_frame_list _wa_sf_bitmaps
-            _wa_bitmap_put _wa_bitmap_remove _wa_bitmap_acquire _wa_bitmap_release _wa_bitmap_pixels
+            _wa_bitmap_put _wa_bitmap_remove _wa_bitmap_acquire _wa_bitmap_release _wa_bitmap_pixels _wa_bitmap_generation
             _wa_sf_input _wa_sf_vsync _wa_sf_vsync_read _wa_sf_vsync_write _wa_sf_font_metrics
             _wa_input_push _wa_input_poll
             _wa_sf_codec_requests _wa_sf_active_codec_requests _wa_sf_codec_events

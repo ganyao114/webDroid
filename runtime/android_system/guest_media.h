@@ -122,6 +122,9 @@ class MediaCodecs {
     static bool CanDequeueOutput(const Decoder& codec);
     void BindSurface(Decoder& codec);
     void BindEnvironment(_JNIEnv* env);
+#ifdef __EMSCRIPTEN__
+    bool DeferInputWaitForOutput(uint32_t handle);
+#endif
 
     wa_sf_t* const scene_;
     _JNIEnv* env_ = nullptr;

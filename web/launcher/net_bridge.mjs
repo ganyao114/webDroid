@@ -346,6 +346,10 @@ class NetBridge {
     Atomics.wait(this.signals, Signal.CLIENT, observed, timeout);
   }
 
+  waitForClientSignalAsync(observed, timeout) {
+    return Atomics.waitAsync(this.signals, Signal.CLIENT, observed, timeout).value;
+  }
+
   async ready(timeout = 3000) {
     const deadline = performance.now() + timeout;
     for (;;) {

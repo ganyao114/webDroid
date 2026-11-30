@@ -189,9 +189,10 @@ export class MediaCodecBridge {
   }
 
   publishEvents() {
+    let published = false;
     while (this.notifications.length) {
       const slot = this.events.reserve(1, false);
-      if (slot === -1) return;
+      if (slot === -1) break;
       const p = this.events.offset(slot);
       const { view } = this.memory;
       const { id, status, timestamp, width, height, detail } = this.notifications.shift();
@@ -203,7 +204,9 @@ export class MediaCodecBridge {
       view.setUint32(p + 24, detail, true);
       view.setUint32(p + 28, 0, true);
       this.events.publish();
+      published = true;
     }
+    if (published) this.onProgress?.();
   }
 
   closeDecoder(id) {
@@ -212,7 +215,10 @@ export class MediaCodecBridge {
     if (!entry) return;
     this.decoders.delete(id);
     if (entry.decoder.state !== 'closed') entry.decoder.close();
-    entry.frame?.close();
+    if (entry.frame) {
+      entry.frame.close();
+      ++this.serial;
+    }
     for (const frame of entry.outputs.values()) frame.close();
     for (const { frame } of entry.scheduled) frame.close();
   }

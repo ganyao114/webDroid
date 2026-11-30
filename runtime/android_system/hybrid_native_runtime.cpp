@@ -254,6 +254,10 @@ class HybridNativeRuntime {
         return stats;
     }
 
+#ifdef __EMSCRIPTEN__
+    bool ForegroundThreadAvailable() const { return !dbt_->bionic->main.running; }
+#endif
+
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
                                                  interp::NativeWorkerMode mode) {
         std::lock_guard lock(dbt_->mutex);
@@ -292,7 +296,7 @@ class HybridNativeRuntime {
             managed->monitor_wait || managed->foreground_message_deadline);
         // Give a pending reactor more of the foreground worker turn while
         // still returning to Java and the frame pump once per turn.
-        if (reactor_deadline && !nested_managed_wait && allow_callbacks)
+        if (reactor_deadline && !foreground_deadline && !nested_managed_wait && allow_callbacks)
             budget = std::max(budget, std::chrono::milliseconds(12));
         const auto burst = browser_network ? budget : std::chrono::milliseconds(20);
         if (dbt_->bionic->pump_wait_media) dbt_->bionic->pump_wait_media();
@@ -919,6 +923,10 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
 #ifdef __EMSCRIPTEN__
     std::optional<int32_t> ObserveBrowserNetwork() const override {
         return runtime_ ? runtime_->ObserveBrowserNetwork() : std::nullopt;
+    }
+
+    bool ForegroundThreadAvailable() const override {
+        return runtime_ && runtime_->ForegroundThreadAvailable();
     }
 
     void WaitForBrowserNetwork(int32_t observed, dbt::Deadline until) override {

@@ -86,6 +86,10 @@ struct MediaCodecs::Decoder {
     std::deque<wa_codec_event_t> outputs;
     std::map<uint32_t, wa_codec_event_t> dequeued;
     uint32_t stream = 0, next_buffer = 0;
+#ifdef __EMSCRIPTEN__
+    uint64_t output_progress = 0;
+    uint64_t input_yielded_at = UINT64_MAX;
+#endif
     int32_t error = 0;
     bool input_owned = false, eos = false, format_changed = false, crop = false;
 };
@@ -214,6 +218,9 @@ void MediaCodecs::CloseStream(Decoder& codec) {
     codec.input_owned = codec.eos = codec.format_changed = false;
     codec.error = 0;
     codec.outputs.clear();
+#ifdef __EMSCRIPTEN__
+    ++codec.output_progress;
+#endif
     codec.dequeued.clear();
     SendRequests();
 }
@@ -298,6 +305,14 @@ bool MediaCodecs::CanDequeueOutput(const Decoder& codec) {
 }
 
 #ifdef __EMSCRIPTEN__
+bool MediaCodecs::DeferInputWaitForOutput(uint32_t handle) {
+    auto* codec = Get(handle);
+    if (!codec || codec->outputs.size() < OutputBufferCount || !CanDequeueOutput(*codec) ||
+        codec->input_yielded_at == codec->output_progress) return false;
+    codec->input_yielded_at = codec->output_progress;
+    return true;
+}
+
 void MediaCodecs::WakeNativeWaiters(wa_dbt_t& dbt) {
     for (auto& [id, thread] : dbt.bionic->threads) {
         auto& wait = thread.wait;
@@ -378,6 +393,9 @@ int32_t MediaCodecs::DequeueOutput(Decoder& codec, BufferInfo& info) {
     codec.dequeued.emplace(index, event);
     info = {.size = eos ? 0 : 1, .timestamp = event.timestamp_us, .flags = eos ? EndOfStream : 0};
     codec.outputs.pop_front();
+#ifdef __EMSCRIPTEN__
+    ++codec.output_progress;
+#endif
     return static_cast<int32_t>(index);
 }
 
@@ -393,6 +411,9 @@ int32_t MediaCodecs::ReleaseOutput(Decoder& codec, uint64_t index, bool render, 
         SendRequests();
     }
     codec.dequeued.erase(found);
+#ifdef __EMSCRIPTEN__
+    ++codec.output_progress;
+#endif
     if (event.detail && render)
         codec.surface->Present(codec.stream, time_ns ? time_ns : SurfaceTimestamp(event.timestamp_us));
     return 0;

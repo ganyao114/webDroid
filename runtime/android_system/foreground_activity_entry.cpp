@@ -645,7 +645,7 @@ struct Session {
                 vm.EndForegroundWork();
             }
         } work{vm};
-        vm.BeginForegroundWork(playback);
+        vm.BeginForegroundWork(browser_frame);
         vm.SetGcPaused(true);
         if (!frame_pending) {
             if (!vm.MainThreadWaiting()) {
@@ -1343,7 +1343,7 @@ int32_t wa_system_app_pump_workers(void) {
 #ifdef __EMSCRIPTEN__
         // Keep the deadline turn off the drawing stack and give managed
         // producers a turn even when native work uses its full budget.
-        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(32))) {
+        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(8))) {
             s.vm.PumpManagedWorkers(milliseconds(2));
             return 0;
         }

@@ -7,7 +7,7 @@ import { createBootCache } from './boot_cache.mjs';
 import { bootForegroundActivity, foregroundViewport } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
-import { sceneLabels } from './scene_labels.mjs';
+import { SceneLabelReader } from './scene_labels.mjs';
 
 let abi, compositor, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
 let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
@@ -178,6 +178,7 @@ serveWorker({
           largeApk: true,
           initialMemory,
           yieldForeground,
+          waitForNetwork: (observed, timeout) => netBridge.waitForClientSignalAsync(observed, timeout),
           // Guest libraries use stderr for diagnostics and startup messages.
           // ABI failures propagate as worker errors with the foreground status.
           printErr: message => console.warn(`Android stderr: ${message}`),
@@ -198,7 +199,9 @@ serveWorker({
       let display = foregroundViewport(size, started.state.orientation);
       state = started.state;
       frameInfo = abi.frameInfo();
-      let replacedCanvas, labelSequence, labels, sentState, refreshedAt = -Infinity;
+      let replacedCanvas, labelSequence, labels, sentState, sentFrameInfo, sentAt = -Infinity;
+      const labelReader = new SceneLabelReader();
+      let refreshedAt = -Infinity;
       let activityRevision = frameInfo.activityRevision;
       let layout = [], inputModal = false;
       tickGuest = async () => {
@@ -223,6 +226,7 @@ serveWorker({
         module, scene, canvas, preferredBackend: backend,
         viewport: () => foregroundViewport(viewport, frameInfo.orientation),
         webviewLayout: {
+          beginLayout() { layout = []; },
           layout(...geometry) {
             layout.push(geometry);
             return true;
@@ -231,34 +235,44 @@ serveWorker({
         },
         createOverlayCanvas: () => new OffscreenCanvas(1, 1),
         onCanvasChanged: next => { replacedCanvas = next; },
+        onCodecProgress: () => scheduleWorkerPump(),
         onError: error => {
           stopWorkerPump();
           self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
         },
         onVsync() {
-          layout = [];
           // An input wake can already have run the tick for this presentation.
           if (performance.now() - lastTick < frameInterval / 2) return;
           pendingTick = true;
           if (!guestWork) runTick();
           else abi.queueFrame(Math.max(0, performance.now() - startedAt));
         },
-        onPresented(packet, planeOrder, output, usedOutputs) {
+        onPresented(packet, planeOrder, output, usedOutputs, drawn) {
           if (!state) return;
           frameInfo = abi.frameInfo();
+          const now = performance.now();
+          cache.scheduleFlush(module, () => frameInfo.videoActive || compositor.codec.playing);
+          if (!drawn && state === sentState && now - sentAt < 200 &&
+              frameInfo.inputEventsProcessed === sentFrameInfo.inputEventsProcessed &&
+              frameInfo.imeFocused === sentFrameInfo.imeFocused &&
+              frameInfo.mainThreadWaiting === sentFrameInfo.mainThreadWaiting &&
+              frameInfo.finishing === sentFrameInfo.finishing &&
+              frameInfo.videoActive === sentFrameInfo.videoActive) return;
           const stats = compositor.stats();
           let nextLabels;
           if (packet.sequence !== labelSequence) {
             labelSequence = packet.sequence;
-            const found = sceneLabels(module, scene);
+            const found = labelReader.read(packet);
             if (!labels || labels.length !== found.length || labels.some(({ text, x, y }, i) =>
               found[i].text !== text || found[i].x !== x || found[i].y !== y)) nextLabels = labels = found;
           }
-          const overlays = [];
-          if (replacedCanvas) overlays.push({ plane: 0, order: 0, image: replacedCanvas.transferToImageBitmap() });
-          for (let plane = 1; plane < output.length; ++plane) {
-            if (usedOutputs[plane]) overlays.push({ plane, order: planeOrder[plane],
-              image: output[plane].transferToImageBitmap() });
+          const overlays = drawn ? [] : undefined;
+          if (overlays) {
+            if (replacedCanvas) overlays.push({ plane: 0, order: 0, image: replacedCanvas.transferToImageBitmap() });
+            for (let plane = 1; plane < output.length; ++plane) {
+              if (usedOutputs[plane]) overlays.push({ plane, order: planeOrder[plane],
+                image: output[plane].transferToImageBitmap() });
+            }
           }
           self.postMessage({
             type: 'frame', labels: nextLabels, layout, inputModal, overlays,
@@ -269,9 +283,10 @@ serveWorker({
               sceneSequence: packet.sequence,
               presentedFrames: compositor.frame,
               freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
-          }, overlays.map(({ image }) => image));
+          }, overlays?.map(({ image }) => image));
+          sentAt = now;
+          sentFrameInfo = frameInfo;
           sentState = state;
-          cache.scheduleFlush(module, () => frameInfo.videoActive || compositor.codec.playing);
         },
       });
       void watchNetwork(netBridge);

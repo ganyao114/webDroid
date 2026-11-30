@@ -139,7 +139,7 @@ export class ForegroundWorkerApk {
       centerForegroundSurface(this.#host, this.options.viewport(), size);
     this.#size = size;
     if (state.finishing) {
-      for (const { image } of overlays) image.close();
+      for (const { image } of overlays ?? []) image.close();
       this.options.onFinish();
       return;
     }
@@ -155,7 +155,7 @@ export class ForegroundWorkerApk {
       }
     }
     this.#webview.finishLayout(inputModal);
-    this.#presentOverlays(canvas, overlays);
+    if (overlays) this.#presentOverlays(canvas, overlays);
     const active = canvas.ownerDocument.activeElement;
     if (!state.imeFocused && active === this.#input.editor) canvas.focus({ preventScroll: true });
     if (active !== canvas && active !== this.#input.editor) {

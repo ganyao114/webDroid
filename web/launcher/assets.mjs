@@ -12,7 +12,7 @@ export const systemAppNames = [settingsName, 'DeskClock-upstream.apk', 'Browser2
   'Gallery2-upstream.apk', 'Music-upstream.apk'];
 
 export async function loadAndroidSystem({
-  base = buildUrl, largeApk = false, initialMemory, printErr, yieldForeground,
+  base = buildUrl, largeApk = false, initialMemory, printErr, yieldForeground, waitForNetwork,
 } = {}) {
   const runtime = largeApk ? 'android_system_large.mjs' : 'android_system.mjs';
   const { default: createSystem } = await import(new URL(runtime, base).href);
@@ -31,8 +31,12 @@ export async function loadAndroidSystem({
   const module = await createSystem({ ...options, instantiateWasm(imports, receive) {
     for (const functions of Object.values(imports)) {
       // Emscripten minifies the Wasm import key in Release.
-      const key = Object.keys(functions).find(key => functions[key]?.name === 'YieldForegroundToBrowser');
-      if (key) functions[key] = new WebAssembly.Suspending(yieldForeground);
+      for (const [key, value] of Object.entries(functions)) {
+        if (value?.name === 'YieldForegroundToBrowser')
+          functions[key] = new WebAssembly.Suspending(yieldForeground);
+        else if (value?.name === 'WaitOnClientSignalAsync' && waitForNetwork)
+          functions[key] = new WebAssembly.Suspending(waitForNetwork);
+      }
     }
     return receive(new WebAssembly.Instance(compiled, imports), compiled);
   } });

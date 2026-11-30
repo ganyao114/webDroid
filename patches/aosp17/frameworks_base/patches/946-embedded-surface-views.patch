@@ -1084,7 +1084,7 @@
  
      // The position update listener is used to safely share the surface size between render thread
      // workers and the UI thread. Both threads need to know the surface size to determine the scale.
-@@ -1253,847 +396,43 @@
+@@ -1253,847 +396,45 @@
      // synchronously otherwise we may see flickers.
      // When the listener is updated, we will get at least a single position update call so we can
      // guarantee any changes we post will be applied.
@@ -1272,7 +1272,9 @@
 +                && mEmbeddedFormat == mRequestedFormat) return;
 +        if (creating) {
 +            mEmbeddedTexture = new android.graphics.SurfaceTexture(false);
-+            mEmbeddedTexture.setOnFrameAvailableListener(texture -> invalidate());
++            mEmbeddedTexture.setOnFrameAvailableListener(texture -> {
++                if (!texture.hasEmbeddedVideo()) invalidate();
++            });
 +            mSurface = new Surface(mEmbeddedTexture);
 +            mSurfaceCreated = true;
 +        }
@@ -1962,7 +1964,7 @@
  
      private SurfaceHolder.Callback[] getSurfaceCallbacks() {
          SurfaceHolder.Callback[] callbacks;
-@@ -2125,37 +464,6 @@
+@@ -2125,37 +466,6 @@
              publicAlternatives = "Track {@link SurfaceHolder#setFixedSize} instead")
      public boolean isFixedSize() {
          return (mRequestedWidth != -1 || mRequestedHeight != -1);
@@ -2000,7 +2002,7 @@
      }
  
      @UnsupportedAppUsage(
-@@ -2221,7 +529,7 @@
+@@ -2221,7 +531,7 @@
                  format = PixelFormat.RGB_565;
  
              mRequestedFormat = format;
@@ -2009,7 +2011,7 @@
                  updateSurface();
              }
          }
-@@ -2277,62 +585,15 @@
+@@ -2277,62 +587,15 @@
              return internalLockCanvas(null, true);
          }
  
@@ -2078,7 +2080,7 @@
          }
  
          @Override
-@@ -2364,395 +625,7 @@
+@@ -2364,395 +627,7 @@
       * @return The SurfaceControl for this SurfaceView.
       */
      public SurfaceControl getSurfaceControl() {
@@ -2546,7 +2548,7 @@
 +        if (getWidth() > 0 && getHeight() > 0) texture.setDefaultBufferSize(getWidth(), getHeight());
 +        texture.setOnFrameAvailableListener(frame -> {
 +            if (mSurface != frame) return;
-+            invalidate();
++            if (!frame.hasEmbeddedVideo()) invalidate();
 +            if (mListener != null) mListener.onSurfaceTextureUpdated(frame);
 +        });
 +    }

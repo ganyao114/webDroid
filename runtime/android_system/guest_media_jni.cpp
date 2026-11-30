@@ -373,8 +373,13 @@ void MediaCodecs::JavaDequeueCapture::WaitAfterCall(bool input, int32_t result) 
     if (result != TryAgain || !handle_ || input != input_ || dbt::Clock::now() >= deadline_) return;
     auto& wait = dbt_.running->wait;
     if (wait.kind == dbt::WaitKind::None) {
+        // The delegate has already returned TRY_AGAIN. When input is waiting
+        // on an output the player can drain, let its native caller release
+        // the mutex before sleeping for more input. Yield once per progress
+        // so repeated polls for the same output still park.
+        const bool drain_output = input && dbt_.running->owned_mutexes && media_->DeferInputWaitForOutput(handle_);
         wait = {.kind = input ? dbt::WaitKind::MediaCodecInput : dbt::WaitKind::MediaCodecOutput,
-                .address = handle_, .deadline = deadline_, .resume_after_call = true};
+                .address = handle_, .deadline = deadline_, .ready = drain_output, .resume_after_call = true};
     }
 }
 

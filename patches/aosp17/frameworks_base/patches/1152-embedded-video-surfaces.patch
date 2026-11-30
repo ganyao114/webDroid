@@ -8,7 +8,7 @@
          mFrame = null;
          mWorkingFrame = null;
          mOnFrameAvailableHandler = null;
-@@ -403,6 +404,38 @@
+@@ -403,6 +404,43 @@
      private Bitmap mFrame;
      private Bitmap mWorkingFrame;
      private long mTimestamp;
@@ -32,6 +32,11 @@
 +        if (mReleased || mEmbeddedDecoder != decoder) return;
 +        mTimestamp = timestampNs;
 +        if (mOnFrameAvailableHandler != null) mOnFrameAvailableHandler.sendEmptyMessage(0);
++    }
++
++    /** @hide The browser compositor advances this surface's texture independently of View drawing. */
++    public boolean hasEmbeddedVideo() {
++        return mEmbeddedDecoder != 0;
 +    }
 +
 +    /** @hide */
