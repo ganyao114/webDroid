@@ -475,6 +475,8 @@ void Runtime::DrawWhileWorkerWaits() {
     Clock::time_point deadline;
     unsigned checkpoints;
     unsigned attached_callbacks;
+    size_t depth;
+    DexExit exit;
     ~Restore() {
       current = thread;
       vm.exception = exception;
@@ -484,12 +486,15 @@ void Runtime::DrawWhileWorkerWaits() {
       vm.worker_deadline = deadline;
       vm.worker_checkpoints = checkpoints;
       vm.attached_native_callbacks = attached_callbacks;
+      vm.call_depth = depth;
+      vm.dex_exit = exit;
       vm.drawing_waiting_worker_frame = false;
     }
   } restore{*this, current, std::exchange(current, main), roots.Hold(std::exchange(exception, nullptr)),
             std::exchange(active_worker, nullptr), std::exchange(worker_dispatch, nullptr),
             std::exchange(worker_park_permit, nullptr), std::exchange(worker_deadline, Clock::time_point::max()),
-            std::exchange(worker_checkpoints, 0), std::exchange(attached_native_callbacks, 0)};
+            std::exchange(worker_checkpoints, 0), std::exchange(attached_native_callbacks, 0),
+            std::exchange(call_depth, 0), std::exchange(dex_exit, DexExit::Returned)};
   drawing_waiting_worker_frame = true;
   waiting_worker_frame_draw();
 }

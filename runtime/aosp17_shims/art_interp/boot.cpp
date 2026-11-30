@@ -3837,6 +3837,10 @@ void InstallNumbers(Runtime& vm) {
   cl.AddMethod(integer, "rotateRight", "(II)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
     return Value::Int(std::bit_cast<int32_t>(std::rotr(static_cast<uint32_t>(a[0].i()), a[1].i())));
   });
+  cl.AddMethod(integer, "signum", "(I)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
+    const auto value = a[0].i();
+    return Value::Int((value > 0) - (value < 0));
+  });
   auto& lng = *classes['J'];
   cl.AddMethod(lng, "signum", "(J)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
     const auto value = a[0].j();
