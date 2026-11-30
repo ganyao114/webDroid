@@ -65,14 +65,19 @@ EM_JS(int, ReadCachedDex, (size_t index, size_t number, uint32_t crc, uint8_t* o
   } catch { return 0; }
 });
 
-EM_JS(void, NoteDexRead, (size_t bytes, int hit, int loaded), {
+EM_JS(void, NoteDexIndexRead, (int hit), {
   const stats = Module['waApkDex']?.stats;
+  if (stats) ++stats[hit ? 'dexCacheHits' : 'dexCacheMisses'];
+});
+
+EM_JS(void, NoteDexMaterialized, (const uint8_t* data, size_t size, size_t number, uint32_t crc, int hit), {
+  const { dex, stats } = Module['waApkDex'] ?? {};
   if (!stats) return;
-  ++stats[hit ? 'dexCacheHits' : 'dexCacheMisses'];
-  if (loaded) {
-    ++stats.loadedDexFiles;
-    stats.loadedDexBytes += bytes >>> 0;
-  }
+  ++stats.loadedDexFiles;
+  stats.loadedDexBytes += size >>> 0;
+  if (!dex || !number) ++stats[hit ? 'dexCacheHits' : 'dexCacheMisses'];
+  else try { dex.record(number >>> 0, crc >>> 0, data >>> 0, size >>> 0, hit !== 0); }
+  catch { /* Storage is optional. */ }
 });
 
 EM_JS(size_t, ClassDirectorySize, (), {
@@ -415,7 +420,7 @@ void ClassLinker::LoadApkDexFiles(const std::string& path, bool fallback) {
         hit = ReadCachedDex(slot.cache_index, slot.number, slot.entry.crc32, bytes.data(), bytes.size()) &&
               crc32(0, bytes.data(), bytes.size()) == slot.entry.crc32;
       }
-      if (index.cache) NoteDexRead(0, hit, false);
+      if (index.cache) NoteDexIndexRead(hit);
 #endif
       if (!hit) ExtractDex(handle, slot.entry, slot.location, bytes);
       const DexDescriptorTable table(bytes, slot.location);
@@ -609,7 +614,13 @@ const art::DexFile* ClassLinker::Materialize(const DexMatch& match) {
     dex_files_.push_back(std::move(dex));
     slot.dex = dex_files_.back().get();
 #ifdef __EMSCRIPTEN__
-    if (index.cache) NoteDexRead(slot.dex->GetContainer()->Size(), hit, true);
+    if (index.cache) {
+      // Hold a cache write's bytes in the DEX container, not the indexing
+      // scratch buffer. Materialization can visit shards in any order.
+      const auto& bytes = *slot.dex->GetContainer();
+      NoteDexMaterialized(bytes.Begin(), bytes.Size(), slot.cache_index == SIZE_MAX ? 0 : slot.number,
+                          slot.entry.crc32, hit);
+    }
 #endif
   }
   return slot.dex;
@@ -656,6 +667,7 @@ Field& ClassLinker::AddField(Class& cls, std::string_view name, std::string_view
             is_static ? art::kAccStatic : 0u, 0, initial});
   if (!added) throw std::logic_error("Duplicate field " + cls.descriptor + "->" + std::string(name));
   cls.field_order.push_back(&it->second);
+  if (is_static && IsReference(type.front())) cls.static_references.push_back(&it->second);
   return it->second;
 }
 
@@ -761,7 +773,10 @@ void ClassLinker::Link(Class& cls) {
         if (HasClass(iface)) cls.interfaces.push_back(&Resolve(iface));
       }
     }
-    if (cls.super) cls.instance_slots = cls.super->instance_slots;
+    if (cls.super) {
+      cls.instance_slots = cls.super->instance_slots;
+      cls.reference_slots = cls.super->reference_slots;
+    }
     if (cls.IsArray()) {
       cls.component = &Resolve(std::string_view(cls.descriptor).substr(1));
       const auto component = cls.component->kind;
@@ -775,7 +790,9 @@ void ClassLinker::Link(Class& cls) {
     }
     if (cls.dex) LoadMembers(cls);
     for (Field* field : cls.field_order) {
-      if (!field->is_static) field->slot = cls.instance_slots++;
+      if (field->is_static) continue;
+      field->slot = cls.instance_slots++;
+      if (IsReference(field->value_type)) cls.reference_slots.push_back(field->slot);
     }
     std::unordered_map<std::string_view, Method*> overrides;
     for (auto& [key, method] : cls.methods) {
@@ -1036,9 +1053,7 @@ void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark) const {
     mark(cls.mirror);
     mark(cls.failure);
     mark(cls.initialization_lock);
-    for (const Field* field : cls.field_order) {
-      if (field->is_static) mark(field->value.ref());
-    }
+    for (const Field* field : cls.static_references) mark(field->value.ref());
   }
 }
 

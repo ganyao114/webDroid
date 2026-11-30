@@ -167,6 +167,10 @@ struct GuestThread {
 struct GuestMutex {
     uint64_t owner = 0;
     unsigned depth = 0;
+#ifdef __EMSCRIPTEN__
+    uint64_t handoff = 0;
+    uint64_t SchedulingOwner() const { return owner ? owner : handoff; }
+#endif
 };
 struct GuestRwlock {
     uint64_t writer = 0;
@@ -424,7 +428,7 @@ enum class WorkerSelection { Any, Expedited, Io, Deadline };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);
-void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
+uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all = true);
 #ifdef __EMSCRIPTEN__
 void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread);
 bool PumpBrowserCriticalWorkers(wa_dbt& dbt, bool allow_callbacks, Deadline limit);

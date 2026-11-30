@@ -230,6 +230,18 @@ std::optional<int> TryAcquireMutex(wa_dbt& dbt, uint64_t address, uint32_t flags
     auto& mutex = dbt.bionic->mutexes[address];
     const auto self = dbt.running->id;
     if (!mutex.owner) {
+#ifdef __EMSCRIPTEN__
+        if (mutex.handoff && mutex.handoff != self) {
+            const auto* waiter = FindThread(dbt, mutex.handoff);
+            // A guest can unlock and relock in the same CPU slice. Grant the
+            // woken waiter the next acquisition, provided it can resume.
+            if (waiter && !waiter->running && !waiter->exited &&
+                !(dbt.defer_callbacks && waiter->callback_deferred) &&
+                waiter->wait.kind == WaitKind::Mutex && waiter->wait.address == address && waiter->wait.ready) {
+                return try_only ? std::optional{Error(EBUSY)} : std::nullopt;
+            }
+        }
+#endif
         dbt.running->wait = {};
         mutex = {self, 1};
         ++dbt.running->owned_mutexes;
@@ -263,6 +275,12 @@ int UnlockMutex(wa_dbt& dbt, uint64_t address) {
     if (!--it->second.depth) {
         --dbt.running->owned_mutexes;
         it->second.owner = 0;
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network) {
+            it->second.handoff = Wake(dbt, WaitKind::Mutex, address, false);
+            return 0;
+        }
+#endif
         Wake(dbt, WaitKind::Mutex, address);
     }
     return 0;
@@ -732,7 +750,7 @@ void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread) {
 }
 #endif
 
-void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
+uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
     const auto wake = [&](GuestThread& thread) {
 #ifdef __EMSCRIPTEN__
         // A notification can arrive while the event loop is processing a
@@ -766,10 +784,11 @@ void Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
         return true;
     };
     if (wake(dbt.bionic->main) && !all)
-        return;
+        return dbt.bionic->main.id;
     for (auto& [id, thread] : dbt.bionic->threads)
         if (wake(thread) && !all)
-            break;
+            return id;
+    return 0;
 }
 
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic) {

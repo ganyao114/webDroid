@@ -211,11 +211,14 @@ typedef struct wa_input_event {
     uint32_t flags, reserved;
 } wa_input_event_t;
 typedef struct wa_input_ring {
+    /* The browser may publish active-pointer state in header.reserved. */
     wa_sf_ring_header_t header;
     wa_input_event_t events[WA_INPUT_CAPACITY];
 } wa_input_ring_t;
 wa_input_ring_t *wa_sf_input(wa_sf_t *sf);
 int32_t wa_input_push(wa_input_ring_t *ring, const wa_input_event_t *event);
+/* Inspect the oldest input without advancing the consumer's cursor. */
+int32_t wa_input_peek(const wa_input_ring_t *ring, wa_input_event_t *event);
 int32_t wa_input_poll(wa_input_ring_t *ring, wa_input_event_t *event);
 
 typedef struct wa_sf_vsync {

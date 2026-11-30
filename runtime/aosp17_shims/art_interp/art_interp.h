@@ -267,12 +267,14 @@ class Vm {
   void ClearException();
   void RunShutdownHooks();
   void RunReadyThreads();
-  void BeginForegroundWork();
+  void BeginForegroundWork(bool bound_dex_wasm = false);
   void EndForegroundWork();
   bool MainThreadWaiting() const;
+  bool MainDispatchReady() const;
   std::optional<std::chrono::steady_clock::time_point> PumpNativeWorkers(std::chrono::milliseconds budget);
   bool PumpNativeDeadlineWorkers(std::chrono::milliseconds budget);
-  std::optional<std::chrono::steady_clock::time_point> PumpManagedWorkers(std::chrono::milliseconds budget);
+  std::optional<std::chrono::steady_clock::time_point> PumpManagedWorkers(
+      std::chrono::milliseconds budget);
   std::optional<std::chrono::steady_clock::time_point> NextManagedWorkerWakeup() const;
 
   GcStats Collect();

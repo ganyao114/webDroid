@@ -2064,7 +2064,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             } else if (blocked.kind == WaitKind::Mutex) {
                 const auto mutex = state.mutexes.find(blocked.address);
                 if (mutex == state.mutexes.end()) break;
-                worker = state.threads.find(mutex->second.owner);
+                worker = state.threads.find(mutex->second.SchedulingOwner());
             } else {
                 break;
             }
@@ -2079,7 +2079,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             id = caller_wait->address;
         } else if (caller_wait->kind == WaitKind::Mutex) {
             const auto mutex = state.mutexes.find(caller_wait->address);
-            if (mutex != state.mutexes.end()) id = mutex->second.owner;
+            if (mutex != state.mutexes.end()) id = mutex->second.SchedulingOwner();
         }
         const auto worker = resolve_worker(id);
         if (reactor_pending && worker != state.threads.end() && IsReactorBackgroundWorker(worker->second))

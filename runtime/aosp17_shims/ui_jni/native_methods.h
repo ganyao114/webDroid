@@ -8,6 +8,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -45,6 +46,11 @@ struct VectorNode;
 struct VectorTree;
 struct AudioTracks;
 struct DocumentRequest;
+
+struct HostMotionSample {
+    jlong time_ns;
+    float x, y;
+};
 
 struct State {
     using UptimeClock = std::chrono::steady_clock;
@@ -109,6 +115,7 @@ struct State {
 
     std::string ime_text;
     uint32_t ime_action = 0;
+    std::span<const HostMotionSample> motion_history{};
 
     int32_t Begin(const wa_sf_vsync_state_t& tick);
     void Abort();
@@ -117,6 +124,7 @@ struct State {
 };
 
 State* GetState(JNIEnv* env);
+void ApplyHostMotionHistory(JNIEnv* env, jclass, jobject event, jint pointer_index);
 wa_canvas_t* RecordingCanvas(JNIEnv* env, State& state);
 void Throw(JNIEnv* env, const char* type, const char* message);
 std::string Utf8(JNIEnv* env, jstring text);

@@ -85,6 +85,8 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -405,6 +407,23 @@ public final class SmokeActivity extends Activity {
     }
 
     private void inspectInputAndWindow() {
+        EditText connectedEditor = new EditText(this);
+        connectedEditor.setSingleLine(true);
+        connectedEditor.setText("ab");
+        connectedEditor.setSelection(1);
+        connectedEditor.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        EditorInfo info = new EditorInfo();
+        InputConnection connection = connectedEditor.onCreateInputConnection(info);
+        verify(connection != null && info.imeOptions == EditorInfo.IME_ACTION_DONE
+                && info.initialSelStart == 1 && info.initialSelEnd == 1
+                && "a".contentEquals(info.getInitialTextBeforeCursor(1, 0)),
+                "An app can obtain an input connection with editor metadata");
+        InputConnection wrapped = new InputConnectionWrapper(connection, false);
+        verify(wrapped.setComposingText("ni", 1) && wrapped.commitText("你", 1)
+                && "a你b".contentEquals(connectedEditor.getText())
+                && connectedEditor.getSelectionStart() == 2,
+                "An input connection edits the TextView's live buffer");
+
         EditText editor = new EditText(this);
         editor.setText("ab");
         editor.setSelection(1);
@@ -903,6 +922,42 @@ public final class SmokeActivity extends Activity {
     }
 
     public static int foregroundWaitState() { return foregroundWaitState; }
+
+    private static final Object foregroundLock = new Object();
+    private static Thread foregroundLockOwner;
+    private static Thread unrelatedWorker;
+    private static int foregroundLockState;
+
+    public static int postForegroundMonitorEnter() {
+        foregroundLockState = 0;
+        unrelatedWorker = new Thread(() -> {
+            LockSupport.park();
+            if (foregroundLockState == 1) foregroundLockState = -1;
+        });
+        foregroundLockOwner = new Thread(() -> {
+            synchronized (foregroundLock) {
+                foregroundLockState = 1;
+                LockSupport.park();
+                if (foregroundLockState == 1) foregroundLockState = 2;
+            }
+        });
+        unrelatedWorker.start();
+        foregroundLockOwner.start();
+        new Handler(Looper.getMainLooper()).post(() -> {
+            synchronized (foregroundLock) {
+                foregroundLockState = foregroundLockState == 2 ? 3 : -1;
+            }
+        });
+        return foregroundLockState;
+    }
+
+    public static int wakeForegroundMonitorWorkers() {
+        LockSupport.unpark(unrelatedWorker);
+        LockSupport.unpark(foregroundLockOwner);
+        return foregroundLockState;
+    }
+
+    public static int foregroundLockState() { return foregroundLockState; }
 
     public static int verifySynchronizedWorkerSleep() throws Exception {
         var task = new FutureTask<>(SmokeActivity::sleepHoldingMonitor);
@@ -1496,6 +1551,17 @@ public final class SmokeActivity extends Activity {
         return "2024-01-02T03:04:05".equals(android.text.format.DateFormat
                 .format("yyyy-MM-dd'T'HH:mm:ss", date).toString()) ? 1 : 0;
     }
+
+    public static int verifyLocalizedDateFormat() throws java.text.ParseException {
+        var zone = java.util.TimeZone.getTimeZone("UTC");
+        var date = new java.util.GregorianCalendar(zone);
+        date.clear();
+        date.set(2024, 0, 2);
+        var format = new java.text.SimpleDateFormat("yyyy年M月d日", java.util.Locale.SIMPLIFIED_CHINESE);
+        format.setTimeZone(zone);
+        String text = "2024年1月2日";
+        return text.equals(format.format(date.getTime())) && date.getTime().equals(format.parse(text)) ? 1 : 0;
+    }
     public static int verifyDisplayDensity() {
         var display = active.getWindowManager().getDefaultDisplay();
         var before = new android.util.DisplayMetrics();
@@ -1893,6 +1959,9 @@ public final class SmokeActivity extends Activity {
     public static boolean flinging() { return active.tile.isFlinging(); }
     public static int keyCount() { return active.tile.keyCount(); }
     public static int motionEvents() { return active.tile.motionEvents(); }
+    public static int moveHistory() { return active.tile.moveHistory(); }
+    public static void beginInputTrace() { active.tile.beginInputTrace(); }
+    public static String inputTrace() { return active.tile.inputTrace(); }
     public static String composed() { return active.tile.composed(); }
     public static String committed() { return active.tile.committed(); }
     private static int origin(View view, boolean horizontal) {

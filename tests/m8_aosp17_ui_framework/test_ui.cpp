@@ -415,14 +415,17 @@ void Push(wa_sf_t* sf, const wa_input_event_t& event) {
             "Input queued in the compositor ring");
 }
 
-void Motion(wa_sf_t* sf, uint32_t action, double time, float x, float y) {
+void Motion(wa_sf_t* sf, uint32_t action, double time, float x, float y,
+            uint32_t pointer_id = 3, float dx = 0, float dy = 0) {
     wa_input_event_t event{};
     event.kind = WA_INPUT_MOTION;
     event.action = action;
-    event.pointer_id = 3;
+    event.pointer_id = pointer_id;
     event.event_time_ms = time;
     event.x = x;
     event.y = y;
+    event.dx = dx;
+    event.dy = dy;
     Push(sf, event);
 }
 
@@ -639,6 +642,14 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     vm.PumpManagedWorkers(std::chrono::milliseconds(5));
     Require(dispatchForeground() && !vm.MainThreadWaiting() && ReadInt(vm, "foregroundWaitState") == 4,
             "A notification resumes the waiting message with its reentrant monitor before the next message");
+    Require(ReadInt(vm, "postForegroundMonitorEnter") == 0, "Post a main callback that needs a worker's monitor");
+    vm.RunReadyThreads();
+    Require(!dispatchForeground() && !vm.MainDispatchReady(), "Main Looper yields at the contended monitor");
+    Require(ReadInt(vm, "wakeForegroundMonitorWorkers") == 1, "Wake unrelated work before the monitor owner");
+    vm.PumpManagedWorkers(std::chrono::milliseconds(5));
+    Require(vm.MainDispatchReady() && dispatchForeground() && ReadInt(vm, "foregroundLockState") == 3,
+            "The managed pump releases the main Looper's monitor before servicing unrelated work");
+    vm.RunReadyThreads();
     Require(ReadInt(vm, "verifyPathMeasure") == 1, "PathMeasure samples, trims, and advances contours");
     Require(ReadInt(vm, "verifyDashPathEffect") == 1, "DashPathEffect paints dashes and leaves transparent gaps");
     Require(ReadInt(vm, "verifyLinkedTransferQueue") == 1, "A transfer queue handles timeouts and hands an item to a worker");
@@ -667,6 +678,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyOsStat") == 1, "Android stat reports guest file metadata and typed path errors");
     Require(ReadInt(vm, "verifyFreeSpace") == 1, "File space reports the backing volume and rejects invalid paths");
     Require(ReadInt(vm, "verifyNumericDateFormat") == 1, "Numeric DateFormat works without ICU symbols");
+    Require(ReadInt(vm, "verifyLocalizedDateFormat") == 1, "SimpleDateFormat preserves unquoted Unicode literals");
     Require(ReadInt(vm, "verifyPicture") == 1, "Picture records, copies, and scales real canvas output");
     Require(ReadInt(vm, "verifyRenderNode") == 1, "RenderNode records, transforms, clips, composites, and discards drawing");
     Require(ReadInt(vm, "verifyVirtualKeyboard") == 1, "The virtual keyboard exposes its AOSP layout and produces key events");
@@ -878,9 +890,9 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Motion(sf.get(), WA_ACTION_MOVE, 1070, x + 104, y);
     Motion(sf.get(), WA_ACTION_MOVE, 1080, x + 71, y);
     Motion(sf.get(), WA_ACTION_UP, 1090, x + 38, y);
-    Require(bridge.DispatchInputEvents(vm, sf.get()) == 5 && ReadInt(vm, "motionEvents") == 7 &&
-                ReadBool(vm, "flinging") && ReadInt(vm, "clickCount") == 1,
-            "MotionEvent drag releases into an upstream OverScroller fling");
+    Require(bridge.DispatchInputEvents(vm, sf.get(), true) == 5 && ReadInt(vm, "motionEvents") == 5 &&
+                ReadInt(vm, "moveHistory") == 2 && ReadBool(vm, "flinging") && ReadInt(vm, "clickCount") == 1,
+            "One batched MOVE preserves original samples and releases into an upstream OverScroller fling");
     const int released = ReadInt(vm, "scroll");
     std::vector<int> offsets{released};
     DisplayList scrolled;
@@ -898,6 +910,26 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     for (int px : offsets)
         std::cout << ' ' << px;
     std::cout << '\n';
+
+    vm.CallStatic(kActivity, "beginInputTrace", "()V");
+    Motion(sf.get(), WA_ACTION_DOWN, 1187, x + 45, y);
+    Motion(sf.get(), WA_ACTION_MOVE, 1188, x + 44, y);
+    Motion(sf.get(), WA_ACTION_MOVE, 1189, x + 43, y);
+    Key(sf.get(), WA_ACTION_DOWN, 1190, 22);
+    Motion(sf.get(), WA_ACTION_MOVE, 1191, x + 42, y);
+    Ime(sf.get(), WA_IME_COMMIT, 0, 1192, "顺序");
+    Motion(sf.get(), WA_ACTION_MOVE, 1193, x + 41, y);
+    Motion(sf.get(), WA_ACTION_DOWN, 1194, x + 43, y, 4);
+    Motion(sf.get(), WA_ACTION_MOVE, 1195, x + 40, y);
+    Motion(sf.get(), WA_ACTION_MOVE, 1196, x + 42, y, 4);
+    Motion(sf.get(), WA_ACTION_UP, 1197, x + 42, y, 4);
+    Motion(sf.get(), WA_ACTION_MOVE, 1198, x + 39, y);
+    Motion(sf.get(), WA_ACTION_CANCEL, 1199, x + 39, y);
+    Motion(sf.get(), WA_ACTION_SCROLL, 1200, x + 45, y, 3, 1, -2);
+    Motion(sf.get(), WA_ACTION_SCROLL, 1201, x + 44, y, 3, 4, -6);
+    Require(bridge.DispatchInputEvents(vm, sf.get(), true) == 15 &&
+                ReadString(vm, "inputTrace") == "T0/0 T2/1 K T2/0 I T2/0 T5/0 T2/0 T2/0 T6/0 T2/0 T3/0 S5/-8 ",
+            "Input batches preserve lifecycle, pointer, key, and IME ordering and sum wheel deltas");
 
     const auto before = vm.HeapStats();
     const auto collected = vm.Collect();

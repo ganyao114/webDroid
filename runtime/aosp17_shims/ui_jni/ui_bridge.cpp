@@ -637,7 +637,9 @@ void UiBridge::RegisterNatives(interp::Vm& vm) {
                                         "AttributeSet;)Landroid/view/View;"));
     Register(vm, "android/app/UiRuntime",
              Method<detail::CreateActivity>(vm, "nativeCreateActivity",
-                                            "(Ljava/lang/String;)Landroid/app/Activity;"));
+                                           "(Ljava/lang/String;)Landroid/app/Activity;"),
+             Method<detail::ApplyHostMotionHistory>(vm, "applyHostMotionHistory",
+                                                   "(Landroid/view/MotionEvent;I)V"));
     Register(vm, "com/android/internal/policy/PhoneWindow",
              Method<detail::SetSystemBars>(vm, "nativeSetSystemBars", "(III)V"));
     Register(vm, "android/view/ViewRootImpl", Method<detail::BeginDraw>(vm, "nativeBeginDraw", "()V"));
@@ -887,7 +889,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
     return state.Commit();
 }
 
-size_t UiBridge::DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf) {
+size_t UiBridge::DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf, bool coalesce_motion) {
     auto& state = detail::Verify(*state_, vm);
     if (!sf)
         throw std::invalid_argument("Input dispatch requires a scene");
@@ -895,15 +897,47 @@ size_t UiBridge::DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf) {
     size_t count = 0;
     wa_input_event_t event{};
     auto* ring = wa_sf_input(sf);
-    while (wa_input_poll(ring, &event) == 1) {
-        ++count;
+    // Leave events published during dispatch for the next tick. Their producer
+    // can otherwise keep this turn on the input stack indefinitely.
+    const uint32_t end = __atomic_load_n(&ring->header.write_index, __ATOMIC_ACQUIRE);
+    uint32_t read = __atomic_load_n(&ring->header.read_index, __ATOMIC_RELAXED);
+    std::array<detail::HostMotionSample, WA_INPUT_CAPACITY - 1> history;
+    const auto event_time = [&](const wa_input_event_t& event) {
         const double millis = std::clamp(event.event_time_ms, 0.0, 9.22e12);
-        const auto timestamp = state.ObserveHostTime(static_cast<uint64_t>(millis * 1'000'000.0));
-        const Value time = Value::Long(timestamp / 1'000'000);
+        return state.ObserveHostTime(static_cast<uint64_t>(millis * 1'000'000.0)) / 1'000'000;
+    };
+    while ((!coalesce_motion || read != end) && wa_input_poll(ring, &event) == 1) {
+        ++read;
+        ++count;
+        size_t samples = 0;
+        if (coalesce_motion && event.kind == WA_INPUT_MOTION &&
+            (event.action == WA_ACTION_MOVE || event.action == WA_ACTION_SCROLL)) {
+            wa_input_event_t next;
+            while (read != end && wa_input_peek(ring, &next) == 1 && next.kind == event.kind &&
+                   next.action == event.action && next.pointer_id == event.pointer_id &&
+                   next.meta_state == event.meta_state) {
+                const auto time = event_time(event);
+                if (event.action == WA_ACTION_MOVE)
+                    history[samples++] = {static_cast<jlong>(time) * 1'000'000, event.x, event.y};
+                const float dx = event.dx, dy = event.dy;
+                // The producer only appends, so the entry we peeked is still at the head.
+                wa_input_poll(ring, &event);
+                event.dx += dx;
+                event.dy += dy;
+                ++count;
+                ++read;
+            }
+        }
+        const Value time = Value::Long(event_time(event));
         const Value action = Value::Int(event.action);
         const Value meta = Value::Int(event.meta_state);
         switch (event.kind) {
         case WA_INPUT_MOTION: {
+            struct ClearHistory {
+                detail::State& state;
+                ~ClearHistory() { state.motion_history = {}; }
+            } clear_history{state};
+            state.motion_history = {history.data(), samples};
             const Value args[] = {time,
                                   action,
                                   Value::Int(event.pointer_id),
@@ -911,8 +945,9 @@ size_t UiBridge::DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf) {
                                   Value::Float(event.x),
                                   Value::Float(event.y),
                                   Value::Float(event.dx),
-                                  Value::Float(event.dy)};
-            vm.CallStatic(detail::kRuntime, "dispatchMotion", "(JIIIFFFF)Z", args);
+                                  Value::Float(event.dy),
+                                  Value::Int(samples != 0)};
+            vm.CallStatic(detail::kRuntime, "dispatchMotion", "(JIIIFFFFZ)Z", args);
             break;
         }
         case WA_INPUT_KEY: {

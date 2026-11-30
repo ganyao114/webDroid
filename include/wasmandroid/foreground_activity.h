@@ -33,6 +33,14 @@ int32_t wa_system_app_tick(int64_t frame_time_ns);
 // Takes over guest worker dispatch from tick on the same VM thread. Returns
 // the delay in milliseconds until the next worker is due, or INT32_MAX when idle.
 int32_t wa_system_app_pump_workers(void);
+
+enum wa_system_app_frame_flags {
+    WA_APP_FINISHING = 1, WA_APP_IME_FOCUSED = 2, WA_APP_VIDEO_ACTIVE = 4, WA_APP_MAIN_WAITING = 8
+};
+typedef struct wa_system_app_frame_info {
+    uint32_t flags, orientation, input_read, frames, activity_revision;
+} wa_system_app_frame_info_t;
+int32_t wa_system_app_frame_info(wa_system_app_frame_info_t* out);
 // Write native MAP_SHARED changes back to the foreground filesystem.
 void wa_system_app_sync_data(void);
 // Sync only files classified as app preferences by the browser launcher.

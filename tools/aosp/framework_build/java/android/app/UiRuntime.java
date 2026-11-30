@@ -1008,7 +1008,8 @@ public final class UiRuntime {
         return drew ? 2 : 3;
     }
 
-    public static boolean dispatchMotion(long time, int action, int id, int meta, float x, float y, float dx, float dy) {
+    public static boolean dispatchMotion(long time, int action, int id, int meta, float x, float y,
+            float dx, float dy, boolean batched) {
         if (current == null || !current.isResumed()) return false;
         if (action == MotionEvent.ACTION_SCROLL) {
             MotionEvent event = MotionEvent.fromHost(time, time, action, new int[] {id}, new float[] {x},
@@ -1037,6 +1038,7 @@ public final class UiRuntime {
             ids[i] = p.id; xs[i] = p.x; ys[i] = p.y;
         }
         MotionEvent event = MotionEvent.fromHost(downTime, time, action, ids, xs, ys, meta, dx, dy);
+        if (batched) applyHostMotionHistory(event, index);
         if (action == MotionEvent.ACTION_CANCEL) pointers.clear();
         else if (event.getActionMasked() == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
             pointers.remove(index);
@@ -1069,5 +1071,6 @@ public final class UiRuntime {
         return handled;
     }
 
+    private static native void applyHostMotionHistory(MotionEvent event, int pointerIndex);
     private static native Activity nativeCreateActivity(String name);
 }

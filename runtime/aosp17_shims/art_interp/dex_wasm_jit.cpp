@@ -3226,7 +3226,8 @@ void Runtime::PromoteDexWasm(Method& method, bool immediate) {
     const auto it = std::ranges::find(jit_pending, &method);
     std::rotate(jit_pending.begin(), it, it + 1);
   }
-  if ((immediate && method.jit_pending) || jit_pending.size() >= kDexWasmBatchSize) FlushDexWasm();
+  if (!DeferDexWasmFlush() && ((immediate && method.jit_pending) || jit_pending.size() >= kDexWasmBatchSize))
+    FlushDexWasm();
 }
 
 void Runtime::GrowDexWasmFrames() {
@@ -3247,7 +3248,7 @@ void Runtime::GrowDexWasmFrames() {
 }
 
 void Runtime::FlushDexWasm() {
-  if (!UsesDexWasmJit()) return;
+  if (!UsesDexWasmJit() || DeferDexWasmFlush()) return;
   if (jit_frame_requested) GrowDexWasmFrames();
   if (jit_pending.empty() || tier1.compile_ms >= jit_compile_limit_ms) return;
   const auto start = std::chrono::steady_clock::now();
@@ -3273,6 +3274,7 @@ void Runtime::FlushDexWasm() {
       const size_t batch = std::min(jit_pending.size(), kDexWasmBatchSize);
       functions.reserve(batch);
       while (processed < batch) {
+        if (DeferDexWasmFlush()) break;
         if (processed && std::isfinite(jit_compile_limit_ms) &&
             tier1.compile_ms + elapsed() >= jit_compile_limit_ms) break;
         auto* method = jit_pending[processed++];

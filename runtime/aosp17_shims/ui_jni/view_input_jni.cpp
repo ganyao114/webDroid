@@ -1370,6 +1370,33 @@ jfloat GetVelocity(JNIEnv*, jclass, jlong handle, jint axis, jint pointer) {
 
 } // namespace
 
+void ApplyHostMotionHistory(JNIEnv* env, jclass, jobject input, jint pointer_index) {
+    CallSafely(env, [&] {
+        const auto* state = GetState(env);
+        if (!state || state->motion_history.empty()) return;
+        const auto type = env->GetObjectClass(input);
+        const auto handle = env->GetLongField(input, env->GetFieldID(type, "mNativePtr", "J"));
+        if (env->ExceptionCheck() || !handle) return;
+        auto& event = InputPeer<MotionPeer>(handle);
+        if (event.action != kMove || event.samples.size() != 1 ||
+            !ValidPointer(env, event, pointer_index)) return;
+        // Other pointers did not move in this run. Keep their most recent coordinates.
+        const auto& current = event.samples.front();
+        std::vector<MotionSample> samples;
+        samples.reserve(state->motion_history.size() + 1);
+        for (const auto& sample : state->motion_history) {
+            samples.push_back(current);
+            auto& historical = samples.back();
+            historical.time = sample.time_ns;
+            auto& coords = historical.pointers[pointer_index];
+            coords.axes[0] = sample.x;
+            coords.axes[1] = sample.y;
+        }
+        samples.push_back(std::move(event.samples.front()));
+        event.samples = std::move(samples);
+    });
+}
+
 void RegisterViewInput(interp::Vm& vm) {
     Register(
         vm, "android/view/KeyEvent",

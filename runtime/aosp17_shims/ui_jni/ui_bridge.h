@@ -97,7 +97,7 @@ class UiBridge {
     // the next tick retries the already recorded transaction before drawing again.
     int32_t DoFrame(interp::Vm& vm);
     int32_t DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool pump_native_workers = true);
-    size_t DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf);
+    size_t DispatchInputEvents(interp::Vm& vm, wa_sf_t* sf, bool coalesce_motion = false);
 
   private:
     std::unique_ptr<detail::State> state_;

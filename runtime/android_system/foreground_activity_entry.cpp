@@ -381,6 +381,7 @@ struct Session {
                        Value::Int(static_cast<int32_t>(activity_stack.size() + 1))});
         activity_class = std::move(name);
         activity_descriptor = activity->type->descriptor;
+        ++activity_revision;
         finishing = false;
     }
 
@@ -634,13 +635,18 @@ struct Session {
         wa_sf_frame_release(scene.get(), frame);
     }
 
-    int32_t Draw(uint64_t nanos) {
-        vm.CollectIfNeeded();
+    int32_t Draw(uint64_t nanos, bool browser_frame = false) {
+        const bool playback = browser_frame && media.HasVideoStreams();
+        if (!playback) vm.CollectIfNeeded();
         struct ForegroundWork {
             Vm& vm;
-            ~ForegroundWork() { vm.EndForegroundWork(); }
+            ~ForegroundWork() {
+                vm.SetGcPaused(false);
+                vm.EndForegroundWork();
+            }
         } work{vm};
-        vm.BeginForegroundWork();
+        vm.BeginForegroundWork(playback);
+        vm.SetGcPaused(true);
         if (!frame_pending) {
             if (!vm.MainThreadWaiting()) {
                 const BootProfile::Scope phase(BootProfile::ActivityTransition);
@@ -651,24 +657,17 @@ struct Session {
                 vm.PumpNativeWorkers(std::chrono::milliseconds(5));
             }
         }
-        vm.SetGcPaused(true);
-        int32_t status;
-        try {
-            if (!frame_pending && !vm.MainThreadWaiting()) {
-                input_events += ui.DispatchInputEvents(vm, scene.get());
-            }
-            auto tick = display;
-            tick.frame_time_ns = nanos;
-            tick.frame_number = frames + 1;
-            status = ui.DoFrame(vm, tick, false);
-        } catch (...) {
-            vm.SetGcPaused(false);
-            throw;
+        if (!frame_pending && !vm.MainThreadWaiting()) {
+            input_events += ui.DispatchInputEvents(vm, scene.get(), browser_frame);
         }
-        vm.SetGcPaused(false);
+        auto tick = display;
+        tick.frame_time_ns = nanos;
+        tick.frame_number = frames + 1;
+        const int32_t status = ui.DoFrame(vm, tick, false);
+        if (!browser_frame) vm.SetGcPaused(false);
         frame_pending = status == WA_SF_BUSY;
         if (status != WA_SF_OK && !frame_pending) return SurfaceStatus(status);
-        if (!frame_pending) CountCommands();
+        if (!browser_frame && !frame_pending) CountCommands();
         // Posted focus changes can complete on a later tick than the originating input.
         if (!vm.MainThreadWaiting()) ObserveActivity();
         return SurfaceStatus(status);
@@ -703,6 +702,7 @@ struct Session {
     }
 
     std::string Describe() {
+        CountCommands();
         const auto gc = vm.HeapStats();
         const auto samples = std::min<size_t>(frames, frame_ms.size());
         const double average = samples ? std::accumulate(frame_ms.begin(), frame_ms.begin() + samples, 0.0)
@@ -826,7 +826,7 @@ struct Session {
     std::vector<StoppedActivity> activity_stack;
     std::string package_name, activity_class, activity_descriptor, application_class,
         application_descriptor, launch_activity, launch_descriptor, icon_name;
-    uint32_t frames = 0, sequence = 0, icon_resource = 0;
+    uint32_t frames = 0, sequence = 0, icon_resource = 0, activity_revision = 0, frame_input_read = 0;
     uint64_t last_time = 0;
     size_t input_events = 0, draw_commands = 0, dex_files = 0, dex_classes = 0, dex_bytes = 0;
     unsigned long long on_create = 0, on_start = 0, on_resume = 0;
@@ -1295,7 +1295,7 @@ int32_t wa_system_app_boot_apk_file(const char* name, const char* path, const ch
     });
 }
 
-int32_t wa_system_app_tick(int64_t nanos) {
+static int32_t TickForeground(int64_t nanos, bool browser_frame) {
     return Running("Tick foreground activity", [&](Session& s) -> int32_t {
         const auto start = Clock::now();
         // Keep drawing (and draining input) when a host clock repeats or moves backwards.
@@ -1316,13 +1316,18 @@ int32_t wa_system_app_tick(int64_t nanos) {
                 "(ILjava/lang/String;Ljava/lang/String;)V",
                 std::array{Value::Int(event.webview_id), Value::Ref(address), Value::Ref(title)});
         }
-        const int32_t status = s.Draw(s.last_time);
+        const int32_t status = s.Draw(s.last_time, browser_frame);
         if (status == WA_OK) {
+            s.frame_input_read = static_cast<uint32_t>(s.input_events);
             s.frame_ms[s.frames % s.frame_ms.size()] = MillisecondsSince(start);
             ++s.frames;
         }
         return status;
     });
+}
+
+int32_t wa_system_app_tick(int64_t nanos) {
+    return TickForeground(nanos, false);
 }
 
 int32_t wa_system_app_pump_workers(void) {
@@ -1356,7 +1361,7 @@ int32_t wa_system_app_pump_workers(void) {
 #ifdef __EMSCRIPTEN__
 extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_tick_async(uint64_t frame_time_ns) {
     const wa::dbt::BrowserEventLoopTurn turn;
-    return wa_system_app_tick(frame_time_ns);
+    return TickForeground(frame_time_ns, true);
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_pump_workers_async() {
@@ -1401,6 +1406,19 @@ int32_t wa_system_app_state_json(char* out, size_t cap) {
         if (!session) return WA_ERR_NOENT;
         return CopyText(session->Describe(), out, cap);
     });
+}
+
+int32_t wa_system_app_frame_info(wa_system_app_frame_info_t* out) {
+    if (!session || !out) return WA_ERR_INVALID;
+    const auto& s = *session;
+    *out = {
+        static_cast<uint32_t>((s.finishing ? WA_APP_FINISHING : 0) |
+            (s.ime_focused ? WA_APP_IME_FOCUSED : 0) |
+            (s.media.HasVideoStreams() ? WA_APP_VIDEO_ACTIVE : 0) |
+            (s.vm.MainThreadWaiting() ? WA_APP_MAIN_WAITING : 0)),
+        static_cast<uint32_t>(s.orientation), s.frame_input_read, s.frames, s.activity_revision,
+    };
+    return WA_OK;
 }
 
 int32_t wa_system_app_read_webview_file(uint32_t id, const char* url, uint8_t* out, size_t cap) {

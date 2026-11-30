@@ -80,6 +80,14 @@ int32_t wa_input_poll(wa_input_ring_t *r, wa_input_event_t *e) {
                   : WA_SF_INVALID;
 }
 
+int32_t wa_input_peek(const wa_input_ring_t *r, wa_input_event_t *e) {
+    if (!r || !e) return WA_SF_INVALID;
+    uint32_t read = __atomic_load_n(&r->header.read_index, __ATOMIC_RELAXED);
+    if (read == __atomic_load_n(&r->header.write_index, __ATOMIC_ACQUIRE)) return 0;
+    *e = r->events[read & (WA_INPUT_CAPACITY - 1)];
+    return 1;
+}
+
 wa_sf_vsync_t *wa_sf_vsync(wa_sf_t *sf) {
     return sf ? &sf->vsync : NULL;
 }

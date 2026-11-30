@@ -159,7 +159,8 @@ Value Runtime::InvokeSlow(Method& method, Object* receiver, std::span<const Valu
   if (UsesDexWasmJit()) {
     if (jit_frame_requested) GrowDexWasmFrames();
     if (method.jit_pending) {
-      if (method.stats.invocations >= method.code_cache->jit_pending_until) FlushDexWasm();
+      if (!DeferDexWasmFlush() && method.stats.invocations >= method.code_cache->jit_pending_until)
+        FlushDexWasm();
     } else if (ShouldPromoteDex(method, method.stats.invocations)) {
       PromoteDexWasm(method, /*immediate=*/false);
     }
@@ -529,13 +530,14 @@ void Runtime::CheckpointNativeProgress() {
 }
 
 void Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
-                                     bool waiting, size_t native_frames) {
+                                     bool waiting, size_t native_frames, Object* dependency) {
   if (!foreground_message_deadline || !loop_dispatch || active_worker || attached_native_callbacks) return;
   auto frames = CaptureSuspendedFrames(*loop_dispatch, true, native_frames);
   if (!frames) return;
   frames->back().repeat_instruction = !waiting;
   suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), monitor,
-      current_thread_field->value.ref(), deadline, waiting && monitor ? monitor->monitor_depth : 0, !waiting});
+      current_thread_field->value.ref(), deadline, waiting && monitor ? monitor->monitor_depth : 0, !waiting,
+      dependency});
   if (waiting && monitor) {
     monitor->monitor_depth = 0;
     monitor->monitor_owner = nullptr;
@@ -640,11 +642,16 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     return worker == last ? workers.begin() : std::next(worker);
   };
   if (awaited_monitor || preferred_thread) {
-    const auto owner = std::ranges::find(workers,
+    auto owner = std::ranges::find(workers,
         awaited_monitor ? awaited_monitor->monitor_owner : preferred_thread, &Worker::thread);
+    // A monitor owner may itself be waiting to enter another monitor.
+    // Follow that dependency to the runnable worker that can release it.
+    for (size_t remaining_owners = workers.size(); remaining_owners && owner != workers.end() &&
+        !owner->RunnableAt(now) && owner->acquire && owner->acquire->monitor_depth; --remaining_owners) {
+      owner = std::ranges::find(workers, owner->acquire->monitor_owner, &Worker::thread);
+    }
     if (owner != workers.end() && owner->RunnableAt(now)) {
-      // Resume the worker that can release the monitor before running other
-      // Java work under the blocked JNI caller's stack.
+      // Resume the worker that can unblock the caller before unrelated work.
       first = owner;
       remaining = 1;
       resume_owner = true;
@@ -1359,16 +1366,28 @@ void Vm::RunReadyThreads() {
   runtime_->RunReadyNativeThreads();
   runtime_->RunReadyThreads();
 }
-void Vm::BeginForegroundWork() {
-  runtime_->foreground_message_deadline = std::chrono::steady_clock::time_point::min();
+void Vm::BeginForegroundWork([[maybe_unused]] bool bound_dex_wasm) {
+  using Clock = std::chrono::steady_clock;
+  runtime_->foreground_message_deadline = Clock::time_point::min();
+#ifdef __EMSCRIPTEN__
+  // Hot methods can still promote on the drawing turn. Compilation beyond
+  // this time slice is picked up by the regular pump between frames.
+  if (bound_dex_wasm) runtime_->foreground_jit_deadline = Clock::now() + std::chrono::milliseconds(3);
+#endif
 }
 void Vm::EndForegroundWork() {
   runtime_->foreground_message_deadline.reset();
 #ifdef __EMSCRIPTEN__
   runtime_->FlushDexWasm();
+  runtime_->foreground_jit_deadline = std::chrono::steady_clock::time_point::max();
 #endif
 }
 bool Vm::MainThreadWaiting() const { return runtime_->suspended_main_dispatch.has_value(); }
+bool Vm::MainDispatchReady() const {
+  const auto& wait = runtime_->suspended_main_dispatch;
+  return !wait || ((wait->ready || std::chrono::steady_clock::now() >= wait->deadline) &&
+                   (!wait->monitor || !wait->monitor->monitor_depth));
+}
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
   return runtime_->RunReadyNativeThreads(budget);
 }
@@ -1378,15 +1397,19 @@ bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpManagedWorkers(
     std::chrono::milliseconds budget) {
+  const auto& suspended = runtime_->suspended_main_dispatch;
+  const auto* awaited = suspended && suspended->monitor && suspended->monitor->monitor_depth
+      ? suspended->monitor : nullptr;
+  const auto* dependency = suspended && !suspended->ready ? suspended->dependency : nullptr;
 #ifdef __EMSCRIPTEN__
-  runtime_->FlushDexWasm();
   constexpr bool cpu_timed = false;
+  runtime_->FlushDexWasm();
 #else
   // Leave guest timer deadlines on the wall clock. Host preemption should
   // consume neither side of the foreground turn's native and Java budgets.
   const bool cpu_timed = runtime_->guest_native != nullptr;
 #endif
-  runtime_->RunReadyThreads(nullptr, nullptr, nullptr, ManagedTurnTime(cpu_timed) + budget, nullptr, cpu_timed);
+  runtime_->RunReadyThreads(nullptr, nullptr, awaited, ManagedTurnTime(cpu_timed) + budget, dependency, cpu_timed);
   return NextManagedWorkerWakeup();
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::NextManagedWorkerWakeup() const {

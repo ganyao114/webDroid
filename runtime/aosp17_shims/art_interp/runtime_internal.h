@@ -203,9 +203,11 @@ struct Class {
   InitState init_state = InitState::Uninitialized;
   Object* initialization_lock = nullptr;
   size_t instance_slots = 0;
+  std::vector<uint32_t> reference_slots;
   uint64_t native_calls = 0;
   std::map<std::string, Field> fields;
   std::vector<Field*> field_order;
+  std::vector<Field*> static_references;
   std::map<std::string, Method> methods;
   using VirtualEntry = std::pair<std::string_view, Method*>;
   // Keys refer to the owning class's declared method keys. Subclasses keep
@@ -477,7 +479,9 @@ class GcHeap {
   Object* AllocateFromFreeList(Class& cls);
   static constexpr size_t kSlabSize = 256;
   std::vector<std::unique_ptr<Object[]>> slabs_;
+  std::vector<Object*> allocated_;
   std::vector<Object*> worklist_;
+  std::vector<Object*> weak_references_;
   Object* free_ = nullptr;
   size_t since_collection_ = 0;
   size_t next_collection_ = 0;
@@ -579,7 +583,8 @@ struct Runtime {
   bool ShouldPromoteOnInvoke(const Method& method) const {
 #ifdef __EMSCRIPTEN__
     if (UsesDexWasmJit()) {
-      if (method.jit_pending) return method.stats.invocations + 1 >= method.code_cache->jit_pending_until &&
+      if (method.jit_pending) return !DeferDexWasmFlush() &&
+          method.stats.invocations + 1 >= method.code_cache->jit_pending_until &&
           tier1.compile_ms < jit_compile_limit_ms;
       return ShouldPromoteDex(method, method.stats.invocations + 1);
     }
@@ -777,7 +782,7 @@ struct Runtime {
   std::optional<std::vector<SuspendedFrame>> CaptureSuspendedFrames(const LoopDispatch& dispatch,
       bool allow_monitors, size_t native_frames, bool budget_preemption = false);
   void TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
-                              bool waiting, size_t native_frames);
+                              bool waiting, size_t native_frames, Object* dependency = nullptr);
   void TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
@@ -794,6 +799,10 @@ struct Runtime {
   bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
   bool ShouldPromoteDex(const Method& method, uint64_t invocations) const;
   void PromoteDexWasm(Method& method, bool immediate = true);
+  bool DeferDexWasmFlush() const {
+    using Clock = std::chrono::steady_clock;
+    return foreground_jit_deadline != Clock::time_point::max() && Clock::now() >= foreground_jit_deadline;
+  }
   void FlushDexWasm();
   void GrowDexWasmFrames();
   Value InvokeDexWasm(Method& method, Object* receiver, std::span<const Value> args);
@@ -803,6 +812,7 @@ struct Runtime {
   bool jit_managed_exception = false;
   uint32_t jit_dispatch_slot = 0;
   double jit_compile_limit_ms = std::numeric_limits<double>::infinity();
+  std::chrono::steady_clock::time_point foreground_jit_deadline = std::chrono::steady_clock::time_point::max();
   uint32_t jit_throw_pc = 0;
   std::vector<Method*> jit_pending;
   std::unique_ptr<std::byte[]> jit_frame_storage;
@@ -828,6 +838,7 @@ struct Runtime {
     std::chrono::steady_clock::time_point deadline;
     uint32_t depth;
     bool ready = false;
+    Object* dependency = nullptr;
   };
   std::optional<SuspendedMainDispatch> suspended_main_dispatch;
   bool unwinding_main_wait = false;

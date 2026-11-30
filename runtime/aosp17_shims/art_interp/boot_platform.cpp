@@ -1649,7 +1649,8 @@ const Field& InstallThread(Runtime& vm) {
             : max_delay;
         const auto deadline = now + delay;
 #ifdef __EMSCRIPTEN__
-        if (vm.options.browser_worker_scheduling) vm.TrySuspendMainDispatch(nullptr, deadline, true, 1);
+        if (vm.options.browser_worker_scheduling)
+          vm.TrySuspendMainDispatch(nullptr, deadline, true, 1, owner);
 #endif
         if (owner) {
           const auto dependency = std::ranges::find(vm.workers, owner, &Runtime::Worker::thread);

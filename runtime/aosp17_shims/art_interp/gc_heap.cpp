@@ -107,6 +107,7 @@ Object* GcHeap::TryAllocate(Runtime& runtime, Class& cls) noexcept {
 Object* GcHeap::AllocateFromFreeList(Class& cls) {
   Object* object = free_;
   object->ResizeFields(cls.instance_slots);
+  allocated_.push_back(object);
   free_ = object->next_free;
   object->next_free = nullptr;
   object->type = &cls;
@@ -116,12 +117,19 @@ Object* GcHeap::AllocateFromFreeList(Class& cls) {
 }
 
 GcStats GcHeap::Collect(Runtime& runtime) {
-  worklist_.reserve(stats_.live);
   const auto mark = [&](Object* object) {
     if (!object) return;
     if (!object->type) throw std::logic_error("Dangling managed reference during GC");
     if (object->marked) return;
     object->marked = true;
+    if (object->weak_referent) weak_references_.push_back(object);
+    const auto& type = *object->type;
+    if (type.IsArray()) {
+      if (type.IsPrimitiveArray() || !object->ArrayLength()) return;
+    } else if (type.reference_slots.empty() && object->native_values.empty() && !object->payload.ref() &&
+               !object->weak_queue && !object->table) {
+      return;
+    }
     worklist_.push_back(object);
   };
 
@@ -150,6 +158,7 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   if (const auto& wait = runtime.suspended_main_dispatch) {
     mark(wait->thread);
     mark(wait->monitor);
+    mark(wait->dependency);
     for (const auto& frame : wait->frames) {
       for (Value value : frame.slots) mark(value.ref());
       for (Value monitor : frame.monitors) mark(monitor.ref());
@@ -171,15 +180,14 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   runtime.linker.VisitRoots(mark);
   runtime.jni->VisitRoots(mark);
   mark(runtime.exception);
-  for (size_t i = 0; i < worklist_.size(); ++i) {
-    const Object* object = worklist_[i];
+  while (!worklist_.empty()) {
+    const Object* object = worklist_.back();
+    worklist_.pop_back();
     if (object->type->IsArray()) {
-      if (!object->type->IsPrimitiveArray()) {
-        for (auto* element : object->ReferenceArray()) mark(element);
-      }
+      for (auto* element : object->ReferenceArray()) mark(element);
       continue;
     }
-    for (Value field : object->fields) mark(field.ref());
+    for (const auto slot : object->type->reference_slots) mark(object->fields[slot].ref());
     for (Value value : object->native_values) mark(value.ref());
     mark(object->payload.ref());
     mark(object->weak_queue);
@@ -188,12 +196,13 @@ GcStats GcHeap::Collect(Runtime& runtime) {
     }
   }
 
-  for (Object* object : worklist_) {
-    if (object->weak_referent && !object->weak_referent->marked) {
+  for (Object* object : weak_references_) {
+    if (!object->weak_referent->marked) {
       object->weak_referent = nullptr;
       runtime.EnqueueReference(*object);
     }
   }
+  weak_references_.clear();
   runtime.jni->SweepNativePeers();
   if (runtime.direct_arrays)
     std::erase_if(*runtime.direct_arrays, [](const auto& entry) { return !entry.first->marked; });
@@ -203,22 +212,20 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   std::erase_if(runtime.stream_sockets, [](const auto& entry) { return !entry.first->marked; });
   std::erase_if(runtime.regex_programs, [](const auto& entry) { return !entry.first->marked; });
   std::erase_if(runtime.interned, [](const auto& entry) { return !entry.second->marked; });
-  for (const auto& slab : slabs_) {
-    for (size_t i = 0; i < kSlabSize; ++i) {
-      Object& object = slab[i];
-      if (!object.type) continue;
-      if (object.marked) {
-        object.marked = false;
-        continue;
-      }
-      object = Object{};
-      object.next_free = free_;
-      free_ = &object;
-      --stats_.live;
-      ++stats_.reclaimed;
+  auto survivor = allocated_.begin();
+  for (Object* object : allocated_) {
+    if (object->marked) {
+      object->marked = false;
+      *survivor++ = object;
+      continue;
     }
+    *object = Object{};
+    object->next_free = free_;
+    free_ = object;
   }
-  worklist_.clear();
+  allocated_.erase(survivor, allocated_.end());
+  stats_.reclaimed += stats_.live - allocated_.size();
+  stats_.live = allocated_.size();
   ++stats_.collections;
   since_collection_ = 0;
   // Growth of the tenured live set should not force a full scan for every nursery-sized batch.

@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RecordingCanvas;
 import android.graphics.RectF;
 import android.util.AttributeSet;
 import android.util.TypedValue;
@@ -27,8 +28,10 @@ public final class TileView extends View {
     private VelocityTracker tracker;
     private float startX, pulse;
     private int startScroll, keyCount, motionEvents;
+    private int moveHistory;
     private boolean dragging;
     private String composed = "", committed = "";
+    private String inputTrace;
 
     public TileView(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -54,6 +57,9 @@ public final class TileView extends View {
     public boolean isFlinging() { return !scroller.isFinished(); }
     public int keyCount() { return keyCount; }
     public int motionEvents() { return motionEvents; }
+    public int moveHistory() { return moveHistory; }
+    public void beginInputTrace() { inputTrace = ""; }
+    public String inputTrace() { return inputTrace; }
     public String composed() { return composed; }
     public String committed() { return committed; }
 
@@ -65,6 +71,9 @@ public final class TileView extends View {
     }
 
     @Override protected void onDraw(Canvas canvas) {
+        if (canvas.isHardwareAccelerated() && !(canvas instanceof RecordingCanvas)) {
+            throw new AssertionError("A hardware window canvas must support RecordingCanvas drawing");
+        }
         int save = canvas.save();
         try {
             canvas.clipRect(getScrollX(), 0, getScrollX() + getWidth(), getHeight());
@@ -91,6 +100,8 @@ public final class TileView extends View {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         motionEvents++;
+        if (inputTrace != null)
+            inputTrace += "T" + event.getActionMasked() + "/" + event.getHistorySize() + " ";
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 if (event.getDeviceId() != 0 || event.getDevice() != null) {
@@ -105,6 +116,7 @@ public final class TileView extends View {
                 return super.onTouchEvent(event);
             case MotionEvent.ACTION_MOVE:
                 if (tracker == null) return false;
+                moveHistory = event.getHistorySize();
                 tracker.addMovement(event);
                 float distance = startX - event.getX();
                 if (Math.abs(distance) > slop) dragging = true;
@@ -134,11 +146,21 @@ public final class TileView extends View {
     }
 
     @Override public boolean onKeyDown(int code, KeyEvent event) {
+        if (inputTrace != null) inputTrace += "K ";
         if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { keyCount++; return true; }
         return super.onKeyDown(code, event);
     }
 
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        if (inputTrace == null || event.getActionMasked() != MotionEvent.ACTION_SCROLL)
+            return super.onGenericMotionEvent(event);
+        inputTrace += "S" + (int) event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                + "/" + (int) event.getAxisValue(MotionEvent.AXIS_VSCROLL) + " ";
+        return true;
+    }
+
     @Override public boolean onImeText(CharSequence text, boolean composing) {
+        if (inputTrace != null) inputTrace += "I ";
         if (composing) composed = text.toString();
         else committed = text.toString();
         return true;
