@@ -139,6 +139,8 @@ export class ForegroundActivityAbi {
 
   pumpWorkers() { return this.#check('pump_workers', this.#call('pump_workers')); }
 
+  queueFrame(timestamp) { this.module._wa_system_app_queue_frame?.(frameTimeNs(timestamp)); }
+
   async tickAsync(timestamp) {
     if (!this.module._wa_system_app_tick_async) return this.tick(timestamp);
     const status = await this.#call('tick_async', frameTimeNs(timestamp));

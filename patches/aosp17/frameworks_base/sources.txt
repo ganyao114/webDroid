@@ -674,6 +674,7 @@ frameworks/base/media/java/android/media/MediaFormat.java
 frameworks/base/core/java/android/util/Range.java
 frameworks/base/core/java/android/util/Rational.java
 frameworks/base/core/java/android/util/Size.java
+frameworks/base/core/java/android/util/SizeF.java
 frameworks/base/media/java/android/media/NativeRoutingEventHandlerDelegate.java
 frameworks/base/media/java/android/media/PlaybackParams.java
 frameworks/base/media/java/android/media/PlayerBase.java

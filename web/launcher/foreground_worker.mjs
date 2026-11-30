@@ -241,6 +241,7 @@ serveWorker({
           if (performance.now() - lastTick < frameInterval / 2) return;
           pendingTick = true;
           if (!guestWork) runTick();
+          else abi.queueFrame(Math.max(0, performance.now() - startedAt));
         },
         onPresented(packet, planeOrder, output, usedOutputs) {
           if (!state) return;

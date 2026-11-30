@@ -837,6 +837,10 @@ struct Session {
     bool framework_loaded = false, fallback_loaded = false, boot_attempted = false, booted = false;
     bool natives_registered = false, process_exited = false;
     bool worker_pump = false;
+#ifdef __EMSCRIPTEN__
+    std::optional<uint64_t> pending_browser_frame;
+    int32_t waiting_worker_frame_error = WA_OK;
+#endif
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
 
@@ -1364,9 +1368,32 @@ extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_tick_async(uint64_t frame_
     return TickForeground(frame_time_ns, true);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void wa_system_app_queue_frame(uint64_t frame_time_ns) {
+    if (session && session->booted && !session->finishing) session->pending_browser_frame = frame_time_ns;
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_pump_workers_async() {
     const wa::dbt::BrowserEventLoopTurn turn;
-    return wa_system_app_pump_workers();
+    if (!session || !session->booted) return wa_system_app_pump_workers();
+    auto& s = *session;
+    struct Reset {
+        Session& session;
+        ~Reset() {
+            session.vm.SetWaitingWorkerFramePump({}, {});
+            session.pending_browser_frame.reset();
+            session.waiting_worker_frame_error = WA_OK;
+        }
+    } reset{s};
+    s.vm.SetWaitingWorkerFramePump(
+        [&s] { return s.pending_browser_frame && *s.pending_browser_frame > s.last_time &&
+                      !s.finishing && s.waiting_worker_frame_error == WA_OK; },
+        [&s] {
+            const auto time = *std::exchange(s.pending_browser_frame, std::nullopt);
+            const auto status = TickForeground(time, true);
+            if (status != WA_OK && status != WA_ERR_BUSY) s.waiting_worker_frame_error = status;
+        });
+    const auto delay = wa_system_app_pump_workers();
+    return s.waiting_worker_frame_error == WA_OK ? delay : s.waiting_worker_frame_error;
 }
 #endif
 

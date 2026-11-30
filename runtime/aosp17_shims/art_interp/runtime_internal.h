@@ -795,6 +795,10 @@ struct Runtime {
     return bounded;
   }
 #ifdef __EMSCRIPTEN__
+  std::function<bool()> waiting_worker_frame_pending;
+  std::function<void()> waiting_worker_frame_draw;
+  bool drawing_waiting_worker_frame = false;
+  void DrawWhileWorkerWaits();
   void CheckpointNativeProgress();
   bool UsesDexWasmJit() const { return inline_caches && (options.wasm_jit || options.wasm_leaf_jit); }
   bool ShouldPromoteDex(const Method& method, uint64_t invocations) const;

@@ -234,6 +234,7 @@ class Vm {
   Tier1Stats GetTier1Stats() const;
 #ifdef __EMSCRIPTEN__
   void SetDexWasmCompileBudget(std::optional<std::chrono::microseconds> budget);
+  void SetWaitingWorkerFramePump(std::function<bool()> pending, std::function<void()> draw);
 #endif
   std::string DexLocation(std::string_view descriptor) const;
   void RegisterResourceNatives();

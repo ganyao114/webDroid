@@ -439,11 +439,51 @@ void Runtime::WaitUntil(std::chrono::steady_clock::time_point until,
 #ifdef __EMSCRIPTEN__
   if (network_signal) {
     guest_native->WaitForBrowserNetwork(*network_signal, until);
+    DrawWhileWorkerWaits();
     return;
   }
 #endif
   if (until > std::chrono::steady_clock::now()) std::this_thread::sleep_until(until);
 }
+
+#ifdef __EMSCRIPTEN__
+void Runtime::DrawWhileWorkerWaits() {
+  // A managed worker parked in a JNI upcall cannot unwind its native caller.
+  // Keep that stack live while servicing a pending frame on the main thread.
+  if (!active_worker || attached_native_callbacks || foreground_message_deadline ||
+      drawing_waiting_worker_frame || !waiting_worker_frame_pending || !waiting_worker_frame_pending()) return;
+  auto& current = current_thread_field->value;
+  const auto main = linker.FindField(*current_thread_field->owner, "mainThread", "Ljava/lang/Thread;", true).value;
+  RootScope roots(*this, {}, current.ref());
+  using Clock = std::chrono::steady_clock;
+  struct Restore {
+    Runtime& vm;
+    Value& current;
+    Value thread;
+    Object* exception;
+    Worker* worker;
+    const LoopDispatch* dispatch;
+    const Value* permit;
+    Clock::time_point deadline;
+    unsigned checkpoints;
+    ~Restore() {
+      current = thread;
+      vm.exception = exception;
+      vm.active_worker = worker;
+      vm.worker_dispatch = dispatch;
+      vm.worker_park_permit = permit;
+      vm.worker_deadline = deadline;
+      vm.worker_checkpoints = checkpoints;
+      vm.drawing_waiting_worker_frame = false;
+    }
+  } restore{*this, current, std::exchange(current, main), roots.Hold(std::exchange(exception, nullptr)),
+            std::exchange(active_worker, nullptr), std::exchange(worker_dispatch, nullptr),
+            std::exchange(worker_park_permit, nullptr), std::exchange(worker_deadline, Clock::time_point::max()),
+            std::exchange(worker_checkpoints, 0)};
+  drawing_waiting_worker_frame = true;
+  waiting_worker_frame_draw();
+}
+#endif
 
 void Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                                Object* acquire, size_t native_frames, bool parked) {
@@ -627,7 +667,11 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
         std::erase_if(vm.workers, [](const Worker& worker) { return worker.finished; });
       }
     }
-  } sweep{*this, !active_worker};
+  } sweep{*this, !active_worker
+#ifdef __EMSCRIPTEN__
+      && !drawing_waiting_worker_frame
+#endif
+  };
   // Keep a shared cursor without reordering the list under nested scheduler turns.
   auto first = bounded && next_worker != workers.end() ? next_worker : workers.begin();
   // Threads started by a callback become eligible on the next scheduler turn.
@@ -1238,6 +1282,13 @@ std::vector<std::string> Runtime::ExceptionStackTrace() const {
 }
 
 Vm::Vm(Options options) : runtime_(std::make_unique<Runtime>(std::move(options))) {}
+
+#ifdef __EMSCRIPTEN__
+void Vm::SetWaitingWorkerFramePump(std::function<bool()> pending, std::function<void()> draw) {
+  runtime_->waiting_worker_frame_pending = std::move(pending);
+  runtime_->waiting_worker_frame_draw = std::move(draw);
+}
+#endif
 Vm::~Vm() = default;
 
 void Vm::LoadDexFile(const std::string& path) {
