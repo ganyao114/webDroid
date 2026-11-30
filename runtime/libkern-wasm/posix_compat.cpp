@@ -74,7 +74,7 @@ template <typename T> T nativeResult(T result) {
 }
 #endif
 
-enum class Kind { File, Pipe, Event, Epoll };
+enum class Kind { File, Pipe, Event, Epoll, Virtual };
 
 struct OpenFile;
 int32_t closeBacking(const OpenFile& file);
@@ -108,7 +108,6 @@ struct Descriptor {
 };
 
 constinit FutexMutex descriptor_mutex;
-constinit uint32_t pipe_epoch = 0;
 constinit std::optional<std::map<int32_t, Descriptor>> descriptor_table;
 
 using ThreadName = std::array<char, 16>;
@@ -124,20 +123,14 @@ auto& descriptors() {
     return *descriptor_table;
 }
 
-void signalPipe() {
-    atomic(pipe_epoch).fetch_add(1, std::memory_order_release);
-    wa_futex_wake(&pipe_epoch, UINT32_MAX);
-}
-
 int32_t closeBacking(const OpenFile& file) {
-    const int32_t status = wa_vfs_close(file.raw);
+    const int32_t status = file.kind == Kind::File ? wa_vfs_close(file.raw) : event_close(file.raw);
     if (file.kind != Kind::File) {
         std::lock_guard lock(descriptor_mutex);
         const auto it = descriptors().find(file.raw);
         if (it != descriptors().end() && !it->second.file) {
             descriptors().erase(it);
         }
-        signalPipe();
     }
     return status;
 }
@@ -145,15 +138,13 @@ int32_t closeBacking(const OpenFile& file) {
 #if defined(__EMSCRIPTEN__)
 int32_t freeDescriptorLocked(int32_t minimum) {
     int32_t fd = std::max(3, minimum);
-    for (;;) {
-        if (!is_event_fd(fd) && !descriptors().contains(fd)) {
+    while (!is_event_fd(fd)) {
+        if (!descriptors().contains(fd)) {
             return fd;
-        }
-        if (fd == INT32_MAX) {
-            return kEmFile;
         }
         ++fd;
     }
+    return kEmFile;
 }
 #endif
 
@@ -208,11 +199,8 @@ int64_t transfer(int32_t fd, const std::shared_ptr<OpenFile>& file, void* buffer
     auto io = [&](void* data, size_t length) {
         return write ? wa_vfs_write(raw, data, length) : wa_vfs_read(raw, data, length);
     };
-    if (!file || file->kind == Kind::Epoll) {
-        return io(buffer, count);
-    }
 #if defined(__EMSCRIPTEN__)
-    if (file->kind == Kind::File) {
+    if (file && file->kind == Kind::File) {
         std::lock_guard lock(file->cursor_mutex);
         int64_t position = file->position;
         if (write && (file->flags.load(std::memory_order_relaxed) & WA_O_APPEND)) {
@@ -237,29 +225,7 @@ int64_t transfer(int32_t fd, const std::shared_ptr<OpenFile>& file, void* buffer
         return done;
     }
 #endif
-    size_t done = 0;
-    for (;;) {
-        const uint32_t observed = atomic(pipe_epoch).load(std::memory_order_acquire);
-        auto* data = static_cast<uint8_t*>(buffer);
-        const int64_t result = io(done ? data + done : data, count - done);
-        if (result > 0) {
-            signalPipe();
-        }
-        const bool nonblock = file->flags.load(std::memory_order_relaxed) & kNonblock;
-        if (result != WA_ERR_AGAIN || nonblock) {
-            if (result <= 0) {
-                return done ? static_cast<int64_t>(done) : result;
-            }
-            done += static_cast<size_t>(result);
-            if (!write || file->kind != Kind::Pipe || done == count || nonblock) {
-                return done;
-            }
-            continue;
-        }
-        // The original wa_vfs_* API can also signal a pipe. Its independent
-        // wait queue is checked again even if it didn't advance this epoch.
-        wa_futex_wait(&pipe_epoch, observed, 10'000'000);
-    }
+    return io(buffer, count);
 }
 
 #if !defined(__EMSCRIPTEN__)
@@ -323,6 +289,21 @@ int32_t duplicateLocked(const Descriptor& original, int32_t minimum, bool cloexe
     }
     ++original.file->descriptors;
     return fd;
+}
+
+int32_t adoptVirtualLocked(int32_t fd) try {
+    if (descriptors().contains(fd) || !is_event_fd(fd)) {
+        return WA_OK;
+    }
+    uint32_t flags;
+    if (const auto status = event_get_flags(fd, flags); status != WA_OK) {
+        return status;
+    }
+    auto file = std::make_shared<OpenFile>(fd, Kind::Virtual, flags & (3 | kStatusFlags));
+    descriptors().emplace(fd, Descriptor{std::move(file), (flags & kCloexec) ? 1 : 0});
+    return WA_OK;
+} catch (const std::bad_alloc&) {
+    return WA_ERR_NOMEM;
 }
 
 struct Time {
@@ -550,23 +531,26 @@ int32_t close(int32_t fd) {
             if (file->kind == Kind::File || fd != file->raw) {
                 descriptors().erase(it);
             }
+#if !defined(__EMSCRIPTEN__)
+            if (fd != file->raw) {
+                ::close(fd);
+            }
+#endif
             last = --file->descriptors == 0;
             file->close_on_release = last;
         }
     }
     if (!file) {
+        if (is_event_fd(fd)) {
+            return event_close(fd);
+        }
 #if defined(__EMSCRIPTEN__)
-        if (fd > 2 && !is_event_fd(fd)) {
+        if (fd > 2) {
             return WA_ERR_BADF;
         }
 #endif
         return wa_vfs_close(fd);
     }
-#if !defined(__EMSCRIPTEN__)
-    if (fd != file->raw) {
-        ::close(fd);
-    }
-#endif
     int32_t status = WA_OK;
     if (last && file.use_count() == 1) {
         file->close_on_release = false;
@@ -580,7 +564,7 @@ int32_t pipe(int32_t* output, uint32_t flags) {
         return WA_ERR_FAULT;
     }
     int32_t ends[2];
-    const int32_t status = pipe2(ends, flags | kNonblock);
+    const int32_t status = pipe2(ends, flags);
     if (status != WA_OK) {
         return status;
     }
@@ -600,7 +584,7 @@ int32_t pipe(int32_t* output, uint32_t flags) {
 }
 
 int32_t eventfd(uint32_t value, uint32_t flags) {
-    return remember(wa_eventfd(value, flags | kNonblock), Kind::Event, (flags & ~1u) | WA_O_RDWR);
+    return remember(wa_eventfd(value, flags), Kind::Event, (flags & ~1u) | WA_O_RDWR);
 }
 
 int32_t epoll_create(uint32_t flags) {
@@ -626,6 +610,9 @@ int64_t positioned_io(int32_t fd, void* buffer, size_t count, int64_t offset, bo
 
 int64_t fcntl(int32_t fd, int32_t command, int32_t argument) {
     std::lock_guard lock(descriptor_mutex);
+    if (const auto status = adoptVirtualLocked(fd); status != WA_OK) {
+        return status;
+    }
     const auto it = descriptors().find(fd);
     if (it == descriptors().end()) {
 #if defined(__EMSCRIPTEN__)
@@ -650,16 +637,89 @@ int64_t fcntl(int32_t fd, int32_t command, int32_t argument) {
     case 3:
         return descriptor.file->flags.load(std::memory_order_relaxed);
     case 4: {
+        if (descriptor.file->kind != Kind::File) {
+            const auto status = event_set_nonblock(descriptor.file->raw, argument & kNonblock);
+            if (status != WA_OK) {
+                return status;
+            }
+        }
         auto& flags = descriptor.file->flags;
         flags.store((flags.load(std::memory_order_relaxed) & ~kStatusFlags) |
                         (argument & kStatusFlags),
                     std::memory_order_relaxed);
-        signalPipe();
         return WA_OK;
     }
     default:
         return WA_ERR_INVALID;
     }
+}
+
+int32_t dup_to(int32_t fd, int32_t target, uint32_t flags, bool allow_equal) try {
+    if (flags & ~kCloexec || (fd == target && !allow_equal)) {
+        return WA_ERR_INVALID;
+    }
+    if (target < 0 || (fd != target && is_event_fd(target))) {
+        return WA_ERR_BADF;
+    }
+
+    // Release a replaced backing file after leaving the descriptor table lock.
+    std::shared_ptr<OpenFile> replaced;
+    std::lock_guard lock(descriptor_mutex);
+    if (const auto status = adoptVirtualLocked(fd); status != WA_OK) {
+        return status;
+    }
+    const auto source = descriptors().find(fd);
+    if (source != descriptors().end() && !source->second.file) {
+        return WA_ERR_BADF;
+    }
+    auto file = source != descriptors().end() ? source->second.file : nullptr;
+    if (!file) {
+#if defined(__EMSCRIPTEN__)
+        return WA_ERR_BADF;
+#else
+        const auto result = nativeResult(::dup2(fd, target));
+        if (result < 0 || fd == target) {
+            return result;
+        }
+        if (flags & kCloexec) {
+            ::fcntl(target, F_SETFD, FD_CLOEXEC);
+        }
+        const auto previous = descriptors().find(target);
+        if (previous != descriptors().end()) {
+            replaced = std::move(previous->second.file);
+            descriptors().erase(previous);
+        }
+#endif
+    } else if (fd == target) {
+        return target;
+    } else {
+        const auto [previous, inserted] = descriptors().try_emplace(target);
+#if !defined(__EMSCRIPTEN__)
+        const int32_t placeholder = fd == file->raw
+                                        ? nativeResult(::open("/dev/null", O_RDONLY | O_CLOEXEC))
+                                        : fd;
+        const int32_t status = placeholder < 0 ? placeholder : nativeResult(::dup2(placeholder, target));
+        if (placeholder >= 0 && fd == file->raw && placeholder != target) {
+            ::close(placeholder);
+        }
+        if (status < 0) {
+            if (inserted) {
+                descriptors().erase(previous);
+            }
+            return status;
+        }
+        ::fcntl(target, F_SETFD, FD_CLOEXEC);
+#endif
+        replaced = std::move(previous->second.file);
+        previous->second = {file, (flags & kCloexec) ? 1 : 0};
+        ++file->descriptors;
+    }
+    if (replaced) {
+        replaced->close_on_release = --replaced->descriptors == 0;
+    }
+    return target;
+} catch (const std::bad_alloc&) {
+    return WA_ERR_NOMEM;
 }
 
 int64_t lseek(int32_t fd, int64_t offset, int32_t whence) {

@@ -10,7 +10,6 @@ extern "C" {
 // shared by both SwiftVM DBT and ART CodeGeneratorWasm.
 
 #define WA_JIT_REGISTRY_MAGIC 0x57414A52u  // 'WAJR'
-#define WA_JIT_MAX_SLOTS 65536u
 
 typedef enum wa_jit_engine_kind {
     WA_JIT_ENGINE_SWIFTVM_ARM32 = 1,
@@ -45,8 +44,16 @@ typedef struct wa_jit_registry_header {
     uint32_t idb_cache_misses;   // Atomic counter
 } wa_jit_registry_header_t;
 
-// Initialize a shared registry region inside SharedArrayBuffer.
+// Initialize a zeroed, aligned shared region. The public header stays at its
+// start. Slots are addressed through the API and returned in the layout above.
 int32_t wa_jit_registry_init(void* shared_mem, size_t bytes);
+
+// The indexed layout has space for the chunk index and extra unit buckets.
+// Either layout may be shared by workers at different virtual addresses.
+size_t wa_jit_registry_indexed_bytes(uint32_t capacity);
+int32_t wa_jit_registry_init_indexed(void* shared_mem, size_t bytes);
+void* wa_jit_registry_create(uint32_t capacity);
+void wa_jit_registry_destroy(void* registry);
 
 // Lookup or allocate a slot for unit_key; returns table_slot (>= 0) or negative status.
 int32_t wa_jit_registry_lookup(const void* shared_mem, uint64_t unit_key,
@@ -54,6 +61,16 @@ int32_t wa_jit_registry_lookup(const void* shared_mem, uint64_t unit_key,
 int32_t wa_jit_registry_reserve(void* shared_mem, uint64_t unit_key, uint64_t code_hash);
 int32_t wa_jit_registry_publish(void* shared_mem, uint32_t table_slot, uint32_t chunk_id,
                                 uint32_t export_idx);
+
+typedef struct wa_jit_chunk_binding {
+    uint32_t table_slot;
+    uint32_t export_idx;
+} wa_jit_chunk_binding_t;
+
+// A retry can repeat any bindings already published with the same values.
+int32_t wa_jit_registry_publish_chunk(void* shared_mem, uint32_t chunk_id,
+                                      const wa_jit_chunk_binding_t* bindings, size_t count);
+int32_t wa_jit_registry_stats(const void* shared_mem, wa_jit_registry_header_t* out_header);
 
 #ifdef __cplusplus
 }  // extern "C"

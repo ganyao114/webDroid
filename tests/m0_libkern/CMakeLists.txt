@@ -23,6 +23,8 @@ if(EMSCRIPTEN)
         wa_vfs_open wa_vfs_read wa_vfs_write wa_vfs_pread wa_vfs_pwrite wa_vfs_ftruncate
         wa_vfs_fsync wa_vfs_fstat wa_vfs_flock wa_vfs_close
         wa_jit_registry_init wa_jit_registry_lookup wa_jit_registry_reserve wa_jit_registry_publish
+        wa_jit_registry_indexed_bytes wa_jit_registry_init_indexed
+        wa_kern_set_ui_thread wa_kern_is_ui_thread
     )
         target_link_options(m0_selftest PRIVATE "-Wl,--export=${symbol}")
     endforeach()

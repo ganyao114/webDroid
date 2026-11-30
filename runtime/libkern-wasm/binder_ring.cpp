@@ -140,6 +140,9 @@ extern "C" int32_t wa_binder_ring_attach(void* base, size_t bytes) {
         return WA_OK;
     }
     while (observed == kInitializing) {
+        if (wa_kern_is_ui_thread()) {
+            return WA_ERR_AGAIN;
+        }
         wa_futex_wait(&ring.magic, kInitializing, -1);
         observed = magic.load(std::memory_order_acquire);
     }
@@ -229,6 +232,9 @@ extern "C" int32_t wa_binder_ring_claim(void* base, wa_pid_t dst, uint32_t max_p
         const int64_t remaining = deadline.remaining();
         if (!remaining) {
             return timeout_ms == 0 ? WA_ERR_AGAIN : WA_ERR_TIMEDOUT;
+        }
+        if (wa_kern_is_ui_thread()) {
+            return WA_ERR_AGAIN;
         }
         wa_futex_wait(&ring->readable, readable, remaining);
     }

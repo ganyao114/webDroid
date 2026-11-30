@@ -1,4 +1,28 @@
-import { JIT_ENTRY_BYTES, JIT_HEADER_BYTES, JIT_MAX_SLOTS, REGION_BASE } from './wasm_runtime.mjs';
+import { JIT_ENTRY_BYTES, JIT_HEADER_BYTES, REGION_BASE } from './wasm_runtime.mjs';
+
+function slotStates(memory) {
+  const base = REGION_BASE + JIT_HEADER_BYTES;
+  const compact = new Uint32Array(memory.buffer, base);
+  const marker = Atomics.load(compact, 7);
+  // The layout tags and link bits are defined in libkern's jit_registry.cpp.
+  if (marker & 0x80000000) {
+    const buckets = new BigUint64Array(memory.buffer, base + JIT_ENTRY_BYTES);
+    const link = index => Atomics.load(buckets, index * 5 + 4);
+    const ready = 1n << 60n;
+    return slot => {
+      const index = Number(link(slot) & (ready - 1n));
+      return index ? (link(index - 1) & ready ? 2 : 1) : 0;
+    };
+  }
+  const link = index => Atomics.load(compact, index * JIT_ENTRY_BYTES / 4 + 7);
+  if (marker & 0x20000000) {
+    return slot => {
+      const index = link(slot) & 0x0fffffff;
+      return index ? (link(index - 1) & 0x10000000 ? 2 : 1) : 0;
+    };
+  }
+  return link;
+}
 
 // The two functions are (slot, arg) -> call_indirect(arg, slot) and
 // (arg) -> tier0(arg). Both operate on the worker-local funcref table.
@@ -28,19 +52,20 @@ export class LocalJitTable {
   #activeSlot;
 
   constructor(module, port, registryMemory, tier0, imports) {
-    this.table = new WebAssembly.Table({ element: 'anyfunc', initial: 0, maximum: JIT_MAX_SLOTS });
+    const header = new Uint32Array(registryMemory.buffer, REGION_BASE, JIT_HEADER_BYTES / 4);
+    this.capacity = Atomics.load(header, 2);
+    this.table = new WebAssembly.Table({ element: 'anyfunc', initial: 0, maximum: this.capacity });
     this.dispatch = new WebAssembly.Instance(module, {
       jit: { table: this.table, tier0: value => tier0(this.#activeSlot, value) },
     }).exports;
     this.port = port;
     this.imports = imports;
-    this.entries = new Int32Array(registryMemory.buffer, REGION_BASE + JIT_HEADER_BYTES,
-      JIT_MAX_SLOTS * JIT_ENTRY_BYTES / 4);
+    this.sharedState = slotStates(registryMemory);
     port.onmessage = ({ data }) => this.#install(data);
   }
 
   #ensureSlot(slot) {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= JIT_MAX_SLOTS) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this.capacity) {
       throw new RangeError(`Invalid JIT table slot ${slot}`);
     }
     if (slot >= this.table.length) {
@@ -77,7 +102,7 @@ export class LocalJitTable {
   invoke(slot, value) {
     this.#ensureSlot(slot);
     const ready = this.#installed.has(slot);
-    const sharedState = Atomics.load(this.entries, slot * JIT_ENTRY_BYTES / 4 + 7);
+    const sharedState = this.sharedState(slot);
     if (!ready && sharedState === 2 && !this.#requested.has(slot)) {
       this.#requested.add(slot);
       this.port.postMessage({ type: 'sync', slot });

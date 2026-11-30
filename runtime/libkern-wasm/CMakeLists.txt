@@ -3,6 +3,8 @@ project(wa_libkern LANGUAGES CXX)
 
 add_library(wa_libkern STATIC
     futex.cpp
+    sync.cpp
+    fd_table.cpp
     epoll.cpp
     binder_ring.cpp
     vfs_opfs.cpp

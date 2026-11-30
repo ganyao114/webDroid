@@ -1,6 +1,6 @@
 import { BrowserRuntime } from '../../web/shell/runtime.mjs';
 import { BINDER_MAGIC } from '../../web/workers/binder_transport.mjs';
-import { REGION_BASE } from '../../web/workers/wasm_runtime.mjs';
+import { instantiateKernel, REGION_BASE, sharedMemory } from '../../web/workers/wasm_runtime.mjs';
 
 const moduleUrl = new URL('/build/m0_selftest.wasm', location.href);
 const workerUrl = new URL('./m0_worker.mjs', import.meta.url);
@@ -70,8 +70,25 @@ async function futex(proc) {
   ]);
   expect(increments === 20_000, `Incorrect shared count ${increments}`);
   expect(lockWaits > 0 && conditionWakes > 0, 'Both the lock and barrier must use futex waits');
+
+  await proc.call(0, 'wa_kern_set_ui_thread', 1);
+  expect(await proc.call(1, 'wa_kern_is_ui_thread') === 0, 'UI role leaked across workers');
+  expect(await proc.call(0, 'm0_ui_guard') === 0, 'The UI worker did not use the cooperative path');
+  await proc.call(0, 'wa_kern_set_ui_thread', 0);
+  const uiModuleUrl = new URL(moduleUrl);
+  uiModuleUrl.searchParams.set('test', 'ui-futex');
+  const module = await WebAssembly.compileStreaming(fetch(uiModuleUrl));
+  const foreground = instantiateKernel(module, sharedMemory(), 0);
+  foreground.wa_kern_set_ui_thread(1);
+  expect(foreground.m0_ui_guard() === 0, 'The main browser thread attempted an atomic wait');
+
+  expect(await proc.call(0, 'm0_sync_setup') === 0, 'Could not initialize synchronization objects');
+  const sync = await Promise.all(proc.identities.map((_, i) => proc.call(i, 'm0_sync_stress', i)));
+  expect(sync.every(result => result === 96), `Synchronization workers returned ${sync}`);
+  const synchronized = await proc.call(0, 'm0_sync_finish');
+  expect(synchronized === 384, `Incorrect synchronized count ${synchronized}`);
   return { workers: iterations.length, increments, lock_waits: lockWaits,
-    condition_wakes: conditionWakes, lost_wakeups: 0 };
+    condition_wakes: conditionWakes, lost_wakeups: 0, synchronized, ui_guard: true };
 }
 
 async function epoll(proc) {
@@ -85,7 +102,20 @@ async function epoll(proc) {
   expect(written === 16, `Incorrect eventfd and pipe write counts (${written})`);
   expect(waitMs >= 25, 'The epoll waiter must block before delivery');
   expect(await proc.call(0, 'm0_epoll_close') === 0, 'Could not close epoll descriptors');
-  return { wait_ms: waitMs, events: [1, 1], eventfd_value: 37, pipe_hex: '4d30207069706500' };
+
+  expect(await proc.call(0, 'm0_fd_scale_setup') === 0, 'Could not create the scale-test epoll');
+  const allocated = await Promise.all(proc.identities.map((_, i) => proc.call(i, 'm0_fd_scale_open', i)));
+  expect(allocated.every(count => count === 175), `FD allocation workers returned ${allocated}`);
+  const watches = await proc.call(0, 'm0_fd_scale_finish');
+  expect(watches === 528, `Incorrect count or tags for ${watches} watches`);
+  expect(await proc.call(0, 'm0_poll_sources_setup') === 0, 'Could not watch the timer or backend');
+  const sources = await Promise.all([
+    proc.call(0, 'm0_poll_sources_wait'), proc.call(1, 'm0_poll_sources_signal'),
+  ]);
+  expect(sources.every(result => result === 0), `Timer and external FD workers returned ${sources}`);
+  expect(await proc.call(0, 'm0_poll_sources_close') === 0, 'Could not close the extra poll sources');
+  return { wait_ms: waitMs, events: [1, 1], eventfd_value: 37, pipe_hex: '4d30207069706500',
+    descriptors: allocated.reduce((sum, count) => sum + count, 1), pipes: 68, epolls: 37, watches };
 }
 
 async function opfsWrite(a, b) {
@@ -179,6 +209,15 @@ async function jit(proc, reload) {
     tier0_calls: 4, idb_cache_hits: stats.idb_cache_hits, idb_cache_misses: stats.idb_cache_misses };
 }
 
+async function jitScale(proc) {
+  expect(await proc.call(0, 'm0_jit_scale_setup') === 0, 'Could not allocate the indexed JIT region');
+  const reservations = await Promise.all(proc.identities.map((_, i) => proc.call(i, 'm0_jit_scale_worker', i)));
+  expect(reservations.every(count => count === 1536), `JIT workers returned ${reservations}`);
+  const units = await proc.call(0, 'm0_jit_scale_finish');
+  expect(units === 6144, `Incorrect indexed publication results ${units}`);
+  return units;
+}
+
 function finish(result) {
   globalThis.__waM0Result = result;
   document.querySelector('#result').textContent = JSON.stringify(result, null, 2);
@@ -205,7 +244,9 @@ try {
     record(await measure('epoll_pipe_eventfd', () => epoll(a)));
     record(await measure('opfs_reload', () => opfsWrite(a, b)));
     record(await measure('binder_rpc', () => binder(a, b)));
-    record(await measure('jit_idb_reload', () => jit(b, false)));
+    record(await measure('jit_idb_reload', async () => ({
+      ...await jit(b, false), concurrent_units: await jitScale(a),
+    })));
     runtime.close();
     sessionStorage.setItem(runKey, JSON.stringify({ tests, pages, assertions,
       timeOrigin: performance.timeOrigin }));

@@ -57,7 +57,11 @@ export class JitCodeRegistry {
     this.memory = memory;
     this.words = header(memory);
     this.kernel = instantiateKernel(module, memory, 0);
-    checkStatus(this.kernel.wa_jit_registry_init(REGION_BASE, JIT_REGION_BYTES), 'JIT registry init');
+    const indexed = this.kernel.wa_jit_registry_init_indexed;
+    const slots = (JIT_REGION_BYTES - JIT_HEADER_BYTES) / JIT_ENTRY_BYTES;
+    const bytes = indexed ? this.kernel.wa_jit_registry_indexed_bytes(slots) : JIT_REGION_BYTES;
+    const init = indexed ?? this.kernel.wa_jit_registry_init;
+    checkStatus(init(REGION_BASE, bytes), 'JIT registry init');
   }
 
   attach(tid, port) {

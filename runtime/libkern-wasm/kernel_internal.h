@@ -1,8 +1,10 @@
 #pragma once
 
 #include "wasmandroid/libkern.h"
+#include "wasmandroid/libkern_sync.h"
 
 #include <atomic>
+#include <mutex>
 
 #if defined(__EMSCRIPTEN__)
 #define WA_IMPORT(name) __attribute__((import_module("wa"), import_name(#name)))
@@ -19,12 +21,16 @@ std::atomic_ref<T> atomic(T& word) {
 
 class FutexMutex {
 public:
-    void lock() {
-        auto state = atomic(state_);
+    bool try_lock() {
         uint32_t unlocked = 0;
-        if (state.compare_exchange_strong(unlocked, 1, std::memory_order_acquire)) {
+        return atomic(state_).compare_exchange_strong(unlocked, 1, std::memory_order_acquire);
+    }
+
+    void lock() {
+        if (try_lock()) {
             return;
         }
+        auto state = atomic(state_);
         while (state.exchange(2, std::memory_order_acquire) != 0) {
             wa_futex_wait(&state_, 2, -1);
         }
@@ -40,23 +46,52 @@ private:
     uint32_t state_ = 0;
 };
 
+inline bool lock_for_role(std::unique_lock<FutexMutex>& lock) {
+    if (wa_kern_is_ui_thread()) {
+        return lock.try_lock();
+    }
+    lock.lock();
+    return true;
+}
+
+constexpr size_t kStripeCount = 64;
+
+inline uint64_t hash_address(uint64_t key) {
+    key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    key = (key ^ (key >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return key ^ (key >> 31);
+}
+
 constexpr int64_t kNsPerSecond = 1'000'000'000;
 constexpr uint32_t kNonblock = 0x800;
 constexpr uint32_t kCloexec = 0x80000;
 
 int64_t clock_ns(int32_t linux_clock);
+void notify_ui(uint64_t address);
+
+inline int64_t deadline_ns(int64_t timeout_ns) {
+    if (timeout_ns < 0) {
+        return -1;
+    }
+    const int64_t now = clock_ns(1);
+    return timeout_ns > INT64_MAX - now ? INT64_MAX : now + timeout_ns;
+}
+
+inline int64_t remaining_ns(int64_t deadline) {
+    if (deadline < 0) {
+        return -1;
+    }
+    const int64_t now = clock_ns(1);
+    return deadline > now ? deadline - now : 0;
+}
 
 class Deadline {
 public:
     explicit Deadline(int32_t timeout_ms)
-        : end_(timeout_ms < 0 ? -1 : clock_ns(1) + int64_t{timeout_ms} * 1'000'000) {}
+        : end_(deadline_ns(int64_t{timeout_ms} * 1'000'000)) {}
 
     int64_t remaining() const {
-        if (end_ < 0) {
-            return -1;
-        }
-        const int64_t diff = end_ - clock_ns(1);
-        return diff > 0 ? diff : 0;
+        return remaining_ns(end_);
     }
 
 private:
@@ -64,10 +99,19 @@ private:
 };
 
 bool is_event_fd(int32_t fd);
+int32_t event_set_nonblock(int32_t fd, bool enabled);
+int32_t event_get_flags(int32_t fd, uint32_t& flags);
+int64_t event_positioned(int32_t fd, void* buf, size_t count, int64_t offset, bool write);
 int32_t vfs_openat(int32_t dirfd, const char* path, uint32_t flags, uint32_t mode);
 int32_t pipe2(int32_t pipefd[2], uint32_t flags);
 int64_t event_read(int32_t fd, void* buf, size_t count);
 int64_t event_write(int32_t fd, const void* buf, size_t count);
 int32_t event_close(int32_t fd);
+int32_t epoll_control(int32_t epfd, int32_t op, int32_t fd, int32_t backing_fd,
+                      const wa_epoll_event_t* event);
 
 }  // namespace wa
+
+namespace wa::posix {
+int32_t close(int32_t fd);
+}

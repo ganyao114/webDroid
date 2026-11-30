@@ -1,5 +1,6 @@
 #include "kernel_internal.h"
 #include "platform.h"
+#include "wasmandroid/libkern_fd.h"
 
 #include <algorithm>
 #include <bit>
@@ -27,6 +28,7 @@ int64_t io(int32_t fd, void* buffer, size_t count, bool write);
 int64_t positioned_io(int32_t fd, void* buffer, size_t count, int64_t offset, bool write);
 int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bool write);
 int64_t fcntl(int32_t fd, int32_t command, int32_t argument);
+int32_t dup_to(int32_t fd, int32_t target, uint32_t flags, bool allow_equal);
 int64_t lseek(int32_t fd, int64_t offset, int32_t whence);
 int32_t fstat(int32_t fd, void* out, bool arm32, bool wide);
 int32_t fstatat(int32_t dirfd, const char* path, void* out, int32_t flags, bool arm32, bool wide);
@@ -56,7 +58,7 @@ enum class Call {
     EpollCreate, EpollCreate1, EpollCtl, EpollWait, EpollPwait, EpollPwait2,
     EventFd, EventFd2, Pipe, Pipe2, ClockGettime, ClockGettime64, GetPid, GetTid,
     Nanosleep, Readv, Writev, Uname, Getrandom, Stat, Lstat, Fstat, Stat64, Lstat64, Fstat64,
-    FstatAt, Lseek, Llseek, Fcntl, Prctl, Brk, Mmap, Mmap2, Munmap, Mprotect,
+    FstatAt, Lseek, Llseek, Fcntl, Dup, Dup2, Dup3, Ioctl, Prctl, Brk, Mmap, Mmap2, Munmap, Mprotect,
 };
 
 Call arm32_call(uint32_t nr) {
@@ -66,9 +68,12 @@ Call arm32_call(uint32_t nr) {
     case 6: return Call::Close;
     case 19: return Call::Lseek;
     case 20: return Call::GetPid;
+    case 41: return Call::Dup;
     case 42: return Call::Pipe;
     case 45: return Call::Brk;
+    case 54: return Call::Ioctl;
     case 55: return Call::Fcntl;
+    case 63: return Call::Dup2;
     case 91: return Call::Munmap;
     case 106: return Call::Stat;
     case 107: return Call::Lstat;
@@ -99,6 +104,7 @@ Call arm32_call(uint32_t nr) {
     case 351: return Call::EventFd;
     case 356: return Call::EventFd2;
     case 357: return Call::EpollCreate1;
+    case 358: return Call::Dup3;
     case 359: return Call::Pipe2;
     case 384: return Call::Getrandom;
     case 403: return Call::ClockGettime64;
@@ -114,7 +120,10 @@ Call arm64_call(uint32_t nr) {
     case 20: return Call::EpollCreate1;
     case 21: return Call::EpollCtl;
     case 22: return Call::EpollPwait;
+    case 23: return Call::Dup;
+    case 24: return Call::Dup3;
     case 25: return Call::Fcntl;
+    case 29: return Call::Ioctl;
     case 56: return Call::OpenAt;
     case 57: return Call::Close;
     case 59: return Call::Pipe2;
@@ -329,6 +338,15 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
     }
     case Call::Fcntl:
         return posix::fcntl(fd, a1, a2);
+    case Call::Dup:
+        return posix::fcntl(fd, 0, 0);
+    case Call::Dup2:
+    case Call::Dup3:
+        return posix::dup_to(fd, a1, call == Call::Dup2 ? 0 : a2, call == Call::Dup2);
+    case Call::Ioctl: {
+        const auto raw = posix::underlying_fd(fd);
+        return wa::is_event_fd(raw) ? wa_kern_fd_ioctl(raw, a1, a2) : WA_ERR_NOSYS;
+    }
     case Call::Lseek: {
         const int64_t offset = arm32 ? static_cast<int32_t>(a1) : std::bit_cast<int64_t>(a1);
         const int64_t position = posix::lseek(fd, offset, a2);
@@ -366,8 +384,8 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
     case Call::EpollCreate1:
         return posix::epoll_create(a0);
     case Call::EpollCtl:
-        return wa_epoll_ctl(posix::underlying_fd(fd), a1, posix::underlying_fd(a2),
-                            pointer<const wa_epoll_event_t>(a3));
+        return wa::epoll_control(posix::underlying_fd(fd), a1, a2, posix::underlying_fd(a2),
+                                 pointer<const wa_epoll_event_t>(a3));
     case Call::EpollPwait2: {
         if (a4) {
             return WA_ERR_NOTSUP;

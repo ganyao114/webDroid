@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "wasmandroid/libkern.h"
+#include "wasmandroid/libkern_fd.h"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,42 @@ void testVectorAndPipe() {
     CHECK(std::memcmp(first, "ab", 2) == 0 && std::strcmp(second, "cde") == 0);
 }
 
+void testDupAndDup2() {
+    const auto source = wa_eventfd(2, WA_EFD_SEMAPHORE | WA_O_NONBLOCK | WA_O_CLOEXEC);
+    const auto replaced = wa_eventfd(19, WA_O_NONBLOCK);
+    CHECK(source >= 0 && replaced >= 0);
+    const auto target = call(23, replaced);
+    CHECK(target >= 0 && call(25, target, 1) == 0);
+    CHECK(call(24, source, target, WA_O_CLOEXEC) == target && call(25, target, 1) == 1);
+    CHECK(call(24, target, target, 0) == WA_ERR_INVALID);
+    const auto epoll = call(20, 0);
+    const wa_epoll_event_t first{WA_EPOLLIN, 0, 1}, second{WA_EPOLLIN, 0, 2};
+    CHECK(epoll >= 0);
+    CHECK(call(21, epoll, WA_EPOLL_CTL_ADD, source, address(&first)) == WA_OK);
+    CHECK(call(21, epoll, WA_EPOLL_CTL_ADD, target, address(&second)) == WA_OK);
+    wa_epoll_event_t ready[2]{};
+    CHECK(call(22, epoll, address(ready), 2, 0) == 2 && ready[0].data + ready[1].data == 3);
+    CHECK(call(21, epoll, WA_EPOLL_CTL_DEL, target, 0) == WA_OK);
+    CHECK(call(22, epoll, address(ready), 2, 0) == 1 && ready[0].data == 1);
+    CHECK(call(57, epoll) == WA_OK);
+    CHECK(wa_vfs_close(source) == WA_OK);
+    uint64_t value = 0;
+    CHECK(call(63, replaced, address(&value), sizeof(value)) == sizeof(value) && value == 19);
+    CHECK(wa_vfs_close(replaced) == WA_OK);
+
+    CHECK(wa_syscall_set_arch(WA_ARCH_ARM32) == WA_OK);
+    const auto extra = call(41, target);
+    CHECK(extra >= 0 && call(63, target, target) == target);
+    CHECK(call(55, extra, 2, 1) == WA_OK && call(63, target, extra) == extra);
+    CHECK(call(55, extra, 1) == 0 && call(55, target, 1) == 1);
+    CHECK(call(3, target, address(&value), sizeof(value)) == sizeof(value) && value == 1);
+    CHECK(call(6, target) == WA_OK);
+    CHECK(call(3, extra, address(&value), sizeof(value)) == sizeof(value) && value == 1);
+    CHECK(call(3, extra, address(&value), sizeof(value)) == WA_ERR_AGAIN);
+    CHECK(call(6, extra) == WA_OK);
+    CHECK(wa_syscall_set_arch(WA_ARCH_ARM64) == WA_OK);
+}
+
 template <typename T, size_t N> T field(const std::array<uint8_t, N>& bytes, size_t offset) {
     T value;
     std::memcpy(&value, bytes.data() + offset, sizeof(value));
@@ -211,6 +248,7 @@ void testMemory() {
 int main() {
     testTimeRandomAndName();
     testVectorAndPipe();
+    testDupAndDup2();
     testFile();
     testMemory();
     std::puts("PASS ARM32 and ARM64 POSIX syscall coverage");

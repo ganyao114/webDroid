@@ -49,7 +49,7 @@ int32_t linux_error(int error) {
 }
 
 template <typename T>
-T posix(T result) {
+T posix_result(T result) {
     return result < 0 ? linux_error(errno) : result;
 }
 #endif
@@ -92,7 +92,7 @@ int32_t wa::vfs_openat(int32_t dirfd, const char* path, uint32_t flags, uint32_t
     if (flags & wa::kCloexec) {
         native |= O_CLOEXEC;
     }
-    return posix(::openat(dirfd == -100 ? AT_FDCWD : dirfd, path, native, static_cast<mode_t>(mode)));
+    return posix_result(::openat(dirfd == -100 ? AT_FDCWD : dirfd, path, native, static_cast<mode_t>(mode)));
 #endif
 }
 
@@ -110,7 +110,7 @@ extern "C" int64_t wa_vfs_read(int32_t fd, void* buf, size_t count) {
 #if defined(__EMSCRIPTEN__)
     return host_read(fd, buf, count, -1);
 #else
-    return posix(::read(fd, buf, count));
+    return posix_result(::read(fd, buf, count));
 #endif
 }
 
@@ -124,7 +124,7 @@ extern "C" int64_t wa_vfs_write(int32_t fd, const void* buf, size_t count) {
 #if defined(__EMSCRIPTEN__)
     return host_write(fd, buf, count, -1);
 #else
-    return posix(::write(fd, buf, count));
+    return posix_result(::write(fd, buf, count));
 #endif
 }
 
@@ -133,12 +133,12 @@ extern "C" int64_t wa_vfs_pread(int32_t fd, void* buf, size_t count, int64_t off
         return offset < 0 ? WA_ERR_INVALID : WA_ERR_FAULT;
     }
     if (wa::is_event_fd(fd)) {
-        return -29;  // ESPIPE
+        return wa::event_positioned(fd, buf, count, offset, false);
     }
 #if defined(__EMSCRIPTEN__)
     return host_read(fd, buf, count, offset);
 #else
-    return posix(::pread(fd, buf, count, offset));
+    return posix_result(::pread(fd, buf, count, offset));
 #endif
 }
 
@@ -147,12 +147,12 @@ extern "C" int64_t wa_vfs_pwrite(int32_t fd, const void* buf, size_t count, int6
         return offset < 0 ? WA_ERR_INVALID : WA_ERR_FAULT;
     }
     if (wa::is_event_fd(fd)) {
-        return -29;  // ESPIPE
+        return wa::event_positioned(fd, const_cast<void*>(buf), count, offset, true);
     }
 #if defined(__EMSCRIPTEN__)
     return host_write(fd, buf, count, offset);
 #else
-    return posix(::pwrite(fd, buf, count, offset));
+    return posix_result(::pwrite(fd, buf, count, offset));
 #endif
 }
 
@@ -163,7 +163,7 @@ extern "C" int32_t wa_vfs_ftruncate(int32_t fd, int64_t length) {
 #if defined(__EMSCRIPTEN__)
     return host_ftruncate(fd, length);
 #else
-    return posix(::ftruncate(fd, length));
+    return posix_result(::ftruncate(fd, length));
 #endif
 }
 
@@ -174,7 +174,7 @@ extern "C" int32_t wa_vfs_fsync(int32_t fd) {
 #if defined(__EMSCRIPTEN__)
     return host_fsync(fd);
 #else
-    return posix(::fsync(fd));
+    return posix_result(::fsync(fd));
 #endif
 }
 
@@ -186,7 +186,7 @@ extern "C" int32_t wa_vfs_fstat(int32_t fd, wa_stat_t* st) {
     return host_fstat(fd, st);
 #else
     struct stat info {};
-    if (const int32_t result = posix(::fstat(fd, &info)); result < 0) {
+    if (const int32_t result = posix_result(::fstat(fd, &info)); result < 0) {
         return result;
     }
 #if defined(__APPLE__)
@@ -207,17 +207,17 @@ extern "C" int32_t wa_vfs_flock(int32_t fd, int32_t operation) {
 #if defined(__EMSCRIPTEN__)
     return host_flock(fd, operation);
 #else
-    return posix(::flock(fd, operation));
+    return posix_result(::flock(fd, operation));
 #endif
 }
 
 extern "C" int32_t wa_vfs_close(int32_t fd) {
     if (wa::is_event_fd(fd)) {
-        return wa::event_close(fd);
+        return wa::posix::close(fd);
     }
 #if defined(__EMSCRIPTEN__)
     return host_close(fd);
 #else
-    return posix(::close(fd));
+    return posix_result(::close(fd));
 #endif
 }
