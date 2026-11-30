@@ -123,6 +123,7 @@ class GuestNativeLibraries {
       std::chrono::milliseconds budget, bool allow_callbacks, NativeWorkerMode mode) = 0;
 #ifdef __EMSCRIPTEN__
   virtual std::optional<int32_t> ObserveBrowserNetwork() const = 0;
+  virtual bool ForegroundThreadAvailable() const { return false; }
   virtual void WaitForBrowserNetwork(int32_t observed, std::chrono::steady_clock::time_point until) = 0;
 #endif
   virtual void SyncFiles(bool preferences_only) noexcept = 0;

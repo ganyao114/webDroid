@@ -448,10 +448,11 @@ void Runtime::WaitUntil(std::chrono::steady_clock::time_point until,
 
 #ifdef __EMSCRIPTEN__
 void Runtime::DrawWhileWorkerWaits() {
-  // A managed worker parked in a JNI upcall cannot unwind its native caller.
-  // Keep that stack live while servicing a pending frame on the main thread.
-  if (!active_worker || attached_native_callbacks || foreground_message_deadline ||
+  // A worker parked in a JNI upcall cannot unwind its native caller. Keep
+  // that stack live and enter the UI only when its native thread is available.
+  if ((!active_worker && !attached_native_callbacks) || foreground_message_deadline || loop_dispatch ||
       drawing_waiting_worker_frame || !waiting_worker_frame_pending || !waiting_worker_frame_pending()) return;
+  if (attached_native_callbacks && !guest_native->ForegroundThreadAvailable()) return;
   auto& current = current_thread_field->value;
   const auto main = linker.FindField(*current_thread_field->owner, "mainThread", "Ljava/lang/Thread;", true).value;
   RootScope roots(*this, {}, current.ref());
@@ -466,6 +467,7 @@ void Runtime::DrawWhileWorkerWaits() {
     const Value* permit;
     Clock::time_point deadline;
     unsigned checkpoints;
+    unsigned attached_callbacks;
     ~Restore() {
       current = thread;
       vm.exception = exception;
@@ -474,12 +476,13 @@ void Runtime::DrawWhileWorkerWaits() {
       vm.worker_park_permit = permit;
       vm.worker_deadline = deadline;
       vm.worker_checkpoints = checkpoints;
+      vm.attached_native_callbacks = attached_callbacks;
       vm.drawing_waiting_worker_frame = false;
     }
   } restore{*this, current, std::exchange(current, main), roots.Hold(std::exchange(exception, nullptr)),
             std::exchange(active_worker, nullptr), std::exchange(worker_dispatch, nullptr),
             std::exchange(worker_park_permit, nullptr), std::exchange(worker_deadline, Clock::time_point::max()),
-            std::exchange(worker_checkpoints, 0)};
+            std::exchange(worker_checkpoints, 0), std::exchange(attached_native_callbacks, 0)};
   drawing_waiting_worker_frame = true;
   waiting_worker_frame_draw();
 }
@@ -1214,13 +1217,13 @@ Object* Runtime::MakeException(std::string_view type, std::string_view message) 
 
 void Runtime::CaptureThrowableStack(Object& throwable) {
   if (!options.capture_exception_stack || !active_trace) return;
-  throwable.exception_stack = std::make_unique<std::vector<Object::TraceFrame>>();
+  auto* first = active_trace;
+  while (first && first->method->name == "<init>") first = first->caller;
+  auto stack = std::make_unique<std::vector<Object::TraceFrame>>();
+  if (first) stack->reserve(first->depth);
+  for (auto* frame = first; frame; frame = frame->caller) stack->push_back({frame->method, *frame->dex_pc});
+  throwable.exception_stack = std::move(stack);
   throwable.stack_at_construction = true;
-  auto* frame = active_trace;
-  while (frame && frame->method->name == "<init>") frame = frame->caller;
-  for (; frame; frame = frame->caller) {
-    throwable.exception_stack->push_back({frame->method, *frame->dex_pc});
-  }
 }
 
 void Runtime::AppendExceptionFrame(const Method& method, uint32_t pc) {

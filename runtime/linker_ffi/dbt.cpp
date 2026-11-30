@@ -1586,6 +1586,10 @@ bool IsPlaybackWorker(const GuestThread& thread) {
            name.starts_with("VOutle") || name.starts_with("VDecod") || name.starts_with("Reade");
 }
 
+bool IsPlaybackPipelineWorker(const GuestThread& thread) {
+    return IsPlaybackWorker(thread) || thread.name.starts_with("AGrap") || thread.name.starts_with("Playe");
+}
+
 bool IsReactorBackgroundWorker(const GuestThread& thread) {
     return IsPlaybackWorker(thread) || thread.name == "Looper-V2" || thread.name.starts_with("alog");
 }
@@ -2087,6 +2091,14 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         return worker;
     };
     if (!reactor_pending) next = caller_dependency();
+    if (reactor_pending && state.media_playing && selection == WorkerSelection::Any &&
+        now >= state.next_reactor_playback) {
+        // An unrelated network handoff can stay active across several decoder
+        // deadlines. Give the live pipeline a turn between reactor slices.
+        state.next_reactor_playback = now + 2 * kIoPollInterval;
+        next = select(state.last_playback_worker, IsPlaybackPipelineWorker, true);
+        playback = next != state.threads.end();
+    }
     // Service runnable network deadline dependencies before the playback and
     // ordinary I/O queues, including after each ordinary fallback slice.
     if (next == state.threads.end() && state.browser_network && timed_condition && !io_only &&
@@ -2184,10 +2196,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     if (reactor_fallback && next == state.threads.end()) dbt.defer_callbacks = true;
     if (next == state.threads.end() && state.browser_network && !reactor_pending && selection == WorkerSelection::Any &&
         state.media_playing && state.playback_slices < kConsecutivePlaybackSlices) {
-        next = select(state.last_playback_worker, [](const GuestThread& thread) {
-            // The graph and controller wake decoder and outlet threads.
-            return IsPlaybackWorker(thread) || thread.name.starts_with("AGrap") || thread.name.starts_with("Playe");
-        });
+        next = select(state.last_playback_worker, IsPlaybackPipelineWorker);
         playback = next != state.threads.end();
     }
 #endif

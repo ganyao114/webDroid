@@ -131,6 +131,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE JitHostResult wa_dbt_jit_fast_host(GuestCpu* cpu
         .args = arm32 ? arm32_args.data() : cpu->arm64.gprs,
         .user = symbol.user,
         .fp_arg = arm32 ? nullptr : cpu->arm64.q[0],
+        .fp_arg2 = arm32 ? nullptr : cpu->arm64.q[1],
     };
     BootProfile::HostCall profile(symbol.name);
     profile.counted = false;

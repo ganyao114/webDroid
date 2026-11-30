@@ -36,6 +36,11 @@ EM_JS(void, WaitOnClientSignal, (int32_t observed, double milliseconds), {
     Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
 });
 
+// Replaced with a JSPI import only for the foreground worker's async turns.
+EM_JS(void, WaitOnClientSignalAsync, (int32_t observed, double milliseconds), {
+    Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
+});
+
 // The foreground worker replaces just this import with a suspending function.
 EM_JS(void, YieldForegroundToBrowser, (), {});
 constexpr auto kBrowserTurn = std::chrono::milliseconds(8);
@@ -1458,8 +1463,10 @@ void WaitForBrowserNetwork(int32_t observed, Deadline until) {
     // The bridge's signal belongs to a separate SharedArrayBuffer. Wait on
     // that word and leave time to revisit guest timers and the codec rings.
     const auto now = Clock::now();
-    if (until > now)
-        WaitOnClientSignal(observed, duration<double, std::milli>(std::min(until - now, Clock::duration(8ms))).count());
+    if (until <= now) return;
+    const auto delay = duration<double, std::milli>(std::min(until - now, Clock::duration(8ms))).count();
+    if (yield_to_browser_at == kNoDeadline) WaitOnClientSignal(observed, delay);
+    else WaitOnClientSignalAsync(observed, delay);
 }
 
 bool BrowserDnsReady(uint32_t request) { return BrowserResolveReady(request); }

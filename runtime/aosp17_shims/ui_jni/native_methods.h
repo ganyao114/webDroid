@@ -66,6 +66,7 @@ struct State {
     wa_sf_vsync_state_t recording_viewport{};
     bool transaction = false;
     bool needs_draw = true;
+    bool recorded_draw = false;
     bool overlay_drawn = false;
     int32_t result = WA_SF_OK;
     uint64_t uptime_ns = 0;

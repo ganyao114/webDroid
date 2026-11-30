@@ -39,6 +39,18 @@ template <float (*Function)(float)> bool FastUnaryFloat(FastHostCall& call) {
     call.fp_result = std::bit_cast<uint32_t>(value);
     return true;
 }
+
+bool FastPowFloat(FastHostCall& call) {
+    if (!call.fp_arg) return false;
+    float base, exponent;
+    std::memcpy(&base, call.fp_arg, sizeof(base));
+    std::memcpy(&exponent, call.fp_arg2, sizeof(exponent));
+    errno = 0;
+    const float value = ::powf(base, exponent);
+    if (errno) return false;
+    call.fp_result = std::bit_cast<uint32_t>(value);
+    return true;
+}
 #endif
 
 template <class T, bool Frexp = false> void Split(wa_host_call_ctx_t& ctx) {
@@ -318,6 +330,7 @@ void RegisterMath(wa_dbt& dbt) {
     RegisterFastHost(dbt, "expf", FastUnaryFloat<::expf>, "libm.so");
     RegisterFastHost(dbt, "logf", FastUnaryFloat<::logf>, "libm.so");
     RegisterFastHost(dbt, "log10f", FastUnaryFloat<::log10f>, "libm.so");
+    RegisterFastHost(dbt, "powf", FastPowFloat, "libm.so");
 #endif
     const Builtin c[] = {{"div", Dispatch<Divide<false>>}, {"lldiv", Dispatch<Divide<true>>}};
     Register(dbt, "libc.so", c);

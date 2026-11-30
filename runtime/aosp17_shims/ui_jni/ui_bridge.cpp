@@ -144,7 +144,8 @@ void BeginDraw(JNIEnv* env, jclass) {
     }
     state->canvas = wa_canvas_begin(state->sf, state->layer_id);
     ++state->recording_serial;
-    state->needs_draw = true;
+    state->recorded_draw = true;
+    state->needs_draw = false;
     if (!state->canvas)
         state->result = WA_SF_STATE;
 }
@@ -554,14 +555,17 @@ int32_t State::Begin(const wa_sf_vsync_state_t& tick) {
     int32_t status = wa_sf_begin(sf, tick.viewport_w, tick.viewport_h, tick.density_dpi);
     if (status == WA_SF_OK) {
         transaction = true;
+        recorded_draw = false;
         staged_layer = presented_layer;
     }
     return status;
 }
 
 void State::Abort() {
-    if (transaction)
+    if (transaction) {
         wa_sf_abort(sf);
+        needs_draw |= recorded_draw;
+    }
     canvas = nullptr;
     transaction = false;
     recording_images.clear();
@@ -569,15 +573,23 @@ void State::Abort() {
 }
 
 int32_t State::Commit() {
+    const auto* previous = wa_sf_frame_acquire(sf);
+    wa_sf_frame_release(sf, previous);
     int32_t status = wa_sf_commit(sf);
     if (status == WA_SF_BUSY)
         return status;
     transaction = false;
     if (status == WA_SF_OK) {
         presented_layer = staged_layer;
-        needs_draw = presented_layer == 0;
-        published_images[1] = std::move(published_images[0]);
-        published_images[0] = std::move(recording_images);
+        needs_draw |= presented_layer == 0;
+        const auto* published = wa_sf_frame_acquire(sf);
+        wa_sf_frame_release(sf, published);
+        if (!published || published != previous) {
+            published_images[1] = std::move(published_images[0]);
+            published_images[0] = std::move(recording_images);
+        }
+    } else {
+        needs_draw |= recorded_draw;
     }
     recording_images.clear();
     CollectImages();

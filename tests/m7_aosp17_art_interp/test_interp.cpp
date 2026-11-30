@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 
 namespace wa::interp::test {
@@ -150,6 +152,13 @@ void CheckRuntime(Vm& vm) {
   for (const auto [input, expected] : {std::pair{0, 0}, {24, 8}, {-12, 4}, {INT32_MIN, INT32_MIN}}) {
     Equal(vm.CallStatic("Ljava/lang/Integer;", "lowestOneBit", "(I)I", std::array{Value::Int(input)}).i(),
           expected, "Integer.lowestOneBit");
+  }
+  for (const char* math : {"Ljava/lang/Math;", "Ljava/lang/StrictMath;"}) {
+    const auto acos = [&](double value) {
+      return vm.CallStatic(math, "acos", "(D)D", std::array{Value::Double(value)}).d();
+    };
+    Expect(acos(1.0) == 0.0 && std::abs(acos(0.0) - std::numbers::pi / 2) < 1e-12 &&
+           std::isnan(acos(1.5)), "Java acos range and out-of-domain result");
   }
 
   Equal(env->PushLocalFrame(8), JNI_OK, "Suppressed throwable frame");

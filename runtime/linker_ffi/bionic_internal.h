@@ -271,6 +271,7 @@ struct BionicState {
     uint64_t last_playback_worker = 1;
     uint64_t last_deadline_relay = 1;
     unsigned playback_slices = 0;
+    Deadline next_reactor_playback{};
     bool media_playing = false;
 #else
     Deadline next_poll_probe{};
@@ -352,6 +353,7 @@ struct FastHostCall {
     void* user = nullptr;
     uint64_t result = 0;
     const uint8_t* fp_arg = nullptr;
+    const uint8_t* fp_arg2 = nullptr;
     std::optional<uint32_t> fp_result;
 
     const uint8_t* ResidentRead(uint64_t address, uint64_t size) const noexcept;

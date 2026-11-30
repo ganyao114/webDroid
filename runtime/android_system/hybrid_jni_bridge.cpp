@@ -1113,7 +1113,11 @@ void HybridJniBridge::DispatchCalls(Slot slot, wa_host_call_ctx_t& ctx) {
     const unsigned index = unsigned(slot) - unsigned(first);
     const auto method = Method(ctx.args[nonvirtual ? 3 : 2]);
     const auto id = reinterpret_cast<jmethodID>(method);
-    std::vector<jvalue> args(method->shorty.size() - 1);
+    std::array<jvalue, 8> local_args;
+    std::vector<jvalue> large_args;
+    const auto count = method->shorty.size() - 1;
+    if (count > local_args.size()) large_args.resize(count);
+    auto args = large_args.empty() ? std::span(local_args).first(count) : std::span(large_args);
     ReadArguments(*method, ctx, nonvirtual ? 4 : 3, index % 3, args);
     const auto receiver = Ref(ctx.args[1]);
     const auto cls = static_cast<jclass>(is_static ? receiver : nonvirtual ? Ref(ctx.args[2]) : nullptr);
