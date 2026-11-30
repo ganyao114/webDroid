@@ -6,6 +6,66 @@
 
 namespace wa::interp {
 
+void Object::AllocateArrayElements(uint32_t length) {
+  assert(type->IsArray() && !array_storage);
+  const bool primitive = type->IsPrimitiveArray();
+  if (length != 0) {
+    const auto width = primitive ? size_t{1} << type->primitive_array_shift : sizeof(Object*);
+    if (length > SIZE_MAX / width) throw std::bad_alloc();
+    array_storage.reset(primitive ? std::calloc(length, width) : std::malloc(length * width));
+    if (!array_storage) throw std::bad_alloc();
+    jit_elements_data = array_storage.get();
+  }
+  jit_elements_len = length;
+  if (!primitive) std::ranges::fill(ReferenceArray(), nullptr);
+}
+
+std::vector<Value> Object::CopyReferenceValues() const {
+  std::vector<Value> values;
+  values.reserve(ArrayLength());
+  for (auto* object : ReferenceArray()) values.push_back(Value::Ref(object));
+  return values;
+}
+
+Value Object::GetArrayElement(size_t i) const {
+  assert(i < ArrayLength() && HasArrayData());
+  switch (type->component->kind) {
+    case 'Z': return Value::Int(ByteArrayData()[i]);
+    case 'B': return Value::Int(static_cast<int8_t>(ByteArrayData()[i]));
+    case 'C': return Value::Int(CharArrayData()[i]);
+    case 'S': return Value::Int(ArrayDataAs<int16_t>()[i]);
+    case 'I': return Value::Int(IntArrayData()[i]);
+    case 'F': return Value::Float(FloatArrayData()[i]);
+    case 'J': return Value::Long(LongArrayData()[i]);
+    case 'D': return Value::Double(DoubleArrayData()[i]);
+    default: return Value::Ref(ReferenceArray()[i]);
+  }
+}
+
+void Object::SetArrayElement(size_t i, Value value) {
+  assert(i < ArrayLength() && HasArrayData());
+  switch (type->component->kind) {
+    case 'Z': ByteArrayData()[i] = value.i() & 1; break;
+    case 'B': ByteArrayData()[i] = static_cast<uint8_t>(value.i()); break;
+    case 'C': CharArrayData()[i] = static_cast<char16_t>(value.i()); break;
+    case 'S': ArrayDataAs<int16_t>()[i] = static_cast<int16_t>(value.i()); break;
+    case 'I': IntArrayData()[i] = value.i(); break;
+    case 'F': FloatArrayData()[i] = value.f(); break;
+    case 'J': LongArrayData()[i] = value.j(); break;
+    case 'D': DoubleArrayData()[i] = value.d(); break;
+    default: ReferenceArray()[i] = value.ref(); break;
+  }
+}
+
+int32_t Object::StringHashCode() noexcept {
+  if (text_hash == 0) {
+    uint32_t hash = 0;
+    for (char16_t ch : text) hash = 31 * hash + ch;
+    text_hash = static_cast<int32_t>(hash);
+  }
+  return text_hash;
+}
+
 RootScope::RootScope(Runtime& rt, std::span<const Value> borrowed, Object* receiver)
     : runtime(rt), previous(rt.roots), borrowed(borrowed), receiver(receiver) {
   runtime.roots = this;
@@ -32,6 +92,19 @@ Object* GcHeap::Allocate(Runtime& runtime, Class& cls) {
       free_ = &slab[i];
     }
   }
+  return AllocateFromFreeList(cls);
+}
+
+Object* GcHeap::TryAllocate(Runtime& runtime, Class& cls) noexcept {
+  if (!free_ || (!runtime.gc_paused && ShouldCollect(runtime.options.gc_interval))) return nullptr;
+  try {
+    return AllocateFromFreeList(cls);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+Object* GcHeap::AllocateFromFreeList(Class& cls) {
   Object* object = free_;
   object->ResizeFields(cls.instance_slots);
   free_ = object->next_free;
@@ -100,8 +173,14 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   mark(runtime.exception);
   for (size_t i = 0; i < worklist_.size(); ++i) {
     const Object* object = worklist_[i];
+    if (object->type->IsArray()) {
+      if (!object->type->IsPrimitiveArray()) {
+        for (auto* element : object->ReferenceArray()) mark(element);
+      }
+      continue;
+    }
     for (Value field : object->fields) mark(field.ref());
-    for (Value element : object->elements) mark(element.ref());
+    for (Value value : object->native_values) mark(value.ref());
     mark(object->payload.ref());
     mark(object->weak_queue);
     if (object->table) {
@@ -153,7 +232,7 @@ bool Runtime::EnqueueReference(Object& reference) {
 
   auto& queue_class = linker.Resolve("Ljava/lang/ref/ReferenceQueue;");
   const auto& lock = linker.FindField(queue_class, "lock", "Ljava/lang/Object;", false);
-  queue->elements.push_back(Value::Ref(&reference));
+  queue->native_values.push_back(Value::Ref(&reference));
   reference.weak_queue = nullptr;
   reference.weak_enqueued = true;
   if (auto* monitor = queue->fields[lock.slot].ref()) NotifyWaiters(*monitor, true);

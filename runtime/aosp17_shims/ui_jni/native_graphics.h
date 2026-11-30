@@ -152,12 +152,12 @@ struct PathGeometry {
     bool Empty() const;
 };
 
-inline std::vector<interp::Value> RasterPathValues(const PathGeometry& path) {
-    std::vector<interp::Value> values;
+inline std::vector<float> RasterPathValues(const PathGeometry& path) {
+    std::vector<float> values;
     values.reserve(path.verbs.size() * 7);
     for (const auto& verb : path.verbs) {
-        values.push_back(interp::Value::Float(verb.command));
-        for (float coordinate : verb.points) values.push_back(interp::Value::Float(coordinate));
+        values.push_back(verb.command);
+        values.insert(values.end(), std::begin(verb.points), std::end(verb.points));
     }
     return values;
 }

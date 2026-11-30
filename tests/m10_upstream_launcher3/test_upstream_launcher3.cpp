@@ -323,7 +323,7 @@ void CheckInterpreter(const ApkDexFiles& apk) {
         auto* position = roots.Hold(runtime.NewArray(linker.Resolve("[I"), 2));
         Require(Call(runtime, grid, "findVacantCell", "([III)Z",
                      std::array{Value::Ref(position), Value::Int(2), Value::Int(1)}).i() == 1
-                    && position->elements[0].i() == 2 && position->elements[1].i() == 0,
+                    && position->IntArrayData()[0] == 2 && position->IntArrayData()[1] == 0,
                 "GridOccupancy found the first vacant two-cell region");
         Call(runtime, grid, "clear", "()V");
         Require(Call(runtime, grid, "isRegionVacant", "(IIII)Z",

@@ -36,7 +36,7 @@ void VerifyAesGcm(Vm& vm) {
     auto& runtime = wa::interp::JniBridge::From(vm.JniEnv()).Vm();
     const auto bytes = [&](std::span<const uint8_t> input) {
         auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[B"), input.size()));
-        for (size_t i = 0; i < input.size(); ++i) array->elements[i] = Value::Int(static_cast<int8_t>(input[i]));
+        runtime.WritePrimitiveArray(*array, 0, input);
         return Value::Ref(array);
     };
     constexpr std::array<uint8_t, 16> zero{};
@@ -205,7 +205,8 @@ void Verify(Vm& vm, int peer_port) {
             "(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;", std::array{text("X509")}).ref());
         vm.CallVirtual(factory, "init", "(Ljava/security/KeyStore;)V", std::array{Value::Ref(store)});
         auto* managers = roots.Hold(vm.CallVirtual(factory, "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;").ref());
-        return roots.Hold(managers->elements.at(0).ref());
+        Require(managers && managers->ArrayLength() > 0, "TrustManagerFactory provides a trust manager");
+        return roots.Hold(managers->ReferenceArray()[0]);
     };
     auto type = vm.CallStatic(kKeyStore, "getDefaultType", "()Ljava/lang/String;");
     roots.Hold(type.ref());

@@ -22,7 +22,7 @@ struct CanvasData {
         Matrix9 matrix = kIdentity;
         wa_rect_t clip{};
         float alpha = 1;
-        std::vector<interp::Value> raster_clips;
+        std::vector<float> raster_clips;
         std::vector<std::shared_ptr<const CanvasClip>> masks;
         std::shared_ptr<Backdrop> backdrop;
     };
@@ -42,8 +42,6 @@ struct CanvasData {
 
 namespace {
 
-using interp::Object;
-using interp::Value;
 
 struct CanvasTarget {
     State* state = nullptr;
@@ -241,10 +239,10 @@ bool ClipCanvas(const CanvasTarget& canvas, wa_round_rect_t clip) {
     if (!HasArea(frame.clip)) frame.clip = {};
     if (HasArea(frame.clip) && ((clip.rx > 0 && clip.ry > 0) || !RectStaysRect(frame.matrix))) {
         if (auto inverse = Inverse(frame.matrix)) {
-            for (size_t i = 0; i < 6; ++i) frame.raster_clips.push_back(Value::Float((*inverse)[i]));
+            for (size_t i = 0; i < 6; ++i) frame.raster_clips.push_back((*inverse)[i]);
             const auto [l, t, r, b] = clip.rect;
             for (float value : {l, t, r, b, clip.rx, clip.ry})
-                frame.raster_clips.push_back(Value::Float(value));
+                frame.raster_clips.push_back(value);
         }
     }
     if (canvas.display) {
@@ -384,13 +382,13 @@ void DisplayShape(const CanvasTarget& canvas, const PaintData& paint, Emit&& emi
     if (status == WA_SF_OK && paint.style == 2) status = emit(DisplayPaint(canvas, paint, WA_PAINT_STROKE));
 }
 
-Object RasterTransform(const CanvasData::Frame& frame) {
-    Object transform;
-    transform.elements.reserve(10 + frame.raster_clips.size());
-    for (size_t i = 0; i < 6; ++i) transform.elements.push_back(Value::Float(frame.matrix[i]));
+std::vector<float> RasterTransform(const CanvasData::Frame& frame) {
+    std::vector<float> transform;
+    transform.reserve(10 + frame.raster_clips.size());
+    for (size_t i = 0; i < 6; ++i) transform.push_back(frame.matrix[i]);
     const auto [l, t, r, b] = frame.clip;
-    for (float x : {l, t, r, b}) transform.elements.push_back(Value::Float(x));
-    transform.elements.insert(transform.elements.end(), frame.raster_clips.begin(), frame.raster_clips.end());
+    for (float x : {l, t, r, b}) transform.push_back(x);
+    transform.insert(transform.end(), frame.raster_clips.begin(), frame.raster_clips.end());
     return transform;
 }
 const GradientData* PaintGradient(const PaintData& paint) {
@@ -478,7 +476,7 @@ void MaskCanvasBitmap(JNIEnv* env, jclass, jlong bitmap_id, jlong path_id) {
         const auto* path = Path(env, path_id);
         if (!bitmap || !path || bitmap->immutable || bitmap->recycled) return;
         const auto transform = RasterTransform(CanvasData::Frame{});
-        const auto coverage = RasterizeCoverage(*path, PaintData{}, transform.elements,
+        const auto coverage = RasterizeCoverage(*path, PaintData{}, transform,
                                                 {0, 0, bitmap->width, bitmap->height});
         for (size_t i = 0; i < coverage.size(); ++i)
             bitmap->pixels[i] = Opacity(bitmap->pixels[i], coverage[i] / 255.f);
@@ -511,7 +509,7 @@ void DrawCanvasColor(JNIEnv* env, jclass, jlong id, jint color, jint mode) {
             const jint left = pixel(l, canvas.bitmap->width), top = pixel(t, canvas.bitmap->height);
             for (jint y = top; y < bottom; ++y) {
                 for (jint x = left; x < right; ++x) {
-                    if (!interp::software_raster::InsideClips(transform.elements, x + 0.5, y + 0.5)) continue;
+                    if (!interp::software_raster::InsideClips(transform, x + 0.5, y + 0.5)) continue;
                     auto& pixel = canvas.bitmap->pixels[y * canvas.bitmap->width + x];
                     const auto blended = BlendColor(value, pixel, mode);
                     pixel = canvas.bitmap->PutColor(blended);

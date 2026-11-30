@@ -67,7 +67,8 @@ void InstallVmRuntime(Runtime& runtime) {
     RootScope roots(vm);
     auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), vm.system_properties.size()));
     size_t index = 0;
-    for (const auto& [key, value] : vm.system_properties) array->elements[index++] = StringValue(vm, key + '=' + value);
+    for (const auto& [key, value] : vm.system_properties)
+      array->ReferenceArray()[index++] = StringValue(vm, key + '=' + value).ref();
     return Value::Ref(array);
   });
   bind("bootClassPath", "()Ljava/lang/String;", [](Runtime& vm, Object*, Values) {
@@ -114,8 +115,8 @@ void InstallVmRuntime(Runtime& runtime) {
   bind("setHiddenApiExemptions", "([Ljava/lang/String;)V", [](Runtime& vm, Object*, Values args) {
     const auto& array = vm.NonNull(args[0].ref());
     std::vector<std::u16string> prefixes;
-    prefixes.reserve(array.elements.size());
-    for (const auto value : array.elements) prefixes.push_back(vm.NonNull(value.ref()).text);
+    prefixes.reserve(array.ArrayLength());
+    for (auto* value : array.ReferenceArray()) prefixes.push_back(vm.NonNull(value).text);
     vm.hidden_api_exemptions = std::move(prefixes);
     return Value{};
   });

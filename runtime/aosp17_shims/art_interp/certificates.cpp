@@ -42,13 +42,13 @@ constexpr auto kProviderException = "Ljava/security/ProviderException;";
 std::vector<uint8_t> ReadBytes(Runtime& vm, Object* source) {
   const auto& array = vm.NonNull(source);
   std::vector<uint8_t> bytes(vm.ArrayLength(array));
-  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = vm.ArrayElement(array, i).i();
+  vm.ReadPrimitiveArray(array, 0, bytes);
   return bytes;
 }
 
 Value MakeBytes(Runtime& vm, std::span<const uint8_t> bytes) {
   auto* array = vm.NewArray(vm.linker.Resolve("[B"), bytes.size());
-  for (size_t i = 0; i < bytes.size(); ++i) array->elements[i] = Value::Int(static_cast<int8_t>(bytes[i]));
+  vm.WritePrimitiveArray(*array, 0, bytes);
   return Value::Ref(array);
 }
 
@@ -138,7 +138,7 @@ Value SupportedCipherSuites(Runtime& vm, Object*, Values) {
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), ciphers.size()));
   for (size_t i = 0; i < ciphers.size(); ++i) {
-    result->elements[i] = Value::Ref(vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(ciphers[i]))));
+    result->ReferenceArray()[i] = vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(ciphers[i])));
   }
   return Value::Ref(result);
 }
@@ -220,9 +220,7 @@ Value StepTls(Runtime& vm, Object* self, Values args) {
   std::array<uint8_t, 16 * 1024> buffer;
   const auto count = std::min<int>(length, buffer.size());
   if (count == 0) return Value::Int(0);
-  if (action == 2 || action == 4) {
-    for (int i = 0; i < count; ++i) buffer[i] = vm.ArrayElement(array, offset + i).i();
-  }
+  if (action == 2 || action == 4) vm.ReadPrimitiveArray(array, offset, std::span(buffer).first(count));
   int result;
   switch (action) {
     case 1: result = SSL_read(ssl, buffer.data(), count); break;
@@ -244,9 +242,7 @@ Value StepTls(Runtime& vm, Object* self, Values args) {
     ERR_clear_error();
     vm.Fail(kSslException, "BoringSSL TLS record operation failed");
   }
-  if (action == 1 || action == 5) {
-    for (int i = 0; i < result; ++i) vm.StoreArrayElement(array, offset + i, Value::Int(static_cast<int8_t>(buffer[i])));
-  }
+  if (action == 1 || action == 5) vm.WritePrimitiveArray(array, offset, std::span(buffer).first(result));
   return Value::Int(result);
 }
 
@@ -255,9 +251,9 @@ Value PeerCertificates(Runtime& vm, Object* self, Values) {
   if (!chain || sk_CRYPTO_BUFFER_num(chain) == 0) vm.Fail(kSslHandshake, "Peer did not present a certificate");
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[[B"), sk_CRYPTO_BUFFER_num(chain)));
-  for (size_t i = 0; i < result->elements.size(); ++i) {
+  for (size_t i = 0; i < result->ArrayLength(); ++i) {
     const auto* certificate = sk_CRYPTO_BUFFER_value(chain, i);
-    result->elements[i] = MakeBytes(vm, {CRYPTO_BUFFER_data(certificate), CRYPTO_BUFFER_len(certificate)});
+    result->ReferenceArray()[i] = MakeBytes(vm, {CRYPTO_BUFFER_data(certificate), CRYPTO_BUFFER_len(certificate)}).ref();
   }
   return Value::Ref(result);
 }
@@ -266,13 +262,13 @@ Value TlsDetails(Runtime& vm, Object* self, Values) {
   auto* ssl = Tls(vm, self);
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), 3));
-  result->elements[0] = Value::Ref(vm.NewString(DecodeUtf8(SSL_get_version(ssl))));
-  result->elements[1] = Value::Ref(vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(SSL_get_current_cipher(ssl)))));
+  result->ReferenceArray()[0] = vm.NewString(DecodeUtf8(SSL_get_version(ssl)));
+  result->ReferenceArray()[1] = vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(SSL_get_current_cipher(ssl))));
   const uint8_t* selected = nullptr;
   unsigned size = 0;
   SSL_get0_alpn_selected(ssl, &selected, &size);
-  result->elements[2] = Value::Ref(vm.NewString(size
-      ? DecodeUtf8(std::string_view(reinterpret_cast<const char*>(selected), size)) : std::u16string{}));
+  result->ReferenceArray()[2] = vm.NewString(size
+      ? DecodeUtf8(std::string_view(reinterpret_cast<const char*>(selected), size)) : std::u16string{});
   return Value::Ref(result);
 }
 

@@ -89,7 +89,7 @@ Value ArrayCopy(Runtime& vm, Object*, Values args) {
   auto& from = vm.NonNull(args[0].ref());
   auto& to = vm.NonNull(args[2].ref());
   if (!from.type->IsArray() || !to.type->IsArray()) vm.Fail("Ljava/lang/ArrayStoreException;");
-  if ((from.type->component->IsPrimitive() || to.type->component->IsPrimitive()) && from.type != to.type) {
+  if ((from.type->IsPrimitiveArray() || to.type->IsPrimitiveArray()) && from.type != to.type) {
     vm.Fail("Ljava/lang/ArrayStoreException;");
   }
   const auto src = args[1].i(), dst = args[3].i(), len = args[4].i();
@@ -97,19 +97,7 @@ Value ArrayCopy(Runtime& vm, Object*, Values args) {
       static_cast<uint64_t>(dst) + len > vm.ArrayLength(to)) {
     vm.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
   }
-  if (len == 0) return {};
-  if (vm.DirectArray(from) || vm.DirectArray(to)) {
-    const bool backwards = &from == &to && dst > src;
-    for (int32_t i = 0; i < len; ++i) {
-      const int32_t offset = backwards ? len - i - 1 : i;
-      vm.StoreArrayElement(to, dst + offset, vm.ArrayElement(from, src + offset));
-    }
-  } else if (vm.linker.IsAssignable(*to.type, *from.type)) {
-    static_assert(std::is_trivially_copyable_v<Value>);
-    std::memmove(to.elements.data() + dst, from.elements.data() + src, len * sizeof(Value));
-  } else {
-    for (int32_t i = 0; i < len; ++i) vm.StoreArrayElement(to, dst + i, from.elements[src + i]);
-  }
+  vm.CopyArrayElements(to, dst, from, src, len);
   return {};
 }
 
@@ -332,10 +320,7 @@ SocketAddress MakeSocketAddress(Runtime& vm, Object* bytes, int port, uint32_t s
   auto& array = vm.NonNull(bytes);
   const auto count = vm.ArrayLength(array);
   SocketAddress result;
-  const auto copy = [&](void* address) {
-    auto* output = static_cast<uint8_t*>(address);
-    for (size_t i = 0; i < count; ++i) output[i] = vm.ArrayElement(array, i).i();
-  };
+  const auto copy = [&](void* address) { vm.ReadPrimitiveArray(array, 0, {static_cast<uint8_t*>(address), count}); };
   if (count == sizeof(in_addr)) {
     sockaddr_in ip{};
     ip.sin_family = AF_INET;
@@ -413,9 +398,7 @@ void InstallStreamSockets(Runtime& vm) {
       if (length == 0) return Value::Int(0);
       std::array<uint8_t, 16 * 1024> buffer;
       const auto count = std::min<int>(length, buffer.size());
-      if (write) {
-        for (int i = 0; i < count; ++i) buffer[i] = vm.ArrayElement(array, offset + i).i();
-      }
+      if (write) vm.ReadPrimitiveArray(array, offset, std::span(buffer).first(count));
       const auto processed = write
 #if defined(MSG_NOSIGNAL) && !defined(__EMSCRIPTEN__)
           ? ::send(fd, buffer.data(), count, MSG_NOSIGNAL)
@@ -430,7 +413,7 @@ void InstallStreamSockets(Runtime& vm) {
       }
       if (!write) {
         if (processed == 0) return Value::Int(-1);
-        for (int i = 0; i < processed; ++i) vm.StoreArrayElement(array, offset + i, Value::Int(static_cast<int8_t>(buffer[i])));
+        vm.WritePrimitiveArray(array, offset, std::span(buffer).first(processed));
       }
       return Value::Int(processed);
     });
@@ -469,7 +452,7 @@ Value NewInetAddress(Runtime& vm, const sockaddr& address, Object* hostname) {
       ? static_cast<const void*>(&ip6->sin6_addr) : static_cast<const void*>(&ip4->sin_addr));
   RootScope roots(vm, {}, hostname);
   auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[B"), length));
-  for (size_t i = 0; i < length; ++i) vm.StoreArrayElement(*array, i, Value::Int(bytes[i]));
+  vm.WritePrimitiveArray(*array, 0, {bytes, length});
   auto& type = vm.linker.Resolve("Ljava/net/InetAddress;");
   auto& method = vm.linker.FindMethod(type, "getByAddress", "(Ljava/lang/String;[BI)Ljava/net/InetAddress;", true);
   const int scope = ipv6 && ip6->sin6_scope_id ? static_cast<int>(ip6->sin6_scope_id) : -1;
@@ -867,7 +850,7 @@ void InstallBreakIterator(ClassLinker& cl) {
         }
 #endif
         auto* result = vm.NewArray(vm.linker.Resolve("[I"), boundaries.size());
-        std::transform(boundaries.begin(), boundaries.end(), result->elements.begin(), Value::Int);
+        if (!boundaries.empty()) std::ranges::copy(boundaries, result->IntArrayData());
         return Value::Ref(result);
       });
 }
@@ -1273,31 +1256,31 @@ void InstallSystem(Runtime& vm) {
         auto& thread = vm.linker.Resolve("Ljava/lang/Thread;");
         const auto& started = vm.linker.FindField(thread, "started", "Z", false);
         if (hook.ref()->fields[started.slot].i() ||
-            std::ranges::find(self->elements, hook.ref(), &Value::ref) != self->elements.end()) {
+            std::ranges::find(self->native_values, hook.ref(), &Value::ref) != self->native_values.end()) {
           vm.Fail("Ljava/lang/IllegalArgumentException;", "Hook is already registered or has started");
         }
-        self->elements.push_back(hook);
+        self->native_values.push_back(hook);
         return Value{};
       });
   cl.AddMethod(runtime, "removeShutdownHook", "(Ljava/lang/Thread;)Z", 0,
       [check_shutdown_hook](Runtime& vm, Object* self, Values a) {
         const auto hook = check_shutdown_hook(vm, self, a);
-        const auto index = std::ranges::find(self->elements, hook.ref(), &Value::ref);
-        if (index == self->elements.end()) return Value::Int(0);
-        self->elements.erase(index);
+        const auto index = std::ranges::find(self->native_values, hook.ref(), &Value::ref);
+        if (index == self->native_values.end()) return Value::Int(0);
+        self->native_values.erase(index);
         return Value::Int(1);
       });
   cl.AddMethod(runtime, "runShutdownHooks", "()V", art::kAccPrivate,
       [&shutting_down](Runtime& vm, Object* self, Values) {
         if (std::exchange(self->fields[shutting_down.slot], Value::Int(1)).i() ||
-            self->elements.empty()) return Value{};
+            self->native_values.empty()) return Value{};
         auto& thread = vm.linker.Resolve("Ljava/lang/Thread;");
         auto& current = vm.linker.FindField(thread, "currentThread", thread.descriptor, true);
         const auto& started = vm.linker.FindField(thread, "started", "Z", false);
         RootScope roots(vm, {}, current.value.ref());
         roots.Hold(vm.exception);
         auto* pending_exception = vm.exception;
-        for (const auto hook : self->elements) {
+        for (const auto hook : self->native_values) {
           if (std::exchange(hook.ref()->fields[started.slot], Value::Int(1)).i()) continue;
           const auto previous = std::exchange(current.value, hook);
           struct RestoreThread {
@@ -1312,7 +1295,7 @@ void InstallSystem(Runtime& vm) {
             vm.exception = pending_exception;
           }
         }
-        self->elements.clear();
+        self->native_values.clear();
         return Value{};
       });
   cl.AddMethod(runtime, "gc", "()V", 0, [](Runtime& vm, Object*, Values) {
@@ -1391,18 +1374,21 @@ void InstallSystem(Runtime& vm) {
   cl.AddMethod(reflect_array, "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;", art::kAccStatic, array_instance);
   cl.AddMethod(reflect_array, "newInstance", "(Ljava/lang/Class;[I)Ljava/lang/Object;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
-        const auto& sizes = vm.NonNull(a[1].ref()).elements;
+        const auto& dimensions = vm.NonNull(a[1].ref());
         const Class& component = *vm.NonNull(a[0].ref()).represented_class;
-        if (sizes.empty() || sizes.size() > 255 || component.descriptor == "V") vm.Fail("Ljava/lang/IllegalArgumentException;");
-        for (Value size : sizes) {
-          if (size.i() < 0) vm.Fail("Ljava/lang/NegativeArraySizeException;");
+        const auto count = dimensions.ArrayLength();
+        if (count == 0 || count > 255 || component.descriptor == "V") vm.Fail("Ljava/lang/IllegalArgumentException;");
+        std::vector<int32_t> sizes(count);
+        vm.ReadPrimitiveArray(dimensions, 0, {reinterpret_cast<uint8_t*>(sizes.data()), sizes.size() * sizeof(int32_t)});
+        for (const auto size : sizes) {
+          if (size < 0) vm.Fail("Ljava/lang/NegativeArraySizeException;");
         }
         const auto make = [&](auto&& self, size_t depth) -> Object* {
           RootScope roots(vm);
           Class& type = vm.linker.Resolve(std::string(sizes.size() - depth, '[') + component.descriptor);
-          auto* array = roots.Hold(vm.NewArray(type, sizes[depth].i()));
+          auto* array = roots.Hold(vm.NewArray(type, sizes[depth]));
           if (depth + 1 < sizes.size()) {
-            for (Value& value : array->elements) value = Value::Ref(self(self, depth + 1));
+            for (auto*& value : array->ReferenceArray()) value = self(self, depth + 1);
           }
           return array;
         };
@@ -1898,14 +1884,13 @@ void InstallRandom(ClassLinker& cl) {
   cl.AddMethod(random, "nextInt", "()I", 0,
       [bits](Runtime& vm, Object* self, Values) { return Value::Int(bits(vm, self, 32)); });
   cl.AddMethod(random, "nextBytes", "([B)V", 0, [](Runtime& vm, Object* self, Values a) {
-    auto& bytes = vm.NonNull(a[0].ref()).elements;
+    auto& array = vm.NonNull(a[0].ref());
     size_t offset = 0;
-    while (offset < bytes.size()) {
-      auto sample = static_cast<uint32_t>(CallVirtual(vm, self, "nextInt", "()I").i());
-      const auto count = std::min(bytes.size() - offset, sizeof(sample));
-      for (size_t i = 0; i < count; ++i, sample >>= 8) {
-        bytes[offset++] = Value::Int(static_cast<int8_t>(sample));
-      }
+    while (offset < array.ArrayLength()) {
+      const auto sample = static_cast<uint32_t>(CallVirtual(vm, self, "nextInt", "()I").i());
+      const auto count = std::min(array.ArrayLength() - offset, sizeof(sample));
+      vm.WritePrimitiveArray(array, offset, {reinterpret_cast<const uint8_t*>(&sample), count});
+      offset += count;
     }
     return Value{};
   });
@@ -1996,12 +1981,16 @@ void InstallRandom(ClassLinker& cl) {
         return Value::Int(static_cast<int32_t>(random_bits >> (32 - count)));
       });
   cl.AddMethod(secure, "nextBytes", "([B)V", 0, [fill_entropy](Runtime& vm, Object*, Values a) {
-    auto& bytes = vm.NonNull(a[0].ref()).elements;
-    int8_t buffer[256];
-    for (size_t start = 0; start < bytes.size();) {
-      const auto count = std::min(sizeof(buffer), bytes.size() - start);
-      fill_entropy(vm, buffer, count);
-      for (size_t i = 0; i < count; ++i) bytes[start + i] = Value::Int(buffer[i]);
+    auto& array = vm.NonNull(a[0].ref());
+    uint8_t buffer[256];
+    for (size_t start = 0; start < array.ArrayLength();) {
+      const auto count = std::min(sizeof(buffer), array.ArrayLength() - start);
+      if (auto* bytes = array.ByteArrayData()) {
+        fill_entropy(vm, bytes + start, count);
+      } else {
+        fill_entropy(vm, buffer, count);
+        vm.WritePrimitiveArray(array, start, {buffer, count});
+      }
       start += count;
     }
     return Value{};
@@ -2039,7 +2028,7 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
       if (!create) return nullptr;
       field = Value::Ref(vm.heap.Allocate(vm, map));
     }
-    auto& items = field.ref()->elements;
+    auto& items = field.ref()->native_values;
     std::erase_if(items, [](Value slot) { return slot.ref()->weak_referent == nullptr; });
     return &items;
   };
@@ -2118,12 +2107,7 @@ void CheckAtomicValue(Runtime& vm, const Object& updater, Value value) {
 constexpr int64_t kUnsafeFieldStride = 8;
 
 int32_t UnsafeArrayScale(const Class& component) {
-  switch (component.descriptor.front()) {
-    case 'Z': case 'B': return 1;
-    case 'S': case 'C': return 2;
-    case 'J': case 'D': return 8;
-    default: return 4;
-  }
+  return PrimitiveWidth(component.kind);
 }
 
 struct ManagedSlot {

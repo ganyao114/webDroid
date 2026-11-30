@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <ranges>
 #include <tuple>
 
 namespace wa::interp {
@@ -195,35 +196,42 @@ size_t Index(Runtime& vm, int32_t value, size_t size, bool insertion = false) {
 
 int32_t JavaHash(Runtime& vm, Object* object) {
   if (!object) return 0;
-  if (object->type == vm.string_class) {
-    uint32_t hash = 0;
-    for (char16_t ch : object->text) hash = hash * 31 + ch;
-    return hash;
-  }
+  if (object->type == vm.string_class) return object->StringHashCode();
   return CallVirtual(vm, object, "hashCode", "()I").i();
 }
 
 Value MakeArray(Runtime& vm, Values values, Object* supplied = nullptr) {
   RootScope roots(vm, values);
   Class& type = supplied ? *supplied->type : vm.linker.Resolve(kObjectArray);
-  Object* array = supplied && supplied->elements.size() >= values.size()
+  Object* array = supplied && supplied->ArrayLength() >= values.size()
       ? supplied : vm.NewArray(type, values.size());
   roots.Hold(array);
   for (size_t i = 0; i < values.size(); ++i) vm.StoreArrayElement(*array, i, values[i]);
-  if (array->elements.size() > values.size()) array->elements[values.size()] = {};
+  if (array->ArrayLength() > values.size()) array->ReferenceArray()[values.size()] = nullptr;
   return Value::Ref(array);
 }
 
 Value MakeList(Runtime& vm, Values values, bool immutable = false) {
   RootScope roots(vm, values);
   auto* list = vm.heap.Allocate(vm, vm.linker.Resolve(immutable ? kImmutableList : kArrayList));
-  list->elements.assign(values.begin(), values.end());
+  list->native_values.assign(values.begin(), values.end());
   list->read_only = immutable;
   return Value::Ref(list);
 }
 
-std::vector<Value>& ListElements(Object& list) {
-  return list.payload.ref() ? list.payload.ref()->elements : list.elements;
+size_t ListSize(const Object& list) {
+  const auto* array = list.payload.ref();
+  return array ? array->ArrayLength() : list.native_values.size();
+}
+
+Value ListItem(const Object& list, size_t index) {
+  const auto* array = list.payload.ref();
+  return array ? Value::Ref(array->ReferenceArray()[index]) : list.native_values[index];
+}
+
+std::vector<Value> ListSnapshot(const Object& list) {
+  const auto* array = list.payload.ref();
+  return array ? array->CopyReferenceValues() : list.native_values;
 }
 
 void CheckListResize(Runtime& vm, const Object& list) {
@@ -233,20 +241,18 @@ void CheckListResize(Runtime& vm, const Object& list) {
 
 Value ListSet(Runtime& vm, Object& list, size_t index, Value value) {
   CheckMutable(vm, list);
-  auto& slot = ListElements(list)[index];
-  const Value previous = slot;
+  const Value previous = ListItem(list, index);
   if (list.payload.ref()) vm.StoreArrayElement(*list.payload.ref(), index, value);
-  else slot = value;
+  else list.native_values[index] = value;
   return previous;
 }
 
 int32_t ListIndexOf(Runtime& vm, Object& list, Object* value, bool reverse) {
-  auto& items = ListElements(list);
-  const size_t size = items.size();
+  const size_t size = ListSize(list);
   const uint32_t version = list.modifications;
   for (size_t i = 0; i < size; ++i) {
     const size_t at = reverse ? size - i - 1 : i;
-    const bool match = JavaEquals(vm, value, items[at].ref());
+    const bool match = JavaEquals(vm, value, ListItem(list, at).ref());
     if (version != list.modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
     if (match) return at;
   }
@@ -255,8 +261,8 @@ int32_t ListIndexOf(Runtime& vm, Object& list, Object* value, bool reverse) {
 
 Value ListRemove(Runtime& vm, Object& list, size_t index) {
   CheckListResize(vm, list);
-  const Value previous = list.elements[index];
-  list.elements.erase(list.elements.begin() + index);
+  const Value previous = list.native_values[index];
+  list.native_values.erase(list.native_values.begin() + index);
   ++list.modifications;
   return previous;
 }
@@ -300,23 +306,23 @@ Object* NewCursor(Runtime& vm, Object& owner, CursorKind kind, size_t position =
   const auto descriptor = kind == ListItems ? kListCursor : kMapCursor;
   auto* cursor = vm.heap.Allocate(vm, vm.linker.Resolve(descriptor));
   cursor->payload = Value::Ref(&owner);
-  cursor->elements = {Value::Int(position), Value::Int(-1), Value::Int(owner.modifications), Value::Int(kind)};
+  cursor->native_values = {Value::Int(position), Value::Int(-1), Value::Int(owner.modifications), Value::Int(kind)};
   if (kind != ListItems && owner.table) {
-    for (auto* entry : owner.table->order) cursor->elements.push_back(Value::Ref(entry));
+    for (auto* entry : owner.table->order) cursor->native_values.push_back(Value::Ref(entry));
   }
   return cursor;
 }
 
 Object& CheckCursor(Runtime& vm, Object& cursor) {
   Object& owner = *cursor.payload.ref();
-  if (cursor.elements[Version].bits() != owner.modifications) {
+  if (cursor.native_values[Version].bits() != owner.modifications) {
     vm.Fail("Ljava/util/ConcurrentModificationException;");
   }
   return owner;
 }
 
 size_t LastReturned(Runtime& vm, Object& cursor) {
-  const int32_t last = cursor.elements[Last].i();
+  const int32_t last = cursor.native_values[Last].i();
   if (last < 0) vm.Fail("Ljava/lang/IllegalStateException;");
   return last;
 }
@@ -324,31 +330,31 @@ size_t LastReturned(Runtime& vm, Object& cursor) {
 void InstallListCursor(ClassLinker& cl) {
   auto& cursor = cl.Define(kListCursor, kObject, art::kAccFinal, {kListIterator});
   cl.AddMethod(cursor, "hasNext", "()Z", 0, [](Runtime&, Object* self, Values) {
-    return Value::Int(self->elements[Position].bits() != ListElements(*self->payload.ref()).size());
+    return Value::Int(self->native_values[Position].bits() != ListSize(*self->payload.ref()));
   });
   cl.AddMethod(cursor, "hasPrevious", "()Z", 0, [](Runtime&, Object* self, Values) {
-    return Value::Int(self->elements[Position].i() != 0);
+    return Value::Int(self->native_values[Position].i() != 0);
   });
   for (bool previous : {false, true}) {
     cl.AddMethod(cursor, previous ? "previous" : "next", "()Ljava/lang/Object;", 0,
         [previous](Runtime& vm, Object* self, Values) {
-          const auto& items = ListElements(CheckCursor(vm, *self));
-          const int32_t index = self->elements[Position].i() - previous;
-          if (index < 0 || static_cast<size_t>(index) >= items.size()) vm.Fail("Ljava/util/NoSuchElementException;");
-          self->elements[Last] = Value::Int(index);
-          self->elements[Position] = Value::Int(index + !previous);
-          return items[index];
+          const auto& list = CheckCursor(vm, *self);
+          const int32_t index = self->native_values[Position].i() - previous;
+          if (index < 0 || static_cast<size_t>(index) >= ListSize(list)) vm.Fail("Ljava/util/NoSuchElementException;");
+          self->native_values[Last] = Value::Int(index);
+          self->native_values[Position] = Value::Int(index + !previous);
+          return ListItem(list, index);
         });
     cl.AddMethod(cursor, previous ? "previousIndex" : "nextIndex", "()I", 0,
-        [previous](Runtime&, Object* self, Values) { return Value::Int(self->elements[Position].i() - previous); });
+        [previous](Runtime&, Object* self, Values) { return Value::Int(self->native_values[Position].i() - previous); });
   }
   cl.AddMethod(cursor, "remove", "()V", 0, [](Runtime& vm, Object* self, Values) {
     auto& owner = CheckCursor(vm, *self);
     const size_t last = LastReturned(vm, *self);
     ListRemove(vm, owner, last);
-    self->elements[Position] = Value::Int(last);
-    self->elements[Last] = Value::Int(-1);
-    self->elements[Version] = Value::Int(owner.modifications);
+    self->native_values[Position] = Value::Int(last);
+    self->native_values[Last] = Value::Int(-1);
+    self->native_values[Version] = Value::Int(owner.modifications);
     return Value{};
   });
   cl.AddMethod(cursor, "set", "(Ljava/lang/Object;)V", 0, [](Runtime& vm, Object* self, Values a) {
@@ -359,11 +365,11 @@ void InstallListCursor(ClassLinker& cl) {
   cl.AddMethod(cursor, "add", "(Ljava/lang/Object;)V", 0, [](Runtime& vm, Object* self, Values a) {
     auto& owner = CheckCursor(vm, *self);
     CheckListResize(vm, owner);
-    const size_t pos = self->elements[Position].bits();
-    owner.elements.insert(owner.elements.begin() + pos, a[0]);
-    self->elements[Position] = Value::Int(pos + 1);
-    self->elements[Last] = Value::Int(-1);
-    self->elements[Version] = Value::Int(++owner.modifications);
+    const size_t pos = self->native_values[Position].bits();
+    owner.native_values.insert(owner.native_values.begin() + pos, a[0]);
+    self->native_values[Position] = Value::Int(pos + 1);
+    self->native_values[Last] = Value::Int(-1);
+    self->native_values[Version] = Value::Int(++owner.modifications);
     return Value{};
   });
 }
@@ -390,48 +396,49 @@ void InstallList(ClassLinker& cl, Class& iface) {
   add_array_list("<init>", "()V", NoOp);
   add_array_list("<init>", "(I)V", [](Runtime& vm, Object* self, Values a) {
     if (a[0].i() < 0) vm.Fail("Ljava/lang/IllegalArgumentException;", "Negative capacity");
-    self->elements.reserve(a[0].i());
+    self->native_values.reserve(a[0].i());
     return Value{};
   });
   add_array_list("<init>", "(Ljava/util/Collection;)V", [](Runtime& vm, Object* self, Values a) {
-    self->elements = vm.NonNull(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;").ref()).elements;
+    self->native_values = vm.NonNull(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;").ref())
+        .CopyReferenceValues();
     return Value{};
   });
   add("add", "(Ljava/lang/Object;)Z", [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
-    self->elements.push_back(a[0]);
+    self->native_values.push_back(a[0]);
     ++self->modifications;
     return Value::Int(1);
   });
   add("add", "(ILjava/lang/Object;)V", [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
-    const size_t at = Index(vm, a[0].i(), self->elements.size(), true);
-    self->elements.insert(self->elements.begin() + at, a[1]);
+    const size_t at = Index(vm, a[0].i(), self->native_values.size(), true);
+    self->native_values.insert(self->native_values.begin() + at, a[1]);
     ++self->modifications;
     return Value{};
   });
   const Builtin add_all = [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
-    const size_t at = a.size() == 1 ? self->elements.size() : Index(vm, a[0].i(), self->elements.size(), true);
+    const size_t at = a.size() == 1 ? self->native_values.size() : Index(vm, a[0].i(), self->native_values.size(), true);
     const uint32_t version = self->modifications;
-    const auto& additions = vm.NonNull(CallVirtual(vm, a.back().ref(), "toArray", "()[Ljava/lang/Object;").ref()).elements;
+    const auto additions =
+        vm.NonNull(CallVirtual(vm, a.back().ref(), "toArray", "()[Ljava/lang/Object;").ref()).ReferenceArray();
     if (version != self->modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
     if (additions.empty()) return Value::Int(0);
-    self->elements.insert(self->elements.begin() + at, additions.begin(), additions.end());
+    self->native_values.insert_range(self->native_values.begin() + at, additions | std::views::transform(Value::Ref));
     ++self->modifications;
     return Value::Int(1);
   };
   add("addAll", "(Ljava/util/Collection;)Z", add_all);
   add("addAll", "(ILjava/util/Collection;)Z", add_all);
   add("get", "(I)Ljava/lang/Object;", [](Runtime& vm, Object* self, Values a) {
-    const auto& values = ListElements(*self);
-    return values[Index(vm, a[0].i(), values.size())];
+    return ListItem(*self, Index(vm, a[0].i(), ListSize(*self)));
   });
   add("set", "(ILjava/lang/Object;)Ljava/lang/Object;", [](Runtime& vm, Object* self, Values a) {
-    return ListSet(vm, *self, Index(vm, a[0].i(), ListElements(*self).size()), a[1]);
+    return ListSet(vm, *self, Index(vm, a[0].i(), ListSize(*self)), a[1]);
   });
   add("remove", "(I)Ljava/lang/Object;", [](Runtime& vm, Object* self, Values a) {
-    return ListRemove(vm, *self, Index(vm, a[0].i(), ListElements(*self).size()));
+    return ListRemove(vm, *self, Index(vm, a[0].i(), ListSize(*self)));
   });
   add("remove", "(Ljava/lang/Object;)Z", [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
@@ -448,13 +455,13 @@ void InstallList(ClassLinker& cl, Class& iface) {
   add("contains", "(Ljava/lang/Object;)Z", [](Runtime& vm, Object* self, Values a) {
     return Value::Int(ListIndexOf(vm, *self, a[0].ref(), false) >= 0);
   });
-  add("size", "()I", [](Runtime&, Object* self, Values) { return Value::Int(ListElements(*self).size()); });
-  add("isEmpty", "()Z", [](Runtime&, Object* self, Values) { return Value::Int(ListElements(*self).empty()); });
+  add("size", "()I", [](Runtime&, Object* self, Values) { return Value::Int(ListSize(*self)); });
+  add("isEmpty", "()Z", [](Runtime&, Object* self, Values) { return Value::Int(ListSize(*self) == 0); });
   add("equals", "(Ljava/lang/Object;)Z", [](Runtime& vm, Object* self, Values a) {
     auto* other = a[0].ref();
     if (self == other) return Value::Int(1);
     if (!other || !vm.linker.IsAssignable(vm.linker.Resolve(kList), *other->type)) return Value::Int(0);
-    const auto values = ListElements(*self);
+    const auto values = ListSnapshot(*self);
     RootScope roots(vm, values);
     if (CallVirtual(vm, other, "size", "()I").bits() != values.size()) return Value::Int(0);
     for (size_t i = 0; i < values.size(); ++i) {
@@ -463,7 +470,7 @@ void InstallList(ClassLinker& cl, Class& iface) {
     return Value::Int(1);
   });
   add("hashCode", "()I", [](Runtime& vm, Object* self, Values) {
-    const auto values = ListElements(*self);
+    const auto values = ListSnapshot(*self);
     RootScope roots(vm, values);
     uint32_t hash = 1;
     for (Value item : values) hash = hash * 31 + JavaHash(vm, item.ref());
@@ -471,42 +478,54 @@ void InstallList(ClassLinker& cl, Class& iface) {
   });
   add("clear", "()V", [](Runtime& vm, Object* self, Values) {
     CheckListResize(vm, *self);
-    self->elements.clear();
+    self->native_values.clear();
     ++self->modifications;
     return Value{};
   });
   add_array_list("ensureCapacity", "(I)V", [](Runtime&, Object* self, Values a) {
-    if (a[0].i() > 0) self->elements.reserve(a[0].i());
+    if (a[0].i() > 0) self->native_values.reserve(a[0].i());
     return Value{};
   });
   add_array_list("trimToSize", "()V", [](Runtime&, Object* self, Values) {
-    self->elements.shrink_to_fit();
+    self->native_values.shrink_to_fit();
     return Value{};
   });
   const Builtin iter = [](Runtime& vm, Object* self, Values a) {
-    const size_t start = a.empty() ? 0 : Index(vm, a[0].i(), ListElements(*self).size(), true);
+    const size_t start = a.empty() ? 0 : Index(vm, a[0].i(), ListSize(*self), true);
     return Value::Ref(NewCursor(vm, *self, ListItems, start));
   };
   add("iterator", "()Ljava/util/Iterator;", iter);
   add("listIterator", "()Ljava/util/ListIterator;", iter);
   add("listIterator", "(I)Ljava/util/ListIterator;", iter);
   const Builtin to_array = [](Runtime& vm, Object* self, Values a) {
-    return MakeArray(vm, ListElements(*self), a.empty() ? nullptr : &vm.NonNull(a[0].ref()));
+    auto* supplied = a.empty() ? nullptr : &vm.NonNull(a[0].ref());
+    if (auto* array = self->payload.ref()) {
+      Class& type = supplied ? *supplied->type : vm.linker.Resolve(kObjectArray);
+      const auto size = array->ArrayLength();
+      auto* result = supplied && supplied->ArrayLength() >= size ? supplied : vm.NewArray(type, size);
+      vm.CopyArrayElements(*result, 0, *array, 0, size);
+      if (result->ArrayLength() > size) result->ReferenceArray()[size] = nullptr;
+      return Value::Ref(result);
+    }
+    return MakeArray(vm, self->native_values, supplied);
   };
   add("toArray", "()[Ljava/lang/Object;", to_array);
   add("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", to_array);
   add("sort", "(Ljava/util/Comparator;)V", [](Runtime& vm, Object* self, Values a) {
     CheckMutable(vm, *self);
     const uint32_t version = self->modifications;
-    auto values = ListElements(*self);
+    auto values = ListSnapshot(*self);
     SortObjects(vm, values, a[0].ref());
     if (version != self->modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
-    ListElements(*self) = std::move(values);
+    if (auto* array = self->payload.ref())
+      std::ranges::transform(values, array->ReferenceArray().begin(), &Value::ref);
+    else
+      self->native_values = std::move(values);
     ++self->modifications;
     return Value{};
   });
   cl.AddMethod(iface, "sort", "(Ljava/util/Comparator;)V", 0, [](Runtime& vm, Object* self, Values a) {
-    auto values = CallVirtual(vm, self, "toArray", "()[Ljava/lang/Object;").ref()->elements;
+    auto values = vm.NonNull(CallVirtual(vm, self, "toArray", "()[Ljava/lang/Object;").ref()).CopyReferenceValues();
     RootScope roots(vm, values);
     SortObjects(vm, values, a[0].ref());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -525,12 +544,12 @@ void InstallList(ClassLinker& cl, Class& iface) {
     parameters += "Ljava/lang/Object;";
   }
   cl.AddMethod(iface, "of", "([Ljava/lang/Object;)Ljava/util/List;", art::kAccStatic,
-      [of](Runtime& vm, Object*, Values a) { return of(vm, nullptr, vm.NonNull(a[0].ref()).elements); });
+      [of](Runtime& vm, Object*, Values a) { return of(vm, nullptr, vm.NonNull(a[0].ref()).CopyReferenceValues()); });
   cl.AddMethod(iface, "copyOf", "(Ljava/util/Collection;)Ljava/util/List;", art::kAccStatic,
       [of](Runtime& vm, Object*, Values a) {
         RootScope roots(vm);
         const auto array = roots.Hold(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;"));
-        return of(vm, nullptr, vm.NonNull(array.ref()).elements);
+        return of(vm, nullptr, vm.NonNull(array.ref()).CopyReferenceValues());
       });
 }
 
@@ -548,7 +567,7 @@ MapLookup Lookup(Runtime& vm, Object& map, Object* key) {
     for (; first != last; ++first) {
       auto pos = first->second;
       Object* entry = *pos;
-      const bool match = JavaEquals(vm, key, entry->elements[0].ref());
+      const bool match = JavaEquals(vm, key, entry->native_values[0].ref());
       if (version != map.modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
       if (match) return {hash, entry, pos};
     }
@@ -566,7 +585,7 @@ HashEntries& Table(Object& map) {
 
 void InsertEntry(Runtime& vm, Object& map, int32_t hash, Value key, Value value) {
   auto* node = vm.heap.Allocate(vm, vm.linker.Resolve(kMapEntry));
-  node->elements = {key, value};
+  node->native_values = {key, value};
   node->payload = Value::Int(hash);
   auto& table = Table(map);
   if (table.initial_capacity != 0) {
@@ -610,8 +629,8 @@ Value MapPut(Runtime& vm, Object& map, Value key, Value value, bool only_absent)
     InsertEntry(vm, map, match.hash, key, value);
     return {};
   }
-  const auto previous = match.entry->elements[1];
-  if (!only_absent || !previous.ref()) match.entry->elements[1] = value;
+  const auto previous = match.entry->native_values[1];
+  if (!only_absent || !previous.ref()) match.entry->native_values[1] = value;
   AccessEntry(map, match);
   return previous;
 }
@@ -636,7 +655,7 @@ Object* FindValue(Runtime& vm, Object& map, Object* value) {
   if (!map.table) return nullptr;
   const auto version = map.modifications;
   for (auto* entry : map.table->order) {
-    const bool match = JavaEquals(vm, value, entry->elements[1].ref());
+    const bool match = JavaEquals(vm, value, entry->native_values[1].ref());
     if (version != map.modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
     if (match) return entry;
   }
@@ -645,7 +664,7 @@ Object* FindValue(Runtime& vm, Object& map, Object* value) {
 
 Value EntryValue(Object& entry, CursorKind kind) {
   if (kind == Entries) return Value::Ref(&entry);
-  return entry.elements[kind == MappedValues];
+  return entry.native_values[kind == MappedValues];
 }
 
 constexpr std::array kMapViews{"Lwa/runtime/MapKeys;", "Lwa/runtime/MapValues;", "Lwa/runtime/MapEntries;"};
@@ -653,24 +672,24 @@ constexpr std::array kMapViews{"Lwa/runtime/MapKeys;", "Lwa/runtime/MapValues;",
 void InstallMapCursor(ClassLinker& cl) {
   auto& cursor = cl.Define(kMapCursor, kObject, art::kAccFinal, {kIterator});
   cl.AddMethod(cursor, "hasNext", "()Z", 0, [](Runtime&, Object* self, Values) {
-    return Value::Int(Snapshot + self->elements[Position].bits() < self->elements.size());
+    return Value::Int(Snapshot + self->native_values[Position].bits() < self->native_values.size());
   });
   cl.AddMethod(cursor, "next", "()Ljava/lang/Object;", 0, [](Runtime& vm, Object* self, Values) {
     CheckCursor(vm, *self);
-    const auto at = self->elements[Position].bits();
-    if (Snapshot + at >= self->elements.size()) vm.Fail("Ljava/util/NoSuchElementException;");
-    self->elements[Last] = Value::Int(at);
-    self->elements[Position] = Value::Int(at + 1);
-    return EntryValue(*self->elements[Snapshot + at].ref(), static_cast<CursorKind>(self->elements[Kind].i()));
+    const auto at = self->native_values[Position].bits();
+    if (Snapshot + at >= self->native_values.size()) vm.Fail("Ljava/util/NoSuchElementException;");
+    self->native_values[Last] = Value::Int(at);
+    self->native_values[Position] = Value::Int(at + 1);
+    return EntryValue(*self->native_values[Snapshot + at].ref(), static_cast<CursorKind>(self->native_values[Kind].i()));
   });
   cl.AddMethod(cursor, "remove", "()V", 0, [](Runtime& vm, Object* self, Values) {
     auto& owner = CheckCursor(vm, *self);
     CheckMutable(vm, owner);
     const size_t last = LastReturned(vm, *self);
-    EraseEntry(owner, self->elements[Snapshot + last].ref());
-    self->elements[Snapshot + last] = {};
-    self->elements[Last] = Value::Int(-1);
-    self->elements[Version] = Value::Int(owner.modifications);
+    EraseEntry(owner, self->native_values[Snapshot + last].ref());
+    self->native_values[Snapshot + last] = {};
+    self->native_values[Last] = Value::Int(-1);
+    self->native_values[Version] = Value::Int(owner.modifications);
     return Value{};
   });
 }
@@ -678,13 +697,13 @@ void InstallMapCursor(ClassLinker& cl) {
 void InstallMapEntry(ClassLinker& cl) {
   auto& node = cl.Define(kMapEntry, kObject, art::kAccFinal, {kEntry});
   cl.AddMethod(node, "getKey", "()Ljava/lang/Object;", 0,
-      [](Runtime&, Object* self, Values) { return self->elements[0]; });
+      [](Runtime&, Object* self, Values) { return self->native_values[0]; });
   cl.AddMethod(node, "getValue", "()Ljava/lang/Object;", 0,
-      [](Runtime&, Object* self, Values) { return self->elements[1]; });
+      [](Runtime&, Object* self, Values) { return self->native_values[1]; });
   cl.AddMethod(node, "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", 0,
       [](Runtime&, Object* self, Values a) {
-        const auto previous = self->elements[1];
-        self->elements[1] = a[0];
+        const auto previous = self->native_values[1];
+        self->native_values[1] = a[0];
         return previous;
       });
   cl.AddMethod(node, "equals", "(Ljava/lang/Object;)Z", 0, [](Runtime& vm, Object* self, Values a) {
@@ -692,12 +711,12 @@ void InstallMapEntry(ClassLinker& cl) {
     if (self == other) return Value::Int(1);
     if (!other || !vm.linker.IsAssignable(vm.linker.Resolve(kEntry), *other->type)) return Value::Int(0);
     const auto key = CallVirtual(vm, other, "getKey", "()Ljava/lang/Object;");
-    if (!JavaEquals(vm, self->elements[0].ref(), key.ref())) return Value::Int(0);
+    if (!JavaEquals(vm, self->native_values[0].ref(), key.ref())) return Value::Int(0);
     const auto value = CallVirtual(vm, other, "getValue", "()Ljava/lang/Object;");
-    return Value::Int(JavaEquals(vm, self->elements[1].ref(), value.ref()));
+    return Value::Int(JavaEquals(vm, self->native_values[1].ref(), value.ref()));
   });
   cl.AddMethod(node, "hashCode", "()I", 0, [](Runtime& vm, Object* self, Values) {
-    return Value::Int(JavaHash(vm, self->elements[0].ref()) ^ JavaHash(vm, self->elements[1].ref()));
+    return Value::Int(JavaHash(vm, self->native_values[0].ref()) ^ JavaHash(vm, self->native_values[1].ref()));
   });
 }
 
@@ -709,7 +728,7 @@ Object* ViewMatch(Runtime& vm, Object& map, CursorKind kind, Object* value) {
   const auto key = roots.Hold(CallVirtual(vm, value, "getKey", "()Ljava/lang/Object;"));
   const auto val = roots.Hold(CallVirtual(vm, value, "getValue", "()Ljava/lang/Object;"));
   auto* entry = roots.Hold(Lookup(vm, map, key.ref()).entry);
-  return entry && JavaEquals(vm, val.ref(), entry->elements[1].ref()) ? entry : nullptr;
+  return entry && JavaEquals(vm, val.ref(), entry->native_values[1].ref()) ? entry : nullptr;
 }
 
 void InstallMapViews(ClassLinker& cl) {
@@ -764,9 +783,9 @@ void CopyMap(Runtime& vm, Object& to, Object* from) {
 void CopySet(Runtime& vm, Object& to, Object* from) {
   RootScope roots(vm);
   const auto values = roots.Hold(CallVirtual(vm, from, "toArray", "()[Ljava/lang/Object;"));
-  for (Value value : vm.NonNull(values.ref()).elements) {
-    const auto found = Lookup(vm, to, value.ref());
-    if (!found.entry) InsertEntry(vm, to, found.hash, value, {});
+  for (auto* value : vm.NonNull(values.ref()).ReferenceArray()) {
+    const auto found = Lookup(vm, to, value);
+    if (!found.entry) InsertEntry(vm, to, found.hash, Value::Ref(value), {});
   }
 }
 
@@ -814,7 +833,7 @@ void InstallMaps(ClassLinker& cl) {
     const auto match = Lookup(vm, *self, a[0].ref());
     if (!match.entry) return a.size() == 2 ? a[1] : Value{};
     AccessEntry(*self, match);
-    return match.entry->elements[1];
+    return match.entry->native_values[1];
   };
   add("get", "(Ljava/lang/Object;)Ljava/lang/Object;", get);
   add("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", get);
@@ -837,7 +856,7 @@ void InstallMaps(ClassLinker& cl) {
     CheckMutable(vm, *self);
     const auto match = Lookup(vm, *self, a[0].ref());
     if (!match.entry) return Value{};
-    const auto old = match.entry->elements[1];
+    const auto old = match.entry->native_values[1];
     if (a.size() == 2) {
       const auto version = self->modifications;
       if (!JavaEquals(vm, a[1].ref(), old.ref())) return Value::Int(0);
@@ -856,13 +875,13 @@ void InstallMaps(ClassLinker& cl) {
     const size_t index = kind - Keys;
     add(names[index], kind == MappedValues ? "()Ljava/util/Collection;" : "()Ljava/util/Set;",
         [index](Runtime& vm, Object* self, Values) {
-          if (self->elements.empty()) self->elements.resize(kMapViews.size());
-          if (!self->elements[index].ref()) {
+          if (self->native_values.empty()) self->native_values.resize(kMapViews.size());
+          if (!self->native_values[index].ref()) {
             auto* view = vm.heap.Allocate(vm, vm.linker.Resolve(kMapViews[index]));
             view->payload = Value::Ref(self);
-            self->elements[index] = Value::Ref(view);
+            self->native_values[index] = Value::Ref(view);
           }
-          return self->elements[index];
+          return self->native_values[index];
         });
   }
 
@@ -892,7 +911,7 @@ void InstallMaps(ClassLinker& cl) {
     std::vector<Value> keys;
     if (self->table) {
       keys.reserve(self->table->order.size());
-      for (auto* entry : self->table->order) keys.push_back(entry->elements[0]);
+      for (auto* entry : self->table->order) keys.push_back(entry->native_values[0]);
     }
     return MakeArray(vm, keys, a.empty() ? nullptr : &vm.NonNull(a[0].ref()));
   };
@@ -945,12 +964,7 @@ Builtin CopyArray(bool range) {
       if (!type->IsArray() || type->component->IsPrimitive()) vm.Fail("Ljava/lang/ClassCastException;");
     }
     auto* copy = vm.NewArray(*type, end - start);
-    const size_t count = std::min(length - start, copy->elements.size());
-    if (type == array.type && !vm.DirectArray(array)) {
-      std::copy_n(array.elements.begin() + start, count, copy->elements.begin());
-    } else {
-      for (size_t i = 0; i < count; ++i) vm.StoreArrayElement(*copy, i, vm.ArrayElement(array, start + i));
-    }
+    vm.CopyArrayElements(*copy, 0, array, start, std::min(length - start, copy->ArrayLength()));
     return Value::Ref(copy);
   };
 }
@@ -1002,10 +1016,10 @@ void InstallArrays(ClassLinker& cl) {
   add("toString", "([Ljava/lang/Object;)Ljava/lang/String;", [](Runtime& vm, Object*, Values a) {
     if (!a[0].ref()) return StringValue(vm, u"null");
     std::u16string text = u"[";
-    const auto& items = a[0].ref()->elements;
+    const auto items = a[0].ref()->ReferenceArray();
     for (size_t i = 0; i < items.size(); ++i) {
       if (i) text += u", ";
-      text += items[i].ref() == a[0].ref() ? u"(this array)" : JavaText(vm, items[i].ref());
+      text += items[i] == a[0].ref() ? u"(this array)" : JavaText(vm, items[i]);
     }
     text += u']';
     return StringValue(vm, std::move(text));
@@ -1029,11 +1043,26 @@ void InstallArrays(ClassLinker& cl) {
       auto& array = vm.NonNull(a[0].ref());
       const auto [first, last] = a.size() == 2 ? std::pair<size_t, size_t>{0, vm.ArrayLength(array)}
           : ArrayRange(vm, array, a[1].i(), a[2].i());
-      if (vm.DirectArray(array)) {
+      if (first == last) return Value{};
+      if (!array.HasArrayData()) {
         for (size_t i = first; i < last; ++i) vm.StoreArrayElement(array, i, a.back());
-      } else if (first != last) {
-        vm.StoreArrayElement(array, first, a.back());
-        std::fill(array.elements.begin() + first + 1, array.elements.begin() + last, array.elements[first]);
+        return Value{};
+      }
+      const auto fill = [first, last](auto* data, auto value) { std::fill(data + first, data + last, value); };
+      const auto value = a.back();
+      switch (array.type->component->kind) {
+        case 'Z': fill(array.ByteArrayData(), uint8_t(value.i() & 1)); break;
+        case 'B': fill(array.ByteArrayData(), uint8_t(value.i())); break;
+        case 'C': fill(array.CharArrayData(), char16_t(value.i())); break;
+        case 'S': fill(array.ArrayDataAs<int16_t>(), int16_t(value.i())); break;
+        case 'I': fill(array.IntArrayData(), value.i()); break;
+        case 'F': fill(array.FloatArrayData(), value.f()); break;
+        case 'J': fill(array.LongArrayData(), value.j()); break;
+        case 'D': fill(array.DoubleArrayData(), value.d()); break;
+        default:
+          vm.StoreArrayElement(array, first, value);
+          fill(array.ReferenceArray().data(), value.ref());
+          break;
       }
       return Value{};
     };
@@ -1072,23 +1101,36 @@ void InstallArrays(ClassLinker& cl) {
         const auto [first, last] = range ? ArrayRange(vm, array, a[1].i(), a[2].i())
             : std::pair<size_t, size_t>{0, vm.ArrayLength(array)};
         if (first == last) return Value{};
-        const auto compare = [kind](Value a, Value b) { return PrimitiveCompare(kind, a, b) < 0; };
-        if (vm.DirectArray(array)) {
+        if (!array.HasArrayData()) {
           std::vector<Value> values;
           values.reserve(last - first);
           for (size_t i = first; i < last; ++i) values.push_back(vm.ArrayElement(array, i));
-          std::ranges::sort(values, compare);
+          std::ranges::sort(values, [kind](Value a, Value b) { return PrimitiveCompare(kind, a, b) < 0; });
           for (size_t i = first; i < last; ++i) vm.StoreArrayElement(array, i, values[i - first]);
           return Value{};
         }
-        auto begin = array.elements.begin() + first;
-        auto end = array.elements.begin() + last;
-        if (kind == 'L') {
-          std::vector<Value> values(begin, end);
+        if (!array.type->IsPrimitiveArray()) {
+          const auto slots = array.ReferenceArray().subspan(first, last - first);
+          std::vector<Value> values;
+          values.reserve(slots.size());
+          for (auto* object : slots) values.push_back(Value::Ref(object));
           SortObjects(vm, values, a.size() > (range ? 3 : 1) ? a.back().ref() : nullptr);
-          std::copy(values.begin(), values.end(), array.elements.begin() + first);
+          std::ranges::transform(values, slots.begin(), &Value::ref);
         } else {
-          std::sort(begin, end, compare);
+          const auto sort = [first, last](auto* data, auto less) { std::sort(data + first, data + last, less); };
+          const auto real_less = [](auto lhs, auto rhs) { return RealCompare(lhs, rhs) < 0; };
+          switch (array.type->component->kind) {
+            case 'B':
+              sort(array.ByteArrayData(), [](uint8_t lhs, uint8_t rhs) { return int8_t(lhs) < int8_t(rhs); });
+              break;
+            case 'C': sort(array.CharArrayData(), std::less{}); break;
+            case 'S': sort(array.ArrayDataAs<int16_t>(), std::less{}); break;
+            case 'I': sort(array.IntArrayData(), std::less{}); break;
+            case 'J': sort(array.LongArrayData(), std::less{}); break;
+            case 'F': sort(array.FloatArrayData(), real_less); break;
+            case 'D': sort(array.DoubleArrayData(), real_less); break;
+            default: vm.Fail("Ljava/lang/IllegalArgumentException;");
+          }
         }
         return Value{};
       };
@@ -1234,8 +1276,9 @@ void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
       }
       RootScope roots(vm);
       auto* array = roots.Hold(CallVirtual(vm, self->payload.ref(), "toArray", "()[Ljava/lang/Object;")).ref();
-      for (Value& value : array->elements) value = WrapReadOnly(vm, kReadOnlyEntry, value);
-      return a.empty() ? Value::Ref(array) : MakeArray(vm, array->elements, &vm.NonNull(a[0].ref()));
+      for (auto*& value : array->ReferenceArray())
+        value = WrapReadOnly(vm, kReadOnlyEntry, Value::Ref(value)).ref();
+      return a.empty() ? Value::Ref(array) : MakeArray(vm, array->CopyReferenceValues(), &vm.NonNull(a[0].ref()));
     };
     cl.AddMethod(view, "toArray", "()[Ljava/lang/Object;", 0, to_array);
     cl.AddMethod(view, "toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", 0, to_array);
@@ -1293,7 +1336,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   cl.AddMethod(objects, "hash", "([Ljava/lang/Object;)I", art::kAccStatic, [](Runtime& vm, Object*, Values a) {
     if (!a[0].ref()) return Value::Int(0);
     uint32_t result = 1;
-    for (Value item : a[0].ref()->elements) result = 31 * result + JavaHash(vm, item.ref());
+    for (auto* item : a[0].ref()->ReferenceArray()) result = 31 * result + JavaHash(vm, item);
     return Value::Int(static_cast<int32_t>(result));
   });
 
@@ -1452,7 +1495,9 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
     parameters += "Ljava/lang/Object;";
   }
   cl.AddMethod(set_interface, "of", "([Ljava/lang/Object;)Ljava/util/Set;", art::kAccStatic,
-      [set_of](Runtime& vm, Object*, Values args) { return set_of(vm, nullptr, vm.NonNull(args[0].ref()).elements); });
+      [set_of](Runtime& vm, Object*, Values args) {
+        return set_of(vm, nullptr, vm.NonNull(args[0].ref()).CopyReferenceValues());
+      });
   cl.AddMethod(collections, "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         vm.NonNull(a[0].ref());
@@ -1482,9 +1527,9 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   cl.AddMethod(collections, "addAll", "(Ljava/util/Collection;[Ljava/lang/Object;)Z", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) {
         bool changed = false;
-        const auto& array = vm.NonNull(a[1].ref()).elements;
-        for (size_t i = 0; i < array.size(); ++i) {
-          changed |= CallVirtual(vm, a[0].ref(), "add", "(Ljava/lang/Object;)Z", std::array{array[i]}).i() != 0;
+        const auto array = vm.NonNull(a[1].ref()).ReferenceArray();
+        for (auto* item : array) {
+          changed |= CallVirtual(vm, a[0].ref(), "add", "(Ljava/lang/Object;)Z", std::array{Value::Ref(item)}).i() != 0;
         }
         return Value::Int(changed);
       });
@@ -1506,13 +1551,13 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   const char compare_signature[] = "(Ljava/lang/Object;Ljava/lang/Object;)I";
   auto& keys = cl.Define("Lwa/runtime/KeyComparator;", kObject, art::kAccFinal, {kComparator});
   cl.AddMethod(keys, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
-    auto* extractor = self->elements[0].ref();
+    auto* extractor = self->native_values[0].ref();
     RootScope roots(vm);
     const auto left = roots.Hold(CallVirtual(vm, extractor, "apply",
         "(Ljava/lang/Object;)Ljava/lang/Object;", a.first(1)));
     const auto right = CallVirtual(vm, extractor, "apply",
         "(Ljava/lang/Object;)Ljava/lang/Object;", a.last(1));
-    auto* order = self->elements[1].ref();
+    auto* order = self->native_values[1].ref();
     if (order) return CallVirtual(vm, order, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I",
                                   std::array{left, right});
     return CallVirtual(vm, left.ref(), "compareTo", "(Ljava/lang/Object;)I", std::array{right});
@@ -1521,7 +1566,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
     vm.NonNull(a[0].ref());
     if (a.size() == 2) vm.NonNull(a[1].ref());
     auto* object = vm.heap.Allocate(vm, vm.linker.Resolve(keys.descriptor));
-    object->elements = {a[0], a.size() == 2 ? a[1] : Value{}};
+    object->native_values = {a[0], a.size() == 2 ? a[1] : Value{}};
     return Value::Ref(object);
   };
   cl.AddMethod(interfaces.comparator, "comparing", "(Ljava/util/function/Function;)Ljava/util/Comparator;",
@@ -1530,7 +1575,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
       "(Ljava/util/function/Function;Ljava/util/Comparator;)Ljava/util/Comparator;", art::kAccStatic, comparing);
   auto& int_keys = cl.Define("Lwa/runtime/IntKeyComparator;", kObject, art::kAccFinal, {kComparator});
   cl.AddMethod(int_keys, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
-    auto* extractor = self->elements[0].ref();
+    auto* extractor = self->native_values[0].ref();
     constexpr auto apply_signature = "(Ljava/lang/Object;)I";
     const int left = CallVirtual(vm, extractor, "applyAsInt", apply_signature, a.first(1)).i();
     const int right = CallVirtual(vm, extractor, "applyAsInt", apply_signature, a.last(1)).i();
@@ -1540,13 +1585,13 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
       art::kAccStatic, [&int_keys](Runtime& vm, Object*, Values a) {
         vm.NonNull(a[0].ref());
         auto* object = vm.heap.Allocate(vm, vm.linker.Resolve(int_keys.descriptor));
-        object->elements = {a[0]};
+        object->native_values = {a[0]};
         return Value::Ref(object);
       });
   auto& paired = cl.Define("Lwa/runtime/ChainedComparator;", kObject, art::kAccFinal, {kComparator});
   cl.AddMethod(paired, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
-    const auto first = CallVirtual(vm, self->elements[0].ref(), "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", a);
-    return first.i() ? first : CallVirtual(vm, self->elements[1].ref(), "compare",
+    const auto first = CallVirtual(vm, self->native_values[0].ref(), "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", a);
+    return first.i() ? first : CallVirtual(vm, self->native_values[1].ref(), "compare",
                                           "(Ljava/lang/Object;Ljava/lang/Object;)I", a);
   });
   cl.AddMethod(interfaces.comparator, "thenComparing", "(Ljava/util/function/Function;)Ljava/util/Comparator;", 0,
@@ -1554,7 +1599,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
         RootScope roots(vm);
         const auto next = roots.Hold(comparing(vm, nullptr, a));
         auto* object = vm.heap.Allocate(vm, vm.linker.Resolve(paired.descriptor));
-        object->elements = {Value::Ref(self), next};
+        object->native_values = {Value::Ref(self), next};
         return Value::Ref(object);
       });
 }
@@ -1581,9 +1626,9 @@ void InstallCollectionDefaults(ClassLinker& cl, Class& iface) {
           RootScope roots(vm);
           const auto values = roots.Hold(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;"));
           bool changed = false;
-          for (Value value : vm.NonNull(values.ref()).elements) {
+          for (auto* value : vm.NonNull(values.ref()).ReferenceArray()) {
             const bool result = CallVirtual(vm, self, contains ? "contains" : "add",
-                "(Ljava/lang/Object;)Z", std::array{value}).i();
+                "(Ljava/lang/Object;)Z", std::array{Value::Ref(value)}).i();
             if (contains && !result) return Value::Int(0);
             changed |= result;
           }

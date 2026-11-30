@@ -197,8 +197,8 @@ void ProbePackageMetadata(Vm& vm) {
     constexpr std::string_view expected =
         "0fe4ff85c215918396dadc7cd8ce6963339af33d37751a56e54c7206b63a3c7c";
     for (auto* signers : {legacy, current, history}) {
-        Require(signers && signers->elements.size() == 1, "PackageManager returns the single APK signer");
-        auto certificate = roots.Hold(vm.CallVirtual(signers->elements[0].ref(), "toByteArray", "()[B"));
+        Require(signers && signers->ArrayLength() == 1, "PackageManager returns the single APK signer");
+        auto certificate = roots.Hold(vm.CallVirtual(signers->ReferenceArray()[0], "toByteArray", "()[B"));
         constexpr auto kDigest = "Ljava/security/MessageDigest;";
         auto algorithm = roots.Hold(Value::Ref(vm.NewString("SHA-256")));
         auto* digest = roots.Hold(vm.CallStatic(kDigest, "getInstance",

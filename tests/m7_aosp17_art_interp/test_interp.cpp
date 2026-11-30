@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -226,6 +227,127 @@ void CheckRuntime(Vm& vm) {
   Expect(collected.reclaimed > 0, "JNI and shadow-frame roots released");
 }
 
+template<class T, class Array>
+void CheckJniPrimitiveArray(JNIEnv* env, std::array<T, 2> seed,
+                            Array (*create)(JNIEnv*, jsize),
+                            void (*set)(JNIEnv*, Array, jsize, jsize, const T*),
+                            void (*get)(JNIEnv*, Array, jsize, jsize, T*),
+                            T* (*elements)(JNIEnv*, Array, jboolean*),
+                            void (*release)(JNIEnv*, Array, T*, jint)) {
+  const auto array = create(env, 4);
+  Expect(array && env->GetArrayLength(array) == 4, "JNI creates a primitive array");
+  std::array<T, 4> bytes{};
+  const std::array<T, 4> zero{};
+  get(env, array, 0, bytes.size(), bytes.data());
+  Expect(!std::memcmp(bytes.data(), zero.data(), sizeof(bytes)), "JNI observes zero-filled storage");
+
+  set(env, array, 1, seed.size(), seed.data());
+  get(env, array, 1, seed.size(), bytes.data());
+  Expect(!env->ExceptionCheck() && !std::memcmp(bytes.data(), seed.data(), sizeof(seed)),
+         "JNI region preserves native bits at a nonzero offset");
+  jboolean is_copy = JNI_FALSE;
+  auto* copy = elements(env, array, &is_copy);
+  Expect(copy && is_copy == JNI_TRUE && !std::memcmp(copy + 1, seed.data(), sizeof(seed)),
+         "JNI GetArrayElements returns a native copy");
+  copy[1] = T{};
+  release(env, array, copy, JNI_COMMIT);
+  copy[2] = T{};
+  release(env, array, copy, JNI_ABORT);
+  get(env, array, 0, bytes.size(), bytes.data());
+  const std::array<T, 4> committed{T{}, T{}, seed[1], T{}};
+  Expect(!std::memcmp(bytes.data(), committed.data(), sizeof(bytes)), "JNI commit and abort preserve the committed bits");
+  copy = elements(env, array, nullptr);
+  Expect(copy, "JNI GetArrayElements without an isCopy output");
+  copy[3] = seed[0];
+  release(env, array, copy, 0);
+  get(env, array, 3, 1, bytes.data());
+  Expect(!std::memcmp(bytes.data(), seed.data(), sizeof(T)), "JNI default release commits and frees");
+  get(env, array, 4, 0, nullptr);
+  set(env, array, 4, 0, nullptr);
+  Expect(!env->ExceptionCheck(), "JNI permits an empty region at the end");
+  get(env, array, 4, 1, bytes.data());
+  Expect(env->ExceptionCheck(), "JNI rejects an out-of-bounds get");
+  env->ExceptionClear();
+  set(env, array, -1, 1, seed.data());
+  Expect(env->ExceptionCheck(), "JNI rejects an out-of-bounds set");
+  env->ExceptionClear();
+  env->DeleteLocalRef(array);
+}
+
+void CheckCompactArrays(Vm& vm) {
+  auto* env = vm.JniEnv();
+  auto& bridge = JniBridge::From(env);
+  auto& runtime = bridge.Vm();
+  ScopedHandleScope roots(vm);
+  struct Layout {
+    const char* descriptor;
+    uint8_t width;
+    uint64_t stored;
+    uint64_t loaded;
+  };
+  constexpr Layout layouts[]{
+      {"[Z", 1, 1, 1}, {"[B", 1, 0x81, 0xffffff81}, {"[S", 2, 0xf081, 0xfffff081},
+      {"[C", 2, 0xf081, 0xf081}, {"[I", 4, 0xfe800081, 0xfe800081}, {"[F", 4, 0x7fc01234, 0x7fc01234},
+      {"[J", 8, 0xfedcba9876543210, 0xfedcba9876543210}, {"[D", 8, 0x8000000000000000, 0x8000000000000000}};
+  for (auto [descriptor, width, stored, loaded] : layouts) {
+    auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve(descriptor), 3));
+    const auto bytes = array->PrimitiveArrayBytes();
+    Expect(array->type->IsPrimitiveArray() && array->ArrayLength() == 3 && array->jit_elements_len == 3 &&
+               bytes.data() == array->jit_elements_data && bytes.size() == 3 * size_t(width) &&
+               reinterpret_cast<uintptr_t>(bytes.data()) % width == 0 &&
+               std::ranges::all_of(bytes, [](uint8_t byte) { return byte == 0; }),
+           descriptor);
+    runtime.StoreArrayElement(*array, 1, Value::Bits(stored));
+    uint64_t actual = 0;
+    std::memcpy(&actual, bytes.data() + width, width);
+    Expect(actual == stored && runtime.ArrayElement(*array, 1).bits() == loaded &&
+               array->GetArrayElement(0).bits() == 0 && array->GetArrayElement(2).bits() == 0,
+           descriptor);
+  }
+
+#define CHECK_JNI_ARRAY(Name, Type, ...) \
+  CheckJniPrimitiveArray(env, std::array<Type, 2>{__VA_ARGS__}, env->functions->New##Name##Array, \
+                        env->functions->Set##Name##ArrayRegion, env->functions->Get##Name##ArrayRegion, \
+                        env->functions->Get##Name##ArrayElements, env->functions->Release##Name##ArrayElements)
+  CHECK_JNI_ARRAY(Boolean, jboolean, 1, 1);
+  CHECK_JNI_ARRAY(Byte, jbyte, -128, -23);
+  CHECK_JNI_ARRAY(Short, jshort, -32768, -1025);
+  CHECK_JNI_ARRAY(Char, jchar, 0xffff, 0x8023);
+  CHECK_JNI_ARRAY(Int, jint, INT32_MIN, 0x22334455);
+  CHECK_JNI_ARRAY(Float, jfloat, -0.0f, std::bit_cast<float>(0x7fc01234u));
+  CHECK_JNI_ARRAY(Long, jlong, INT64_MIN, 0x123456789abcLL);
+  CHECK_JNI_ARRAY(Double, jdouble, -0.0, std::bit_cast<double>(uint64_t{0x7ff8000000001234}));
+#undef CHECK_JNI_ARRAY
+
+  auto* direct = roots.Hold(runtime.NewNonMovableArray(runtime.linker.Resolve("[S"), 4));
+  const auto direct_ref = static_cast<jshortArray>(bridge.Local(direct));
+  const std::array<jshort, 2> direct_seed{-30000, 1234};
+  std::array<jshort, 2> direct_read{};
+  env->SetShortArrayRegion(direct_ref, 2, 2, direct_seed.data());
+  env->GetShortArrayRegion(direct_ref, 2, 2, direct_read.data());
+  Expect(!direct->HasArrayData() && direct->ArrayLength() == 4 && direct_read == direct_seed,
+         "JNI regions work with guest memory and a two-byte stride");
+  env->DeleteLocalRef(direct_ref);
+
+  auto* outer = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[[Ljava/lang/Object;"), 2));
+  auto* inner = runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 2);
+  Expect(!outer->type->IsPrimitiveArray() && outer->ReferenceArray().size_bytes() == 2 * sizeof(Object*) &&
+             !outer->ReferenceArray()[1] && !inner->ReferenceArray()[0], "Reference arrays have packed, null slots");
+  runtime.StoreArrayElement(*outer, 0, Value::Ref(inner));
+  auto* retained = vm.NewString("reachable through two arrays");
+  runtime.StoreArrayElement(*inner, 1, Value::Ref(retained));
+  auto* large = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[J"), 131'077));
+  auto* orphan = vm.NewString("reachable only as primitive bits");
+  const auto address = reinterpret_cast<uintptr_t>(orphan);
+  large->LongArrayData()[large->ArrayLength() - 1] = address;
+  vm.Collect();
+  Expect(!orphan->type && large->GetArrayElement(large->ArrayLength() - 1).bits() == address,
+         "GC ignores pointer-shaped primitive data");
+  Expect(outer->ReferenceArray()[0] == inner && inner->ReferenceArray()[1] == retained &&
+             retained->type && retained->text == u"reachable through two arrays",
+         "GC marks both reference-array levels");
+}
+
 Object* Reset(Vm& vm, Object* input) {
   return vm.CallVirtual(input, "reset", "()Landroid/content/pm/parsing/result/ParseInput;").ref();
 }
@@ -395,6 +517,7 @@ void Run(Vm& vm, char** argv) {
   vm.Collect();
   CheckTier1(vm);
   CheckRuntime(vm);
+  CheckCompactArrays(vm);
   const auto upper = [&](const char* signature, int code_point) {
     return vm.CallStatic("Ljava/lang/Character;", "isUpperCase", signature,
                          std::array{Value::Int(code_point)}).i();

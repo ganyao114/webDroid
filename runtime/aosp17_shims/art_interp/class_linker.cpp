@@ -762,7 +762,17 @@ void ClassLinker::Link(Class& cls) {
       }
     }
     if (cls.super) cls.instance_slots = cls.super->instance_slots;
-    if (cls.IsArray()) cls.component = &Resolve(std::string_view(cls.descriptor).substr(1));
+    if (cls.IsArray()) {
+      cls.component = &Resolve(std::string_view(cls.descriptor).substr(1));
+      const auto component = cls.component->kind;
+      if (cls.component->IsPrimitive()) cls.primitive_array_shift = PrimitiveShift(component);
+      switch (component) {
+        case 'F': cls.array_element_kind = 'I'; break;
+        case 'D': cls.array_element_kind = 'J'; break;
+        case '[': cls.array_element_kind = 'L'; break;
+        default: cls.array_element_kind = component; break;
+      }
+    }
     if (cls.dex) LoadMembers(cls);
     for (Field* field : cls.field_order) {
       if (!field->is_static) field->slot = cls.instance_slots++;

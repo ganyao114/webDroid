@@ -27,19 +27,19 @@ struct Edge {
   Point to;
 };
 
-inline bool ValidCanvasState(Values state) {
+inline bool ValidCanvasState(std::span<const float> state) {
   // The affine transform and clip bounds can be followed by transformed clips.
   return state.size() >= 10 && (state.size() - 10) % 12 == 0;
 }
 
-inline bool InsideClips(Values state, double x, double y) {
+inline bool InsideClips(std::span<const float> state, double x, double y) {
   for (size_t offset = 10; offset < state.size(); offset += 12) {
     const auto clip = state.subspan(offset, 12);
-    const double local_x = clip[0].f() * x + clip[1].f() * y + clip[2].f();
-    const double local_y = clip[3].f() * x + clip[4].f() * y + clip[5].f();
-    const double l = clip[6].f(), t = clip[7].f(), r = clip[8].f(), b = clip[9].f();
+    const double local_x = clip[0] * x + clip[1] * y + clip[2];
+    const double local_y = clip[3] * x + clip[4] * y + clip[5];
+    const double l = clip[6], t = clip[7], r = clip[8], b = clip[9];
     if (!(local_x >= l && local_x < r && local_y >= t && local_y < b)) return false;
-    const double rx = clip[10].f(), ry = clip[11].f();
+    const double rx = clip[10], ry = clip[11];
     if (rx > 0 && ry > 0) {
       const double dx = std::max({l + rx - local_x, local_x - (r - rx), 0.0}) / rx;
       const double dy = std::max({t + ry - local_y, local_y - (b - ry), 0.0}) / ry;
@@ -68,7 +68,7 @@ struct Contour {
   bool closed = false;
 };
 
-inline std::vector<Contour> Flatten(Values data, int count) {
+inline std::vector<Contour> Flatten(std::span<const float> data, int count) {
   std::vector<Contour> contours;
   Point cursor{0, 0};
   const auto append = [&](Point point) {
@@ -78,8 +78,8 @@ inline std::vector<Contour> Flatten(Values data, int count) {
   };
   for (int i = 0; i < count; ++i) {
     const auto command = data.subspan(static_cast<size_t>(i) * 7, 7);
-    const auto point = [&](size_t j) -> Point { return {command[j].f(), command[j + 1].f()}; };
-    const auto verb = command[0].f();
+    const auto point = [&](size_t j) -> Point { return {command[j], command[j + 1]}; };
+    const auto verb = command[0];
     if (!(verb >= 1 && verb <= 5)) continue;
     switch (static_cast<int>(verb)) {
       case 1:
@@ -94,7 +94,7 @@ inline std::vector<Contour> Flatten(Values data, int count) {
       }
       case 3:
       case 4: {
-        const bool cubic = command[0].f() == 4;
+        const bool cubic = command[0] == 4;
         const auto control = point(1), second = point(3);
         const auto end = cubic ? point(5) : second;
         constexpr int steps = 24;
@@ -123,12 +123,12 @@ inline std::vector<Contour> Flatten(Values data, int count) {
   return contours;
 }
 
-inline Point Transform(Values matrix, Point point) {
-  return {matrix[0].f() * point.x + matrix[1].f() * point.y + matrix[2].f(),
-          matrix[3].f() * point.x + matrix[4].f() * point.y + matrix[5].f()};
+inline Point Transform(std::span<const float> matrix, Point point) {
+  return {matrix[0] * point.x + matrix[1] * point.y + matrix[2],
+          matrix[3] * point.x + matrix[4] * point.y + matrix[5]};
 }
 
-inline void AppendEdges(std::vector<Edge>& edges, std::span<const Point> polygon, Values matrix,
+inline void AppendEdges(std::vector<Edge>& edges, std::span<const Point> polygon, std::span<const float> matrix,
                         bool positive_winding) {
   if (polygon.size() < 2) return;
   double signed_area = 0;
@@ -150,7 +150,7 @@ inline void AppendEdges(std::vector<Edge>& edges, std::span<const Point> polygon
   }
 }
 
-inline std::vector<Edge> StrokeEdges(std::vector<Contour> contours, Values matrix, double width,
+inline std::vector<Edge> StrokeEdges(std::vector<Contour> contours, std::span<const float> matrix, double width,
                                      int cap, int join, double miter_limit) {
   std::vector<Edge> edges;
   const double radius = width == 0 ? 0.5 : width * 0.5;
@@ -231,15 +231,16 @@ inline void BoxBlur(std::span<const uint8_t> input, std::span<uint8_t> output, i
   }
 }
 
-inline uint32_t SampleGradient(int type, int tile, Values geometry, Values stops, Values colors, Point point) {
-  const double x = point.x - geometry[0].f(), y = point.y - geometry[1].f();
+inline uint32_t SampleGradient(int type, int tile, std::span<const float> geometry,
+                               std::span<const float> stops, std::span<const int32_t> colors, Point point) {
+  const double x = point.x - geometry[0], y = point.y - geometry[1];
   double t;
   if (type == 1) {
-    const double dx = geometry[2].f() - geometry[0].f(), dy = geometry[3].f() - geometry[1].f();
+    const double dx = geometry[2] - geometry[0], dy = geometry[3] - geometry[1];
     const double length = dx * dx + dy * dy;
     t = length == 0 ? 1 : (x * dx + y * dy) / length;
   } else if (type == 2) {
-    t = std::hypot(x, y) / geometry[2].f();
+    t = std::hypot(x, y) / geometry[2];
   } else {
     t = std::atan2(y, x) / (2 * std::numbers::pi);
     if (t < 0) t += 1;
@@ -251,13 +252,13 @@ inline uint32_t SampleGradient(int type, int tile, Values geometry, Values stops
     if (t > 1) t = 2 - t;
   }
   if (tile == 3 && (t < 0 || t > 1)) return 0;
-  if (t <= stops.front().f()) return colors.front().i();
-  if (t >= stops.back().f()) return colors.back().i();
+  if (t <= stops.front()) return colors.front();
+  if (t >= stops.back()) return colors.back();
   size_t next = 1;
-  while (stops[next].f() <= t) ++next;
-  const double previous = stops[next - 1].f();
-  const double weight = (t - previous) / (stops[next].f() - previous);
-  const uint32_t left = colors[next - 1].i(), right = colors[next].i();
+  while (stops[next] <= t) ++next;
+  const double previous = stops[next - 1];
+  const double weight = (t - previous) / (stops[next] - previous);
+  const uint32_t left = colors[next - 1], right = colors[next];
   uint32_t color = 0;
   for (unsigned shift : {0U, 8U, 16U, 24U}) {
     const double a = (left >> shift) & 255, b = (right >> shift) & 255;
@@ -266,11 +267,19 @@ inline uint32_t SampleGradient(int type, int tile, Values geometry, Values stops
   return color;
 }
 
+template<class T>
+std::span<T> RasterArray(Runtime& vm, Value value, char component) {
+  auto& array = vm.NonNull(value.ref());
+  if (!array.type->IsPrimitiveArray() || array.type->component->kind != component)
+    vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid software bitmap array type");
+  return {array.ArrayDataAs<T>(), array.HasArrayData() ? array.ArrayLength() : 0};
+}
+
 inline Value DrawPathWithClip(Runtime& vm, Values args, std::span<const int32_t> mask) {
-  auto& pixels = vm.NonNull(args[0].ref()).elements;
+  auto pixels = RasterArray<int32_t>(vm, args[0], 'I');
   const int width = args[1].i(), height = args[2].i(), count = args[4].i(), rule = args[5].i();
-  const auto& path = vm.NonNull(args[3].ref()).elements;
-  const auto& transform = vm.NonNull(args[6].ref()).elements;
+  const auto path = RasterArray<float>(vm, args[3], 'F');
+  const auto transform = RasterArray<float>(vm, args[6], 'F');
   const auto color = static_cast<uint32_t>(args[7].i());
   const auto blur = args[8].f();
   const auto blur_style = args[9].i();
@@ -284,24 +293,25 @@ inline Value DrawPathWithClip(Runtime& vm, Values args, std::span<const int32_t>
       !(stroke_width >= 0 && std::isfinite(stroke_width) && miter_limit >= 0)) {
     vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid software bitmap draw parameters");
   }
-  Values geometry, stops, colors;
+  std::span<const float> geometry, stops;
+  std::span<const int32_t> colors;
   if (gradient) {
-    geometry = vm.NonNull(args[13].ref()).elements;
-    stops = vm.NonNull(args[14].ref()).elements;
-    colors = vm.NonNull(args[15].ref()).elements;
+    geometry = RasterArray<float>(vm, args[13], 'F');
+    stops = RasterArray<float>(vm, args[14], 'F');
+    colors = RasterArray<int32_t>(vm, args[15], 'I');
     if (gradient < 1 || gradient > 3 || tile < 0 || tile > 3 || geometry.size() != 4 ||
         stops.size() < 2 || stops.size() != colors.size()) {
       vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid software gradient parameters");
     }
     float previous = 0;
     for (const auto stop : stops) {
-      if (!(stop.f() >= previous && stop.f() <= 1)) {
+      if (!(stop >= previous && stop <= 1)) {
         vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid gradient stop order");
       }
-      previous = stop.f();
+      previous = stop;
     }
   }
-  const double a = transform[0].f(), b = transform[1].f(), c = transform[3].f(), d = transform[4].f();
+  const double a = transform[0], b = transform[1], c = transform[3], d = transform[4];
   const double det = a * d - b * c;
   const auto draw_pixel = [&](int x, int y, unsigned coverage) {
     if (!InsideClips(transform, x + 0.5, y + 0.5)) return;
@@ -312,20 +322,20 @@ inline Value DrawPathWithClip(Runtime& vm, Values args, std::span<const int32_t>
     }
     uint32_t source = color;
     if (gradient && det != 0) {
-      const double px = x + 0.5 - transform[2].f(), py = y + 0.5 - transform[5].f();
+      const double px = x + 0.5 - transform[2], py = y + 0.5 - transform[5];
       source = SampleGradient(gradient, tile, geometry, stops, colors,
                               {(d * px - b * py) / det, (a * py - c * px) / det});
       coverage = (coverage * (color >> 24) + 127) / 255;
     }
     const uint32_t alpha = ((source >> 24) * coverage + 127) / 255;
     source = (alpha_only ? 0 : source & 0x00ffffff) | (alpha << 24);
-    pixels[index] = Value::Int(static_cast<int32_t>(SourceOver(source, pixels[index].i())));
+    pixels[index] = static_cast<int32_t>(SourceOver(source, pixels[index]));
   };
   const auto boundary = [&](double edge, int limit) {
     return std::isfinite(edge) ? static_cast<int>(std::clamp(std::ceil(edge - 0.5), 0.0, double(limit))) : 0;
   };
-  const int left = boundary(transform[6].f(), width), top = boundary(transform[7].f(), height);
-  const int right = boundary(transform[8].f(), width), bottom = boundary(transform[9].f(), height);
+  const int left = boundary(transform[6], width), top = boundary(transform[7], height);
+  const int right = boundary(transform[8], width), bottom = boundary(transform[9], height);
   if (right <= left || bottom <= top || (color >> 24) == 0) return {};
   auto contours = Flatten(path, count);
   std::array<std::vector<Edge>, 2> edges;
@@ -393,9 +403,9 @@ inline Value DrawPath(Runtime& vm, Object*, Values args) {
 }
 
 inline Value ExtractAlpha(Runtime& vm, Object*, Values args) {
-  const auto& pixels = vm.NonNull(args[0].ref()).elements;
+  const auto pixels = RasterArray<int32_t>(vm, args[0], 'I');
   const int width = args[1].i(), height = args[2].i(), radius = args[4].i();
-  auto& result = vm.NonNull(args[3].ref()).elements;
+  auto result = RasterArray<int32_t>(vm, args[3], 'I');
   const int64_t extended_width = int64_t(width) + 2LL * radius;
   const int64_t extended_height = int64_t(height) + 2LL * radius;
   if (width <= 0 || height <= 0 || radius < 0 ||
@@ -405,28 +415,28 @@ inline Value ExtractAlpha(Runtime& vm, Object*, Values args) {
     vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid alpha bitmap sizes");
   }
   if (radius == 0) {
-    for (size_t i = 0; i < pixels.size(); ++i) result[i] = Value::Int(pixels[i].i() & 0xff000000);
+    for (size_t i = 0; i < pixels.size(); ++i) result[i] = pixels[i] & 0xff000000;
     return {};
   }
   std::vector<uint8_t> alpha(result.size()), horizontal(result.size()), blurred(result.size());
   for (int row = 0; row < height; ++row) {
     const auto dst_at = static_cast<size_t>(row + radius) * extended_width + radius;
     const auto src_at = static_cast<size_t>(row) * width;
-    for (int x = 0; x < width; ++x) alpha[dst_at + x] = static_cast<uint32_t>(pixels[src_at + x].i()) >> 24;
+    for (int x = 0; x < width; ++x) alpha[dst_at + x] = static_cast<uint32_t>(pixels[src_at + x]) >> 24;
   }
   BoxBlur(alpha, horizontal, extended_height, extended_width, 1, extended_width, radius);
   BoxBlur(horizontal, blurred, extended_width, extended_height, extended_width, 1, radius);
-  for (size_t i = 0; i < result.size(); ++i) result[i] = Value::Int(static_cast<uint32_t>(blurred[i]) << 24);
+  for (size_t i = 0; i < result.size(); ++i) result[i] = static_cast<uint32_t>(blurred[i]) << 24;
   return {};
 }
 
 inline Value DrawBitmap(Runtime& vm, Object*, Values args) {
-  auto& target = vm.NonNull(args[0].ref()).elements;
-  auto& source_array = vm.NonNull(args[3].ref()).elements;
+  auto target = RasterArray<int32_t>(vm, args[0], 'I');
+  const auto source_array = RasterArray<int32_t>(vm, args[3], 'I');
   const int width = args[1].i(), height = args[2].i();
   const int source_width = args[4].i(), source_height = args[5].i();
-  const auto& rect = vm.NonNull(args[6].ref()).elements;
-  const auto& transform = vm.NonNull(args[7].ref()).elements;
+  const auto rect = RasterArray<float>(vm, args[6], 'F');
+  const auto transform = RasterArray<float>(vm, args[7], 'F');
   const double opacity = args[8].f();
   const uint32_t tint = args[9].i();
   const bool has_alpha = args[10].i(), alpha_source = args[11].i();
@@ -440,10 +450,10 @@ inline Value DrawBitmap(Runtime& vm, Object*, Values args) {
     vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid software bitmap blit parameters");
   }
   if (opacity == 0) return {};
-  const double sl = rect[0].f(), st = rect[1].f(), sr = rect[2].f(), sb = rect[3].f();
-  const double dl = rect[4].f(), dt = rect[5].f(), dr = rect[6].f(), db = rect[7].f();
-  const double a = transform[0].f(), b = transform[1].f(), tx = transform[2].f();
-  const double c = transform[3].f(), d = transform[4].f(), ty = transform[5].f();
+  const double sl = rect[0], st = rect[1], sr = rect[2], sb = rect[3];
+  const double dl = rect[4], dt = rect[5], dr = rect[6], db = rect[7];
+  const double a = transform[0], b = transform[1], tx = transform[2];
+  const double c = transform[3], d = transform[4], ty = transform[5];
   const double det = a * d - b * c;
   if (!(sl < sr && st < sb && dl < dr && dt < db) || !std::isfinite(det) || det == 0) return {};
   const auto range = [](double a, double b, double offset, double low_x, double high_x,
@@ -458,10 +468,10 @@ inline Value DrawBitmap(Runtime& vm, Object*, Values args) {
     return std::isfinite(coordinate)
         ? static_cast<int>(std::clamp(std::ceil(coordinate - 0.5), 0.0, double(limit))) : 0;
   };
-  const int left = pixel_bound(std::max(min_x, double(transform[6].f())), width);
-  const int top = pixel_bound(std::max(min_y, double(transform[7].f())), height);
-  const int right = pixel_bound(std::min(max_x, double(transform[8].f())), width);
-  const int bottom = pixel_bound(std::min(max_y, double(transform[9].f())), height);
+  const int left = pixel_bound(std::max(min_x, double(transform[6])), width);
+  const int top = pixel_bound(std::max(min_y, double(transform[7])), height);
+  const int right = pixel_bound(std::min(max_x, double(transform[8])), width);
+  const int bottom = pixel_bound(std::min(max_y, double(transform[9])), height);
   if (right <= left || bottom <= top) return {};
   const double half_width = (dr - dl) * 0.5, half_height = (db - dt) * 0.5;
   const double corner = std::clamp(double(args[15].f()), 0.0, std::min(half_width, half_height));
@@ -477,10 +487,14 @@ inline Value DrawBitmap(Runtime& vm, Object*, Values args) {
     }
     return true;
   };
-  const auto source_copy = &source_array == &target ? source_array : std::vector<Value>{};
-  const auto& source = source_copy.empty() ? source_array : source_copy;
+  std::vector<int32_t> source_copy;
+  std::span<const int32_t> source = source_array;
+  if (source_array.data() == target.data()) {
+    source_copy.assign(source.begin(), source.end());
+    source = source_copy;
+  }
   const auto color_at = [&](int x, int y) {
-    const auto pixel = static_cast<uint32_t>(source[static_cast<size_t>(y) * source_width + x].i());
+    const auto pixel = static_cast<uint32_t>(source[static_cast<size_t>(y) * source_width + x]);
     return has_alpha ? pixel : pixel | 0xff000000;
   };
   const auto sample = [&](double sx, double sy) {
@@ -517,7 +531,7 @@ inline Value DrawBitmap(Runtime& vm, Object*, Values args) {
       const uint32_t alpha = std::lround((pixel >> 24) * opacity);
       const uint32_t rgb = alpha_target ? 0 : (alpha_source ? tint : pixel) & 0x00ffffff;
       const size_t index = static_cast<size_t>(y) * width + x;
-      target[index] = Value::Int(SourceOver(rgb | alpha << 24, target[index].i()));
+      target[index] = SourceOver(rgb | alpha << 24, target[index]);
     }
   }
   return {};
@@ -536,7 +550,7 @@ inline void AppendPngChunk(std::vector<uint8_t>& png, std::string_view tag, std:
 }
 
 inline Value EncodePng(Runtime& vm, Object*, Values args) {
-  const auto& pixels = vm.NonNull(args[0].ref()).elements;
+  const auto pixels = RasterArray<int32_t>(vm, args[0], 'I');
   const int width = args[1].i(), height = args[2].i();
   const bool has_alpha = args[3].i();
   const uint64_t row_bytes = 1 + 4ULL * static_cast<uint32_t>(width);
@@ -548,7 +562,7 @@ inline Value EncodePng(Runtime& vm, Object*, Values args) {
   for (int y = 0; y < height; ++y) {
     auto* out = rows.data() + static_cast<size_t>(y) * row_bytes + 1;
     for (int x = 0; x < width; ++x) {
-      const auto argb = static_cast<uint32_t>(pixels[static_cast<size_t>(y) * width + x].i());
+      const auto argb = static_cast<uint32_t>(pixels[static_cast<size_t>(y) * width + x]);
       *out++ = static_cast<uint8_t>(argb >> 16);
       *out++ = static_cast<uint8_t>(argb >> 8);
       *out++ = static_cast<uint8_t>(argb);
@@ -569,7 +583,7 @@ inline Value EncodePng(Runtime& vm, Object*, Values args) {
   AppendPngChunk(png, "IEND", {});
   if (png.size() > INT32_MAX) return {};
   auto* result = vm.NewArray(vm.linker.Resolve("[B"), png.size());
-  for (size_t i = 0; i < png.size(); ++i) result->elements[i] = Value::Int(static_cast<int8_t>(png[i]));
+  vm.WritePrimitiveArray(*result, 0, png);
   return Value::Ref(result);
 }
 

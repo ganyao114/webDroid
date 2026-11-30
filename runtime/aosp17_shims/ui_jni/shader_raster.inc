@@ -80,7 +80,7 @@ bool ContainsPath(const PathClip& path, float x, float y) {
     return path.even_odd ? winding % 2 != 0 : winding != 0;
 }
 
-float ClipOpacity(const CanvasData::Frame& frame, interp::Values transform, float x, float y) {
+float ClipOpacity(const CanvasData::Frame& frame, std::span<const float> transform, float x, float y) {
     if (!interp::software_raster::InsideClips(transform, x, y)) return 0;
     float alpha = 1;
     for (const auto& clip : frame.masks) {
@@ -129,7 +129,7 @@ RasterBounds PathRasterBounds(const CanvasData& canvas, const PathGeometry& path
 }
 
 std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData& paint,
-                                       interp::Values transform, RasterBounds bounds) {
+                                       std::span<const float> transform, RasterBounds bounds) {
     using namespace interp::software_raster;
     const int width = bounds.Width(), height = bounds.Height();
     std::vector<uint8_t> coverage(static_cast<size_t>(width) * height);
@@ -201,7 +201,7 @@ void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
     if (!inverse || width <= 0 || height <= 0 || (!canvas.bitmap && !canvas.display)) return;
 
     const auto clips = RasterTransform(frame);
-    const auto coverage = RasterizeCoverage(path, paint, clips.elements, bounds);
+    const auto coverage = RasterizeCoverage(path, paint, clips, bounds);
     std::vector<jint> pixels(coverage.size());
     bool visible = false;
     for (int row = 0; row < height; ++row) {
@@ -216,7 +216,7 @@ void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
             const auto mask_alpha = coverage[index];
             if (!mask_alpha || x + 0.5f < frame.clip.l || x + 0.5f >= frame.clip.r ||
                 y + 0.5f < frame.clip.t || y + 0.5f >= frame.clip.b) continue;
-            double opacity = mask_alpha / 255.0 * ClipOpacity(frame, clips.elements, x + .5f, y + .5f);
+            double opacity = mask_alpha / 255.0 * ClipOpacity(frame, clips, x + .5f, y + .5f);
             if (!mask.empty())
                 opacity *= mask[static_cast<size_t>(y) * canvas.bitmap->width + x] / 255.0;
             if (opacity == 0) continue;
@@ -309,7 +309,7 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
             const float sx = std::lerp(src.l, src.r, (px - dst.l) / (dst.r - dst.l));
             const float sy = std::lerp(src.t, src.b, (py - dst.t) / (dst.b - dst.t));
             if (!(sx >= 0 && sx < source.width && sy >= 0 && sy < source.height)) continue;
-            const auto coverage = ClipOpacity(frame, clips.elements, device_x, device_y);
+            const auto coverage = ClipOpacity(frame, clips, device_x, device_y);
             if (coverage == 0) continue;
             const auto color = SampleBitmap(source, 0, 0, paint.flags & 2, sx, sy, paint.color);
             auto& out = target.pixels[static_cast<size_t>(y) * target.width + x];

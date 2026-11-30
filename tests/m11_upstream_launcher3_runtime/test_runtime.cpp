@@ -322,7 +322,7 @@ void TestState(Vm& vm) {
     constexpr auto kValues = "()[Lcom/android/launcher3/LauncherState;";
     ScopedHandleScope roots(vm);
     const auto states = roots.Hold(vm.CallStatic(kState, "values", kValues));
-    Require(states.ref() && states.ref()->elements.size() == 12, "Launcher state array");
+    Require(states.ref() && states.ref()->ArrayLength() == 12, "Launcher state array");
     for (const auto& [field_name, progress] :
          {std::pair{"NORMAL", 1.0f}, {"ALL_APPS", 0.0f}, {"OVERVIEW", 1.0f}}) {
         Object* state = ReadStaticObject(vm, roots, "com/android/launcher3/LauncherState", field_name, kState);

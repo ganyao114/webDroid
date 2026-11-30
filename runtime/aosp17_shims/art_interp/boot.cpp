@@ -423,8 +423,8 @@ Value ReadAnnotationValue(Runtime& vm, const art::DexFile& dex, const uint8_t*& 
     const auto count = art::DecodeUnsignedLeb128(&data);
     RootScope roots(vm);
     auto* array = roots.Hold(vm.NewArray(expected, count));
-    for (Value& element : array->elements) {
-      element = ReadAnnotationValue(vm, dex, data, *expected.component, depth + 1);
+    for (size_t i = 0; i < count; ++i) {
+      array->SetArrayElement(i, ReadAnnotationValue(vm, dex, data, *expected.component, depth + 1));
     }
     return Value::Ref(array);
   }
@@ -485,7 +485,7 @@ Value MaterializeAnnotation(Runtime& vm, const art::DexFile& dex, const uint8_t*
   const auto count = art::DecodeUnsignedLeb128(&data);
   RootScope roots(vm);
   auto* members = roots.Hold(vm.NewArray(array_class, count));
-  for (auto& member : members->elements) {
+  for (auto*& member : members->ReferenceArray()) {
     const auto name = dex.GetStringView(art::dex::StringIndex(art::DecodeUnsignedLeb128(&data)));
     const auto method = std::ranges::find_if(type.methods, [&](const auto& entry) {
       return entry.second.name == name && entry.second.IsVirtual() && entry.second.shorty.size() == 1;
@@ -497,9 +497,9 @@ Value MaterializeAnnotation(Runtime& vm, const art::DexFile& dex, const uint8_t*
     if (value_type.IsPrimitive()) value = BoxReflectivePrimitive(vm, value, value_type.kind);
     temporary.Hold(value);
     auto* reflected = temporary.Hold(vm.NewReflectedMethod(method->second));
-    member = Value::Ref(vm.NewObject(member_class, constructor,
+    member = vm.NewObject(member_class, constructor,
         std::array{temporary.Hold(StringValue(vm, name)), value,
-                   Value::Ref(vm.ClassObject(value_type)), Value::Ref(reflected)}));
+                   Value::Ref(vm.ClassObject(value_type)), Value::Ref(reflected)});
   }
   auto& factory = vm.linker.Resolve(kAnnotationFactory);
   vm.linker.Initialize(factory);
@@ -538,7 +538,7 @@ Value RuntimeAnnotations(Runtime& vm, const Class& owner, const art::dex::Annota
   auto* result = roots.Hold(vm.NewArray(array, visible.size()));
   for (size_t i = 0; i < visible.size(); ++i) {
     auto [dex, data, type] = visible[i];
-    result->elements[i] = MaterializeAnnotation(vm, *dex, data, *type, 0);
+    result->ReferenceArray()[i] = MaterializeAnnotation(vm, *dex, data, *type, 0).ref();
   }
   return Value::Ref(result);
 }
@@ -549,10 +549,10 @@ Value ReadParameterAnnotations(Runtime& vm, Object* self, Values) {
   RootScope roots(vm);
   auto& array = vm.linker.Resolve("[[Ljava/lang/annotation/Annotation;");
   auto* result = roots.Hold(vm.NewArray(array, method.shorty.size() - 1));
-  for (size_t i = 0; i < result->elements.size(); ++i) {
+  for (size_t i = 0; i < result->ArrayLength(); ++i) {
     const auto* set = parameters && i < parameters->size_ ?
         method.owner->dex->DataPointer<art::dex::AnnotationSetItem>(parameters->list_[i].annotations_off_) : nullptr;
-    result->elements[i] = RuntimeAnnotations(vm, *method.owner, set);
+    result->ReferenceArray()[i] = RuntimeAnnotations(vm, *method.owner, set).ref();
   }
   return Value::Ref(result);
 }
@@ -607,17 +607,17 @@ Value ReflectArgument(Runtime& vm, Value argument, Class& type) {
 }
 
 std::vector<Value> ReflectArguments(Runtime& vm, const Method& method, Object* array) {
-  const Values supplied = array ? Values(array->elements) : Values{};
+  const auto supplied = array ? std::as_const(*array).ReferenceArray() : std::span<Object* const>{};
   if (supplied.size() + 1 != method.shorty.size()) vm.Fail("Ljava/lang/IllegalArgumentException;");
   std::vector<Value> arguments;
   arguments.reserve(supplied.size());
   size_t first = 1;
-  for (Value value : supplied) {
+  for (auto* value : supplied) {
     size_t end = first;
     while (method.signature[end] == '[') ++end;
     if (method.signature[end] == 'L') end = method.signature.find(';', end);
     Class& parameter = vm.linker.Resolve(std::string_view(method.signature).substr(first, end - first + 1));
-    arguments.push_back(ReflectArgument(vm, value, parameter));
+    arguments.push_back(ReflectArgument(vm, Value::Ref(value), parameter));
     first = end + 1;
   }
   return arguments;
@@ -631,7 +631,7 @@ Value InvokeProxy(Runtime& vm, Object* proxy, Method& method, Values args) {
     boxed = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Object;"), args.size()));
     for (size_t i = 0; i < args.size(); ++i) {
       const auto type = method.shorty[i + 1];
-      boxed->elements[i] = type == 'L' ? args[i] : BoxReflectivePrimitive(vm, args[i], type);
+      boxed->ReferenceArray()[i] = (type == 'L' ? args[i] : BoxReflectivePrimitive(vm, args[i], type)).ref();
     }
   }
   auto& base = vm.linker.Resolve("Ljava/lang/reflect/Proxy;");
@@ -646,14 +646,14 @@ Value InvokeProxy(Runtime& vm, Object* proxy, Method& method, Values args) {
 Value ProxyClass(Runtime& vm, Object*, Values args) {
   constexpr auto kProxy = "Ljava/lang/reflect/Proxy;";
   constexpr auto kHandlerConstructor = "(Ljava/lang/reflect/InvocationHandler;)V";
-  const auto& requested = vm.NonNull(args[1].ref()).elements;
+  const auto requested = vm.NonNull(args[1].ref()).ReferenceArray();
   if (requested.size() > 65535) vm.Fail("Ljava/lang/IllegalArgumentException;", "Too many proxy interfaces");
   std::vector<Class*> interfaces;
   std::vector<std::string> descriptors;
   std::set<Class*> members;
   std::string_view nonpublic_package;
-  for (Value value : requested) {
-    auto* interface = vm.NonNull(value.ref()).represented_class;
+  for (auto* value : requested) {
+    auto* interface = vm.NonNull(value).represented_class;
     if (!interface->IsInterface() || !members.insert(interface).second) {
       vm.Fail("Ljava/lang/IllegalArgumentException;", interface->descriptor);
     }
@@ -718,8 +718,8 @@ Value ProxyClass(Runtime& vm, Object*, Values args) {
 std::string ReflectParameters(Runtime& vm, Object* array) {
   std::string signature = "(";
   if (array) {
-    for (Value parameter : array->elements) {
-      signature += vm.NonNull(parameter.ref()).represented_class->descriptor;
+    for (auto* parameter : array->ReferenceArray()) {
+      signature += vm.NonNull(parameter).represented_class->descriptor;
     }
   }
   return signature + ")";
@@ -772,7 +772,7 @@ Value PublicMethods(Runtime& vm, Class& type) {
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Method;"), methods.size()));
   size_t index = 0;
-  for (const auto& [key, method] : methods) result->elements[index++] = Value::Ref(vm.NewReflectedMethod(*method));
+  for (const auto& [key, method] : methods) result->ReferenceArray()[index++] = vm.NewReflectedMethod(*method);
   return Value::Ref(result);
 }
 
@@ -788,7 +788,7 @@ Value ReflectedParameterTypes(Runtime& vm, Object* self, Values) {
   }
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Class;"), types.size()));
-  for (size_t i = 0; i < types.size(); ++i) result->elements[i] = Value::Ref(vm.ClassObject(*types[i]));
+  for (size_t i = 0; i < types.size(); ++i) result->ReferenceArray()[i] = vm.ClassObject(*types[i]);
   return Value::Ref(result);
 }
 
@@ -896,7 +896,7 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
         gather(gather, *self->represented_class);
         RootScope roots(vm);
         auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Field;"), fields.size()));
-        for (size_t i = 0; i < fields.size(); ++i) array->elements[i] = Value::Ref(ReflectField(vm, *fields[i]));
+        for (size_t i = 0; i < fields.size(); ++i) array->ReferenceArray()[i] = ReflectField(vm, *fields[i]);
         return Value::Ref(array);
       });
   }
@@ -1010,9 +1010,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         if (!contents) return Value{};
         RootScope roots(vm);
         auto* bytes = roots.Hold(vm.NewArray(vm.linker.Resolve("[B"), contents->size()));
-        for (size_t i = 0; i < contents->size(); ++i) {
-          bytes->elements[i] = Value::Int(static_cast<int8_t>((*contents)[i]));
-        }
+        vm.WritePrimitiveArray(*bytes, 0, *contents);
         auto& stream = vm.linker.Resolve("Ljava/io/ByteArrayInputStream;");
         auto& constructor = vm.linker.FindMethod(stream, "<init>", "([B)V", false);
         return Value::Ref(vm.NewObject(stream, constructor, std::array{Value::Ref(bytes)}));
@@ -1120,7 +1118,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
       if (!annotation) return nullptr;
       const auto parts = roots.Hold(ReadAnnotationValue(vm, *type.dex, annotation,
           vm.linker.Resolve("[Ljava/lang/String;"), 0));
-      for (const Value part : parts.ref()->elements) signature += vm.NonNull(part.ref()).text;
+      for (auto* part : parts.ref()->ReferenceArray()) signature += vm.NonNull(part).text;
     }
     const auto text = roots.Hold(vm.NewString(std::move(signature)));
     const auto loader = roots.Hold(system_loader(vm, nullptr, {}));
@@ -1201,7 +1199,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
     const auto& interfaces = self->represented_class->interfaces;
     RootScope roots(vm);
     auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Class;"), interfaces.size()));
-    for (size_t i = 0; i < interfaces.size(); ++i) array->elements[i] = Value::Ref(vm.ClassObject(*interfaces[i]));
+    for (size_t i = 0; i < interfaces.size(); ++i) array->ReferenceArray()[i] = vm.ClassObject(*interfaces[i]);
     return Value::Ref(array);
   });
   cl.AddMethod(cls, "isInterface", "()Z", 0,
@@ -1349,7 +1347,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
           RootScope roots(vm);
           auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Constructor;"), methods.size()));
           for (size_t i = 0; i < methods.size(); ++i) {
-            result->elements[i] = Value::Ref(vm.NewReflectedMethod(*methods[i]));
+            result->ReferenceArray()[i] = vm.NewReflectedMethod(*methods[i]);
           }
           return Value::Ref(result);
         });
@@ -1438,7 +1436,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         size_t i = 0;
         for (auto& [key, method] : methods) {
           if (method.name.starts_with('<')) continue;
-          result->elements[i++] = Value::Ref(vm.NewReflectedMethod(method));
+          result->ReferenceArray()[i++] = vm.NewReflectedMethod(method);
         }
         return Value::Ref(result);
       });
@@ -1529,15 +1527,11 @@ void InstallObject(Runtime& vm) {
         if (!vm.linker.IsAssignable(vm.linker.Resolve("Ljava/lang/Cloneable;"), *self->type)) {
           vm.Fail("Ljava/lang/CloneNotSupportedException;", self->type->descriptor);
         }
-        Object* copy = vm.heap.Allocate(vm, *self->type);
+        const bool array = self->type->IsArray();
+        Object* copy = array ? vm.NewArray(*self->type, self->ArrayLength()) : vm.heap.Allocate(vm, *self->type);
         std::ranges::copy(self->fields, copy->fields.begin());
-        if (vm.DirectArray(*self)) {
-          copy->elements.resize(vm.ArrayLength(*self));
-          for (size_t i = 0; i < copy->elements.size(); ++i) copy->elements[i] = vm.ArrayElement(*self, i);
-        } else {
-          copy->elements = self->elements;
-        }
-        copy->SyncJitElements();
+        if (array) vm.CopyArrayElements(*copy, 0, *self, 0, self->ArrayLength());
+        else copy->native_values = self->native_values;
         copy->SetText(self->text);
         copy->payload = self->payload;
         return Value::Ref(copy);
@@ -1652,13 +1646,13 @@ void InstallThrowable(Runtime& vm) {
   cl.AddMethod(base, "addSuppressed", "(Ljava/lang/Throwable;)V", suppression_flags,
       [](Runtime& vm, Object* self, Values args) {
         if (&vm.NonNull(args[0].ref()) == self) vm.Fail("Ljava/lang/IllegalArgumentException;", "Self-suppression");
-        self->elements.push_back(args[0]);
+        self->native_values.push_back(args[0]);
         return Value{};
       });
   cl.AddMethod(base, "getSuppressed", "()[Ljava/lang/Throwable;", suppression_flags,
       [](Runtime& vm, Object* self, Values) {
-        auto* array = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Throwable;"), self->elements.size());
-        std::ranges::copy(self->elements, array->elements.begin());
+        auto* array = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Throwable;"), self->native_values.size());
+        std::ranges::transform(self->native_values, array->ReferenceArray().begin(), &Value::ref);
         return Value::Ref(array);
       });
   const Builtin print_stack = [&stack](Runtime& vm, Object* self, Values a) {
@@ -1683,7 +1677,7 @@ void InstallThrowable(Runtime& vm) {
       }
       print(current == self ? message : u"Caused by: " + message);
       if (const auto* trace = current->fields[stack.slot].ref()) {
-        for (Value element : trace->elements) print(u"\tat " + JavaText(vm, element.ref()));
+        for (auto* element : trace->ReferenceArray()) print(u"\tat " + JavaText(vm, element));
       } else if (current->exception_stack) {
         for (const auto& [method, pc] : *current->exception_stack) {
           print(DecodeUtf8("\tat " + method->QualifiedName() + " @ dex pc " + std::to_string(pc)));
@@ -1698,17 +1692,17 @@ void InstallThrowable(Runtime& vm) {
   cl.AddMethod(base, "setStackTrace", "([Ljava/lang/StackTraceElement;)V", 0,
       [&stack](Runtime& vm, Object* self, Values a) {
         auto& trace = vm.NonNull(a[0].ref());
-        for (Value element : trace.elements) vm.NonNull(element.ref());
-        auto* copy = vm.NewArray(*trace.type, trace.elements.size());
-        std::ranges::copy(trace.elements, copy->elements.begin());
+        for (auto* element : trace.ReferenceArray()) vm.NonNull(element);
+        auto* copy = vm.NewArray(*trace.type, trace.ArrayLength());
+        vm.CopyArrayElements(*copy, 0, trace, 0, trace.ArrayLength());
         self->fields[stack.slot] = Value::Ref(copy);
         return Value{};
       });
   cl.AddMethod(base, "getStackTrace", "()[Ljava/lang/StackTraceElement;", 0,
       [&stack](Runtime& vm, Object* self, Values) {
         if (auto* trace = self->fields[stack.slot].ref()) {
-          auto* copy = vm.NewArray(*trace->type, trace->elements.size());
-          std::ranges::copy(trace->elements, copy->elements.begin());
+          auto* copy = vm.NewArray(*trace->type, trace->ArrayLength());
+          vm.CopyArrayElements(*copy, 0, *trace, 0, trace->ArrayLength());
           return Value::Ref(copy);
         }
         if (self->exception_stack) return StackTraceArray(vm, *self->exception_stack);
@@ -1847,8 +1841,8 @@ std::string EncodeString(std::u16string_view text, Encoding encoding) {
   return bytes;
 }
 
-std::u16string DecodeString(std::span<const Value> bytes, Encoding encoding) {
-  const auto byte = [&](size_t i) { return static_cast<uint8_t>(bytes[i].i()); };
+std::u16string DecodeString(std::span<const uint8_t> bytes, Encoding encoding) {
+  const auto byte = [&](size_t i) { return bytes[i]; };
   std::u16string text;
   if (encoding == Encoding::Ascii || encoding == Encoding::Latin1) {
     for (size_t i = 0; i < bytes.size(); ++i) {
@@ -2002,12 +1996,10 @@ std::u16string CharSlice(Runtime& vm, const Object& chars, int32_t offset, int32
   if (offset < 0 || count < 0 || static_cast<uint64_t>(offset) + count > vm.ArrayLength(chars)) {
     vm.Fail("Ljava/lang/StringIndexOutOfBoundsException;");
   }
-  if (chars.type->descriptor == "[C" && !vm.DirectArray(chars)) {
+  if (chars.type->descriptor == "[C") {
     std::u16string result(count, u'\0');
-    const auto first = chars.elements.begin() + offset;
-    std::transform(first, first + count, result.begin(), [](Value value) {
-      return static_cast<char16_t>(value.i());
-    });
+    vm.ReadPrimitiveArray(chars, offset * sizeof(char16_t),
+                          {reinterpret_cast<uint8_t*>(result.data()), result.size() * sizeof(char16_t)});
     return result;
   }
   std::u16string result;
@@ -2371,23 +2363,23 @@ Value MatchRegex(Runtime& vm, Object* self, Values a) {
     vm.Fail("Ljava/lang/IndexOutOfBoundsException;", "Regex region is outside the string");
   }
   if (start > to) return Value::Int(2);
-  auto& groups = vm.NonNull(a[5].ref()).elements;
-  if (groups.size() < 2 * (1 + program.GroupCount())) {
+  auto& groups = vm.NonNull(a[5].ref());
+  if (groups.ArrayLength() < 2 * (1 + program.GroupCount())) {
     vm.Fail("Ljava/lang/IndexOutOfBoundsException;", "Regex capture array is too small");
   }
   if (program.marks) {
     const auto [begin, end] = MatchMarks(vm, text, start, to, mode == 0);
     if (begin == end || (mode == 2 && end != static_cast<size_t>(to))) return Value::Int(2);
-    groups[0] = Value::Int(static_cast<int32_t>(begin));
-    groups[1] = Value::Int(static_cast<int32_t>(end));
+    vm.StoreArrayElement(groups, 0, Value::Int(begin));
+    vm.StoreArrayElement(groups, 1, Value::Int(end));
     return Value::Int(end == static_cast<size_t>(to) ? 3 : 1);
   }
   const bool anchors = (a[4].i() & 4) != 0;
   const bool transparent = (a[4].i() & 8) != 0;
   const std::wstring wide(text.begin(), text.end());
   const auto save = [&](size_t group, const std::wssub_match& capture) {
-    groups[group * 2] = Value::Int(capture.matched ? static_cast<int32_t>(capture.first - wide.cbegin()) : -1);
-    groups[group * 2 + 1] = Value::Int(capture.matched ? static_cast<int32_t>(capture.second - wide.cbegin()) : -1);
+    vm.StoreArrayElement(groups, group * 2, Value::Int(capture.matched ? capture.first - wide.cbegin() : -1));
+    vm.StoreArrayElement(groups, group * 2 + 1, Value::Int(capture.matched ? capture.second - wide.cbegin() : -1));
   };
   try {
     const auto end = wide.cbegin() + to;
@@ -2429,7 +2421,7 @@ Value MatchRegex(Runtime& vm, Object* self, Values a) {
   } catch (const std::regex_error& error) {
     vm.Fail("Ljava/lang/StackOverflowError;", error.what());
   }
-  return Value::Int(groups[1].i() == to ? 3 | (program.end_anchor ? 4 : 0) : 1);
+  return Value::Int(vm.ArrayElement(groups, 1).i() == to ? 3 | (program.end_anchor ? 4 : 0) : 1);
 }
 
 void InstallRegex(Runtime& vm) {
@@ -2454,7 +2446,7 @@ void InstallRegex(Runtime& vm) {
   cl.AddBootNative(owner, "matchNative", "(Ljava/lang/String;IIII[I)I", MatchRegex);
 }
 
-void CompressMd5(std::span<Value> state, std::span<const uint32_t, 16> words) {
+void CompressMd5(std::span<int32_t> state, std::span<const uint32_t, 16> words) {
   constexpr std::array<uint32_t, 64> constants{
       0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
       0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -2466,7 +2458,7 @@ void CompressMd5(std::span<Value> state, std::span<const uint32_t, 16> words) {
       0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
   constexpr std::array shifts{7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
   std::array<uint32_t, 4> hash{};
-  for (size_t i = 0; i < hash.size(); ++i) hash[i] = static_cast<uint32_t>(state[i].bits());
+  std::ranges::copy(state, hash.begin());
   auto [a, b, c, d] = hash;
   for (size_t i = 0; i < constants.size(); ++i) {
     uint32_t mix;
@@ -2492,10 +2484,10 @@ void CompressMd5(std::span<Value> state, std::span<const uint32_t, 16> words) {
   }
   const std::array compressed{a, b, c, d};
   for (size_t i = 0; i < hash.size(); ++i)
-    state[i] = Value::Int(std::bit_cast<int32_t>(hash[i] + compressed[i]));
+    state[i] = std::bit_cast<int32_t>(hash[i] + compressed[i]);
 }
 
-void CompressSha256(std::span<Value> state, std::span<uint32_t, 64> words) {
+void CompressSha256(std::span<int32_t> state, std::span<uint32_t, 64> words) {
   constexpr std::array<uint32_t, 64> constants{
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
       0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -2512,7 +2504,7 @@ void CompressSha256(std::span<Value> state, std::span<uint32_t, 64> words) {
         words[i - 7] + (std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10));
   }
   std::array<uint32_t, 8> hash{};
-  for (size_t i = 0; i < hash.size(); ++i) hash[i] = static_cast<uint32_t>(state[i].bits());
+  std::ranges::copy(state, hash.begin());
   auto [a, b, c, d, e, f, g, h] = hash;
   for (size_t i = 0; i < words.size(); ++i) {
     const auto choose = (e & f) ^ (~e & g);
@@ -2531,39 +2523,48 @@ void CompressSha256(std::span<Value> state, std::span<uint32_t, 64> words) {
   }
   const std::array compressed{a, b, c, d, e, f, g, h};
   for (size_t i = 0; i < hash.size(); ++i)
-    state[i] = Value::Int(std::bit_cast<int32_t>(hash[i] + compressed[i]));
+    state[i] = std::bit_cast<int32_t>(hash[i] + compressed[i]);
 }
 
 void InstallMessageDigest(Runtime& vm) {
   const Builtin compress = [](Runtime& vm, Object*, Values a) {
-        auto& state = vm.NonNull(a[0].ref()).elements;
-        const auto& input = vm.NonNull(a[1].ref()).elements;
+        auto& state_array = vm.NonNull(a[0].ref());
+        const auto& input_array = vm.NonNull(a[1].ref());
+        const auto states = state_array.ArrayLength();
         const auto offset = static_cast<size_t>(a[2].i());
-        if ((state.size() != 4 && state.size() != 5 && state.size() != 8) ||
-            offset > input.size() || input.size() - offset < 64) {
+        if ((states != 4 && states != 5 && states != 8) ||
+            offset > input_array.ArrayLength() || input_array.ArrayLength() - offset < 64) {
           vm.Fail("Ljava/lang/IndexOutOfBoundsException;", "Invalid digest block");
         }
+        std::array<int32_t, 8> state_buffer;
+        auto state = std::span(state_buffer).first(states);
+        std::span<uint8_t> state_bytes{reinterpret_cast<uint8_t*>(state.data()), state.size_bytes()};
+        vm.ReadPrimitiveArray(state_array, 0, state_bytes);
+        std::array<uint8_t, 64> input;
+        vm.ReadPrimitiveArray(input_array, offset, input);
         std::array<uint32_t, 80> words{};
         for (size_t i = 0; i < 16; ++i) {
-          const size_t at = offset + i * 4;
+          const size_t at = i * 4;
           for (size_t j = 0; j < 4; ++j) {
             const auto index = state.size() == 4 ? at + 3 - j : at + j;
-            words[i] = (words[i] << 8) | static_cast<uint8_t>(input[index].i());
+            words[i] = (words[i] << 8) | input[index];
           }
         }
         if (state.size() == 4) {
           CompressMd5(state, std::span(words).first<16>());
+          vm.WritePrimitiveArray(state_array, 0, state_bytes);
           return Value{};
         }
         if (state.size() == 8) {
           CompressSha256(state, std::span(words).first<64>());
+          vm.WritePrimitiveArray(state_array, 0, state_bytes);
           return Value{};
         }
         for (size_t i = 16; i < words.size(); ++i) {
           words[i] = std::rotl(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
         }
         std::array<uint32_t, 5> hash{};
-        for (size_t i = 0; i < hash.size(); ++i) hash[i] = state[i].bits();
+        std::ranges::copy(state, hash.begin());
         auto [w0, w1, w2, w3, w4] = hash;
         for (size_t i = 0; i < words.size(); ++i) {
           uint32_t mix, constant;
@@ -2589,7 +2590,8 @@ void InstallMessageDigest(Runtime& vm) {
         }
         const std::array compressed{w0, w1, w2, w3, w4};
         for (size_t i = 0; i < hash.size(); ++i) {
-          state[i] = Value::Int(std::bit_cast<int32_t>(hash[i] + compressed[i]));
+          state[i] = std::bit_cast<int32_t>(hash[i] + compressed[i]);
+        vm.WritePrimitiveArray(state_array, 0, state_bytes);
         }
         return Value{};
       };
@@ -2704,7 +2706,8 @@ Value Split(Runtime& vm, Object* self, Values args) {
   }
   RootScope roots(vm);
   auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), parts.size()));
-  for (size_t i = 0; i < parts.size(); ++i) array->elements[i] = StringValue(vm, std::u16string(parts[i]));
+  for (size_t i = 0; i < parts.size(); ++i)
+    array->ReferenceArray()[i] = StringValue(vm, std::u16string(parts[i])).ref();
   return Value::Ref(array);
 }
 
@@ -2760,7 +2763,7 @@ Value Format(Runtime& vm, Object*, Values args) {
   const bool locale = args.size() == 3;
   const auto& format = vm.NonNull(args[locale].ref()).text;
   Object* array = args[locale + 1].ref();
-  const Values values = array ? Values(array->elements) : Values{};
+  const auto values = array ? array->ReferenceArray() : std::span<Object*>{};
   std::u16string result;
   size_t next = 0, previous = 0;
   bool have_previous = false;
@@ -2813,7 +2816,7 @@ Value Format(Runtime& vm, Object*, Values args) {
       }
       have_previous = true;
       if (array && previous >= values.size()) vm.Fail("Ljava/util/MissingFormatArgumentException;");
-      Object* object = array ? values[previous].ref() : nullptr;
+      Object* object = array ? values[previous] : nullptr;
       const char kind = BoxKind(object);
       const Value val = object ? object->payload : Value{};
       if (conversion == u's') {
@@ -2955,13 +2958,14 @@ void InstallStrings(Runtime& vm) {
       if (!found) vm.Fail("Ljava/io/UnsupportedEncodingException;", EncodeUtf8(name));
       encoding = *found;
     }
-    if (vm.DirectArray(bytes)) {
-      std::vector<Value> copy;
-      copy.reserve(length);
-      for (int32_t i = 0; i < length; ++i) copy.push_back(vm.ArrayElement(bytes, start + i));
+    if (length == 0) {
+      self->SetText({});
+    } else if (!bytes.HasArrayData()) {
+      std::vector<uint8_t> copy(length);
+      vm.ReadPrimitiveArray(bytes, start, copy);
       self->SetText(DecodeString(copy, encoding));
     } else {
-      self->SetText(DecodeString(std::span(bytes.elements).subspan(start, length), encoding));
+      self->SetText(DecodeString(bytes.PrimitiveArrayBytes().subspan(start, length), encoding));
     }
     return Value{};
   };
@@ -3017,9 +3021,7 @@ void InstallStrings(Runtime& vm) {
     return Value::Int(other && CompareText(self->text, other->text, true) == 0);
   });
   add("hashCode", "()I", [](Runtime&, Object* self, Values) {
-    uint32_t hash = 0;
-    for (char16_t ch : self->text) hash = hash * 31 + ch;
-    return Value::Int(hash);
+    return Value::Int(self->StringHashCode());
   });
   const Builtin substring = [](Runtime& vm, Object* self, Values a) {
     const auto text = Substring(vm, *self, a[0].i(), a.size() == 1 ? self->text.size() : a[1].i());
@@ -3150,7 +3152,8 @@ void InstallStrings(Runtime& vm) {
   add("replaceAll", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", ReplaceRegex);
   add("toCharArray", "()[C", [](Runtime& vm, Object* self, Values) {
     auto* array = vm.NewArray(vm.linker.Resolve("[C"), self->text.size());
-    for (size_t i = 0; i < self->text.size(); ++i) array->elements[i] = Value::Int(self->text[i]);
+    vm.WritePrimitiveArray(*array, 0, {reinterpret_cast<const uint8_t*>(self->text.data()),
+                                      self->text.size() * sizeof(char16_t)});
     return Value::Ref(array);
   });
   add("getChars", "(II[CI)V", [](Runtime& vm, Object* self, Values a) {
@@ -3165,10 +3168,9 @@ void InstallStrings(Runtime& vm) {
     if (offset < 0 || static_cast<uint64_t>(offset) + length > vm.ArrayLength(dest)) {
       vm.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
     }
-    if (dest.type->descriptor == "[C" && !vm.DirectArray(dest)) {
-      const auto first = self->text.begin() + start;
-      std::transform(first, first + length, dest.elements.begin() + offset,
-                     [](char16_t ch) { return Value::Int(ch); });
+    if (dest.type->descriptor == "[C") {
+      vm.WritePrimitiveArray(dest, offset * sizeof(char16_t),
+                             {reinterpret_cast<const uint8_t*>(self->text.data() + start), length * sizeof(char16_t)});
     } else {
       for (size_t i = 0; i < length; ++i)
         vm.StoreArrayElement(dest, offset + i, Value::Int(self->text[start + i]));
@@ -3185,7 +3187,7 @@ void InstallStrings(Runtime& vm) {
     }
     const auto text = EncodeString(self->text, encoding);
     Object* array = vm.NewArray(vm.linker.Resolve("[B"), text.size());
-    for (size_t i = 0; i < text.size(); ++i) array->elements[i] = Value::Int(static_cast<int8_t>(text[i]));
+    vm.WritePrimitiveArray(*array, 0, {reinterpret_cast<const uint8_t*>(text.data()), text.size()});
     return Value::Ref(array);
   };
   add("getBytes", "()[B", bytes);
@@ -3750,17 +3752,17 @@ void InstallNumbers(Runtime& vm) {
           Value val = Normalize(a[0], type);
           const int64_t num = type == 'J' ? val.j() : val.i();
           const bool cached = type != 'F' && type != 'D' && num >= (type == 'C' ? 0 : -128) && num <= 127;
-          Value* slot = nullptr;
+          Object** slot = nullptr;
           if (cached) {
             if (!cache.value.ref()) {
               cache.value = Value::Ref(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Object;"), 256));
             }
-            slot = &cache.value.ref()->elements[num + 128];
-            if (slot->ref()) return *slot;
+            slot = &cache.value.ref()->ReferenceArray()[num + 128];
+            if (*slot) return Value::Ref(*slot);
           }
           Object* obj = vm.heap.Allocate(vm, cls);
           obj->payload = val;
-          if (slot) *slot = Value::Ref(obj);
+          if (slot) *slot = obj;
           return Value::Ref(obj);
         });
     if (type != 'C') {
@@ -4093,17 +4095,17 @@ void InstallEnumAndReferences(Runtime& vm) {
         const auto& name = vm.NonNull(a[1].ref()).text;
         Object* values = EnumConstants(vm, type).ref();
         if (values) {
-          for (Value value : values->elements) {
-            if (value.ref()->payload.ref()->text == name) return value;
+          for (auto* value : values->ReferenceArray()) {
+            if (value->payload.ref()->text == name) return Value::Ref(value);
           }
         }
         vm.Fail("Ljava/lang/IllegalArgumentException;", type.descriptor);
       });
   cl.AddBootNative("Ljava/lang/ref/ReferenceQueue;", "reallyPollLocked", "()Ljava/lang/ref/Reference;",
       [](Runtime&, Object* self, Values) {
-        if (self->elements.empty()) return Value{};
-        const auto reference = self->elements.front();
-        self->elements.erase(self->elements.begin());
+        if (self->native_values.empty()) return Value{};
+        const auto reference = self->native_values.front();
+        self->native_values.erase(self->native_values.begin());
         reference.ref()->weak_enqueued = false;
         return reference;
       });
@@ -4175,7 +4177,7 @@ void InstallUnicodeScript(ClassLinker& cl) {
         auto* result = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Character$UnicodeScript;"),
                                    script.field_order.size());
         for (size_t i = 0; i < script.field_order.size(); ++i)
-          result->elements[i] = script.field_order[i]->value;
+          result->ReferenceArray()[i] = script.field_order[i]->value.ref();
         return Value::Ref(result);
       });
 }
@@ -4196,8 +4198,8 @@ void InstallLocaleCategories(ClassLinker& cl) {
   cl.AddMethod(category, "values", "()[Ljava/util/Locale$Category;", art::kAccStatic,
       [&display, &format](Runtime& vm, Object*, Values) {
         auto* values = vm.NewArray(vm.linker.Resolve("[Ljava/util/Locale$Category;"), 2);
-        values->elements[0] = display.value;
-        values->elements[1] = format.value;
+        values->ReferenceArray()[0] = display.value.ref();
+        values->ReferenceArray()[1] = format.value.ref();
         return Value::Ref(values);
       });
   auto& locale = cl.Resolve("Ljava/util/Locale;");
@@ -4248,7 +4250,7 @@ Value StackTraceArray(Runtime& vm, std::span<const Object::TraceFrame> trace) {
     const std::array args{entry.Hold(StringValue(vm, ClassName(*method->owner))),
         entry.Hold(StringValue(vm, method->name)), file ? entry.Hold(StringValue(vm, file)) : Value{},
         Value::Int(line)};
-    result->elements[i] = Value::Ref(vm.NewObject(element, ctor, args));
+    result->ReferenceArray()[i] = vm.NewObject(element, ctor, args);
   }
   return Value::Ref(result);
 }

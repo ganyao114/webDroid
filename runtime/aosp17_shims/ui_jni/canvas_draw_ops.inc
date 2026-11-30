@@ -62,7 +62,7 @@ jint SaveUnclippedLayer(JNIEnv* env, jclass type, jlong id, jint l, jint t, jint
                 if (dev_x < area.l || dev_x >= area.r || dev_y < area.t || dev_y >= area.b) continue;
                 const auto [sx, sy] = MapPoint(*inverse, dev_x, dev_y);
                 if (sx < local.l || sx >= local.r || sy < local.t || sy >= local.b ||
-                    ClipOpacity(frame, clip.elements, dev_x, dev_y) == 0) continue;
+                    ClipOpacity(frame, clip, dev_x, dev_y) == 0) continue;
                 const auto index = static_cast<size_t>(y) * width + x;
                 auto& pixel = bitmap.pixels[static_cast<size_t>(top + y) * bitmap.width + left + x];
                 backdrop->saved[index] = true;

@@ -6,7 +6,9 @@
 #include "../../softmmu_opfs/boot_profile.h"
 
 #include <array>
+#include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -34,14 +36,15 @@ using Builtin = std::function<Value(Runtime&, Object*, std::span<const Value>)>;
 
 inline bool IsReference(char shorty) { return shorty == 'L' || shorty == '['; }
 inline bool IsWide(char shorty) { return shorty == 'J' || shorty == 'D'; }
-inline size_t PrimitiveWidth(char type) {
+constexpr uint8_t PrimitiveShift(char type) {
   switch (type) {
-    case 'Z': case 'B': return 1;
-    case 'C': case 'S': return 2;
-    case 'J': case 'D': return 8;
-    default: return 4;
+    case 'Z': case 'B': return 0;
+    case 'C': case 'S': return 1;
+    case 'J': case 'D': return 3;
+    default: return 2;
   }
 }
+constexpr size_t PrimitiveWidth(char type) { return size_t{1} << PrimitiveShift(type); }
 
 std::string MemberKey(std::string_view name, std::string_view signature);
 std::string Shorty(std::string_view signature);
@@ -179,8 +182,12 @@ enum class LinkState { Unlinked, Linking, Linked, Failed };
 enum class InitState { Uninitialized, Initializing, Initialized, Failed };
 
 struct Class {
+  static constexpr uint8_t kNotPrimitiveArray = 0xff;
+
   std::string descriptor;
   char kind = 'L';
+  char array_element_kind = '\0';  // The DEX get/put opcode category.
+  uint8_t primitive_array_shift = kNotPrimitiveArray;
   std::string_view builtin_generic_signature;
   std::string_view fallback_boot_superclass;
   std::span<const std::string_view> optional_boot_interfaces;
@@ -209,6 +216,7 @@ struct Class {
   Object* failure = nullptr;
 
   bool IsArray() const { return kind == '['; }
+  bool IsPrimitiveArray() const { return primitive_array_shift != kNotPrimitiveArray; }
   bool IsInterface() const { return (flags & art::kAccInterface) != 0; }
   bool IsPrimitive() const { return !IsReference(kind); }
   Method* FindVirtual(std::string_view key) const;
@@ -241,12 +249,18 @@ struct Object {
   Object* monitor_owner = nullptr;
   uint32_t modifications = 0;
   std::vector<Value> fields;
-  std::vector<Value> elements;
+  std::vector<Value> native_values;  // State used by builtins on non-array objects.
   std::u16string text;
+  int32_t text_hash = 0;
+  struct FreeArrayData {
+    void operator()(void* data) const { std::free(data); }
+  };
+  std::unique_ptr<void, FreeArrayData> array_storage;
+  // The length also covers arrays backed by guest memory, which have no host data pointer.
+  void* jit_elements_data = nullptr;
+  uint32_t jit_elements_len = 0;
 #ifdef __EMSCRIPTEN__
   Value* jit_fields_data = nullptr;
-  Value* jit_elements_data = nullptr;
-  uint32_t jit_elements_len = 0;
   const char16_t* jit_text_data = nullptr;
   uint32_t jit_text_len = 0;
 #endif
@@ -257,13 +271,48 @@ struct Object {
     jit_fields_data = fields.data();
 #endif
   }
-  void SyncJitElements() {
-#ifdef __EMSCRIPTEN__
-    jit_elements_data = elements.data();
-    jit_elements_len = static_cast<uint32_t>(elements.size());
-#endif
+  void AllocateArrayElements(uint32_t length);
+  size_t ArrayLength() const { return jit_elements_len; }
+  bool HasArrayData() const { return jit_elements_data != nullptr; }
+  std::span<uint8_t> PrimitiveArrayBytes() {
+    assert(type->IsPrimitiveArray());
+    return {static_cast<uint8_t*>(jit_elements_data),
+            HasArrayData() ? ArrayLength() << type->primitive_array_shift : 0};
   }
+  std::span<const uint8_t> PrimitiveArrayBytes() const {
+    assert(type->IsPrimitiveArray());
+    return {static_cast<const uint8_t*>(jit_elements_data),
+            HasArrayData() ? ArrayLength() << type->primitive_array_shift : 0};
+  }
+  std::span<Object*> ReferenceArray() {
+    assert(type->IsArray() && !type->IsPrimitiveArray());
+    return {static_cast<Object**>(jit_elements_data), ArrayLength()};
+  }
+  std::span<Object* const> ReferenceArray() const {
+    assert(type->IsArray() && !type->IsPrimitiveArray());
+    return {static_cast<Object* const*>(jit_elements_data), ArrayLength()};
+  }
+  std::vector<Value> CopyReferenceValues() const;
+
+  template<class T> T* ArrayDataAs() { return static_cast<T*>(jit_elements_data); }
+  template<class T> const T* ArrayDataAs() const { return static_cast<const T*>(jit_elements_data); }
+  uint8_t* ByteArrayData() { return ArrayDataAs<uint8_t>(); }
+  const uint8_t* ByteArrayData() const { return ArrayDataAs<uint8_t>(); }
+  char16_t* CharArrayData() { return ArrayDataAs<char16_t>(); }
+  const char16_t* CharArrayData() const { return ArrayDataAs<char16_t>(); }
+  int32_t* IntArrayData() { return ArrayDataAs<int32_t>(); }
+  const int32_t* IntArrayData() const { return ArrayDataAs<int32_t>(); }
+  float* FloatArrayData() { return ArrayDataAs<float>(); }
+  const float* FloatArrayData() const { return ArrayDataAs<float>(); }
+  int64_t* LongArrayData() { return ArrayDataAs<int64_t>(); }
+  const int64_t* LongArrayData() const { return ArrayDataAs<int64_t>(); }
+  double* DoubleArrayData() { return ArrayDataAs<double>(); }
+  const double* DoubleArrayData() const { return ArrayDataAs<double>(); }
+  Value GetArrayElement(size_t i) const;
+  void SetArrayElement(size_t i, Value value);
+
   void SyncJitText() {
+    text_hash = 0;
 #ifdef __EMSCRIPTEN__
     jit_text_data = text.data();
     jit_text_len = static_cast<uint32_t>(text.size());
@@ -273,6 +322,7 @@ struct Object {
     text = std::move(value);
     SyncJitText();
   }
+  int32_t StringHashCode() noexcept;
 
   Value payload;
   std::unique_ptr<HashEntries> table;
@@ -417,12 +467,14 @@ struct RootScope {
 class GcHeap {
  public:
   Object* Allocate(Runtime& runtime, Class& cls);
+  Object* TryAllocate(Runtime& runtime, Class& cls) noexcept;
   bool ShouldCollect(size_t interval) const;
   GcStats Collect(Runtime& runtime);
   GcStats Stats() const { return stats_; }
   size_t ObjectCapacity() const { return slabs_.size() * kSlabSize; }
 
  private:
+  Object* AllocateFromFreeList(Class& cls);
   static constexpr size_t kSlabSize = 256;
   std::vector<std::unique_ptr<Object[]>> slabs_;
   std::vector<Object*> worklist_;
@@ -586,9 +638,12 @@ struct Runtime {
     if (!object) Fail("Ljava/lang/NullPointerException;");
     return *object;
   }
-  size_t ArrayLength(const Object& array) const;
+  size_t ArrayLength(const Object& array) const { return array.ArrayLength(); }
   Value ArrayElement(const Object& array, int32_t index);
   void StoreArrayElement(Object& array, int32_t index, Value value);
+  void ReadPrimitiveArray(const Object& array, size_t byte_offset, std::span<uint8_t> bytes);
+  void WritePrimitiveArray(Object& array, size_t byte_offset, std::span<const uint8_t> bytes);
+  void CopyArrayElements(Object& to, size_t dst, const Object& from, size_t src, size_t count);
   DirectBufferMemory* DirectArray(const Object& array) const;
   Object* NewReflectedMethod(Method& method, uint64_t guest_address = 0);
   Object* NewDirectBuffer(int32_t capacity, std::unique_ptr<DirectBufferMemory> memory = {});
@@ -631,12 +686,7 @@ struct Runtime {
   std::function<void(std::string_view)> guest_library_observer;
   std::unique_ptr<DirectArrays> direct_arrays;
   DirectArrays& GetDirectArrays() {
-    if (!direct_arrays) {
-      direct_arrays = std::make_unique<DirectArrays>();
-#ifdef __EMSCRIPTEN__
-      jit_has_direct_arrays = 1;
-#endif
-    }
+    if (!direct_arrays) direct_arrays = std::make_unique<DirectArrays>();
     return *direct_arrays;
   }
   struct GuestFile {
@@ -754,7 +804,6 @@ struct Runtime {
   uint32_t jit_dispatch_slot = 0;
   double jit_compile_limit_ms = std::numeric_limits<double>::infinity();
   uint32_t jit_throw_pc = 0;
-  uint32_t jit_has_direct_arrays = 0;
   std::vector<Method*> jit_pending;
   std::unique_ptr<std::byte[]> jit_frame_storage;
   std::byte* jit_frame_top = nullptr;

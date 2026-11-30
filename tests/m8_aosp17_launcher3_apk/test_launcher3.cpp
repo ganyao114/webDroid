@@ -449,7 +449,7 @@ void CheckGridAndArray(Runtime& runtime, Object* item) {
     Require(Call(runtime, grid, "findVacantCell", "([III)Z",
                  std::array{Value::Ref(position), Value::Int(2), Value::Int(1)}).i() == 1,
             "GridOccupancy found space beside the upstream ItemInfo");
-    Require(position->elements[0].i() == 2 && position->elements[1].i() == 0, "First vacant grid cell");
+    Require(position->IntArrayData()[0] == 2 && position->IntArrayData()[1] == 0, "First vacant grid cell");
     Call(runtime, grid, "clear", "()V");
     Require(Call(runtime, grid, "isRegionVacant", "(IIII)Z",
                  std::array{Value::Int(0), Value::Int(0), Value::Int(4), Value::Int(3)}).i() == 1,

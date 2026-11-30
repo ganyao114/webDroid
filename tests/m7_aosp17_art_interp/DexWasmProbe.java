@@ -114,6 +114,46 @@ public final class DexWasmProbe extends DexWasmPeer {
         return 5 * array.length + array[index];
     }
 
+    public static float floatArray(float[] array, int store, int load, float value) {
+        array[store] = value;
+        return array[load];
+    }
+
+    public static double doubleArray(double[] array, int store, int load, double value) {
+        array[store] = value;
+        return array[load];
+    }
+
+    public static long longArray(long[] array, int store, int load, long value) {
+        array[store] = value;
+        return array[load];
+    }
+
+    public static int subwordArrays(byte[] bytes, char[] chars, short[] shorts, int store, int load, int value) {
+        bytes[store] = (byte) value;
+        chars[store] = (char) value;
+        shorts[store] = (short) value;
+        return bytes[load] + 3 * chars[load] + 5 * shorts[load];
+    }
+
+    public static Object matrix(Object[][] array, Object[] row, Object value) {
+        array[1] = row;
+        array[1][1] = value;
+        return array[1][1];
+    }
+
+    public static Object[] fillArrays() {
+        byte[] bytes = {-128, 127, -1, 0, 42, 12, 67, -123};
+        char[] chars = {0xfffe, 'A', 0x8000, 5, 8, 3, 26, 0x9876};
+        int[] ints = {0x81234567, -114, 1234567, 8, 12, -1, 19, 11281};
+        long[] longs = {0xfedcba9876543210L, 0x123456789abcL, 2, -4, 8, 13, -1, 0x1234567890L};
+        return new Object[]{bytes, chars, ints, longs};
+    }
+
+    public static void copyArray(Object source, int from, Object target, int to, int count) {
+        System.arraycopy(source, from, target, to, count);
+    }
+
     public static int arrayFailures(Object[] refs, Object item, int[] ints, int index) {
         int result = 0;
         try { refs[0] = item; }
@@ -128,10 +168,51 @@ public final class DexWasmProbe extends DexWasmPeer {
         return value.isEmpty() ? -1 : value.length() * 11 + value.charAt(index);
     }
 
+    public static int stringHash(String value) {
+        return value.hashCode();
+    }
+
+    public static boolean stringEquals(String value, Object other) {
+        return value.equals(other);
+    }
+
     public static int stringFailures(String value, int index) {
         try { return stringOps(value, index); }
         catch (NullPointerException expected) { return -2; }
         catch (StringIndexOutOfBoundsException expected) { return -3; }
+    }
+
+    static final class Allocation {
+        int zero;
+        Object reference;
+    }
+
+    public static int allocateAndCollect(Object reference) {
+        Allocation cell = new Allocation();
+        cell.reference = reference;
+        DexWasmPeer.collectNow();
+        return cell.reference == reference ? cell.zero + 71 : -1;
+    }
+
+    static final class LateAllocation {
+        static int count;
+        static { count++; }
+        int zero;
+    }
+
+    public static int allocateLate(boolean allocate) {
+        if (!allocate) return -1;
+        return new LateAllocation().zero + LateAllocation.count;
+    }
+
+    static class Finalizable {
+        @Override protected void finalize() {}
+    }
+
+    static final class InheritsFinalizer extends Finalizable {}
+
+    public static Object allocateFinalizable() {
+        return new InheritsFinalizer();
     }
 
     public static int switches(int a, int b) {

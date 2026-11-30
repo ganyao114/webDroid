@@ -20,6 +20,8 @@ constexpr auto kPeer = "Lwasmandroid/jit/DexWasmPeer;";
 constexpr auto kCross = "(Lwasmandroid/jit/DexWasmPeer;I)I";
 constexpr auto kRange = "(IIIJI)I";
 constexpr auto kRangeImpl = "Lwasmandroid/jit/DexWasmProbe$RangeImplementation;";
+constexpr uint32_t kTryAllocateImport = 10, kStringHashImport = 11, kStringEqualsImport = 12,
+                   kManagedDispatchImport = 13;
 
 void Check(bool condition, std::string_view detail) {
   if (!condition) throw std::runtime_error(std::string(detail));
@@ -96,6 +98,7 @@ struct WasmBody {
   std::vector<uint8_t> ops;
   std::vector<uint32_t> calls;
   std::array<uint32_t, 4> locals{};
+  size_t memory_copies = 0;
 
   explicit WasmBody(const DexWasmFunction& function) {
     auto bytes = std::span(function.body);
@@ -134,7 +137,17 @@ struct WasmBody {
         case 0x10: calls.push_back(u32()); break;
         case 0x11: case 0x28 ... 0x3e: u32(); u32(); break;
         case 0x41: case 0x42: while (next() & 0x80) {} break;
-        case 0xfc: if (u32() == 11) u32(); break;  // memory.fill memory index
+        case 0xfc: {
+          const auto subop = u32();
+          if (subop == 10) {
+            ++memory_copies;
+            u32();
+            u32();
+          } else if (subop == 11) {
+            u32();
+          }
+          break;
+        }
         default: break;
       }
     }
@@ -259,6 +272,170 @@ void MemoryAndTypes(Fixture& fixture) {
       {"stringOps", "(Ljava/lang/String;I)I"}, {"stringFailures", "(Ljava/lang/String;I)I"},
       {"literals", "(Ljava/lang/Object;)I"}})
     fixture.Compiled(name, sig);
+}
+
+void CompactArrays(Fixture& tier0, Fixture& jit) {
+  constexpr auto floats = "([FIIF)F";
+  constexpr auto doubles = "([DIID)D";
+  constexpr auto longs = "([JIIJ)J";
+  constexpr auto subwords = "([B[C[SIII)I";
+  constexpr auto matrix = "([[Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+  constexpr auto arrays = "(IJLjava/lang/Object;)J";
+  auto check = [&](Fixture& fixture) {
+    ScopedHandleScope roots(fixture.vm);
+    auto& rt = fixture.runtime;
+    const auto make = [&](const char* type) { return roots.Hold(rt.NewArray(rt.linker.Resolve(type), 3)); };
+    auto* fa = make("[F");
+    auto* da = make("[D");
+    auto* la = make("[J");
+    auto* ba = make("[B");
+    auto* ca = make("[C");
+    auto* sa = make("[S");
+    const auto ref = Value::Ref(fixture.marker);
+    for (int i = 0; i < 6; ++i) {
+      const auto index = Value::Int(1);
+      const auto f = Value::Bits(i % 2 ? 0x7fc01234u : 0x80000000u);
+      const auto d = Value::Bits(i % 2 ? 0x7ff8000000abc123ull : 0x8000000000000000ull);
+      const auto l = Value::Bits(0xfedcba9876543210ull + i);
+      Check(fixture.Call("floatArray", floats, {Value::Ref(fa), index, index, f}).bits() == f.bits() &&
+                fixture.Call("doubleArray", doubles, {Value::Ref(da), index, index, d}).bits() == d.bits(),
+            "DEX float and double array ops preserve NaN payloads and negative zero");
+      Check(fixture.Call("longArray", longs, {Value::Ref(la), index, index, l}).bits() == l.bits() &&
+                la->GetArrayElement(1).bits() == l.bits() && la->GetArrayElement(0).bits() == 0,
+            "DEX long array ops preserve all 64 bits");
+      Check(fa->PrimitiveArrayBytes().size() == 12 && da->PrimitiveArrayBytes().size() == 24 &&
+                fa->GetArrayElement(1).bits() == f.bits() && da->GetArrayElement(1).bits() == d.bits() &&
+                fa->GetArrayElement(0).bits() == 0 && da->GetArrayElement(2).bits() == 0,
+            "Float and double elements use exact strides without touching neighbors");
+
+      const int32_t input = 0x1234ff81 + i;
+      Check(fixture.Call("subwordArrays", subwords,
+                        {Value::Ref(ba), Value::Ref(ca), Value::Ref(sa), index, index, Value::Int(input)}).i() ==
+                int8_t(input) + 3 * uint16_t(input) + 5 * int16_t(input),
+            "DEX narrow array loads extend from their stored widths");
+      const int64_t wide = 0xfedcba987654321LL;
+      const auto length = (input & 3) + 1;
+      Check(fixture.Call("arrays", arrays, {Value::Int(input), Value::Long(wide), ref}).j() ==
+                wide + input + 1024 + 3 * int8_t(input) + 5 * uint16_t(input) + 7 * int16_t(input) +
+                    11 * (input & 1) + (length == 1 ? 0 : 13) + length,
+            "DEX extends byte and short with sign and boolean and char with zeroes");
+
+      auto* grid = make("[[Ljava/lang/Object;");
+      Object* row;
+      Object* child;
+      {
+        ScopedHandleScope temporary(fixture.vm);
+        row = temporary.Hold(rt.NewArray(rt.linker.Resolve("[Ljava/lang/Object;"), 2));
+        child = temporary.Hold(fixture.vm.NewString("held by a nested array"));
+        Check(fixture.Call("matrix", matrix, {Value::Ref(grid), Value::Ref(row), Value::Ref(child)}).ref() == child,
+              "DEX loads and stores packed reference and multidimensional arrays");
+      }
+      fixture.vm.Collect();
+      Check(grid->ReferenceArray().size_bytes() == 3 * sizeof(Object*) && grid->ReferenceArray()[1] == row &&
+                !grid->ReferenceArray()[0] && row->ReferenceArray()[1] == child && child->type &&
+                child->text == u"held by a nested array", "Only the reference arrays retain the row and string");
+    }
+    constexpr uint64_t first[]{0xffffff80, 0xfffe, 0x81234567, 0xfedcba9876543210};
+    constexpr uint64_t last[]{0xffffff85, 0x9876, 11281, 0x1234567890};
+    for (int repeat = 0; repeat < 5; ++repeat) {
+      auto* filled = roots.Hold(fixture.Call("fillArrays", "()[Ljava/lang/Object;").ref());
+      Check(filled && filled->ArrayLength() == 4, "All fill-array-data results are returned");
+      for (size_t i = 0; i < filled->ArrayLength(); ++i) {
+        const auto* array = filled->ReferenceArray()[i];
+        Check(array && array->ArrayLength() == 8 && array->PrimitiveArrayBytes().size() == (size_t{8} << i) &&
+                  array->GetArrayElement(0).bits() == first[i] && array->GetArrayElement(7).bits() == last[i],
+              "DEX fill-array-data initializes an entire contiguous 1-, 2-, 4- or 8-byte array");
+      }
+    }
+  };
+  check(tier0);
+  check(jit);
+  for (const auto& [name, sig] : {std::pair{"arrays", arrays}, {"floatArray", floats}, {"doubleArray", doubles},
+                                 {"longArray", longs}, {"subwordArrays", subwords}, {"matrix", matrix},
+                                 {"fillArrays", "()[Ljava/lang/Object;"}})
+    jit.Compiled(name, sig);
+  const WasmBody integer_ops(Generated(jit, jit.MethodAt("subwordArrays", subwords)));
+  Check(integer_ops.Count(0x2c) && integer_ops.Count(0x2d) && integer_ops.Count(0x2e) &&
+            integer_ops.Count(0x2f) && integer_ops.Count(0x3a) == 1 && integer_ops.Count(0x3b) == 2,
+        "Wasm uses signed and unsigned subword loads and packed subword stores");
+  const WasmBody float_ops(Generated(jit, jit.MethodAt("floatArray", floats)));
+  const WasmBody double_ops(Generated(jit, jit.MethodAt("doubleArray", doubles)));
+  Check(float_ops.Count(0x28) && float_ops.Count(0x36) && double_ops.Count(0x29) && double_ops.Count(0x37),
+        "Float and double arrays use Wasm i32 and i64 memory lanes");
+  Check(WasmBody(Generated(jit, jit.MethodAt("fillArrays", "()[Ljava/lang/Object;"))).memory_copies == 4,
+        "Every payload width uses Wasm bulk memory");
+}
+
+void ArrayCopies(Fixture& tier0, Fixture& jit) {
+  constexpr auto signature = "(Ljava/lang/Object;ILjava/lang/Object;II)V";
+  for (auto* fixture : {&tier0, &jit}) {
+    ScopedHandleScope roots(fixture->vm);
+    auto& rt = fixture->runtime;
+    const auto make = [&](const char* type) { return roots.Hold(rt.NewArray(rt.linker.Resolve(type), 5)); };
+    const auto copy = [&](Object* src, int from, Object* dst, int to, int count) {
+      fixture->Call("copyArray", signature,
+                    {Value::Ref(src), Value::Int(from), Value::Ref(dst), Value::Int(to), Value::Int(count)});
+    };
+    const auto fails = [&](std::string_view type, Object* src, int from, Object* dst, int to, int count) {
+      try {
+        copy(src, from, dst, to, count);
+      } catch (const ManagedException&) {
+        Check(fixture->vm.ExceptionSummary().starts_with(type), type);
+        fixture->vm.ClearException();
+        return;
+      }
+      throw std::runtime_error("Expected an arraycopy exception");
+    };
+    auto* ints = make("[I");
+    copy(ints, 5, ints, 5, 0);
+    if (fixture == &jit) rt.PromoteDexWasm(fixture->MethodAt("copyArray", signature));
+    const auto& builtin = fixture->MethodAt("arraycopy", signature, true, "Ljava/lang/System;");
+    const auto calls = builtin.stats.invocations;
+    copy(ints, 5, ints, 5, 0);
+    for (auto type : {"[Z", "[B", "[S", "[C", "[I", "[F", "[J", "[D"}) {
+      auto* array = make(type);
+      for (int i = 0; i < 5; ++i) rt.StoreArrayElement(*array, i, Value::Int(i + 1));
+      const auto first = array->GetArrayElement(0).bits();
+      const auto fourth = array->GetArrayElement(3).bits();
+      copy(array, 0, array, 1, 4);
+      Check(array->GetArrayElement(1).bits() == first && array->GetArrayElement(4).bits() == fourth,
+            "Overlapping arraycopy with a higher destination");
+      copy(array, 1, array, 0, 4);
+      Check(array->GetArrayElement(0).bits() == first && array->GetArrayElement(3).bits() == fourth,
+            "Overlapping arraycopy with a lower destination");
+      auto* target = make(type);
+      copy(array, 0, target, 0, 5);
+      Check(std::ranges::equal(array->PrimitiveArrayBytes(), target->PrimitiveArrayBytes()),
+            "Arraycopy between two arrays preserves all bytes");
+    }
+    if (fixture == &jit) Check(builtin.stats.invocations == calls, "Packed copies bypass the invoke bridge");
+    auto* direct = roots.Hold(rt.NewNonMovableArray(rt.linker.Resolve("[I"), 5));
+    ints->IntArrayData()[2] = INT32_MIN;
+    copy(ints, 2, direct, 3, 1);
+    copy(direct, 3, ints, 0, 1);
+    Check(ints->IntArrayData()[0] == INT32_MIN, "Arraycopy can read and write guest-backed arrays");
+    auto* refs = make("[Ljava/lang/Object;");
+    auto* strings = make("[Ljava/lang/String;");
+    refs->ReferenceArray()[0] = fixture->text;
+    refs->ReferenceArray()[1] = fixture->marker;
+    copy(refs, 0, refs, 1, 2);
+    Check(refs->ReferenceArray()[1] == fixture->text && refs->ReferenceArray()[2] == fixture->marker,
+          "Overlapping reference arraycopy");
+    fails("Ljava/lang/ArrayStoreException;", refs, 1, strings, 0, 2);
+    Check(strings->ReferenceArray()[0] == fixture->text && !strings->ReferenceArray()[1],
+          "Reference arraycopy keeps the assignable prefix on error");
+    fails("Ljava/lang/ArrayStoreException;", ints, 0, make("[F"), 0, 0);
+    fails("Ljava/lang/ArrayStoreException;", ints, 0, refs, 0, 1);
+    fails("Ljava/lang/ArrayStoreException;", fixture->text, 0, refs, 0, 0);
+    fails("Ljava/lang/NullPointerException;", nullptr, 0, ints, 0, 0);
+    fails("Ljava/lang/NullPointerException;", ints, 0, nullptr, 0, 0);
+    for (const auto [from, to, count] : {std::array{-1, 0, 1}, {0, -1, 0}, {0, 0, -1},
+                                        {1, 0, INT32_MAX}, {0, 4, 2}, {6, 5, 0}})
+      fails("Ljava/lang/ArrayIndexOutOfBoundsException;", ints, from, ints, to, count);
+  }
+  jit.Compiled("copyArray", signature);
+  const WasmBody copy(Generated(jit, jit.MethodAt("copyArray", signature)));
+  Check(copy.memory_copies == 1 && copy.Calls(1) == 1, "Compiled arraycopy has a memory.copy and one slow invoke");
 }
 
 std::vector<std::string> Uncaught(Fixture& fixture) {
@@ -443,7 +620,7 @@ void InlineLeaves(Fixture& jit) {
   }
   runtime.PromoteDexWasm(caller);
   const WasmBody body(Generated(jit, caller));
-  Check(caller.jit_slot && !body.Count(0x11) && !body.Calls(10), "Leaf bodies need no table dispatch");
+  Check(caller.jit_slot && !body.Count(0x11) && !body.Calls(kManagedDispatchImport), "Leaf bodies need no table dispatch");
   Check(jit.Call("inlineLeaves", signature, {Value::Ref(jit.peer), Value::Int(-8)}).i() == -21 &&
             getter.DirectJitCalls() == 1 && setter.DirectJitCalls() == 1 && arithmetic.DirectJitCalls() == 1,
         "Static arithmetic and guarded field reads and writes execute inside the caller");
@@ -501,6 +678,108 @@ void InlineObjects(Fixture& jit) {
       jit.vm.ClearException();
     }
   }
+}
+
+void StringHashAndEquals(Fixture& tier0, Fixture& jit) {
+  constexpr auto owner = "Ljava/lang/String;";
+  constexpr auto hash_sig = "(Ljava/lang/String;)I";
+  constexpr auto equals_sig = "(Ljava/lang/String;Ljava/lang/Object;)Z";
+  for (auto* fixture : {&tier0, &jit}) {
+    ScopedHandleScope roots(fixture->vm);
+    auto* hello = roots.Hold(fixture->vm.NewString("hello"));
+    auto* equal = roots.Hold(fixture->vm.NewString("hello"));
+    auto* different = roots.Hold(fixture->vm.NewString("HELLO"));
+    auto* short_string = roots.Hold(fixture->vm.NewString("hi"));
+    auto* empty = roots.Hold(fixture->vm.NewString(""));
+    auto* another_empty = roots.Hold(fixture->vm.NewString(""));
+    auto* zero_hash = roots.Hold(fixture->vm.NewString(std::string_view("\0", 1)));
+    const auto hash = [&](Object* value) { return fixture->Call("stringHash", hash_sig, {Value::Ref(value)}).i(); };
+    const auto equals = [&](Object* left, Object* right) {
+      return fixture->Call("stringEquals", equals_sig, {Value::Ref(left), Value::Ref(right)}).i();
+    };
+    if (fixture == &jit) {
+      fixture->runtime.PromoteDexWasm(fixture->MethodAt("stringHash", hash_sig));
+      fixture->runtime.PromoteDexWasm(fixture->MethodAt("stringEquals", equals_sig));
+    }
+    const auto& hash_method = fixture->MethodAt("hashCode", "()I", false, owner);
+    const auto& equals_method = fixture->MethodAt("equals", "(Ljava/lang/Object;)Z", false, owner);
+    const auto hash_invocations = hash_method.stats.invocations;
+    const auto equals_invocations = equals_method.stats.invocations;
+    Check(hello->text_hash == 0 && hash(hello) == 99'162'322 && hello->text_hash == 99'162'322 &&
+              hash(hello) == 99'162'322, "String caches a nonzero hash on first use");
+    Check(hash(empty) == 0 && hash(empty) == 0 && zero_hash->text.size() == 1 &&
+              hash(zero_hash) == 0 && hash(zero_hash) == 0, "Empty strings and nonempty hash-zero strings");
+    Check(hello != equal && equals(hello, hello) && equals(hello, equal) && !equals(hello, different) &&
+              !equals(hello, short_string) && !equals(hello, nullptr) && !equals(hello, fixture->marker) &&
+              empty != another_empty && equals(empty, another_empty) && !equals(empty, zero_hash) &&
+              !equals(empty, fixture->marker),
+          "String.equals handles identity, content, null, class and length");
+    if (fixture == &jit)
+      Check(hash_method.stats.invocations == hash_invocations && equals_method.stats.invocations == equals_invocations,
+            "The intrinsic paths compute or compare without a virtual invocation");
+    for (const bool test_hash : {false, true}) {
+      bool caught = false;
+      try {
+        if (test_hash) hash(nullptr);
+        else equals(nullptr, nullptr);
+      } catch (const ManagedException&) {
+        caught = fixture->vm.ExceptionSummary().starts_with("Ljava/lang/NullPointerException;");
+        fixture->vm.ClearException();
+      }
+      Check(caught, "A null String receiver throws");
+    }
+  }
+  jit.Compiled("stringHash", hash_sig);
+  jit.Compiled("stringEquals", equals_sig);
+  Check(WasmBody(Generated(jit, jit.MethodAt("stringHash", hash_sig))).Calls(kStringHashImport) == 1 &&
+            WasmBody(Generated(jit, jit.MethodAt("stringEquals", equals_sig))).Calls(kStringEqualsImport) == 1,
+        "Wasm emits the hash-miss and equal-length text helpers");
+}
+
+void FastNewInstance(Fixture& tier0, Fixture& jit) {
+  constexpr auto signature = "(Ljava/lang/Object;)I";
+  for (auto* fixture : {&tier0, &jit}) {
+    const auto args = {Value::Ref(fixture->marker)};
+    Check(fixture->Call("allocateAndCollect", signature, args).i() == 71,
+          "A fresh instance starts with zero fields and survives GC");
+    auto& late = fixture->runtime.linker.Resolve("Lwasmandroid/jit/DexWasmProbe$LateAllocation;");
+    Check(fixture->Call("allocateLate", "(Z)I", {Value{}}).i() == -1 &&
+              late.init_state == InitState::Uninitialized, "Linking does not initialize the allocated class");
+    auto& allocate = fixture->MethodAt("allocateAndCollect", signature);
+    auto& allocate_late = fixture->MethodAt("allocateLate", "(Z)I");
+    if (fixture == &jit) {
+      fixture->runtime.PromoteDexWasm(allocate);
+      fixture->runtime.PromoteDexWasm(allocate_late);
+      Check(WasmBody(Generated(jit, allocate)).Calls(kTryAllocateImport) == 1 &&
+                WasmBody(Generated(jit, allocate_late)).Calls(kTryAllocateImport) == 1,
+            "Eligible classes emit an allocation attempt with a slow operation");
+    }
+    for (const bool collection_due : {false, true}) {
+      fixture->vm.Collect();
+      auto& rt = fixture->runtime;
+      if (collection_due) {
+        auto& filler = rt.linker.Resolve("Ljava/lang/Object;");
+        while (!rt.heap.ShouldCollect(rt.options.gc_interval)) rt.heap.Allocate(rt, filler);
+      }
+      const auto before = rt.heap.Stats().collections;
+      Check(fixture->Call("allocateAndCollect", signature, args).i() == 71 &&
+                rt.heap.Stats().collections >= before + 1 + collection_due,
+            "Allocation preserves the object across GC on both the fast and collection paths");
+    }
+    Check(fixture->Call("allocateLate", "(Z)I", {Value::Int(1)}).i() == 1 &&
+              fixture->Call("allocateLate", "(Z)I", {Value::Int(1)}).i() == 1 &&
+              late.init_state == InitState::Initialized, "Allocation initializes the target exactly once");
+  }
+  constexpr auto finalizable_sig = "()Ljava/lang/Object;";
+  auto& finalizable = jit.MethodAt("allocateFinalizable", finalizable_sig);
+  Check(jit.Call("allocateFinalizable", finalizable_sig).ref() != nullptr, "Warm the finalizable allocation");
+  jit.runtime.PromoteDexWasm(finalizable);
+  Check(WasmBody(Generated(jit, finalizable)).Calls(kTryAllocateImport) == 0 &&
+            jit.Call("allocateFinalizable", finalizable_sig).ref() != nullptr,
+        "An inherited finalizer uses the regular allocation path");
+  jit.Compiled("allocateAndCollect", signature);
+  jit.Compiled("allocateLate", "(Z)I");
+  jit.Compiled("allocateFinalizable", finalizable_sig);
 }
 
 void NumericAndKotlinIntrinsics(Fixture& tier0, Fixture& jit) {
@@ -731,10 +1010,14 @@ int main(int argc, char** argv) {
   try {
     Arithmetic(tier0, jit);
     MemoryAndTypes(jit);
+    CompactArrays(tier0, jit);
+    ArrayCopies(tier0, jit);
     DynamicInvokes(tier0, jit);
     LiveSpills(jit);
     InlineLeaves(jit);
     InlineObjects(jit);
+    StringHashAndEquals(tier0, jit);
+    FastNewInstance(tier0, jit);
     NumericAndKotlinIntrinsics(tier0, jit);
     StructuredAndWideLoops(tier0, jit);
     LargeMethods(jit);
@@ -746,7 +1029,7 @@ int main(int argc, char** argv) {
           "The compiled unwind channel and frame stack are empty");
     GuestExit(jit);
     const auto stats = jit.vm.GetTier1Stats();
-    std::cout << "Verified 14 DEX-to-Wasm test groups with " << stats.compilations
+    std::cout << "Verified 18 DEX-to-Wasm test groups with " << stats.compilations
               << " compiled methods in " << stats.modules << " modules\n";
   } catch (const ManagedException&) {
     std::cerr << jit.vm.ExceptionSummary() << '\n' << tier0.vm.ExceptionSummary() << '\n';

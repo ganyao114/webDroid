@@ -1239,7 +1239,7 @@ void HybridJniBridge::DispatchArrays(Slot slot, wa_host_call_ctx_t& ctx) {
     }
     auto& vm = Vm();
     auto& array = vm.NonNull(JniBridge::Read(Ref(ctx.args[1])));
-    if (!array.type->IsArray() || !array.type->component->IsPrimitive())
+    if (!array.type->IsPrimitiveArray())
         vm.Fail("Ljava/lang/IllegalArgumentException;", "Expected a primitive array");
     const char type = array.type->component->kind;
     const auto size = vm.ArrayLength(array);
@@ -1249,33 +1249,31 @@ void HybridJniBridge::DispatchArrays(Slot slot, wa_host_call_ctx_t& ctx) {
         if (type != expected) vm.Fail("Ljava/lang/IllegalArgumentException;", "Incorrect primitive array type");
     };
     const auto transfer = [&](bool into_java, uint64_t address, int32_t index, size_t count) {
+        if (count == 0) return;
+        if (array.HasArrayData()) {
+            const auto region = array.PrimitiveArrayBytes().subspan(index * width, count * width);
+            if (into_java) {
+                memory_.Read(address, region.data(), region.size());
+                if (type == 'Z') {
+                    for (auto& byte : region) byte &= 1;
+                }
+            } else {
+                memory_.Write(address, region.data(), region.size());
+            }
+            return;
+        }
         std::array<uint8_t, 1024> bytes;
-        auto* backing = vm.DirectArray(array);
         for (size_t done = 0; done < count;) {
             const size_t chunk = std::min(count - done, bytes.size() / width);
-            if (into_java) memory_.Read(address + done * width, bytes.data(), chunk * width);
-            if (backing && type == 'B') {
-                const auto region = std::span(bytes).first(chunk);
-                const auto at = index + done;
-                const bool copied = into_java ? backing->Write(at, region) : backing->Read(at, region);
-                if (!copied) vm.Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+            const auto region = std::span(bytes).first(chunk * width);
+            const auto at = (index + done) * width;
+            if (into_java) {
+                memory_.Read(address + done * width, region.data(), region.size());
+                vm.WritePrimitiveArray(array, at, region);
             } else {
-                for (size_t i = 0; i < chunk; ++i) {
-                    auto* part = bytes.data() + i * width;
-                    const auto element = static_cast<int32_t>(index + done + i);
-                    if (into_java) {
-                        uint64_t bits = 0;
-                        std::memcpy(&bits, part, width);
-                        if (backing) vm.StoreArrayElement(array, element, Value::Bits(bits));
-                        else array.elements[element] = Normalize(Value::Bits(bits), type);
-                    } else {
-                        const auto item = backing ? vm.ArrayElement(array, element) : array.elements[element];
-                        const auto bits = item.bits();
-                        std::memcpy(part, &bits, width);
-                    }
-                }
+                vm.ReadPrimitiveArray(array, at, region);
+                memory_.Write(address + done * width, region.data(), region.size());
             }
-            if (!into_java) memory_.Write(address + done * width, bytes.data(), chunk * width);
             done += chunk;
         }
     };

@@ -161,6 +161,19 @@ EMSCRIPTEN_KEEPALIVE void wa_art_jit_rollover(DexWasmEntry* entry) {
   ++entry->direct_return_wraps;
 }
 
+EMSCRIPTEN_KEEPALIVE Object* wa_art_jit_try_allocate(Runtime* vm, Class* type) {
+  if (type->init_state != InitState::Initialized) return nullptr;
+  return vm->heap.TryAllocate(*vm, *type);
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_string_hash(Object* string) {
+  return string->StringHashCode();
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_string_equals(const Object* left, const Object* right) {
+  return left->text == right->text;
+}
+
 }  // extern "C"
 
 float FloatRemainder(float lhs, float rhs) { return std::fmod(lhs, rhs); }
@@ -178,7 +191,8 @@ EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
     const table = new WebAssembly.Table({initial: 512, element: 'anyfunc'});
     const env = {memory: wasmMemory, table};
     const names = ['rt_op', 'rt_invoke_site', 'rt_divide_by_zero', 'rt_checkpoint', 'rt_catch',
-                   'rt_resume_fast', 'rt_finish_managed', 'rt_rollover', 'fmodf', 'fmod'];
+                   'rt_resume_fast', 'rt_finish_managed', 'rt_rollover', 'fmodf', 'fmod',
+                   'rt_try_allocate', 'rt_string_hash', 'rt_string_equals'];
     for (let i = 0; i < names.length; ++i)
       env[names[i]] = getWasmTableEntry(HEAPU32[(helpers >>> 2) + i]);
     const dispatchModule = Module['javaJitDispatcher'] || (Module['javaJitDispatcher'] =
@@ -227,8 +241,8 @@ enum WasmOp : uint8_t {
   Unreachable = 0x00, Nop = 0x01, Block = 0x02, Loop = 0x03, If = 0x04, Else = 0x05, End = 0x0b,
   Br = 0x0c, BrIf = 0x0d, BrTable = 0x0e, Return = 0x0f, Call = 0x10, CallIndirect = 0x11,
   Drop = 0x1a, Select = 0x1b, LocalGet = 0x20, LocalSet = 0x21, LocalTee = 0x22,
-  LoadI32 = 0x28, LoadI64 = 0x29, Load8U = 0x2d, Load16U = 0x2f,
-  StoreI32 = 0x36, StoreI64 = 0x37,
+  LoadI32 = 0x28, LoadI64 = 0x29, Load8S = 0x2c, Load8U = 0x2d, Load16S = 0x2e, Load16U = 0x2f,
+  StoreI32 = 0x36, StoreI64 = 0x37, Store8 = 0x3a, Store16 = 0x3b,
   ConstI32 = 0x41, ConstI64 = 0x42,
   I32Eqz = 0x45, I32Eq = 0x46, I32Ne = 0x47, I32LtS = 0x48, I32LtU = 0x49,
   I32GtS = 0x4a, I32GtU = 0x4b, I32LeS = 0x4c, I32GeS = 0x4e,
@@ -254,16 +268,20 @@ enum WasmOp : uint8_t {
 
 constexpr uint8_t kI32 = 0x7f, kI64 = 0x7e, kF32 = 0x7d, kF64 = 0x7c, kVoid = 0x40;
 enum class Function : uint8_t {
-  Operation, Invoke, DivideByZero, Checkpoint, Catch, ResumeFast, FinishManaged, Rollover, Fmodf, Fmod, ManagedDispatch
+  Operation, Invoke, DivideByZero, Checkpoint, Catch, ResumeFast, FinishManaged, Rollover,
+  Fmodf, Fmod, TryAllocate, StringHash, StringEquals, ManagedDispatch
 };
-enum FunctionType : uint8_t { EntryType, HelperType, ResumeFastType, RolloverType, F32BinaryType, F64BinaryType, ManagedDispatchType };
+enum FunctionType : uint8_t {
+  EntryType, HelperType, ResumeFastType, RolloverType, F32BinaryType, F64BinaryType, ManagedDispatchType, UnaryI32Type
+};
 
 constexpr std::array kImportNames{
     "rt_op", "rt_invoke_site", "rt_divide_by_zero", "rt_checkpoint", "rt_catch", "rt_resume_fast",
-    "rt_finish_managed", "rt_rollover", "fmodf", "fmod", "rt_managed"};
+    "rt_finish_managed", "rt_rollover", "fmodf", "fmod", "rt_try_allocate", "rt_string_hash",
+    "rt_string_equals", "rt_managed"};
 constexpr std::array kImportTypes{
     HelperType, HelperType, HelperType, HelperType, HelperType, ResumeFastType,
-    HelperType, RolloverType, F32BinaryType, F64BinaryType, ManagedDispatchType};
+    HelperType, RolloverType, F32BinaryType, F64BinaryType, HelperType, UnaryI32Type, HelperType, ManagedDispatchType};
 
 struct Bytes {
   std::vector<uint8_t> data;
@@ -361,6 +379,7 @@ class WasmWriter {
   void BranchTo(WasmOp op, uint32_t depth) { Op(op); body_.U32(depth); }
   void CallCompiled() { Op(CallIndirect); body_.U32(EntryType); body_.U32(0); }
   void CallFunction(uint32_t index) { Op(Call); body_.U32(index); }
+  void CopyMemory() { Op(NumericPrefix); body_.U32(10); body_.U32(0); body_.U32(0); }
   void FillMemory() { Op(NumericPrefix); body_.U32(11); body_.U32(0); }
 
   Bytes body_;
@@ -483,6 +502,8 @@ Bytes MakeDispatchModule(Runtime& runtime, bool shared_memory) {
 
 constexpr auto kFastExcluded = art::kAccSynchronized | art::kAccDeclaredSynchronized;
 constexpr std::array kStorageTypes{'I', 'J', 'L', 'Z', 'B', 'C', 'S'};
+constexpr std::array kArrayLoads{LoadI32, LoadI64, LoadI32, Load8U, Load8S, Load16U, Load16S};
+constexpr std::array kArrayStores{StoreI32, StoreI64, StoreI32, Store8, Store8, Store16, Store16};
 
 struct Constant {
   uint32_t reg;
@@ -582,7 +603,8 @@ struct FieldAccess {
 };
 
 enum class Intrinsic {
-  None, StringLength, StringCharAt, StringIsEmpty, GetClass, Abs, Min, Max, Sqrt, BitCast, Clz, Ctz, Popcnt, CheckNotNull
+  None, StringLength, StringCharAt, StringIsEmpty, StringHash, StringEquals, ArrayCopy,
+  GetClass, Abs, Min, Max, Sqrt, BitCast, Clz, Ctz, Popcnt, CheckNotNull
 };
 
 struct InvokeSite {
@@ -677,6 +699,7 @@ class Compiler : private WasmWriter {
   bool Inspect(uint32_t pc, const I& insn);
   bool AddTarget(uint32_t pc, int32_t delta);
   std::optional<SwitchCases> ReadSwitch(uint32_t pc, const I& insn) const;
+  const I::ArrayDataPayload* ReadArrayData(uint32_t pc, const I& insn) const;
   std::optional<FieldAccess> ReadField(uint32_t pc, const I& insn) const;
   std::optional<InvokeSite> ReadInvoke(uint32_t pc, const I& insn) const;
   Object* ResolvedLiteral(uint32_t pc, I::Code op) const;
@@ -714,9 +737,12 @@ class Compiler : private WasmWriter {
   void EmitField(uint32_t pc, const FieldAccess& field, const I& insn);
   void EmitArrayLength(uint32_t pc, const I& insn);
   void EmitArray(uint32_t pc, const I& insn);
+  void EmitFillArray(uint32_t pc, const I& insn);
+  void EmitNewInstance(uint32_t pc, const I& insn);
   void EmitObjectOperation(uint32_t pc, const I& insn);
   void EmitInvoke(uint32_t pc, const InvokeSite& site);
   void EmitIntrinsic(uint32_t pc, const InvokeSite& site);
+  void EmitArrayCopy(uint32_t pc, const InvokeRegisters& args);
   void SetInvokeResult(uint32_t pc, char type);
   bool EmitDirectInvoke(uint32_t pc, const InvokeSite& site);
   bool EmitInlinedInvoke(uint32_t pc, const InvokeSite& site);
@@ -845,6 +871,19 @@ std::optional<SwitchCases> Compiler::ReadSwitch(uint32_t pc, const I& insn) cons
   return SwitchCases{0, {cases.GetKeys(), count}, {cases.GetTargets(), count}};
 }
 
+const I::ArrayDataPayload* Compiler::ReadArrayData(uint32_t pc, const I& insn) const {
+  const int64_t target = int64_t{pc} + insn.VRegB_31t();
+  if (target < 0 || target + 4 > size_ || (target & 1) || cache_.instruction_widths[target]) return nullptr;
+  const auto& payload = code_.InstructionAt(target);
+  if (payload.Fetch16(0) != I::kArrayDataSignature) return nullptr;
+  const auto& data = *reinterpret_cast<const I::ArrayDataPayload*>(&payload);
+  const auto width = data.element_width;
+  const uint64_t bytes = uint64_t{data.element_count} * width;
+  if (width > 8 || !std::has_single_bit(width) || bytes >= UINT32_MAX || target + 4 + (bytes + 1) / 2 > size_)
+    return nullptr;
+  return &data;
+}
+
 std::optional<FieldAccess> Compiler::ReadField(uint32_t pc, const I& insn) const {
   const auto op = insn.Opcode();
   const bool is_static = op >= I::SGET;
@@ -888,6 +927,13 @@ std::optional<InvokeSite> Compiler::ReadInvoke(uint32_t pc, const I& insn) const
     if (name == "length" && shorty == "I") intrinsic = Intrinsic::StringLength;
     if (name == "isEmpty" && shorty == "Z") intrinsic = Intrinsic::StringIsEmpty;
     if (name == "charAt" && shorty == "CI") intrinsic = Intrinsic::StringCharAt;
+    if (name == "hashCode" && shorty == "I") intrinsic = Intrinsic::StringHash;
+    if (name == "equals" && shorty == "ZL") {
+      const auto* params = dex_.GetProtoParameters(dex_.GetProtoId(id.proto_idx_));
+      if (params && params->Size() == 1 &&
+          dex_.GetTypeDescriptorView(params->GetTypeItem(0).type_idx_) == "Ljava/lang/Object;")
+        intrinsic = Intrinsic::StringEquals;
+    }
   } else if (op == I::INVOKE_VIRTUAL && owner == "Ljava/lang/Object;" && name == "getClass" &&
              resolved && resolved->builtin && site.receivers.front().target == resolved &&
              resolved->signature == "()Ljava/lang/Class;") {
@@ -897,7 +943,10 @@ std::optional<InvokeSite> Compiler::ReadInvoke(uint32_t pc, const I& insn) const
         (name == "checkNotNullParameter" || name == "checkNotNullExpressionValue") && IsKotlinNullCheck(*resolved)) {
       intrinsic = Intrinsic::CheckNotNull;
     } else if (resolved->builtin && !resolved->code && !(resolved->flags & kFastExcluded)) {
-      if (owner == "Ljava/lang/Math;" && shorty.size() >= 2) {
+      if (owner == "Ljava/lang/System;" && name == "arraycopy" &&
+          resolved->signature == "(Ljava/lang/Object;ILjava/lang/Object;II)V") {
+        intrinsic = Intrinsic::ArrayCopy;
+      } else if (owner == "Ljava/lang/Math;" && shorty.size() >= 2) {
         const bool numeric = std::string_view("IJFD").find(shorty[0]) != std::string_view::npos;
         if (numeric && shorty[0] == shorty[1]) {
           if (name == "abs" && shorty.size() == 2) intrinsic = Intrinsic::Abs;
@@ -1061,7 +1110,7 @@ bool Compiler::Inspect(uint32_t pc, const I& insn) {
     case I::INVOKE_VIRTUAL_RANGE ... I::INVOKE_INTERFACE_RANGE: {
       const auto site = ReadInvoke(pc, insn);
       if (!site) return false;
-      if (site->intrinsic == Intrinsic::None) fast_ = false;
+      if (site->intrinsic == Intrinsic::None || site->intrinsic == Intrinsic::ArrayCopy) fast_ = false;
       if (HasMoveResult(pc)) accesses_.push_back({registers_, kBoth, true});
       return MarkInvoke(*site);
     }
@@ -1909,14 +1958,6 @@ void Compiler::EmitArrayLength(uint32_t pc, const I& insn) {
   BranchTo(BrIf, 0);
   Get(kTemp0);
   Load(offsetof(Object, jit_elements_len));
-  Tee(kTemp1);
-  Op(I32Eqz);
-  Begin(If);
-  Int(Address(&runtime_.jit_has_direct_arrays));
-  Load(0);
-  BranchTo(BrIf, 1);
-  Close();
-  Get(kTemp1);
   Write(insn.VRegA_12x(), 'I');
   BranchTo(Br, 1);
   Close();
@@ -1926,7 +1967,10 @@ void Compiler::EmitArrayLength(uint32_t pc, const I& insn) {
 
 void Compiler::EmitArray(uint32_t pc, const I& insn) {
   const bool put = insn.Opcode() >= I::APUT;
-  const auto type = kStorageTypes[insn.Opcode() - (put ? I::APUT : I::AGET)];
+  const auto storage = insn.Opcode() - (put ? I::APUT : I::AGET);
+  const auto type = kStorageTypes[storage];
+  const bool reference = IsReference(type);
+  const auto element_shift = reference ? 2 : PrimitiveShift(type);
   const Operand value{insn.VRegA_23x(), type};
   const auto index = insn.VRegC_23x();
 
@@ -1937,26 +1981,10 @@ void Compiler::EmitArray(uint32_t pc, const I& insn) {
   Op(I32Eqz);
   BranchTo(BrIf, 0);
   ObjectClass(kTemp0);
-  Tee(kTemp1);
-  LoadByte(ClassKind());
-  Int('[');
-  Op(I32Ne);
-  BranchTo(BrIf, 0);
-
-  Get(kTemp1);
-  Load(MemberOffset(*method_.owner, &Class::component));
-  LoadByte(ClassKind());
-  Tee(kTemp1);
+  if (put && reference) Tee(kTemp1);
+  LoadByte(MemberOffset(*method_.owner, &Class::array_element_kind));
   Int(type);
-  Op(I32Eq);
-  const char other = type == 'I' ? 'F' : type == 'J' ? 'D' : type == 'L' ? '[' : 0;
-  if (other) {
-    Get(kTemp1);
-    Int(other);
-    Op(I32Eq);
-    Op(I32Or);
-  }
-  Op(I32Eqz);
+  Op(I32Ne);
   Begin(If);
   // The file verifier checks encoding and register bounds. A mismatched
   // component would make Tier 0 read/write a different kind of register.
@@ -1969,25 +1997,135 @@ void Compiler::EmitArray(uint32_t pc, const I& insn) {
   Op(I32LtU);
   Op(I32Eqz);
   BranchTo(BrIf, 0);
-  if (put && IsReference(type)) {
+  if (put && reference) {
     Read(value.reg, type);
-    BranchTo(BrIf, 0);  // Non-null stores must check assignability.
+    Tee(kTemp2);
+    Begin(If);
+    ObjectClass(kTemp2);
+    Get(kTemp1);
+    Load(MemberOffset(*method_.owner, &Class::component));
+    Tee(kTemp1);
+    Op(I32Ne);
+    if (const auto* object_class = runtime_.linker.FindLinkedClass("Ljava/lang/Object;")) {
+      Get(kTemp1);
+      Int(Address(object_class));
+      Op(I32Ne);
+      Op(I32And);
+    }
+    BranchTo(BrIf, 1);  // Subtypes and covariant arrays are checked in the runtime.
+    Close();
   }
   Get(kTemp0);
   Load(offsetof(Object, jit_elements_data));
+  if (!reference) {
+    Tee(kTemp0);
+    Op(I32Eqz);
+    BranchTo(BrIf, 0);
+    Get(kTemp0);
+  }
   Read(index, 'I');
-  Int(sizeof(Value));
-  Op(I32Mul);
+  if (element_shift != 0) {
+    Int(element_shift);
+    Op(I32Shl);
+  }
   Op(I32Add);
-  Set(kTemp0);
-  if (put) WriteMemory(kTemp0, 0, value);
-  else {
-    ReadMemory(kTemp0, 0, type);
-    Write(value.reg, type);
+  if (put) {
+    Read(value.reg, type);
+    if (type == 'Z') Narrow(type);
+    Memory(kArrayStores[storage], element_shift, 0);
+  } else {
+    Memory(kArrayLoads[storage], element_shift, 0);
+    Write(value.reg, reference || IsWide(type) ? type : 'I');
   }
   BranchTo(Br, 1);
   Close();
   EmitOperation(pc, put ? std::nullopt : std::optional(value));
+  Close();
+}
+
+void Compiler::EmitFillArray(uint32_t pc, const I& insn) {
+  const auto* payload = ReadArrayData(pc, insn);
+  if (!payload) {
+    EmitOperation(pc, {});
+    return;
+  }
+  const auto width = payload->element_width;
+  const auto count = payload->element_count;
+  const bool check_boolean = width == 1 &&
+      std::ranges::any_of(std::span(payload->data, count), [](uint8_t byte) { return byte > 1; });
+  Begin(Block);
+  Begin(Block);
+  Read(insn.VRegA_31t(), 'L');
+  Tee(kTemp0);
+  Op(I32Eqz);
+  BranchTo(BrIf, 0);
+  ObjectClass(kTemp0);
+  if (check_boolean) Tee(kTemp1);
+  LoadByte(MemberOffset(*method_.owner, &Class::primitive_array_shift));
+  Int(std::countr_zero(width));
+  Op(I32Ne);
+  BranchTo(BrIf, 0);
+  Get(kTemp0);
+  Load(offsetof(Object, jit_elements_len));
+  Int(count);
+  Op(I32LtU);
+  BranchTo(BrIf, 0);
+  if (count != 0) {
+    // The runtime normalizes boolean payloads with noncanonical bytes.
+    if (check_boolean) {
+      Get(kTemp1);
+      Load(MemberOffset(*method_.owner, &Class::component));
+      LoadByte(ClassKind());
+      Int('Z');
+      Op(I32Eq);
+      BranchTo(BrIf, 0);
+    }
+    Get(kTemp0);
+    Load(offsetof(Object, jit_elements_data));
+    Tee(kTemp0);
+    Op(I32Eqz);
+    BranchTo(BrIf, 0);
+    Get(kTemp0);
+    Int(Address(payload->data));
+    Int(count * width);
+    CopyMemory();
+  }
+  BranchTo(Br, 1);
+  Close();
+  EmitOperation(pc, {});
+  Close();
+}
+
+void Compiler::EmitNewInstance(uint32_t pc, const I& insn) {
+  const Operand result{insn.VRegA_21c(), 'L'};
+  const auto* type = static_cast<const Class*>(cache_.members[cache_.site_indices[pc]].resolved);
+  const auto index = insn.VRegB_21c();
+  if (!type && index < dex_.NumTypeIds())
+    type = runtime_.linker.FindLinkedClass(dex_.GetTypeDescriptorView(art::dex::TypeIndex(index)));
+  if (!type || type->kind != 'L' || type == string_class_ ||
+      (type->flags & (art::kAccAbstract | art::kAccInterface))) {
+    EmitOperation(pc, result);
+    return;
+  }
+  static const auto finalize = MemberKey("finalize", "()V");
+  if (const auto* method = type->FindVirtual(finalize); method && method->owner->super) {
+    EmitOperation(pc, result);
+    return;
+  }
+
+  Begin(Block);
+  Begin(Block);
+  Int(Address(&runtime_));
+  Int(Address(type));
+  CallHelper(Function::TryAllocate);
+  Tee(kTemp0);
+  Op(I32Eqz);
+  BranchTo(BrIf, 0);
+  Get(kTemp0);
+  Write(result.reg, 'L');
+  BranchTo(Br, 1);
+  Close();
+  EmitOperation(pc, result);
   Close();
 }
 
@@ -2002,10 +2140,13 @@ void Compiler::EmitObjectOperation(uint32_t pc, const I& insn) {
       }
       break;
     case I::NEW_INSTANCE:
-      EmitOperation(pc, Operand{uint32_t(insn.VRegA()), 'L'});
+      EmitNewInstance(pc, insn);
       break;
     case I::NEW_ARRAY:
       EmitOperation(pc, Operand{insn.VRegA_22c(), 'L'});
+      break;
+    case I::FILL_ARRAY_DATA:
+      EmitFillArray(pc, insn);
       break;
     case I::CHECK_CAST: case I::INSTANCE_OF: {
       const auto* target = static_cast<const Class*>(cache_.members[cache_.site_indices[pc]].resolved);
@@ -2101,10 +2242,87 @@ void Compiler::SetInvokeResult(uint32_t pc, char type) {
   }
 }
 
+void Compiler::EmitArrayCopy(uint32_t pc, const InvokeRegisters& args) {
+  Begin(Block);
+  Begin(Block);
+  GuardCallDepth();
+  for (const auto [argument, local] : {std::pair{0, kTemp0}, std::pair{2, kTemp1}}) {
+    Read(args[argument], 'L');
+    Tee(local);
+    Op(I32Eqz);
+    BranchTo(BrIf, 0);
+  }
+  ObjectClass(kTemp0);
+  Tee(kTemp2);
+  ObjectClass(kTemp1);
+  Op(I32Ne);
+  BranchTo(BrIf, 0);
+  Get(kTemp2);
+  LoadByte(MemberOffset(*method_.owner, &Class::primitive_array_shift));
+  Tee(kTemp2);
+  Int(Class::kNotPrimitiveArray);
+  Op(I32Eq);
+  BranchTo(BrIf, 0);
+
+  Read(args[4], 'I');
+  Tee(kCondition);
+  Read(args[1], 'I');
+  Op(I32Or);
+  Read(args[3], 'I');
+  Op(I32Or);
+  Int(0);
+  Op(I32LtS);
+  BranchTo(BrIf, 0);
+  // Both terms are nonnegative Java ints, so their unsigned sum cannot wrap.
+  const auto check_range = [&](uint32_t array, uint32_t position) {
+    Read(args[position], 'I');
+    Get(kCondition);
+    Op(I32Add);
+    Get(array);
+    Load(offsetof(Object, jit_elements_len));
+    Op(I32GtU);
+    BranchTo(BrIf, 0);
+  };
+  check_range(kTemp0, 1);
+  check_range(kTemp1, 3);
+  Get(kCondition);
+  Op(I32Eqz);
+  BranchTo(BrIf, 1);
+
+  for (const auto array : {kTemp0, kTemp1}) {
+    Get(array);
+    Load(offsetof(Object, jit_elements_data));
+    Tee(array);
+    Op(I32Eqz);
+    BranchTo(BrIf, 0);
+  }
+  const auto address = [&](uint32_t array, uint32_t position) {
+    Get(array);
+    Read(args[position], 'I');
+    Get(kTemp2);
+    Op(I32Shl);
+    Op(I32Add);
+  };
+  address(kTemp1, 3);
+  address(kTemp0, 1);
+  Get(kCondition);
+  Get(kTemp2);
+  Op(I32Shl);
+  CopyMemory();
+  BranchTo(Br, 1);
+  Close();
+  EmitSlowInvoke(pc);
+  Close();
+}
+
 void Compiler::EmitIntrinsic(uint32_t pc, const InvokeSite& site) {
   const auto kind = site.intrinsic;
   const auto type = site.shorty.front();
   const auto arg = [&](uint32_t index, char value_type) { Read(site.cache.operands[index], value_type); };
+  if (kind == Intrinsic::ArrayCopy) {
+    EmitArrayCopy(pc, site.cache.operands);
+    return;
+  }
   if (kind == Intrinsic::CheckNotNull) {
     Begin(Block);
     Begin(Block);
@@ -2243,6 +2461,46 @@ void Compiler::EmitIntrinsic(uint32_t pc, const InvokeSite& site) {
       Op(I32Shl);
       Op(I32Add);
       Memory(Load16U, 1, 0);
+    } else if (kind == Intrinsic::StringHash) {
+      Get(kTemp0);
+      Load(offsetof(Object, text_hash));
+      Tee(kTemp1);
+      Begin(If, kI32);
+      Get(kTemp1);
+      Op(Else);
+      Get(kTemp0);
+      CallHelper(Function::StringHash);
+      Close();
+    } else if (kind == Intrinsic::StringEquals) {
+      Begin(Block, kI32);
+      Int(1);
+      Get(kTemp0);
+      arg(1, 'L');
+      Tee(kTemp1);
+      Op(I32Eq);
+      BranchTo(BrIf, 0);
+      Op(Drop);
+
+      Int(0);
+      Get(kTemp1);
+      Op(I32Eqz);
+      BranchTo(BrIf, 0);
+      ObjectClass(kTemp1);
+      Int(Address(string_class_));
+      Op(I32Ne);
+      BranchTo(BrIf, 0);
+      Get(kTemp0);
+      Load(offsetof(Object, jit_text_len));
+      Get(kTemp1);
+      Load(offsetof(Object, jit_text_len));
+      Op(I32Ne);
+      BranchTo(BrIf, 0);
+      Op(Drop);
+
+      Get(kTemp0);
+      Get(kTemp1);
+      CallHelper(Function::StringEquals);
+      Close();
     } else {
       Get(kTemp0);
       Load(offsetof(Object, jit_text_len));
@@ -2742,7 +3000,7 @@ struct PendingFunction {
 Bytes MakeModule(std::span<const PendingFunction> functions, bool shared_memory) {
   Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
   Bytes types;
-  types.U32(7);
+  types.U32(8);
   Signature(types, {kI32, kI32, kI32}, kI32);
   Signature(types, {kI32, kI32}, kI32);
   Signature(types, {kI32, kI32, kI32, kI32}, kI32);
@@ -2750,6 +3008,7 @@ Bytes MakeModule(std::span<const PendingFunction> functions, bool shared_memory)
   Signature(types, {kF32, kF32}, kF32);
   Signature(types, {kF64, kF64}, kF64);
   Signature(types, {kI32, kI32, kI32, kI32, kI32}, kI32);
+  Signature(types, {kI32}, kI32);
   module.Section(1, types);
 
   Bytes imports;
@@ -3003,7 +3262,9 @@ void Runtime::FlushDexWasm() {
           reinterpret_cast<uintptr_t>(&wa_art_jit_divide_by_zero), reinterpret_cast<uintptr_t>(&wa_art_jit_checkpoint),
           reinterpret_cast<uintptr_t>(&wa_art_jit_catch), reinterpret_cast<uintptr_t>(&wa_art_jit_resume_fast),
           reinterpret_cast<uintptr_t>(&wa_art_jit_finish_managed), reinterpret_cast<uintptr_t>(&wa_art_jit_rollover),
-          reinterpret_cast<uintptr_t>(&FloatRemainder), reinterpret_cast<uintptr_t>(&DoubleRemainder)};
+          reinterpret_cast<uintptr_t>(&FloatRemainder), reinterpret_cast<uintptr_t>(&DoubleRemainder),
+          reinterpret_cast<uintptr_t>(&wa_art_jit_try_allocate), reinterpret_cast<uintptr_t>(&wa_art_jit_string_hash),
+          reinterpret_cast<uintptr_t>(&wa_art_jit_string_equals)};
       const auto bridge = MakeDispatchModule(*this, SharedDexMemory());
       jit_dispatch_slot = CreateDexWasmTable(this, helpers.data(), bridge.data.data(), bridge.data.size());
     }

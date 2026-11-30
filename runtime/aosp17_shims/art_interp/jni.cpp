@@ -266,8 +266,8 @@ T* GetElements(JNIEnv* env, Ref reference, jboolean* copy) {
     auto& vm = bridge.Vm();
     const auto& array = Array(bridge, reference, Component);
     const auto size = vm.ArrayLength(array);
-    auto buffer = std::make_unique<T[]>(std::max(size_t{1}, size));
-    for (size_t i = 0; i < size; ++i) buffer[i] = ToNative<T>(bridge, vm.ArrayElement(array, i));
+    auto buffer = std::make_unique_for_overwrite<T[]>(std::max(size_t{1}, size));
+    vm.ReadPrimitiveArray(array, 0, {reinterpret_cast<uint8_t*>(buffer.get()), size * sizeof(T)});
     if (copy) *copy = JNI_TRUE;
     return buffer.release();
   });
@@ -281,8 +281,7 @@ void ReleaseElements(JNIEnv* env, Ref reference, T* buffer, jint mode) {
   Guard(env, [&](JniBridge& bridge) {
     auto& vm = bridge.Vm();
     auto& array = Array(bridge, reference, Component);
-    for (size_t i = 0, size = vm.ArrayLength(array); i < size; ++i)
-      vm.StoreArrayElement(array, i, FromNative(buffer[i]));
+    vm.WritePrimitiveArray(array, 0, {reinterpret_cast<const uint8_t*>(buffer), array.ArrayLength() * sizeof(T)});
   });
 }
 
@@ -292,7 +291,7 @@ void GetRegion(JNIEnv* env, Ref reference, jsize start, jsize length, T* buffer)
     auto& vm = bridge.Vm();
     const auto& array = Array(bridge, reference, Component);
     CheckRegion(vm, vm.ArrayLength(array), start, length);
-    for (jsize i = 0; i < length; ++i) buffer[i] = ToNative<T>(bridge, vm.ArrayElement(array, start + i));
+    vm.ReadPrimitiveArray(array, start * sizeof(T), {reinterpret_cast<uint8_t*>(buffer), length * sizeof(T)});
   });
 }
 
@@ -302,7 +301,7 @@ void SetRegion(JNIEnv* env, Ref reference, jsize start, jsize length, const T* b
     auto& vm = bridge.Vm();
     auto& array = Array(bridge, reference, Component);
     CheckRegion(vm, vm.ArrayLength(array), start, length);
-    for (jsize i = 0; i < length; ++i) vm.StoreArrayElement(array, start + i, FromNative(buffer[i]));
+    vm.WritePrimitiveArray(array, start * sizeof(T), {reinterpret_cast<const uint8_t*>(buffer), length * sizeof(T)});
   });
 }
 
@@ -554,7 +553,7 @@ JNINativeInterface MakeTable() {
       Object* value = JniBridge::Read(initial);
       if (value && !vm.linker.IsAssignable(component_type, *value->type)) vm.Fail("Ljava/lang/ArrayStoreException;");
       Object* array = vm.NewArray(vm.linker.Resolve("[" + component_type.descriptor), length);
-      std::ranges::fill(array->elements, Value::Ref(value));
+      std::ranges::fill(array->ReferenceArray(), value);
       return static_cast<jobjectArray>(bridge.Local(array));
     });
   };

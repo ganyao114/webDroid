@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iterator>
@@ -113,9 +114,6 @@ Runtime::~Runtime() {
 void Runtime::ReleaseGuestNativeSource() noexcept {
   if (guest_native) guest_native->Shutdown();
   direct_arrays.reset();
-#ifdef __EMSCRIPTEN__
-  jit_has_direct_arrays = 0;
-#endif
   guest_native.reset();
   guest_native_factory = nullptr;
   guest_native_source = nullptr;
@@ -910,15 +908,13 @@ Object* Runtime::NewObject(Class& cls, Method& constructor, std::span<const Valu
 Object* Runtime::NewArray(Class& cls, int32_t length) {
   if (!cls.IsArray()) Fail("Ljava/lang/VerifyError;", cls.descriptor);
   if (length < 0) Fail("Ljava/lang/NegativeArraySizeException;", std::to_string(length));
-  if (static_cast<size_t>(length) > std::vector<Value>().max_size()) Fail("Ljava/lang/OutOfMemoryError;");
-  Object* array = heap.Allocate(*this, cls);
   try {
-    array->elements.resize(length);
+    Object* array = heap.Allocate(*this, cls);
+    array->AllocateArrayElements(length);
+    return array;
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
   }
-  array->SyncJitElements();
-  return array;
 }
 
 Object* Runtime::NewString(std::u16string text) {
@@ -977,17 +973,18 @@ DirectBufferMemory* Runtime::DirectArray(const Object& array) const {
   return found == direct_arrays->end() ? nullptr : found->second.get();
 }
 
-size_t Runtime::ArrayLength(const Object& array) const {
-  if (const auto* direct = DirectArray(array)) return direct->size / PrimitiveWidth(array.type->component->kind);
-  return array.elements.size();
-}
-
 namespace {
 
 void CheckArrayIndex(Runtime& vm, const Object& array, int32_t index, size_t length) {
   if (!array.type->IsArray()) vm.Fail("Ljava/lang/VerifyError;", "Expected an array");
   if (index < 0 || static_cast<size_t>(index) >= length)
     vm.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;", std::to_string(index));
+}
+
+void CheckPrimitiveRegion(Runtime& vm, const Object& array, size_t offset, size_t length) {
+  if (!array.type->IsPrimitiveArray()) vm.Fail("Ljava/lang/VerifyError;", "Expected a primitive array");
+  const auto size = array.ArrayLength() << array.type->primitive_array_shift;
+  if (offset > size || length > size - offset) vm.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
 }
 
 class OwnedDirectMemory final : public DirectBufferMemory {
@@ -1013,16 +1010,18 @@ class OwnedDirectMemory final : public DirectBufferMemory {
 
 Object* Runtime::NewNonMovableArray(Class& cls, int32_t length) {
   if (length < 0) Fail("Ljava/lang/NegativeArraySizeException;", std::to_string(length));
-  if (!cls.component->IsPrimitive()) return NewArray(cls, length);
+  if (!cls.IsPrimitiveArray()) return NewArray(cls, length);
   const auto width = PrimitiveWidth(cls.component->kind);
   if (static_cast<size_t>(length) > SIZE_MAX / width) Fail("Ljava/lang/OutOfMemoryError;");
   const size_t bytes = static_cast<size_t>(length) * width;
-  auto* array = heap.Allocate(*this, cls);
+  RootScope roots(*this);
+  auto* array = roots.Hold(heap.Allocate(*this, cls));
   try {
     auto* libraries = NativeLibraries();
     auto memory = libraries ? libraries->AllocateMemory(bytes) : std::make_unique<OwnedDirectMemory>(bytes);
     if (!memory) Fail("Ljava/lang/OutOfMemoryError;");
     GetDirectArrays().emplace(array, std::move(memory));
+    array->jit_elements_len = length;
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
   }
@@ -1030,43 +1029,111 @@ Object* Runtime::NewNonMovableArray(Class& cls, int32_t length) {
 }
 
 Value Runtime::ArrayElement(const Object& array, int32_t index) {
-  if (const auto* direct = DirectArray(array)) {
-    const auto type = array.type->component->kind;
-    const auto width = PrimitiveWidth(type);
-    CheckArrayIndex(*this, array, index, direct->size / width);
-    uint64_t bits = 0;
-    if (!direct->Read(static_cast<size_t>(index) * width, {reinterpret_cast<uint8_t*>(&bits), width}))
-      Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
-    return Normalize(Value::Bits(bits), type);
-  }
-  CheckArrayIndex(*this, array, index, array.elements.size());
-  return array.elements[index];
+  CheckArrayIndex(*this, array, index, array.ArrayLength());
+  if (array.HasArrayData()) return array.GetArrayElement(index);
+  const auto type = array.type->component->kind;
+  const auto width = PrimitiveWidth(type);
+  uint64_t bits = 0;
+  ReadPrimitiveArray(array, static_cast<size_t>(index) * width, {reinterpret_cast<uint8_t*>(&bits), width});
+  return Normalize(Value::Bits(bits), type);
 }
 
 void Runtime::StoreArrayElement(Object& array, int32_t index, Value value) {
-  if (auto* direct = DirectArray(array)) {
+  CheckArrayIndex(*this, array, index, array.ArrayLength());
+  if (!array.HasArrayData()) {
     const auto type = array.type->component->kind;
     const auto width = PrimitiveWidth(type);
-    CheckArrayIndex(*this, array, index, direct->size / width);
     const auto bits = Normalize(value, type).bits();
-    if (!direct->Write(static_cast<size_t>(index) * width, {reinterpret_cast<const uint8_t*>(&bits), width}))
-      Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+    WritePrimitiveArray(array, static_cast<size_t>(index) * width, {reinterpret_cast<const uint8_t*>(&bits), width});
     return;
   }
-  CheckArrayIndex(*this, array, index, array.elements.size());
   Class& component = *array.type->component;
   if (!component.IsPrimitive() && value.ref() && !linker.IsAssignable(component, *value.ref()->type)) {
     Fail("Ljava/lang/ArrayStoreException;", value.ref()->type->descriptor);
   }
-  array.elements[index] = Normalize(value, component.descriptor.front());
+  array.SetArrayElement(index, value);
+}
+
+void Runtime::ReadPrimitiveArray(const Object& array, size_t byte_offset, std::span<uint8_t> bytes) {
+  if (bytes.empty()) return;
+  CheckPrimitiveRegion(*this, array, byte_offset, bytes.size());
+  if (array.HasArrayData()) {
+    std::memcpy(bytes.data(), array.PrimitiveArrayBytes().subspan(byte_offset, bytes.size()).data(), bytes.size());
+    return;
+  }
+  const auto* memory = DirectArray(array);
+  if (!memory || !memory->Read(byte_offset, bytes))
+    Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+  if (array.type->component->kind == 'Z') {
+    for (auto& byte : bytes) byte &= 1;
+  }
+}
+
+void Runtime::WritePrimitiveArray(Object& array, size_t byte_offset, std::span<const uint8_t> bytes) {
+  if (bytes.empty()) return;
+  CheckPrimitiveRegion(*this, array, byte_offset, bytes.size());
+  const bool boolean = array.type->component->kind == 'Z';
+  if (array.HasArrayData()) {
+    auto destination = array.PrimitiveArrayBytes().subspan(byte_offset, bytes.size());
+    std::memcpy(destination.data(), bytes.data(), bytes.size());
+    if (boolean) {
+      for (auto& byte : destination) byte &= 1;
+    }
+    return;
+  }
+  auto* memory = DirectArray(array);
+  if (!memory) Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+  if (boolean && std::ranges::any_of(bytes, [](uint8_t byte) { return byte > 1; })) {
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      const uint8_t value = bytes[i] & 1;
+      if (!memory->Write(byte_offset + i, {&value, 1}))
+        Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+    }
+  } else if (!memory->Write(byte_offset, bytes)) {
+    Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
+  }
+}
+
+void Runtime::CopyArrayElements(Object& to, size_t dst, const Object& from, size_t src, size_t count) {
+  if (count == 0) return;
+  if (!from.type->IsArray() || !to.type->IsArray() ||
+      ((from.type->IsPrimitiveArray() || to.type->IsPrimitiveArray()) && from.type != to.type))
+    Fail("Ljava/lang/ArrayStoreException;");
+  if (!from.type->IsPrimitiveArray()) {
+    const auto source = from.ReferenceArray().subspan(src, count);
+    if (linker.IsAssignable(*to.type, *from.type)) {
+      std::memmove(to.ReferenceArray().data() + dst, source.data(), source.size_bytes());
+    } else {
+      for (auto* value : source) StoreArrayElement(to, dst++, Value::Ref(value));
+    }
+    return;
+  }
+  const auto shift = from.type->primitive_array_shift;
+  if (from.HasArrayData()) {
+    const auto source = from.PrimitiveArrayBytes().subspan(src << shift, count << shift);
+    if (to.HasArrayData())
+      std::memmove(to.PrimitiveArrayBytes().data() + (dst << shift), source.data(), source.size());
+    else
+      WritePrimitiveArray(to, dst << shift, source);
+  } else if (to.HasArrayData()) {
+    ReadPrimitiveArray(from, src << shift, to.PrimitiveArrayBytes().subspan(dst << shift, count << shift));
+  } else {
+    const bool backwards = &from == &to && dst > src;
+    for (size_t i = 0; i < count; ++i) {
+      const auto offset = backwards ? count - i - 1 : i;
+      StoreArrayElement(to, dst + offset, ArrayElement(from, src + offset));
+    }
+  }
 }
 
 Object* Runtime::NewDirectBuffer(int32_t capacity, std::unique_ptr<DirectBufferMemory> memory) {
   if (capacity < 0) Fail("Ljava/lang/IllegalArgumentException;", "Negative direct buffer capacity");
   if (!linker.HasClass("Ljava/nio/HeapByteBuffer;")) Fail("Ljava/lang/UnsupportedOperationException;", "Direct buffer");
   if (!memory) memory = std::make_unique<OwnedDirectMemory>(capacity);
+  if (memory->size > INT32_MAX) Fail("Ljava/lang/IllegalArgumentException;", "Invalid direct buffer size");
   RootScope roots(*this);
   auto* array = roots.Hold(heap.Allocate(*this, linker.Resolve("[B")));
+  array->jit_elements_len = memory->size;
   GetDirectArrays().emplace(array, std::move(memory));
   auto& cls = linker.Resolve("Ljava/nio/HeapByteBuffer;");
   auto& ctor = linker.FindMethod(cls, "<init>", "([BI)V", false);

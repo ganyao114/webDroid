@@ -201,22 +201,14 @@ int32_t SwitchOffset(const I& table, I::Code op, int32_t key) {
 
 void FillArray(Runtime& runtime, Object& array, const I& table) {
   const auto& payload = *reinterpret_cast<const I::ArrayDataPayload*>(&table);
-  if (!array.type->IsArray() || !array.type->component->IsPrimitive()) {
+  if (!array.type->IsPrimitiveArray()) {
     runtime.Fail("Ljava/lang/VerifyError;", "Array payload requires a primitive array");
   }
-  const char type = array.type->component->descriptor.front();
-  unsigned width = 4;
-  if (type == 'Z' || type == 'B') width = 1;
-  if (type == 'S' || type == 'C') width = 2;
-  if (IsWide(type)) width = 8;
+  const auto width = size_t{1} << array.type->primitive_array_shift;
   if (width != payload.element_width) runtime.Fail("Ljava/lang/VerifyError;", "Array payload width");
-  if (payload.element_count > runtime.ArrayLength(array)) runtime.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
+  if (payload.element_count > array.ArrayLength()) runtime.Fail("Ljava/lang/ArrayIndexOutOfBoundsException;");
   static_assert(std::endian::native == std::endian::little);
-  for (size_t i = 0; i < payload.element_count; ++i) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, payload.data + i * width, width);
-    runtime.StoreArrayElement(array, i, Value::Bits(bits));
-  }
+  runtime.WritePrimitiveArray(array, 0, {payload.data, payload.element_count * width});
 }
 
 bool IsInvoke(uint8_t opcode) {
@@ -383,9 +375,8 @@ void ArrayInstruction(Runtime& runtime, ShadowFrame& f, const I& insn, uint8_t o
   if (op >= I::APUT) {
     runtime.StoreArrayElement(array, index, f.Read(insn.VRegA_23x(), component));
   } else {
-    // Direct byte buffers keep their bytes outside the ordinary array slots.
-    const Value value = static_cast<size_t>(index) < array.elements.size()
-        ? array.elements[index] : runtime.ArrayElement(array, index);
+    const Value value = static_cast<size_t>(index) < array.ArrayLength() && array.HasArrayData()
+        ? array.GetArrayElement(index) : runtime.ArrayElement(array, index);
     f.Write(insn.VRegA_23x(), value, component);
   }
 }
@@ -439,8 +430,7 @@ void ExecuteObjectInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFi
     case I::ARRAY_LENGTH: {
       Object& array = runtime.NonNull(f.Reg(insn.VRegB_12x()).ref());
       if (!array.type->IsArray()) runtime.Fail("Ljava/lang/VerifyError;", "Expected an array");
-      const auto length = runtime.direct_arrays ? runtime.ArrayLength(array) : array.elements.size();
-      f.Reg(insn.VRegA_12x()) = Value::Int(length);
+      f.Reg(insn.VRegA_12x()) = Value::Int(array.ArrayLength());
       break;
     }
     case I::NEW_INSTANCE: {
@@ -597,12 +587,12 @@ void AdvanceCharArrayScan(ShadowFrame& frame, const MethodCodeCache::CharArraySc
   const auto limit = frame.Reg(scan.limit).i();
   const auto* array = frame.Reg(scan.array).ref();
   if (start < 0 || limit <= start || limit - start < 16 || !array ||
-      array->type->descriptor != "[C" || static_cast<size_t>(limit) > array->elements.size()) return;
+      array->type->descriptor != "[C" || !array->HasArrayData() ||
+      static_cast<size_t>(limit) > array->ArrayLength()) return;
   const auto match = frame.Reg(scan.match).i();
-  const auto begin = array->elements.begin() + start;
-  const auto end = array->elements.begin() + std::min<int64_t>(limit, int64_t(start) + 1024);
-  const auto found = std::find_if(begin, end, [&](Value value) {
-    const auto ch = value.i();
+  const auto begin = array->CharArrayData() + start;
+  const auto end = array->CharArrayData() + std::min<int64_t>(limit, int64_t(start) + 1024);
+  const auto found = std::find_if(begin, end, [&](char16_t ch) {
     return ch == match || ch == scan.second || ch == scan.third;
   });
   // Execute the final ordinary iteration so its registers remain visible to

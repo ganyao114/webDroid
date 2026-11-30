@@ -326,25 +326,21 @@ Runtime::FileHandle& Handle(Runtime& vm, Object& descriptor, bool writable) {
 }
 
 struct ByteArrayRange {
-  std::span<Value> elements;
+  std::span<uint8_t> bytes;
   DirectBufferMemory* memory;
   size_t offset, size;
 
   bool CopyFrom(size_t start, std::span<const uint8_t> source) const {
     if (source.empty()) return true;
     if (memory) return memory->Write(offset + start, source);
-    for (size_t i = 0; i < source.size(); ++i) {
-      elements[offset + start + i] = Value::Int(static_cast<int8_t>(source[i]));
-    }
+    std::memcpy(bytes.data() + offset + start, source.data(), source.size());
     return true;
   }
 
   bool CopyTo(size_t start, std::span<uint8_t> destination) const {
     if (destination.empty()) return true;
     if (memory) return memory->Read(offset + start, destination);
-    for (size_t i = 0; i < destination.size(); ++i) {
-      destination[i] = static_cast<uint8_t>(elements[offset + start + i].i());
-    }
+    std::memcpy(destination.data(), bytes.data() + offset + start, destination.size());
     return true;
   }
 };
@@ -352,12 +348,12 @@ struct ByteArrayRange {
 ByteArrayRange Buffer(Runtime& vm, Values args) {
   auto& array = vm.NonNull(args[0].ref());
   auto* memory = vm.DirectArray(array);
-  const auto size = memory ? memory->size : array.elements.size();
+  const auto size = array.ArrayLength();
   const int32_t offset = args[1].i(), length = args[2].i();
   if (offset < 0 || length < 0 || uint64_t(offset) + length > size) {
     vm.Fail("Ljava/lang/IndexOutOfBoundsException;");
   }
-  return {array.elements, memory, static_cast<size_t>(offset), static_cast<size_t>(length)};
+  return {array.PrimitiveArrayBytes(), memory, static_cast<size_t>(offset), static_cast<size_t>(length)};
 }
 
 int32_t ReadBackingFile(Runtime::FileHandle& handle, const ByteArrayRange& buffer, size_t length,
@@ -1119,7 +1115,7 @@ void InstallFiles(Runtime& vm) {
     }
     auto* array = vm.NewArray(vm.linker.Resolve(names_only ? "[Ljava/lang/String;" : "[Ljava/io/File;"),
                               accepted.size());
-    for (size_t i = 0; i < accepted.size(); ++i) array->elements[i] = Value::Ref(accepted[i]);
+    std::ranges::copy(accepted, array->ReferenceArray().begin());
     return Value::Ref(array);
   };
   cl.AddMethod(file, "listFiles", "()[Ljava/io/File;", 0, [list_files](Runtime& vm, Object* self, Values) {

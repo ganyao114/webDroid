@@ -35,28 +35,6 @@ void CheckRange(Runtime& vm, const Object& array, int32_t offset, int32_t length
   }
 }
 
-void ReadBytes(Runtime& vm, const Object& array, size_t offset, std::span<uint8_t> bytes) {
-  if (bytes.empty()) return;
-  if (const auto* memory = vm.DirectArray(array)) {
-    if (!memory->Read(offset, bytes)) vm.Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
-    return;
-  }
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    bytes[index] = static_cast<uint8_t>(array.elements[offset + index].i());
-  }
-}
-
-void WriteBytes(Runtime& vm, Object& array, size_t offset, std::span<const uint8_t> bytes) {
-  if (bytes.empty()) return;
-  if (auto* memory = vm.DirectArray(array)) {
-    if (!memory->Write(offset, bytes)) vm.Fail("Ljava/lang/IllegalStateException;", "Array backing memory");
-    return;
-  }
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    array.elements[offset + index] = Value::Int(static_cast<int8_t>(bytes[index]));
-  }
-}
-
 void CheckZlib(Runtime& vm, int status) {
   if (status == Z_MEM_ERROR) vm.Fail("Ljava/lang/OutOfMemoryError;", "Compression stream");
   if (status != Z_OK) vm.Fail("Ljava/lang/IllegalStateException;", "Invalid compression stream state");
@@ -74,7 +52,7 @@ Value Transfer(Runtime& vm, Object* owner, Values args, bool decompress) {
   const auto available_input = std::min(input_length, kChunk);
   const auto available_output = std::min(output_length, kChunk);
   std::vector<uint8_t> input(available_input), output(std::max(available_output, 1));
-  ReadBytes(vm, source, input_offset, input);
+  vm.ReadPrimitiveArray(source, input_offset, input);
   stream.next_in = input.data();
   stream.avail_in = available_input;
   stream.next_out = output.data();
@@ -93,7 +71,7 @@ Value Transfer(Runtime& vm, Object* owner, Values args, bool decompress) {
   const uint64_t written = available_output - stream.avail_out;
   stream.next_in = stream.next_out = nullptr;
   stream.avail_in = stream.avail_out = 0;
-  WriteBytes(vm, destination, output_offset, std::span(output).first(written));
+  vm.WritePrimitiveArray(destination, output_offset, std::span(output).first(written));
   if (status == Z_DATA_ERROR && decompress) {
     const auto set = [&](const char* field, uint64_t count) {
       owner->fields[vm.linker.FindField(*owner->type, field, "I", false).slot] = Value::Int(count);
@@ -145,7 +123,7 @@ void InstallZlibStreams(Runtime& vm) {
           const auto offset = args[1].i(), length = args[2].i();
           CheckRange(vm, array, offset, length);
           std::vector<uint8_t> dictionary(std::max(1, length));
-          ReadBytes(vm, array, offset, std::span(dictionary).first(length));
+          vm.ReadPrimitiveArray(array, offset, std::span(dictionary).first(length));
           const auto status = decompress ? inflateSetDictionary(&stream, dictionary.data(), length)
                                         : deflateSetDictionary(&stream, dictionary.data(), length);
           if (status != Z_OK) vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid compression dictionary");

@@ -342,18 +342,8 @@ void SetLastPoint(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y) {
         path->Move(x, y);
     });
 }
-std::vector<interp::Value> PathValues(const PathGeometry& path) {
-    std::vector<interp::Value> values;
-    values.reserve(path.verbs.size() * 7);
-    for (const auto& verb : path.verbs) {
-        values.push_back(interp::Value::Float(verb.command));
-        for (float coordinate : verb.points) values.push_back(interp::Value::Float(coordinate));
-    }
-    return values;
-}
-
 auto FlattenPath(const PathGeometry& path) {
-    return interp::software_raster::Flatten(PathValues(path), path.verbs.size());
+    return interp::software_raster::Flatten(RasterPathValues(path), path.verbs.size());
 }
 
 jobjectArray MeasureContours(JNIEnv* env, jclass, jlong id, jboolean force_closed) {
