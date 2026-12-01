@@ -1,5 +1,6 @@
 #include "bionic_internal.h"
 #include "elf_image.h"
+#include "guest_callback.h"
 
 #include "softmmu_internal.h"
 
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 #include <new>
+#include <shared_mutex>
 #include <utility>
 
 namespace wa::dbt {
@@ -136,94 +138,57 @@ int32_t StringCompare(wa_host_call_ctx_t* ctx, void* bounded) {
 }
 
 // Compare elements in guest memory and keep the array there during the sort.
-class GuestSort {
-  public:
-    GuestSort(wa_host_call_ctx_t& ctx, uint64_t width)
-        : ctx(ctx), base(ctx.args[0]), width(width), comparator(ctx.args[3]) {}
-
-    int32_t Sort(uint64_t count) {
-        for (auto root = count / 2; root != 0;) {
-            const auto status = SiftDown(--root, count);
-            if (status != WA_OK)
-                return status;
-        }
-        for (auto end = count - 1; end != 0; --end) {
-            auto status = Swap(0, end);
-            if (status == WA_OK)
-                status = SiftDown(0, end);
-            if (status != WA_OK)
-                return status;
-        }
-        return WA_OK;
+void SwapElements(wa_softmmu_t* mmu, uint64_t first, uint64_t second, uint64_t width) {
+    Buffer a, b;
+    for (uint64_t done = 0; done < width;) {
+        const auto count = static_cast<size_t>(std::min<uint64_t>(width - done, a.size()));
+        CheckGuest(wa_softmmu_read(mmu, first + done, a.data(), count));
+        CheckGuest(wa_softmmu_read(mmu, second + done, b.data(), count));
+        CheckGuest(wa_softmmu_write(mmu, first + done, b.data(), count));
+        CheckGuest(wa_softmmu_write(mmu, second + done, a.data(), count));
+        done += count;
     }
+}
 
-  private:
-    int32_t Less(uint64_t left, uint64_t right, bool& less) {
-        const uint64_t args[] = {base + left * width, base + right * width};
-        uint64_t result = 0;
-        const auto status = wa_dbt_call(ctx.dbt, comparator, args, 2, &result);
-        less = std::bit_cast<int32_t>(static_cast<uint32_t>(result)) < 0;
-        return status;
-    }
+GuestCallback HeapSort(wa_host_call_ctx_t ctx) {
+    const auto base = ctx.args[0], count = ctx.args[1], width = ctx.args[2], comparator = ctx.args[3];
+    if (count < 2 || !width) co_return 0;
+    if (count > UINT64_MAX / width ||
+        CheckMappedAccess(ctx.dbt, base, count * width, WA_PROT_READ | WA_PROT_WRITE) != WA_OK)
+        throw GuestFault{WA_ERR_FAULT};
 
-    int32_t Swap(uint64_t left, uint64_t right) {
-        Buffer a, b;
-        const auto first = base + left * width;
-        const auto second = base + right * width;
-        for (uint64_t done = 0; done < width;) {
-            const auto count = static_cast<size_t>(std::min<uint64_t>(width - done, a.size()));
-            auto status = wa_softmmu_read(ctx.mmu, first + done, a.data(), count);
-            if (status == WA_OK)
-                status = wa_softmmu_read(ctx.mmu, second + done, b.data(), count);
-            if (status == WA_OK)
-                status = wa_softmmu_write(ctx.mmu, first + done, b.data(), count);
-            if (status == WA_OK)
-                status = wa_softmmu_write(ctx.mmu, second + done, a.data(), count);
-            if (status != WA_OK)
-                return status;
-            done += count;
-        }
-        return WA_OK;
-    }
-
-    int32_t SiftDown(uint64_t root, uint64_t end) {
-        while (root < end / 2) {
-            auto child = root * 2 + 1;
-            bool less;
+    auto root = count / 2;
+    auto end = count;
+    // Build the heap, then move each maximum to its final position.
+    while (root || end > 1) {
+        uint64_t node = 0;
+        if (root) node = --root;
+        else SwapElements(ctx.mmu, base, base + --end * width, width);
+        while (node < end / 2) {
+            auto child = node * 2 + 1;
             if (child + 1 < end) {
-                const auto status = Less(child, child + 1, less);
-                if (status != WA_OK)
-                    return status;
-                child += less;
+                const uint64_t args[] = {base + child * width, base + (child + 1) * width};
+                const auto result = co_await GuestCallback::Call{comparator, args};
+                child += static_cast<int32_t>(result) < 0;
             }
-            auto status = Less(root, child, less);
-            if (status != WA_OK || !less)
-                return status;
-            status = Swap(root, child);
-            if (status != WA_OK)
-                return status;
-            root = child;
+            const uint64_t args[] = {base + node * width, base + child * width};
+            const auto result = co_await GuestCallback::Call{comparator, args};
+            if (static_cast<int32_t>(result) >= 0) break;
+            SwapElements(ctx.mmu, args[0], args[1], width);
+            node = child;
         }
-        return WA_OK;
     }
-
-    wa_host_call_ctx_t& ctx;
-    uint64_t base, width, comparator;
-};
+    co_return 0;
+}
 
 int32_t Sort(wa_host_call_ctx_t* ctx, void*) {
-    const auto count = ctx->args[1];
-    const auto width = ctx->args[2];
-    if (count < 2 || width == 0)
-        return WA_OK;
-    if (count > UINT64_MAX / width || CheckMappedAccess(ctx->dbt, ctx->args[0], count * width,
-                                                       WA_PROT_READ | WA_PROT_WRITE) != WA_OK)
-        return WA_ERR_FAULT;
-    return GuestSort(*ctx, width).Sort(count);
+    InvokeGuestCallback(*ctx, HeapSort);
+    return WA_OK;
 }
 
 int32_t AtExit(wa_host_call_ctx_t* ctx, void*) {
     try {
+        std::lock_guard lock(ctx->dbt->runtime_meta_mutex);
         ctx->dbt->exit_handlers.push_back({ctx->args[0], ctx->args[1], ctx->args[2]});
     } catch (const std::bad_alloc&) {
         ctx->ret0 = UINT32_MAX;
@@ -235,12 +200,14 @@ int32_t Finalize(wa_host_call_ctx_t* ctx, void*) {
     auto& handlers = ctx->dbt->exit_handlers;
     const auto dso = ctx->args[0];
     while (true) {
+        std::unique_lock lock(ctx->dbt->runtime_meta_mutex);
         const auto next = std::find_if(handlers.rbegin(), handlers.rend(),
                                        [dso](const auto& h) { return !dso || h.dso == dso; });
         if (next == handlers.rend())
             return WA_OK;
         const auto handler = *next;
         handlers.erase(std::prev(next.base()));
+        lock.unlock();
         uint64_t result;
         const auto status = wa_dbt_call(ctx->dbt, handler.function, &handler.argument, 1, &result);
         if (status != WA_OK)
@@ -257,12 +224,16 @@ int32_t StackCheckFail(wa_host_call_ctx_t*, void*) {
 void RunExitHandlers(wa_dbt& dbt) {
     auto& finalizing = dbt.bionic->finalizing_process;
     struct Restore {
-        bool& finalizing;
+        std::atomic<bool>& finalizing;
         bool previous;
         ~Restore() { finalizing = previous; }
-    } restore{finalizing, std::exchange(finalizing, true)};
+    } restore{finalizing, finalizing.exchange(true)};
     RunThreadDestructors(dbt);
-    auto handlers = std::exchange(dbt.exit_handlers, {});
+    std::vector<ExitHandler> handlers;
+    {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
+        handlers.swap(dbt.exit_handlers);
+    }
     for (auto it = handlers.rbegin(); it != handlers.rend(); ++it) {
         uint64_t result;
         wa_dbt_call(&dbt, it->function, &it->argument, 1, &result);
@@ -290,7 +261,8 @@ static void AddHostSlot(wa_dbt& dbt, HostSymbol symbol) {
 
 int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      wa_host_symbol_fn function, void* user, bool builtin, uint64_t* address,
-                     bool defer_with_callbacks) {
+                     bool defer_with_callbacks, HostAffinity affinity) {
+    std::lock_guard lock(dbt.hosts_mutex);
     for (const auto slot : HostSlots(dbt, name)) {
         auto& symbol = dbt.hosts[slot];
         if (symbol.soname == soname) {
@@ -298,11 +270,12 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
             dbt.inline_ctype.Set(symbol.address, InlineCtype::None);
 #endif
             if (!symbol.function)
-                symbol.address = WA_HOST_STUB_BASE + (&symbol - dbt.hosts.data()) * WA_HOST_STUB_STRIDE;
+                symbol.address = WA_HOST_STUB_BASE + slot * WA_HOST_STUB_STRIDE;
             symbol.function = function;
             symbol.user = user;
             symbol.builtin = builtin;
             symbol.defer_with_callbacks = defer_with_callbacks;
+            symbol.affinity = affinity;
 #ifdef __EMSCRIPTEN__
             symbol.fast = nullptr;
 #endif
@@ -313,7 +286,8 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
     constexpr auto capacity = (WA_HOST_STUB_LIMIT - WA_HOST_STUB_BASE) / WA_HOST_STUB_STRIDE;
     if (dbt.hosts.size() == capacity) return WA_ERR_NOMEM;
     const auto stub = WA_HOST_STUB_BASE + dbt.hosts.size() * WA_HOST_STUB_STRIDE;
-    AddHostSlot(dbt, {std::string(soname), std::string(name), function, user, builtin, stub, defer_with_callbacks});
+    AddHostSlot(dbt, {std::string(soname), std::string(name), function, user, builtin, stub,
+                      defer_with_callbacks, affinity});
     if (address) *address = stub;
     return WA_OK;
 }
@@ -321,6 +295,7 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
 #ifdef __EMSCRIPTEN__
 void RegisterFastHost(wa_dbt& dbt, std::string_view name, FastHostFn function,
                       std::string_view soname) {
+    std::lock_guard lock(dbt.hosts_mutex);
     for (auto slot : HostSlots(dbt, name)) {
         auto& symbol = dbt.hosts[slot];
         if (symbol.builtin && symbol.soname == soname && symbol.function)
@@ -329,6 +304,7 @@ void RegisterFastHost(wa_dbt& dbt, std::string_view name, FastHostFn function,
 }
 
 void RegisterFastHost(wa_dbt& dbt, uint64_t stub, FastHostFn function) {
+    std::lock_guard lock(dbt.hosts_mutex);
     const auto offset = stub - WA_HOST_STUB_BASE;
     const auto slot = offset / WA_HOST_STUB_STRIDE;
     if (offset % WA_HOST_STUB_STRIDE == 0 && slot < dbt.hosts.size() && dbt.hosts[slot].function)
@@ -339,13 +315,20 @@ void RegisterFastHost(wa_dbt& dbt, uint64_t stub, FastHostFn function) {
 int32_t RegisterData(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      uint64_t address, bool builtin) {
     if (!address || address >= WA_HOST_STUB_BASE) return WA_ERR_INVALID;
+    std::lock_guard lock(dbt.hosts_mutex);
     for (const auto slot : HostSlots(dbt, name)) {
         auto& symbol = dbt.hosts[slot];
         if (symbol.soname == soname) {
 #ifdef __EMSCRIPTEN__
             dbt.inline_ctype.Set(symbol.address, InlineCtype::None);
 #endif
-            symbol = {std::string(soname), std::string(name), nullptr, nullptr, builtin, address};
+            symbol.function = nullptr;
+            symbol.user = nullptr;
+            symbol.builtin = builtin;
+            symbol.address = address;
+#ifdef __EMSCRIPTEN__
+            symbol.fast = nullptr;
+#endif
             return WA_OK;
         }
     }
@@ -356,6 +339,7 @@ int32_t RegisterData(wa_dbt& dbt, std::string_view soname, std::string_view name
 }
 
 uint64_t FindVirtualSymbol(const wa_dbt& dbt, std::string_view soname, std::string_view name) {
+    std::shared_lock lock(dbt.hosts_mutex);
     for (const auto slot : HostSlots(dbt, name)) {
         const auto& entry = dbt.hosts[slot];
         if (soname.empty() ? (entry.soname.empty() || entry.soname.ends_with(".so")) : entry.soname == soname)
@@ -365,6 +349,7 @@ uint64_t FindVirtualSymbol(const wa_dbt& dbt, std::string_view soname, std::stri
 }
 
 bool IsVirtualLibrary(const wa_dbt& dbt, std::string_view soname) {
+    std::shared_lock lock(dbt.hosts_mutex);
     return std::ranges::find(dbt.virtual_libraries, soname) != dbt.virtual_libraries.end() ||
            std::ranges::any_of(dbt.hosts, [&](const auto& entry) { return entry.soname == soname; });
 }
@@ -449,7 +434,6 @@ void RegisterBuiltins(wa_dbt& dbt) {
         {"libc.so", "__cxa_finalize", Finalize},
         {"libc.so", "__stack_chk_fail", StackCheckFail},
     };
-    dbt.hosts.reserve(std::size(shims));
     for (const auto& shim : shims)
         RegisterHost(dbt, shim.soname, shim.name, shim.function, nullptr, true);
     RegisterHost(dbt, "libc.so", "strncmp", StringCompare, &dbt, true);

@@ -1,12 +1,14 @@
 #pragma once
 
 #include "guest_heap.h"
+#include "kernel_internal.h"
 #include "wasmandroid/softmmu_linker.h"
 #ifdef __EMSCRIPTEN__
 #include "wasm_dispatcher.h"
 #endif
 
 #include <functional>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,6 +33,8 @@ struct FastHostCall;
 using FastHostFn = bool (*)(FastHostCall&);
 #endif
 
+enum class HostAffinity { Default, WorkerSafe };
+
 struct HostSymbol {
     std::string soname;
     std::string name;
@@ -39,6 +43,7 @@ struct HostSymbol {
     bool builtin;
     uint64_t address;
     bool defer_with_callbacks = true;
+    HostAffinity affinity = HostAffinity::Default;
 #ifdef __EMSCRIPTEN__
     FastHostFn fast = nullptr;
 #endif
@@ -82,8 +87,35 @@ struct ExitHandler {
 
 struct GuestThread;
 struct BionicState;
+GuestThread* CurrentThread(const wa_dbt& dbt) noexcept;
+
+class ScopedCurrentThread {
+  public:
+    ScopedCurrentThread(const wa_dbt& dbt, GuestThread& thread) noexcept;
+    ~ScopedCurrentThread();
+    ScopedCurrentThread(const ScopedCurrentThread&) = delete;
+    ScopedCurrentThread& operator=(const ScopedCurrentThread&) = delete;
+
+  private:
+    const wa_dbt* previous_dbt_;
+    GuestThread* previous_thread_;
+};
+
+struct ExecutionCounters {
+    wa_dbt_stats_t stats{};
+    uint64_t jit_tier0_exits = 0;
+    uint64_t jit_units_installed = 0;
+    uint64_t tier0_dispatches = 0;
+    uint64_t last_pc = 0;
+    uint64_t last_fault_address = 0;
+};
+
+ExecutionCounters& Counters(wa_dbt& dbt) noexcept;
+const ExecutionCounters& Counters(const wa_dbt& dbt) noexcept;
 #ifdef __EMSCRIPTEN__
 class WasmJit;
+class NativeWorkers;
+WasmJit* CurrentJit(wa_dbt& dbt) noexcept;
 #endif
 
 } // namespace wa::dbt
@@ -94,12 +126,14 @@ struct wa_dbt {
 
     const wa_guest_arch_t arch;
     wa_softmmu_t* const mmu;
+    // Foreground entry and recursive JNI/loader calls. Pool workers never take this lock.
     mutable std::recursive_mutex mutex;
-    wa_dbt_stats_t stats{};
-    uint64_t jit_tier0_exits = 0;
-    uint64_t jit_units_installed = 0;
-    uint64_t tier0_dispatches = 0;
-    std::vector<wa::dbt::HostSymbol> hosts;
+    mutable wa::FutexMutex scheduler_mutex;
+    mutable wa::FutexMutex runtime_meta_mutex;
+    mutable wa::SharedMutex hosts_mutex;
+    mutable wa::SharedMutex images_rwlock;
+    wa::dbt::ExecutionCounters foreground;
+    std::deque<wa::dbt::HostSymbol> hosts;
     wa::dbt::StringMap<std::vector<size_t>> host_slots_by_name;
     std::vector<std::string_view> virtual_libraries;
     std::vector<wa::dbt::LoadedImage> images;
@@ -107,17 +141,16 @@ struct wa_dbt {
     wa::dbt::GuestHeap heap;
     std::unique_ptr<wa::dbt::BionicState> bionic;
 #ifdef __EMSCRIPTEN__
+    std::unique_ptr<wa::dbt::NativeWorkers> native_workers;
+    bool native_workers_initialized = false;
     std::unique_ptr<wa::dbt::WasmJit> wasm_jit;
     wa::dbt::InlineCtypeStubs inline_ctype;
     bool wasm_jit_unavailable = false;
 #endif
-    wa::dbt::GuestThread* running;
     const uint16_t sync_domain;
     bool defer_callbacks = false;
     uint64_t next_tls_id = 1, next_tls_offset = 64;
     uint64_t image_loads = 0, image_unloads = 0;
-    uint64_t last_pc = 0;
-    uint64_t last_fault_address = 0;
     void (*on_thread_exit)(void*, uint64_t) = nullptr;
     void* thread_exit_context = nullptr;
 };
@@ -137,7 +170,8 @@ int32_t CallJniMethod(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& 
                       wa_guest_call_result_t& result);
 int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      wa_host_symbol_fn function, void* user, bool builtin = false,
-                     uint64_t* address = nullptr, bool defer_with_callbacks = true);
+                     uint64_t* address = nullptr, bool defer_with_callbacks = true,
+                     HostAffinity affinity = HostAffinity::Default);
 int32_t RegisterData(wa_dbt& dbt, std::string_view soname, std::string_view name,
                      uint64_t address, bool builtin = true);
 void RunThreadDestructors(wa_dbt& dbt);

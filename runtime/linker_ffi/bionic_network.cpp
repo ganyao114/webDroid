@@ -16,6 +16,8 @@
 #include <unistd.h>
 
 #ifdef __EMSCRIPTEN__
+#include "native_workers.h"
+
 #include <emscripten.h>
 #endif
 
@@ -29,6 +31,7 @@ EM_JS_DEPS(wa_bionic_net_bridge, "$FS,$UTF8ToString");
 
 EM_JS(int, BrowserNetworkAvailable, (), { return Module['waNetBridge'] ? 1 : 0; });
 EM_JS(int, BrowserNetworkConnected, (), { return Module['waNetBridge']?.connected ? 1 : 0; });
+EM_JS(int, BrowserNetworkIsClosed, (), { return Module['waNetBridge']?.closed ? 1 : 0; });
 
 EM_JS(int32_t, LoadClientSignal, (), { return Module['waNetBridge'].clientSignal(); });
 
@@ -37,7 +40,8 @@ EM_JS(void, WaitOnClientSignal, (int32_t observed, double milliseconds), {
 });
 
 // The foreground loader supplies a suspending import when JSPI is available.
-EM_JS(void, WaitOnClientSignalAsync, (int32_t observed, double milliseconds), {});
+EM_JS(void, WaitOnClientSignalAsync, (int32_t observed, double milliseconds,
+                                     const uint32_t* foreground, uint32_t foreground_observed), {});
 
 // The foreground worker replaces just this import with a suspending function.
 EM_JS(void, YieldForegroundToBrowser, (), {});
@@ -149,7 +153,7 @@ EM_JS(void, BrowserFinishResolve, (uint32_t request), {
 });
 
 int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, std::span<char> output) {
-    auto& request = dbt.running->dns_request;
+    auto& request = CurrentThread(dbt)->dns_request;
     if (!request) {
         const auto started = BrowserStartResolve(node, port, family);
         if (started < 0) return static_cast<int>(started);
@@ -157,7 +161,7 @@ int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, st
     }
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     int error = 0;
-    if (dbt.running->wait.kind == WaitKind::Dns || !BrowserResolveReady(request)) {
+    if (CurrentThread(dbt)->wait.kind == WaitKind::Dns || !BrowserResolveReady(request)) {
         error = Park(dbt, WaitKind::Dns, request, deadline);
     }
     const int result = error ? -error : BrowserReadResolve(request, output.data(), output.size());
@@ -418,12 +422,12 @@ Deadline SocketDeadline(const HostFdRef& fd, bool sending) {
 }
 
 HostFdRef SocketFd(wa_dbt& dbt, uint64_t number) {
-    const auto& thread = *dbt.running;
+    const auto& thread = *CurrentThread(dbt);
     if (thread.fd_wait && (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::Connect)) {
         const auto* host = fd::posix_fd(thread.fd_wait);
         if (host && !thread.fd_wait->closed.load(std::memory_order_acquire))
             return {thread.fd_wait, host->fd};
-        FinishFdWait(*dbt.running);
+        FinishFdWait(*CurrentThread(dbt));
         errno = EBADF;
         return {};
     }
@@ -432,7 +436,7 @@ HostFdRef SocketFd(wa_dbt& dbt, uint64_t number) {
 
 int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
     using namespace std::chrono;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
 #ifdef __EMSCRIPTEN__
     const bool browser = IsBrowserSocket(fd);
 #else
@@ -996,9 +1000,9 @@ template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(w
     }
     if (!supported) {
 #ifdef __EMSCRIPTEN__
-        if (const auto request = std::exchange(dbt.running->dns_request, 0)) {
+        if (const auto request = std::exchange(CurrentThread(dbt)->dns_request, 0)) {
             CancelBrowserDns(request);
-            dbt.running->wait = {};
+            CurrentThread(dbt)->wait = {};
         }
 #endif
         mem.WriteWord(result, 0);
@@ -1076,7 +1080,7 @@ void SetSocketNetwork(wa_host_call_ctx_t& ctx) {
 }
 
 uint64_t HostErrnoAddress(wa_dbt& dbt, const GuestMemory& mem) {
-    auto& address = dbt.running->host_errno_address;
+    auto& address = CurrentThread(dbt)->host_errno_address;
     if (!address) {
         address = AllocateGuest(dbt, sizeof(int32_t));
         if (!address) throw GuestFault{WA_ERR_NOMEM};
@@ -1144,7 +1148,7 @@ void GetHostByName(wa_host_call_ctx_t& ctx) {
     mem.WriteWord(list + addresses.size() * word, 0);
     mem.Write(bytes, addresses.data(), addresses.size() * sizeof(in_addr));
     mem.Write(label, canon.data(), canon.size() + 1);
-    FreeGuest(dbt, std::exchange(dbt.running->host_entry, entry.address));
+    FreeGuest(dbt, std::exchange(CurrentThread(dbt)->host_entry, entry.address));
     ctx.ret0 = std::exchange(entry.address, 0);
 }
 
@@ -1274,6 +1278,7 @@ void ServiceByPort(wa_host_call_ctx_t& ctx) {
     const auto* item = getservbyport(ctx.args[0], ctx.args[1] ? protocol.c_str() : nullptr);
     if (!item)
         return;
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& slot = ctx.dbt->bionic->servent;
     if (!slot)
         slot = AllocateGuest(*ctx.dbt, 32 * mem.width());
@@ -1496,6 +1501,7 @@ template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
 
 #ifdef __EMSCRIPTEN__
 bool BrowserSocketsEnabled() { return BrowserNetworkAvailable(); }
+bool BrowserNetworkClosed() { return BrowserNetworkIsClosed(); }
 
 int32_t BrowserNetworkSignal() { return LoadClientSignal(); }
 
@@ -1504,21 +1510,28 @@ BrowserEventLoopTurn::BrowserEventLoopTurn()
 
 BrowserEventLoopTurn::~BrowserEventLoopTurn() { yield_to_browser_at = previous_; }
 
+bool BrowserEventLoopTurn::Active() noexcept { return yield_to_browser_at != kNoDeadline; }
+
 void YieldToBrowserIfNeeded() {
     if (yield_to_browser_at == kNoDeadline || Clock::now() < yield_to_browser_at) return;
     YieldForegroundToBrowser();
     yield_to_browser_at = Clock::now() + kBrowserTurn;
 }
 
-void WaitForBrowserNetwork(int32_t observed, Deadline until) {
+void WaitForBrowserNetwork(wa_dbt& dbt, int32_t observed, Deadline until) {
     using namespace std::chrono;
+    auto* workers = dbt.native_workers.get();
+    // A handoff can arrive after the scheduler last checked the queue. Observe
+    // the sequence first so a later enqueue invalidates the JS wait.
+    const auto foreground_observed = workers ? workers->ObserveForegroundSignal() : 0;
+    if (workers && workers->HasForegroundWork(!dbt.defer_callbacks)) return;
     YieldToBrowserIfNeeded();
-    // The bridge's signal belongs to a separate SharedArrayBuffer. Wait on
-    // that word and leave time to revisit guest timers and the codec rings.
+    // Bound the wait so guest timers and codec rings are revisited as well.
     const auto now = Clock::now();
     if (until <= now) return;
     const auto delay = duration<double, std::milli>(std::min(until - now, Clock::duration(8ms))).count();
-    if (yield_to_browser_at != kNoDeadline) WaitOnClientSignalAsync(observed, delay);
+    if (BrowserEventLoopTurn::Active())
+        WaitOnClientSignalAsync(observed, delay, workers ? workers->ForegroundSignal() : nullptr, foreground_observed);
     else if (!wa_kern_is_ui_thread()) WaitOnClientSignal(observed, delay);
 }
 
@@ -1545,7 +1558,7 @@ void BindBrowserFd(const fd::DescriptorPtr& descriptor) {
 #endif
 
 bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto host = fd::posix_fd(fd.descriptor);
     const bool browser = host && host->detach;
 #ifdef __EMSCRIPTEN__

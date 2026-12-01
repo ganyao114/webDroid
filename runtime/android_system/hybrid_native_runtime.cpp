@@ -4,6 +4,7 @@
 #include "apk_entry_reader.h"
 #include "bionic_internal.h"
 #include "dbt_internal.h"
+#include "native_workers.h"
 #include "elf_image.h"
 #include "guest_media.h"
 #include "guest_zlib.h"
@@ -23,6 +24,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <shared_mutex>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -201,6 +203,12 @@ class HybridNativeRuntime {
         }
     }
 
+    ~HybridNativeRuntime() {
+#ifdef __EMSCRIPTEN__
+        dbt::StopNativeWorkers(*dbt_);
+#endif
+    }
+
     wa_guest_arch_t Arch() const { return arch_; }
     HybridJniBridge& Jni() { return *jni_; }
 
@@ -224,11 +232,23 @@ class HybridNativeRuntime {
 
     interp::GuestNativeStats Stats() const {
         std::lock_guard lock(dbt_->mutex);
-        const auto& stats = dbt_->stats;
+        const auto counters =
+#ifdef __EMSCRIPTEN__
+            dbt_->native_workers ? dbt_->native_workers->ReadCounters() :
+#endif
+            dbt_->foreground;
+        const auto& stats = counters.stats;
         wa_softmmu_stats_t pages{};
         wa_softmmu_get_stats(mmu_.get(), &pages);
         return {Abi(arch_), load_order_.size(), stats.host_calls, stats.reverse_callbacks, pages.demand_file_faults,
-                dbt_->jit_tier0_exits, dbt_->tier0_dispatches, stats.tier0_insns, dbt_->jit_units_installed};
+                counters.jit_tier0_exits, counters.tier0_dispatches, stats.tier0_insns,
+                counters.jit_units_installed,
+#ifdef __EMSCRIPTEN__
+                dbt::NativeWorkerTelemetry(*dbt_)
+#else
+                {}
+#endif
+        };
     }
 
     interp::GuestNativeHeapStats HeapStats() const {
@@ -246,6 +266,48 @@ class HybridNativeRuntime {
         const bool deadline_only = mode == interp::NativeWorkerMode::Deadline ||
                                    mode == interp::NativeWorkerMode::ForegroundDeadline;
 #ifdef __EMSCRIPTEN__
+        if (dbt_->native_workers) {
+            // The pool runs native deadline work, but a producer may still
+            // need a managed or browser call before it can wake the waiter.
+            using namespace std::chrono_literals;
+            dbt::YieldToBrowserIfNeeded();
+            const bool checkpoint = mode == interp::NativeWorkerMode::Checkpoint;
+            // Give startup I/O the caller's full turn. During playback, leave
+            // time for the next media and managed-thread pumps.
+            auto turn_budget = budget;
+            if (checkpoint) turn_budget = std::min(budget, 1ms);
+            else if (dbt_->bionic->media_playing) turn_budget = std::min(budget, deadline_only ? 3ms : 5ms);
+            const auto end = dbt::Clock::now() + turn_budget;
+            if (!deadline_only && !checkpoint && dbt_->bionic->pump_wait_media)
+                dbt_->bionic->pump_wait_media();
+            auto selection = deadline_only ? dbt::WorkerSelection::Deadline :
+                             checkpoint ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Any;
+            const bool nested_managed_wait = managed_ && (managed_->attached_native_callbacks || managed_->active_worker ||
+                managed_->monitor_wait || managed_->foreground_message_deadline);
+            const bool foreground_pump = !nested_managed_wait && (mode == interp::NativeWorkerMode::All ||
+                mode == interp::NativeWorkerMode::ForegroundDeadline);
+            const auto managed_wakes = managed_ ? managed_->worker_wake_order : 0;
+            bool ran_handoff = false;
+            bool run_callbacks = allow_callbacks;
+            while (dbt::Clock::now() < end &&
+                   dbt::RunReadyWorker(*dbt_, selection, run_callbacks, end)) {
+                ran_handoff = true;
+                if (managed_ && managed_->worker_wake_order != managed_wakes) {
+                    if (!foreground_pump) return dbt::Clock::now();
+                    // A callback woke Java. Use the rest of this turn for
+                    // ready I/O without entering another managed callback.
+                    selection = dbt::WorkerSelection::Deadline;
+                    run_callbacks = false;
+                }
+            }
+            if (managed_ && managed_->worker_wake_order != managed_wakes) return dbt::Clock::now();
+            if (deadline_only) return ran_handoff ? std::optional(dbt::Clock::now()) : std::nullopt;
+            // A synchronous Java waiter can depend on a native producer that
+            // has not needed to hand off to the foreground yet.
+            const auto next = dbt_->native_workers->NextForegroundWake(
+                allow_callbacks && !dbt_->defer_callbacks, mode == interp::NativeWorkerMode::ManagedWait);
+            return next == dbt::kNoDeadline ? std::nullopt : std::optional(next);
+        }
         const bool browser_network = dbt_->bionic->browser_network;
         const auto worker_time = dbt::Clock::now;
 #else
@@ -344,7 +406,7 @@ class HybridNativeRuntime {
                 // A reactor that just parked can be waiting on the independent
                 // network bridge. Give its signal a chance before yielding to layout.
                 const auto signal = dbt::BrowserNetworkSignal();
-                dbt::WaitForBrowserNetwork(signal, std::min(limit, now + std::chrono::milliseconds(1)));
+                dbt::WaitForBrowserNetwork(*dbt_, signal, std::min(limit, now + std::chrono::milliseconds(1)));
                 continue;
             }
 #endif
@@ -370,6 +432,10 @@ class HybridNativeRuntime {
     std::optional<int32_t> ObserveBrowserNetwork() const {
         if (!dbt_->bionic->browser_network) return std::nullopt;
         return dbt::BrowserNetworkSignal();
+    }
+
+    void WaitForBrowserNetwork(int32_t observed, dbt::Deadline until) {
+        dbt::WaitForBrowserNetwork(*dbt_, observed, until);
     }
 #endif
 
@@ -429,7 +495,7 @@ class HybridNativeRuntime {
             if (const auto on_load = dbt::FindElfSymbolInScope(*dbt_, library.base, "JNI_OnLoad")) {
                 library.has_on_load = true;
                 const BootProfile::LibraryCall profile(name, &BootProfile::Library::jni_on_load,
-                                                       dbt_->stats.insns_executed);
+                                                       dbt::Counters(*dbt_).stats.insns_executed);
                 library.java_error = jni_->OnLoad(on_load);
             }
         } catch (const GuestFault& fault) {
@@ -525,7 +591,7 @@ class HybridNativeRuntime {
                 uint64_t value = 0;
                 const auto status = wa_dbt_call(dbt_.get(), probe.address, nullptr, 0, &value);
                 if (status != WA_OK)
-                    probe.diagnostic = Error("Guest call at PC " + std::to_string(dbt_->last_pc), status);
+                    probe.diagnostic = Error("Guest call at PC " + std::to_string(dbt::Counters(*dbt_).last_pc), status);
                 else if (!value)
                     probe.diagnostic = "Guest function returned NULL";
                 else {
@@ -551,6 +617,7 @@ class HybridNativeRuntime {
         ApkEntryReader* file = nullptr;
         android::base::unique_fd private_file;
         uint64_t private_size = 0;
+        std::vector<uint8_t> private_backing;
         uint64_t base = 0;
         uint32_t file_id = 0;
         std::string error, java_error;
@@ -577,6 +644,7 @@ class HybridNativeRuntime {
 
     static int64_t ReadElf(void* self, uint32_t id, void* output, size_t count, uint64_t offset) {
         const auto& runtime = *static_cast<const HybridNativeRuntime*>(self);
+        std::shared_lock lock(runtime.files_mutex_);
         const auto found = runtime.files_.find(id);
         if (found == runtime.files_.end()) return WA_ERR_NOENT;
         const auto& library = *found->second;
@@ -588,6 +656,10 @@ class HybridNativeRuntime {
         const auto& library = *static_cast<Library*>(user);
         if (offset >= library.private_size) return 0;
         count = std::min<uint64_t>(count, library.private_size - offset);
+        if (!library.private_backing.empty()) {
+            std::memcpy(output, library.private_backing.data() + offset, count);
+            return count;
+        }
         ssize_t result;
         do {
             result = pread(library.private_file.get(), output, count, static_cast<off_t>(offset));
@@ -606,6 +678,12 @@ class HybridNativeRuntime {
             if (private_file.ok()) {
                 library.private_file = std::move(private_file);
                 library.private_size = size;
+#ifdef __EMSCRIPTEN__
+                std::vector<uint8_t> bytes(size);
+                if (ReadPrivateElf(&library, 0, bytes.data(), bytes.size(), 0) != int64_t(size))
+                    throw std::runtime_error("Cannot read private ELF backing");
+                library.private_backing = std::move(bytes);
+#endif
             } else {
                 library.file = &apk_.File(arch_, name);
             }
@@ -644,18 +722,25 @@ class HybridNativeRuntime {
             throw std::runtime_error("ELF address space exhausted");
         next_bias_ = bias + library.info.end;
         library.file_id = next_file_id_++;
-        files_.emplace(library.file_id, &library);
+        {
+            std::lock_guard lock(files_mutex_);
+            files_.emplace(library.file_id, &library);
+        }
+        const auto remove_file = [&] {
+            std::lock_guard lock(files_mutex_);
+            files_.erase(library.file_id);
+        };
         std::string detail;
         try {
             const LoadCounters counters(dbt_.get(), library);
             status = dbt::LoadElf(*dbt_, library.file_id, image, bias, name, library.base, &detail);
             if (managed_) managed_->CheckProcessExit();
         } catch (...) {
-            files_.erase(library.file_id);
+            remove_file();
             throw;
         }
         if (status != WA_OK) {
-            files_.erase(library.file_id);
+            remove_file();
             throw std::runtime_error(Error(detail.empty() ? "Map or relocate ELF" : detail, status));
         }
         load_order_.push_back(&library);
@@ -792,6 +877,7 @@ class HybridNativeRuntime {
     interp::Runtime* managed_ = nullptr;
     const wa_guest_arch_t arch_;
     std::map<std::string, Library, std::less<>> libraries_;
+    mutable wa::SharedMutex files_mutex_;
     std::map<uint32_t, Library*> files_;
     std::vector<Library*> load_order_;
     std::map<std::string, uint64_t, std::less<>> virtual_handles_;
@@ -897,6 +983,10 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
         return runtime_ ? runtime_->ProcessMaps() : std::string{};
     }
 
+    void UpdateNativeWindowSize(interp::Object* texture, int32_t width, int32_t height) override {
+        if (runtime_) runtime_->Jni().UpdateNativeWindowSize(texture, width, height);
+    }
+
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget,
                                                  bool allow_callbacks, interp::NativeWorkerMode mode) override {
         return runtime_ ? runtime_->RunReadyThreads(budget, allow_callbacks, mode) : std::nullopt;
@@ -912,7 +1002,7 @@ class ApkNativeLibraries final : public interp::GuestNativeLibraries {
     }
 
     void WaitForBrowserNetwork(int32_t observed, dbt::Deadline until) override {
-        dbt::WaitForBrowserNetwork(observed, until);
+        if (runtime_) runtime_->WaitForBrowserNetwork(observed, until);
     }
 
 #endif

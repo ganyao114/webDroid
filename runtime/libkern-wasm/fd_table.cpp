@@ -372,6 +372,10 @@ uint32_t table_epoch(wa_kern_fd_table_t* table) {
     return table->activity->load();
 }
 
+const uint32_t* table_epoch_address(wa_kern_fd_table_t* table) {
+    return &table->activity->word;
+}
+
 uint32_t table_local_epoch(wa_kern_fd_table_t* table) {
     return table->activity->local.load(std::memory_order_acquire);
 }

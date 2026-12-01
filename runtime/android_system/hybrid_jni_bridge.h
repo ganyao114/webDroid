@@ -27,6 +27,7 @@ class HybridJniBridge {
     std::unique_ptr<interp::DirectBufferMemory> AllocateMemory(size_t size);
     JNIEnv* MediaEnvironment();
     jobject NativeWindowSurface(uint64_t window);
+    void UpdateNativeWindowSize(interp::Object* texture, int32_t width, int32_t height);
 
   private:
     enum class Slot : uint16_t;
@@ -69,6 +70,10 @@ class HybridJniBridge {
         jarray array;
         int32_t length;
     };
+    struct ArrayCopyBuffer {
+        uint64_t address = 0;
+        uint64_t size = 0;
+    };
     struct Monitor {
         jobject ref;
         unsigned depth;
@@ -86,6 +91,8 @@ class HybridJniBridge {
     enum class ConfigurationOp { New, Delete, FromAssetManager, Density, WidthDp, HeightDp };
     struct GuestWindow {
         jobject surface;
+        interp::Object* texture;
+        int32_t width, height;
         jobject canvas = nullptr;
         jobject bitmap = nullptr;
         unsigned references = 1;
@@ -142,6 +149,9 @@ class HybridJniBridge {
     uint32_t Track(jfieldID id);
     uint32_t NextHandle();
     uint64_t CopyToGuest(const void* bytes, size_t count);
+    uint64_t AllocateArrayCopy(uint64_t size);
+    void ReleaseArrayCopy(uint64_t address, uint64_t size);
+    void FreeArrayCopyBuffers();
     void SetRegistration(interp::Method* method, uint64_t address);
     void RefreshEntry(interp::Method& method, GuestMethod& record, bool replace);
     void Rollback(Transaction& transaction);
@@ -178,12 +188,17 @@ class HybridJniBridge {
     std::unordered_map<jfieldID, uint32_t> field_ids_;
     std::map<interp::Method*, Registration> registrations_;
     std::unordered_map<uint64_t, ArrayCopy> array_copies_;
+    std::array<ArrayCopyBuffer, 4> array_copy_buffers_{};
+    size_t next_array_copy_buffer_ = 0;
     std::set<uint64_t> string_copies_;
     std::unordered_map<interp::Object*, Monitor> monitors_;
     std::map<std::shared_ptr<ui_jni::detail::BitmapData>, BitmapLock> bitmap_locks_;
     std::map<uint64_t, jweak> asset_managers_;
     std::map<uint64_t, GuestAsset> assets_;
     std::map<uint64_t, android::ResTable_config> configurations_;
+    // Pool threads read the map and geometry under this lock. The VM thread
+    // also owns the Java references and the mutable buffer state.
+    wa::FutexMutex windows_mutex_;
     std::map<uint64_t, GuestWindow> windows_;
 };
 

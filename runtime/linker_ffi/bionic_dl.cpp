@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <random>
+#include <shared_mutex>
 
 namespace wa::dbt {
 namespace {
@@ -68,14 +69,17 @@ void DlAddr(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = 1;
 }
 
+uint64_t EnsureThreadPointer(wa_dbt& dbt);
+
 void TlsGetAddr(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto id = mem.ReadWord(ctx.args[0]);
     const auto offset = mem.ReadWord(ctx.args[0] + mem.width());
+    std::shared_lock lock(ctx.dbt->images_rwlock);
     const auto image = std::ranges::find(ctx.dbt->images, id, &LoadedImage::tls_id);
     if (image == ctx.dbt->images.end() || !id || offset >= image->tls_size)
         throw GuestFault{WA_ERR_FAULT};
-    ctx.ret0 = ThreadTls(*ctx.dbt, *image) + offset;
+    ctx.ret0 = EnsureThreadPointer(*ctx.dbt) + image->tls_offset + offset;
 }
 
 void TlsDesc(wa_host_call_ctx_t& ctx) {
@@ -86,7 +90,7 @@ void TlsDesc(wa_host_call_ctx_t& ctx) {
 
 void EmuTls(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& slots = dbt.running->emutls;
+    auto& slots = CurrentThread(dbt)->emutls;
     const auto control = ctx.args[0];
     if (const auto it = slots.find(control); it != slots.end()) {
         ctx.ret0 = it->second;
@@ -165,8 +169,10 @@ void InitializeThreadTls(wa_dbt& dbt, GuestThread& thread, const LoadedImage& im
     thread.initialized_tls.insert(image.tls_id);
 }
 
-uint64_t ThreadPointer(wa_dbt& dbt) {
-    auto& thread = *dbt.running;
+namespace {
+
+uint64_t EnsureThreadPointer(wa_dbt& dbt) {
+    auto& thread = *CurrentThread(dbt);
     if (!thread.thread_pointer) {
         thread.thread_pointer = AllocateGuest(dbt, kTlsCapacity, kTlsCapacity);
         if (!thread.thread_pointer)
@@ -179,6 +185,13 @@ uint64_t ThreadPointer(wa_dbt& dbt) {
             InitializeThreadTls(dbt, thread, image);
     }
     return thread.thread_pointer;
+}
+
+} // namespace
+
+uint64_t ThreadPointer(wa_dbt& dbt) {
+    std::shared_lock lock(dbt.images_rwlock);
+    return EnsureThreadPointer(dbt);
 }
 
 uint64_t ThreadTls(wa_dbt& dbt, const LoadedImage& image) {

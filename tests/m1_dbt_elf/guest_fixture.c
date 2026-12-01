@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 extern uint32_t wa_fixture_route(uint32_t first, uint32_t second);
@@ -56,6 +58,274 @@ uint64_t wa_read_cache_type(void) {
     uint64_t value;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(value));
     return value;
+}
+
+__attribute__((noinline)) uint64_t wa_native_worker_compute(uint64_t seed, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+    }
+    return seed;
+}
+
+enum { worker_count = 4, worker_rounds = 4, atomic_rounds = 2048 };
+struct PoolFixture {
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    pthread_key_t key;
+    unsigned arrivals;
+    int start;
+    uint64_t counter;
+    unsigned count;
+    uint64_t (*callback)(uint64_t);
+};
+struct PoolArgument {
+    struct PoolFixture* fixture;
+    uint64_t seed;
+    uint64_t checksum;
+    int error;
+};
+
+static void* PoolThread(void* arg) {
+    struct PoolArgument* worker = arg;
+    struct PoolFixture* test = worker->fixture;
+    pthread_mutex_lock(&test->mutex);
+    ++test->arrivals;
+    pthread_cond_broadcast(&test->condition);
+    while (!test->start) pthread_cond_wait(&test->condition, &test->mutex);
+    pthread_mutex_unlock(&test->mutex);
+
+    if (pthread_setspecific(test->key, worker)) {
+        worker->error = 6;
+        return arg;
+    }
+    for (unsigned round = 0; round < worker_rounds; ++round) {
+        volatile uint64_t* mapping = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint64_t* allocation = malloc(sizeof(*allocation));
+        if (mapping == MAP_FAILED || !allocation) {
+            worker->error = 1;
+            return arg;
+        }
+        *mapping = worker->seed + round;
+        const int thread_errno = 1000 + (int)worker->seed + (int)round;
+        errno = thread_errno;
+        *allocation = wa_native_worker_compute(*mapping, test->count);
+        if (errno != thread_errno || pthread_getspecific(test->key) != worker) {
+            worker->error = 7;
+            return arg;
+        }
+        if (mprotect((void*)mapping, 4096, PROT_READ) || *mapping != worker->seed + round ||
+            munmap((void*)mapping, 4096)) worker->error = 2;
+        worker->checksum ^= *allocation;
+        free(allocation);
+        for (unsigned i = 0; i < atomic_rounds; ++i) {
+            uint64_t value;
+            unsigned failed;
+            __asm__ volatile("1: ldaxr %0, [%2]\n"
+                             "add %0, %0, #1\n"
+                             "stlxr %w1, %0, [%2]\n"
+                             "cbnz %w1, 1b"
+                             : "=&r"(value), "=&r"(failed) : "r"(&test->counter) : "memory");
+        }
+        struct timespec until;
+        if (clock_gettime(CLOCK_REALTIME, &until)) {
+            worker->error = 8;
+            return arg;
+        }
+        until.tv_nsec += 1000000;
+        if (until.tv_nsec >= 1000000000) {
+            ++until.tv_sec;
+            until.tv_nsec -= 1000000000;
+        }
+        pthread_mutex_lock(&test->mutex);
+        const int status = pthread_cond_timedwait(&test->condition, &test->mutex, &until);
+        pthread_mutex_unlock(&test->mutex);
+        if (status != ETIMEDOUT) {
+            worker->error = 9;
+            return arg;
+        }
+    }
+    pthread_setspecific(test->key, NULL);
+    if (test->callback(worker->checksum) != (worker->checksum ^ 0x4827)) worker->error = 3;
+    return arg;
+}
+
+uint64_t wa_native_workers_check(unsigned count, uint64_t (*callback)(uint64_t), uint64_t expected) {
+    struct PoolFixture fixture = {.mutex = PTHREAD_MUTEX_INITIALIZER, .condition = PTHREAD_COND_INITIALIZER,
+                                  .count = count, .callback = callback};
+    struct PoolArgument workers[worker_count] = {0};
+    pthread_t threads[worker_count];
+    if (pthread_key_create(&fixture.key, NULL)) return 6;
+    for (unsigned i = 0; i < worker_count; ++i) {
+        workers[i].fixture = &fixture;
+        workers[i].seed = 0x913 + i * worker_rounds;
+        if (pthread_create(&threads[i], NULL, PoolThread, &workers[i])) return 1;
+    }
+    pthread_mutex_lock(&fixture.mutex);
+    while (fixture.arrivals < worker_count) pthread_cond_wait(&fixture.condition, &fixture.mutex);
+    fixture.start = 1;
+    pthread_cond_broadcast(&fixture.condition);
+    pthread_mutex_unlock(&fixture.mutex);
+    uint64_t checksum = 0;
+    for (unsigned i = 0; i < worker_count; ++i) {
+        void* result = NULL;
+        if (pthread_join(threads[i], &result) || result != &workers[i] || workers[i].error) return 2;
+        checksum ^= workers[i].checksum;
+    }
+    if (pthread_key_delete(fixture.key) || pthread_cond_destroy(&fixture.condition) ||
+        pthread_mutex_destroy(&fixture.mutex)) return 3;
+    if (fixture.counter != worker_count * worker_rounds * atomic_rounds) return 4;
+    return checksum == expected ? 0 : 5;
+}
+
+enum { relay_count = 12, relay_rounds = 48 };
+struct RelayFixture {
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    int descriptors[relay_count][2];
+    unsigned turn;
+};
+struct RelayArgument {
+    struct RelayFixture* fixture;
+    unsigned index;
+};
+
+static void* RelayThread(void* opaque) {
+    struct RelayArgument* arg = opaque;
+    struct RelayFixture* test = arg->fixture;
+    const unsigned next = (arg->index + 1) % relay_count;
+    for (unsigned round = 0; round < relay_rounds; ++round) {
+        pthread_mutex_lock(&test->mutex);
+        while (test->turn != arg->index) pthread_cond_wait(&test->condition, &test->mutex);
+        pthread_mutex_unlock(&test->mutex);
+
+        unsigned* token = malloc(sizeof(*token));
+        if (!token || read(test->descriptors[arg->index][0], token, sizeof(*token)) != sizeof(*token))
+            return (void*)1;
+        if (*token != relay_count * round + arg->index) return (void*)2;
+        ++*token;
+        if (write(test->descriptors[next][1], token, sizeof(*token)) != sizeof(*token)) return (void*)3;
+        free(token);
+
+        pthread_mutex_lock(&test->mutex);
+        test->turn = next;
+        pthread_cond_broadcast(&test->condition);
+        pthread_mutex_unlock(&test->mutex);
+    }
+    return NULL;
+}
+
+int wa_native_workers_relay(void) {
+    struct RelayFixture fixture = {.mutex = PTHREAD_MUTEX_INITIALIZER, .condition = PTHREAD_COND_INITIALIZER};
+    struct RelayArgument args[relay_count];
+    pthread_t threads[relay_count];
+    for (unsigned i = 0; i < relay_count; ++i)
+        if (pipe(fixture.descriptors[i])) return 1;
+    for (unsigned i = 0; i < relay_count; ++i) {
+        args[i] = (struct RelayArgument){&fixture, i};
+        if (pthread_create(&threads[i], NULL, RelayThread, &args[i])) return 2;
+    }
+    unsigned token = 0;
+    if (write(fixture.descriptors[0][1], &token, sizeof(token)) != sizeof(token)) return 3;
+    for (unsigned i = 0; i < relay_count; ++i) {
+        void* result;
+        if (pthread_join(threads[i], &result) || result) return 4;
+    }
+    if (read(fixture.descriptors[0][0], &token, sizeof(token)) != sizeof(token)) return 5;
+    for (unsigned i = 0; i < relay_count; ++i) {
+        close(fixture.descriptors[i][0]);
+        close(fixture.descriptors[i][1]);
+    }
+    return token != relay_count * relay_rounds || pthread_cond_destroy(&fixture.condition) ||
+        pthread_mutex_destroy(&fixture.mutex) ? 6 : 0;
+}
+
+static pthread_once_t nested_once = PTHREAD_ONCE_INIT;
+static int nested_started[2], nested_resume[2], nested_result;
+static uint64_t (*nested_foreground)(uint64_t);
+
+static int CompareInt(const void* a, const void* b) {
+    return *(const int*)a - *(const int*)b;
+}
+
+static int CompareNested(const void* a, const void* b) {
+    const int keys[] = {1, 2, 3, 4};
+    const int* key = bsearch(a, keys, 4, sizeof(keys[0]), CompareInt);
+    return key ? CompareInt(key, b) : 0;
+}
+
+static void InitializeNested(void) {
+    unsigned token = 7;
+    errno = EDOM;
+    if (write(nested_started[1], &token, sizeof(token)) != sizeof(token) ||
+        read(nested_resume[0], &token, sizeof(token)) != sizeof(token) ||
+        token != 11 || nested_foreground(token) != (token ^ 0x4827) || errno != EDOM) {
+        nested_result = 1;
+        return;
+    }
+    int keys[] = {4, 1, 3, 2};
+    qsort(keys, 4, sizeof(keys[0]), CompareNested);
+    for (int i = 0; i < 4; ++i)
+        if (keys[i] != i + 1) nested_result = 2;
+}
+
+static void* NestedOnceThread(void* ignored) {
+    (void)ignored;
+    return (void*)(uintptr_t)pthread_once(&nested_once, InitializeNested);
+}
+
+int wa_native_workers_nested(uint64_t (*callback)(uint64_t)) {
+    nested_foreground = callback;
+    if (pipe(nested_started) || pipe(nested_resume)) return 1;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, NestedOnceThread, NULL)) return 2;
+    unsigned token;
+    if (read(nested_started[0], &token, sizeof(token)) != sizeof(token) || token != 7) return 3;
+    token = 11;
+    if (write(nested_resume[1], &token, sizeof(token)) != sizeof(token)) return 4;
+    void* result;
+    if (pthread_join(thread, &result) || result || pthread_once(&nested_once, InitializeNested)) return 5;
+    for (unsigned i = 0; i < 2; ++i) {
+        close(nested_started[i]);
+        close(nested_resume[i]);
+    }
+    return nested_result;
+}
+
+struct ResidencyFixture {
+    uint64_t (*foreground)(uint64_t);
+    int (*on_pool)(void);
+};
+
+static void* ResidencyThread(void* arg) {
+    const struct ResidencyFixture* fixture = arg;
+    if (!fixture->on_pool()) return (void*)1;
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        for (uint64_t call = 0; call < 6; ++call) {
+            if (fixture->foreground(call) != (call ^ 0x4827) || fixture->on_pool() != (call < 2))
+                return (void*)2;
+        }
+        const struct timespec brief_wait = {.tv_nsec = 1000000};
+        if (nanosleep(&brief_wait, NULL) || fixture->on_pool()) return (void*)3;
+        if (phase == 0) {
+            if (!wa_native_worker_compute(0x913, 1 << 22) || !fixture->on_pool()) return (void*)4;
+        }
+    }
+    const struct timespec idle = {.tv_sec = 2};
+    if (nanosleep(&idle, NULL) || fixture->on_pool()) return (void*)5;
+    const struct timespec quiet = {.tv_sec = 2, .tv_nsec = 100000000};
+    if (nanosleep(&quiet, NULL) || !fixture->on_pool()) return (void*)6;
+    return NULL;
+}
+
+int wa_native_workers_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
+    struct ResidencyFixture fixture = {foreground, on_pool};
+    pthread_t thread;
+    void* result = NULL;
+    if (pthread_create(&thread, NULL, ResidencyThread, &fixture) || pthread_join(thread, &result)) return 7;
+    return (int)(uintptr_t)result;
 }
 #endif
 

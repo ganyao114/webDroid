@@ -167,13 +167,18 @@ public final class HybridActivity extends Activity {
     }
 
     private void compute(int input) {
-        byte[] scratch = new byte[]{2, 4, 6};
+        byte[] scratch = new byte[16 * 1024];
+        scratch[0] = 2;
+        scratch[1] = 4;
+        scratch[2] = 6;
+        scratch[scratch.length - 1] = 31;
         ByteBuffer view = bytes.duplicate();
         view.position(1);
         ByteBuffer slice = view.slice();
         check(HybridBridge.run(this, input, scratch, slice) == 37, "Guest to Java to guest");
         check(callbacks == input + 1 && nativeVisits == callbacks && histogram == input + 16, "Callback state");
-        check(scratch[0] == 6 && scratch[1] == 4 && scratch[2] == 9, "JNI array release modes");
+        check(scratch[0] == 6 && scratch[1] == 4 && scratch[2] == 9
+                && scratch[scratch.length - 1] == 31, "JNI array release modes");
         check(nativeChecksum == 4294967297L + input * 37, "Native checksum");
         check(nativeScore == 19.25 + input * 2, "Native double");
         check(bytes.get(0) == 0x48 && bytes.get(1) == 0x59 && bytes.get(2) == (byte) (0x80 + input),

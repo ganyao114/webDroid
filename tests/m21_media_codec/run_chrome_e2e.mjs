@@ -11,7 +11,9 @@ const { values } = parseArgs({ options: {
   'wasm-build': { type: 'string' }, chrome: { type: 'string' }, headed: { type: 'boolean' }, case: { type: 'string' },
 } });
 const build = resolve(values['wasm-build'] ?? join(WORKTREE, 'build-wasm'));
-const root = await mkdtemp(join(build, 'm21-browser-'));
+const output = resolve(process.env.WA_REPORT_DIR ?? build);
+await mkdir(output, { recursive: true });
+const root = await mkdtemp(join(output, 'm21-browser-'));
 const system = join(build, 'runtime/android_system');
 const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc'];
 assert(values.case === undefined || cases.includes(values.case));
@@ -126,7 +128,7 @@ try {
     await click(stop.x, stop.y);
     await waitFor('stop and release', ({ labels }) => labels?.some(({ text }) => text === 'Playback stopped'));
     await evaluate('globalThis.mediaTest.close()');
-    await writeFile(join(build, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
+    await writeFile(join(output, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
     console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, decoderTrace: Object.fromEntries(trace),
       ...done.stats }));
   }

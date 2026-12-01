@@ -376,7 +376,7 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
       }
     }
     const auto network_signal = ObserveBrowserNetwork();
-    const auto native_wakeup = RunReadyNativeThreads();
+    const auto native_wakeup = RunReadyNativeThreads(NativeWorkerMode::ManagedWait);
     if (!monitor.monitor_depth || HoldsMonitor(monitor)) break;
     const auto next = NextThreadWakeup();
     if (!next && !native_wakeup)
@@ -656,7 +656,7 @@ bool Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
   monitor_wait = &wait;
   while (!wait.ready && Clock::now() < deadline) {
     const auto network_signal = ObserveBrowserNetwork();
-    const auto native_wakeup = RunReadyNativeThreads();
+    const auto native_wakeup = RunReadyNativeThreads(NativeWorkerMode::ManagedWait);
     if (wait.ready) break;
     const auto next = NextThreadWakeup();
     if (!next && !native_wakeup && !timeout)
@@ -881,7 +881,7 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
 }
 
 std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThreads(
-    std::chrono::milliseconds budget, bool allow_callbacks) {
+    NativeWorkerMode mode, std::chrono::milliseconds budget, bool allow_callbacks) {
   if (!guest_native) return std::nullopt;
 #ifdef __EMSCRIPTEN__
   if (options.browser_worker_scheduling && allow_callbacks &&
@@ -894,7 +894,7 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThre
     if (worker_wake_order != wakes) return std::chrono::steady_clock::now();
   }
 #endif
-  return RunNativeWorkers(budget, allow_callbacks, NativeWorkerMode::All);
+  return RunNativeWorkers(budget, allow_callbacks, mode);
 }
 
 std::optional<std::chrono::steady_clock::time_point> Runtime::RunNativeWorkers(
@@ -1521,7 +1521,7 @@ bool Vm::MainDispatchReady() const {
                    (!wait->monitor || !wait->monitor->monitor_depth));
 }
 std::optional<std::chrono::steady_clock::time_point> Vm::PumpNativeWorkers(std::chrono::milliseconds budget) {
-  return runtime_->RunReadyNativeThreads(budget);
+  return runtime_->RunReadyNativeThreads(NativeWorkerMode::All, budget);
 }
 bool Vm::PumpNativeDeadlineWorkers(std::chrono::milliseconds budget) {
   return runtime_->guest_native &&

@@ -30,9 +30,10 @@ bool IsGlobalLocale(GuestMemory mem, uint64_t locale) {
 }
 
 bool Utf8(wa_dbt& dbt, uint64_t locale = 0) {
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     const GuestMemory mem(dbt.mmu, dbt.arch);
     if (!locale)
-        locale = dbt.running->locale;
+        locale = CurrentThread(dbt)->locale;
     if (locale && !IsGlobalLocale(mem, locale))
         return mem.Read<uint32_t>(locale);
     return dbt.bionic->setlocale && mem.String(dbt.bionic->setlocale) == "C.UTF-8";
@@ -65,6 +66,7 @@ std::optional<bool> LocaleName(std::string_view name) {
 }
 
 void SetLocale(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     if (ctx.args[0] > 12) {
         SetErrno(*ctx.dbt, GuestErrno(EINVAL));
         return;
@@ -84,6 +86,7 @@ void SetLocale(wa_host_call_ctx_t& ctx) {
 }
 
 void NewLocale(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
     if (!ctx.args[1] || (ctx.args[0] & ~UINT64_C(0x1fbf))) {
@@ -111,13 +114,15 @@ void NewLocale(wa_host_call_ctx_t& ctx) {
 }
 
 void FreeLocale(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     if (ctx.dbt->bionic->locales.erase(ctx.args[0]))
         FreeGuest(*ctx.dbt, ctx.args[0]);
 }
 
 void UseLocale(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     const GuestMemory mem(ctx);
-    auto& current = ctx.dbt->running->locale;
+    auto& current = CurrentThread(*ctx.dbt)->locale;
     if (ctx.args[0] && !IsGlobalLocale(mem, ctx.args[0]) &&
         !ctx.dbt->bionic->locales.contains(ctx.args[0])) {
         SetErrno(*ctx.dbt, GuestErrno(EINVAL));
@@ -129,6 +134,7 @@ void UseLocale(wa_host_call_ctx_t& ctx) {
 }
 
 void LocaleConv(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& dbt = *ctx.dbt;
     auto& address = dbt.bionic->localeconv;
     const GuestMemory mem(ctx);
@@ -257,7 +263,7 @@ template <Mb op> void MbToWide(wa_host_call_ctx_t& ctx) {
     const auto src = ctx.args[op == Mb::Length ? 0 : 1];
     const auto size = ctx.args[op == Mb::Length ? 1 : 2];
     const auto state_address = op == Mb::Legacy ? 0 : ctx.args[op == Mb::Length ? 2 : 3];
-    auto& fallback = ctx.dbt->running->mbstate;
+    auto& fallback = CurrentThread(*ctx.dbt)->mbstate;
     auto state = state_address ? mem.Read<uint32_t>(state_address) : fallback;
     const auto decoded = src ? Decode(mem, src, size, state, Utf8(*ctx.dbt)) : Decoded{0, 0};
     if (!src)
@@ -296,7 +302,7 @@ template <bool ToWide, bool Bounded> void ConvertString(wa_host_call_ctx_t& ctx)
     const auto capacity_arg = args.Next(), state_address = args.Next();
     const auto capacity = output ? capacity_arg : UINT64_MAX;
     const auto source = mem.ReadWord(source_pointer);
-    auto& fallback = ctx.dbt->running->mbstate;
+    auto& fallback = CurrentThread(*ctx.dbt)->mbstate;
     auto state = state_address ? mem.Read<uint32_t>(state_address) : fallback;
     const auto utf8 = Utf8(*ctx.dbt);
     uint64_t in = 0, out = 0;

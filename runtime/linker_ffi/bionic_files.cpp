@@ -1,4 +1,5 @@
 #include "bionic_internal.h"
+#include "native_workers.h"
 #include "elf_image.h"
 #include "softmmu_internal.h"
 
@@ -171,7 +172,7 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
 int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
                    size_t count, bool write, int64_t offset) {
     if (!descriptor) return WA_ERR_BADF;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     if (offset >= 0) return fd::transfer(descriptor, data, count, write, offset, true);
     const auto host = fd::posix_fd(descriptor);
     for (;;) {
@@ -198,7 +199,7 @@ int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
 }
 
 fd::DescriptorPtr TransferDescriptor(wa_dbt& dbt, int32_t number) {
-    const auto& thread = *dbt.running;
+    const auto& thread = *CurrentThread(dbt);
     if (thread.fd_wait && (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::EventRead ||
                            thread.wait.kind == WaitKind::EventWrite)) return thread.fd_wait;
     return fd::get(dbt.bionic->fds.get(), number);
@@ -1250,7 +1251,7 @@ struct SignalMask {
     GuestThread& thread;
     uint64_t previous;
     SignalMask(wa_host_call_ctx_t& ctx, uint64_t address, bool full = false)
-        : thread(*ctx.dbt->running), previous(thread.signal_mask) {
+        : thread(*CurrentThread(*ctx.dbt)), previous(thread.signal_mask) {
         constexpr uint64_t unblocked = (uint64_t{1} << 8) | (uint64_t{1} << 18); // SIGKILL, SIGSTOP.
         if (address) {
             const GuestMemory mem(ctx);
@@ -1262,7 +1263,7 @@ struct SignalMask {
 
 void EpollWaitNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto maximum = static_cast<int32_t>(ctx.args[2]);
     if (maximum <= 0 || maximum > INT32_MAX / int32_t(sizeof(wa_epoll_event_t)))
         return KernelResult(ctx, WA_ERR_INVALID);
@@ -1276,10 +1277,12 @@ void EpollWaitNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
         capacity = std::max<size_t>(1, std::min<size_t>(maximum, poller->epoll->watches.size()));
     }
 #ifdef __EMSCRIPTEN__
-    // Leave room for a guest scheduling turn between socket callback batches.
-    // Libkern retains the remaining ready watches for the next epoll_wait.
+    // A browser reactor processes the returned callbacks serially even when
+    // its guest thread runs on the pool. Bound the batch so a posted local
+    // wake can get a turn between socket callbacks.
     constexpr size_t kBrowserCallbackBatch = 4;
-    if (dbt.bionic->browser_network) capacity = std::min(capacity, kBrowserCallbackBatch);
+    if (dbt.bionic->browser_network)
+        capacity = std::min(capacity, kBrowserCallbackBatch);
 #endif
     std::vector<wa_epoll_event_t> output(capacity);
     const auto deadline = IoDeadline(timeout, thread);
@@ -1295,12 +1298,17 @@ void EpollWaitNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
 #endif
     for (;;) {
 #ifdef __EMSCRIPTEN__
-        if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
+        if (dbt.bionic->browser_network && !CurrentNativeWorker(dbt)) PumpBrowserSocketReadiness();
 #endif
         const auto epoch = poller->epoch.load();
         int64_t next = -1;
 #ifdef __EMSCRIPTEN__
-        const bool local_handoff = prefer_local && thread.notification_deadline != kNoDeadline &&
+        if (prefer_local && dbt.native_workers)
+            thread.epoll_local_epoch = poller->local_epoch.load(std::memory_order_acquire);
+        // Pool workers can run both kinds of callbacks. Give local posts the
+        // first slots without suppressing readable sockets for the whole turn.
+        const bool local_handoff = prefer_local && !dbt.native_workers &&
+                                   thread.notification_deadline != kNoDeadline &&
                                    thread.notification_deadline > Clock::now();
 #else
         constexpr bool local_handoff = false;
@@ -1322,7 +1330,7 @@ void EpollWaitNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
         }
     }
 } catch (const std::bad_alloc&) {
-    FinishFdWait(*ctx.dbt->running);
+    FinishFdWait(*CurrentThread(*ctx.dbt));
     KernelResult(ctx, WA_ERR_NOMEM);
 }
 
@@ -1351,13 +1359,13 @@ void PollNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
         fds[i] = {mem.Read<int32_t>(address), mem.Read<uint16_t>(address + 4), 0};
     }
     auto& dbt = *ctx.dbt;
-    const auto result = PollFds(dbt, fds, IoDeadline(timeout, *dbt.running));
+    const auto result = PollFds(dbt, fds, IoDeadline(timeout, *CurrentThread(dbt)));
     if (result >= 0) {
         for (size_t i = 0; i < fds.size(); ++i) mem.Write<uint16_t>(ctx.args[0] + i * 8 + 6, fds[i].revents);
     }
     KernelResult(ctx, result);
 } catch (const std::bad_alloc&) {
-    FinishFdWait(*ctx.dbt->running);
+    FinishFdWait(*CurrentThread(*ctx.dbt));
     KernelResult(ctx, WA_ERR_NOMEM);
 }
 
@@ -1428,7 +1436,7 @@ void Select(wa_host_call_ctx_t& ctx) try {
     const auto time = timeout ? ReadDuration(mem, timeout, !Pselect, Time64) : std::optional<int64_t>{-1};
     if (!time) return KernelResult(ctx, WA_ERR_INVALID);
     auto& dbt = *ctx.dbt;
-    const auto deadline = IoDeadline(*time, *dbt.running);
+    const auto deadline = IoDeadline(*time, *CurrentThread(dbt));
     const auto result = PollFds(dbt, descriptors, deadline);
     if (result < 0) return KernelResult(ctx, result);
     for (auto& set : bits) std::ranges::fill(set, 0);
@@ -1452,7 +1460,7 @@ void Select(wa_host_call_ctx_t& ctx) try {
         }
     }
 } catch (const std::bad_alloc&) {
-    FinishFdWait(*ctx.dbt->running);
+    FinishFdWait(*CurrentThread(*ctx.dbt));
     KernelResult(ctx, WA_ERR_NOMEM);
 }
 
@@ -1788,6 +1796,23 @@ bool HandleFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
         } else {
             for (size_t i = 0; i < call.argc; ++i) ctx.args[i] = arguments.Next();
         }
+#ifdef __EMSCRIPTEN__
+        if (auto* worker = CurrentNativeWorker(*ctx.dbt)) {
+            auto* table = ctx.dbt->bionic->fds.get();
+            const auto backed = [table](uint64_t fd) { return fd::posix_fd(fd::get(table, fd)); };
+            bool needs_platform = number == call.arm64 && number == 56;
+            if ((number >= 63 && number <= 68) || number == 57 || number == 29 ||
+                (number == 25 && FcntlUsesPlatform(ctx.args[1])))
+                needs_platform = backed(ctx.args[0]);
+            if (number == 24) needs_platform = ctx.args[0] != ctx.args[1] && backed(ctx.args[1]);
+            if (needs_platform) {
+                auto& thread = *CurrentThread(worker->pool.dbt);
+                thread.defer_handoff = false;
+                thread.handoff_symbol = "platform-fd:syscall(" + std::to_string(number) + ')';
+                throw GuestFault{kThreadForeground};
+            }
+        }
+#endif
         call.operation(ctx);
         return true;
     }

@@ -133,7 +133,7 @@ export class ForegroundWorkerApk {
   #receive({ type, state, snapshot, labels, size, inputRead, layout, inputModal, overlays, message }, canvas) {
     if (type === 'error') this.options.onError(new Error(message));
     if (type !== 'frame') return;
-    this.#state = { ...this.#state, ...snapshot, ...state, surfaceWidth: size.width, surfaceHeight: size.height };
+    this.#state = { ...this.#state, ...snapshot, ...state, inputModal, surfaceWidth: size.width, surfaceHeight: size.height };
     if (labels) this.#labels = labels;
     if (size.width !== this.#size.width || size.height !== this.#size.height)
       centerForegroundSurface(this.#host, this.options.viewport(), size);

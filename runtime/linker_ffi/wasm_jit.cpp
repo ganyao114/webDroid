@@ -53,6 +53,7 @@ int32_t CallWasmNumericLambda(wa_guest_arch_t arch, void* state, uint32_t opcode
 #ifdef __EMSCRIPTEN__
 #include "bionic_internal.h"
 #include "boot_profile.h"
+#include "native_workers.h"
 #include "runtime/arch/x86/cpu.h"
 #include "runtime/arch/x86/vector_crypto.h"
 #include "runtime/exit.h"
@@ -62,6 +63,7 @@ int32_t CallWasmNumericLambda(wa_guest_arch_t arch, void* state, uint32_t opcode
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <shared_mutex>
 #include <string_view>
 #include <utility>
 #include <emscripten.h>
@@ -116,11 +118,21 @@ extern "C" EMSCRIPTEN_KEEPALIVE JitHostResult wa_dbt_jit_fast_host(GuestCpu* cpu
     if (arm32) pc = static_cast<uint32_t>(pc);
     const auto offset = pc - WA_HOST_STUB_BASE;
     const auto slot = offset / WA_HOST_STUB_STRIDE;
-    if (offset % WA_HOST_STUB_STRIDE || slot >= dbt.hosts.size() ||
-        !dbt.hosts[slot].fast || dbt.running->jump_buffer || dbt.running->jump_value)
+    if (offset % WA_HOST_STUB_STRIDE || CurrentThread(dbt)->jump_buffer || CurrentThread(dbt)->jump_value)
         return JitHostResult::Slow;
-
-    const auto& symbol = dbt.hosts[slot];
+    FastHostFn fast = nullptr;
+    void* user = nullptr;
+    std::string_view name;
+    {
+        std::shared_lock lock(dbt.hosts_mutex);
+        if (slot >= dbt.hosts.size() || !dbt.hosts[slot].fast) return JitHostResult::Slow;
+        if (dbt.native_workers && dbt.hosts[slot].name == "ALooper_pollOnce") return JitHostResult::Slow;
+        const auto& symbol = dbt.hosts[slot];
+        if (CurrentNativeWorker(dbt) && !symbol.builtin) return JitHostResult::Slow;
+        fast = symbol.fast;
+        user = symbol.user;
+        name = symbol.name;
+    }
     std::array<uint64_t, 4> arm32_args;
     if (arm32)
         std::copy_n(cpu->arm32.r, arm32_args.size(), arm32_args.begin());
@@ -129,15 +141,15 @@ extern "C" EMSCRIPTEN_KEEPALIVE JitHostResult wa_dbt_jit_fast_host(GuestCpu* cpu
         .memory = active.memory,
         .tlb = active.tlb,
         .args = arm32 ? arm32_args.data() : cpu->arm64.gprs,
-        .user = symbol.user,
+        .user = user,
         .fp_arg = arm32 ? nullptr : cpu->arm64.q[0],
         .fp_arg2 = arm32 ? nullptr : cpu->arm64.q[1],
     };
-    BootProfile::HostCall profile(symbol.name);
+    BootProfile::HostCall profile(name);
     profile.counted = false;
-    if (!symbol.fast(call)) return JitHostResult::Slow;
+    if (!fast(call)) return JitHostResult::Slow;
     profile.counted = true;
-    ++dbt.stats.host_calls;
+    ++Counters(dbt).stats.host_calls;
     if (arm32)
         SetJitHostReturn<true>(*cpu, call.result);
     else {
@@ -304,6 +316,7 @@ EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code
         const table = cache.table;
         if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
         cache.table.set(slot, run);
+        if (Module['waDbtNativeBuses']?.has(owner)) cache.compiledModule = module;
         return 1;
     } catch {
         return 0;
@@ -321,11 +334,45 @@ EM_JS(int, InstallJitUnit, (const wa_dbt* owner, unsigned slot, const uint8_t* b
         const table = cache.table;
         if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
         table.set(slot, instance.exports.run);
-        if (persist) cache.compiledModule = module;
+        if (persist || Module['waDbtNativeBuses']?.has(owner)) cache.compiledModule = module;
         return 1;
     } catch {
         return 0;
     }
+});
+
+EM_JS(int, InstallSharedJitUnit, (const wa_dbt* owner, unsigned slot, uint64_t generation, uint64_t pc), {
+    const bus = Module['waDbtNativeBuses']?.get(owner);
+    const unit = bus?.units.get(pc);
+    if (!unit || unit.generation !== generation) return 0;
+    try {
+        const { table, svm } = Module['waDbtJit'].get(owner);
+        const { run } = new WebAssembly.Instance(unit.module, { svm }).exports;
+        if (slot >= table.length) table.grow(Math.max(table.length, slot + 1 - table.length));
+        table.set(slot, run);
+        bus.units.delete(pc);
+        return 1;
+    } catch {
+        return 0;
+    }
+});
+
+EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc), {
+    const bus = Module['waDbtNativeBuses']?.get(owner);
+    const module = Module['waDbtJit'].get(owner).compiledModule;
+    if (!bus || !module) return;
+    if (bus.ownerThread) {
+        for (const port of bus.ports) port.postMessage([{ generation, pc, module }]);
+        return;
+    }
+    const pending = bus.pending ||= [];
+    pending.push({ generation, pc, module });
+    if (pending.length === 1) queueMicrotask(() => {
+        if (Module['waDbtNativeBuses']?.get(owner) === bus) {
+            for (const port of bus.ports) port.postMessage(pending);
+        }
+        bus.pending = [];
+    });
 });
 
 EM_JS(void, StoreCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code_hash,
@@ -374,7 +421,7 @@ void Transfer(GuestCpu& cpu, uint64_t address, std::span<uint8_t> read,
     const bool writing = !write.empty();
     const auto size = writing ? write.size() : read.size();
     const auto permission = writing ? WA_PROT_WRITE : WA_PROT_READ;
-    auto& stats = active.dbt.stats;
+    auto& stats = Counters(active.dbt).stats;
     auto* profile = BootProfile::active;
     if (writing) {
         ++stats.iotlb_slow_writes;
@@ -507,7 +554,7 @@ EMSCRIPTEN_KEEPALIVE uint64_t wa_dbt_jit_helper(GuestCpu* cpu, uint32_t id, uint
         uint64_t value = 0;
         const FastHostCall host{active.dbt, active.memory, active.tlb, nullptr};
         const auto status = access.call(access.context, host, static_cast<uint32_t>(c), d, e, value);
-        if (status != WA_OK) RecordFault(*cpu, status, active.dbt.last_fault_address, NativeExit::MemoryFault);
+        if (status != WA_OK) RecordFault(*cpu, status, Counters(active.dbt).last_fault_address, NativeExit::MemoryFault);
         return value;
     }
     const uint64_t words[]{a, b, c, d, e, f, g, h};
@@ -620,7 +667,7 @@ void WasmJit::WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_
     if (tlb_) memory.FillIotlb(*tlb_, address, size, WA_PROT_READ | WA_PROT_WRITE);
 }
 
-bool WasmJit::Prepare(uint64_t pc) {
+bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
     if (Ready(pc)) return true;
     auto bucket = Bucket(pc);
     auto entry = std::ranges::find(bucket, pc, &Heat::pc);
@@ -655,6 +702,32 @@ bool WasmJit::Prepare(uint64_t pc) {
             slot = cache_->next;
             return true;
         };
+        auto* pool = dbt_.native_workers.get();
+        if (shared_only && !pool) return false;
+        if (pool) {
+            if (select_slot() && InstallSharedJitUnit(&dbt_, slot, code_generation_, pc)) {
+                FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
+                ++cache_->next;
+                ++Counters(dbt_).jit_units_installed;
+                *entry = {};
+                return true;
+            }
+            if (shared_only) {
+                // A foreground burst can reuse a pool worker's translation.
+                // If it has not arrived, let this entry warm up before retrying.
+                entry->hits = 0;
+                return false;
+            }
+            if (!pool->ClaimJit(pc, code_generation_)) return false;
+        }
+        struct Compilation {
+            NativeWorkers* pool;
+            uint64_t pc, generation;
+            bool& installed;
+            ~Compilation() {
+                if (pool) pool->FinishJit(pc, generation, installed);
+            }
+        } claim{pool, pc, code_generation_, installed};
         const auto capabilities = JitCacheCapabilities();
         const bool can_store = capabilities & 2;
         const auto generation = can_store ? softmmu::CpuAccess(dbt_.mmu).CodeGeneration() : 0;
@@ -676,8 +749,9 @@ bool WasmJit::Prepare(uint64_t pc) {
             if (installed) {
                 FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
                 ++cache_->next;
-                ++dbt_.jit_units_installed;
+                ++Counters(dbt_).jit_units_installed;
                 *entry = {};
+                if (pool) PublishSharedJitUnit(&dbt_, code_generation_, pc);
                 if (persist) StoreCachedJitUnit(&dbt_, pc, hash, bytes.data(), bytes.size());
             }
         }
@@ -693,7 +767,7 @@ bool WasmJit::Prepare(uint64_t pc) {
         stats.wasm_units_compiled += installed && !bytes.empty();
         if (installed) stats.wasm_bytes_emitted += bytes.size();
     };
-    record(dbt_.stats);
+    record(Counters(dbt_).stats);
     if (profile) {
         record(profile->dbt_stats);
         profile->dbt_stats.jit_emit_ms += Milliseconds(emit_time).count();
@@ -719,8 +793,8 @@ JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::
     cpu.jit_fast_calls = 0;
     cpu.jit_inline_host_calls = 0;
     auto* profile = BootProfile::active;
-    cpu.jit_ctype = ((profile && profile->collect_hotspots) ||
-                     dbt_.running->jump_buffer || dbt_.running->jump_value ||
+    cpu.jit_ctype = (CurrentNativeWorker(dbt_) || (profile && profile->collect_hotspots) ||
+                     wa::dbt::CurrentThread(dbt_)->jump_buffer || wa::dbt::CurrentThread(dbt_)->jump_value ||
                      (caller_wait && caller_wait->ready)) ? nullptr : &dbt_.inline_ctype;
     cpu.run = {
         .l1_offset = reinterpret_cast<uintptr_t>(cache_->entries.data()),
@@ -745,9 +819,9 @@ JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::
 
     const auto elapsed = sample ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0;
     const auto estimated = elapsed * kSamplePeriod;
-    dbt_.stats.jit_entries += cpu.run.dispatches;
-    dbt_.stats.jit_exec_ms += estimated;
-    dbt_.stats.host_calls += cpu.jit_inline_host_calls;
+    Counters(dbt_).stats.jit_entries += cpu.run.dispatches;
+    Counters(dbt_).stats.jit_exec_ms += estimated;
+    Counters(dbt_).stats.host_calls += cpu.jit_inline_host_calls;
     if (profile) {
         auto& stats = profile->dbt_stats;
         stats.jit_entries += cpu.run.dispatches;

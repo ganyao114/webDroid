@@ -56,12 +56,15 @@ bool TestFirstReactorWait() {
     reactor.fd_epoch = reactor.fd_wait->epoch.load();
     reactor.wait = {WaitKind::Epoll, reinterpret_cast<uintptr_t>(reactor.fd_wait.get())};
     playback.audio_queue_worker = true;
-    dbt->running = &reactor;
-    NoteWorkerWake(*dbt, playback);
-    NoteWorkerWake(*dbt, relay);
-    dbt->running = &relay;
-    NoteWorkerWake(*dbt, producer);
-    dbt->running = &state.main;
+    {
+        ScopedCurrentThread current(*dbt, reactor);
+        NoteWorkerWake(*dbt, playback);
+        NoteWorkerWake(*dbt, relay);
+    }
+    {
+        ScopedCurrentThread current(*dbt, relay);
+        NoteWorkerWake(*dbt, producer);
+    }
 
     // The reactor has already posted work and parked when the first waiter
     // arrives. There is no producer history for this condition yet.

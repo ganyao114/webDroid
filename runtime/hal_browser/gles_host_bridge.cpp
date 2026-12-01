@@ -505,7 +505,7 @@ template<bool Indexed> void gl_get_string(GuestCall& call) {
 }
 
 void gl_get_error(GuestCall& call) {
-    auto& error = call.context().dbt->running->gl_error;
+    auto& error = wa::dbt::CurrentThread(*call.context().dbt)->gl_error;
     call.result(error ? std::exchange(error, 0) : glGetError());
 }
 
@@ -967,7 +967,7 @@ int32_t call_current_gl_context(wa_host_call_ctx_t* context, void* user) {
     const auto& binding = *static_cast<const Binding*>(user);
     if (wa::gfx::has_current_surface()) return binding.function(context, nullptr);
     const std::string_view name(binding.name);
-    auto& error = context->dbt->running->gl_error;
+    auto& error = wa::dbt::CurrentThread(*context->dbt)->gl_error;
     if (name == "glGetError") {
         context->ret0 = std::exchange(error, 0);
     } else {

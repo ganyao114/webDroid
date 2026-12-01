@@ -18,7 +18,7 @@ void KernelResult(wa_host_call_ctx_t& ctx, int64_t result) {
 }
 
 uint64_t ErrnoAddress(wa_dbt& dbt) {
-    auto& address = dbt.running->errno_address;
+    auto& address = CurrentThread(dbt)->errno_address;
     if (!address) {
         address = AllocateGuest(dbt, sizeof(int32_t));
         if (!address)

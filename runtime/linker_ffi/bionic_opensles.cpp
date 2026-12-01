@@ -105,6 +105,7 @@ struct Object {
 };
 
 struct OpenSl {
+    wa::FutexMutex mutex;
     explicit OpenSl(wa_dbt& dbt) : dbt(dbt), memory(dbt.mmu, dbt.arch) {}
 
     wa_dbt& dbt;
@@ -159,7 +160,7 @@ struct OpenSl {
     }
 };
 
-std::mutex owners_mutex;
+wa::FutexMutex owners_mutex;
 std::map<BionicState*, std::unique_ptr<OpenSl>> owners;
 
 Result CreateEngine(wa_host_call_ctx_t& ctx, OpenSl& sl) {
@@ -256,10 +257,13 @@ void StartQueueWorker(OpenSl& sl, uint64_t object) {
             throw;
         }
     }
-    const auto id = dbt.bionic->next_thread++;
-    auto [it, inserted] = dbt.bionic->threads.try_emplace(id);
-    if (!inserted) throw GuestFault{WA_ERR_BUSY};
-    auto& thread = it->second;
+    uint64_t id;
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        id = dbt.bionic->next_thread++;
+    }
+    std::map<uint64_t, GuestThread> pending;
+    auto& thread = pending.try_emplace(id).first->second;
     thread.id = id;
     thread.name = "OpenSL ES";
 #ifdef __EMSCRIPTEN__
@@ -271,9 +275,9 @@ void StartQueueWorker(OpenSl& sl, uint64_t object) {
         CheckGuest(StartThread(dbt, thread, sl.runner, sl.WorkerArg(object)));
     } catch (...) {
         ReleaseThread(dbt, thread);
-        dbt.bionic->threads.erase(it);
         throw;
     }
+    PublishThread(dbt, pending.extract(id));
 }
 
 int32_t NextBuffer(wa_host_call_ctx_t* ctx, void* data) {
@@ -284,8 +288,9 @@ int32_t NextBuffer(wa_host_call_ctx_t* ctx, void* data) {
     const auto address = arg - kInterfaces * mem.width();
     try {
         // A parked host call restarts at the same PC. Acknowledge the previous wake first.
-        if (dbt.running->wait.kind == WaitKind::Io) Park(dbt, WaitKind::Io, arg);
+        if (CurrentThread(dbt)->wait.kind == WaitKind::Io) Park(dbt, WaitKind::Io, arg);
         while (true) {
+            std::unique_lock lock(sl.mutex);
             const auto found = sl.objects.find(address);
             if (found == sl.objects.end()) break;
             auto& object = found->second;
@@ -326,10 +331,12 @@ int32_t NextBuffer(wa_host_call_ctx_t* ctx, void* data) {
                 // at its playback deadline, or recheck the ring if it is full.
                 const auto delay = end ? ceil<Clock::duration>(duration<double>(
                     double(end - position) / player.stream.Rate())) : milliseconds(2);
-                Park(dbt, WaitKind::Io, arg, Clock::now() + delay);
+                ArmWait(dbt, WaitKind::Io, arg, Clock::now() + delay);
             } else {
-                Park(dbt, WaitKind::Io, arg);
+                ArmWait(dbt, WaitKind::Io, arg);
             }
+            lock.unlock();
+            Park(dbt, WaitKind::Io, arg);
         }
         ctx->ret0 = 0;
         return WA_OK;
@@ -344,6 +351,7 @@ using Entry = wa_host_symbol_fn;
 template <Interface Type, Handler Function>
 int32_t Method(wa_host_call_ctx_t* ctx, void* data) {
     auto& sl = *static_cast<OpenSl*>(data);
+    std::lock_guard lock(sl.mutex);
     const auto address = ctx->args[0] - Index(Type) * sl.memory.width();
     const auto found = sl.objects.find(address);
     ctx->ret0 = Invalid;
@@ -361,7 +369,9 @@ int32_t Method(wa_host_call_ctx_t* ctx, void* data) {
 
 int32_t CreateEngineEntry(wa_host_call_ctx_t* ctx, void* data) {
     try {
-        ctx->ret0 = CreateEngine(*ctx, *static_cast<OpenSl*>(data));
+        auto& sl = *static_cast<OpenSl*>(data);
+        std::lock_guard lock(sl.mutex);
+        ctx->ret0 = CreateEngine(*ctx, sl);
     } catch (const GuestFault& fault) {
         ctx->ret0 = fault.status == WA_ERR_NOMEM ? NoMemory : Invalid;
     } catch (const std::bad_alloc&) {
@@ -602,7 +612,12 @@ void RegisterOpenSl(wa_dbt& dbt) {
     sl->next_buffer_stub = RegisterEntry(*sl, "OpenSL.nextBuffer", NextBuffer);
     sl->pump = std::make_shared<audio::WorkerPump>([&dbt, owner = sl.get()](bool track_playing) {
         std::lock_guard lock(dbt.mutex);
-        return (track_playing || !owner->objects.empty()) && RunReadyWorker(dbt);
+        bool audio_active;
+        {
+            std::lock_guard audio_lock(owner->mutex);
+            audio_active = !owner->objects.empty();
+        }
+        return (track_playing || audio_active) && RunReadyWorker(dbt);
     });
     audio::RegisterWorkerPump(sl->pump);
     std::lock_guard lock(owners_mutex);

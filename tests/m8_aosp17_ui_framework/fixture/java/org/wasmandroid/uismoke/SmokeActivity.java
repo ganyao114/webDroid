@@ -1285,6 +1285,14 @@ public final class SmokeActivity extends Activity {
         iterator.remove();
         return keys.size() == 1 && keys.contains("two") ? 1 : 0;
     }
+    public static int verifyConcurrentMapKeys() {
+        var map = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+        map.put("before", 1);
+        var keys = map.keys();
+        map.put("after", 2);
+        return keys.hasMoreElements() && keys.nextElement().equals("before")
+                && !keys.hasMoreElements() ? 1 : 0;
+    }
     public static int verifyCopiesList() {
         var copies = Collections.nCopies(Integer.MAX_VALUE, "same");
         if (copies.size() != Integer.MAX_VALUE || !copies.get(Integer.MAX_VALUE - 1).equals("same")) return 0;

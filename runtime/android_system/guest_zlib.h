@@ -1,7 +1,9 @@
 #pragma once
 
+#include "kernel_internal.h"
 #include "wasmandroid/softmmu_linker.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <zlib.h>
@@ -27,14 +29,20 @@ class GuestZlib {
         GzipOpen, GzipClose, GzipEof, GzipGets, GzipPuts, GzipRewind
     };
     template<Operation op> static int32_t Dispatch(wa_host_call_ctx_t* ctx, void* user);
-    template<bool encode> int Initialize(wa_host_call_ctx_t& ctx, bool default_window);
-    int Process(wa_host_call_ctx_t& ctx, bool encode);
-    int Reset(wa_host_call_ctx_t& ctx, Operation op);
-    int End(wa_host_call_ctx_t& ctx, bool encode);
+    struct Streams {
+        template<bool encode> int Initialize(wa_host_call_ctx_t& ctx, bool default_window);
+        int Process(wa_host_call_ctx_t& ctx, bool encode);
+        int Reset(wa_host_call_ctx_t& ctx, Operation op);
+        int End(wa_host_call_ctx_t& ctx, bool encode);
+
+        wa::FutexMutex mutex;
+        std::map<uint64_t, Stream> streams;
+    };
     void Gzip(wa_host_call_ctx_t& ctx, Operation op);
 
-    std::map<uint64_t, Stream> streams_;
+    std::array<Streams, 16> streams_;
     std::map<uint64_t, std::unique_ptr<gzFile_s, decltype(&gzclose)>> gzip_files_;
+    wa::FutexMutex crc_mutex_;
     uint64_t crc_table_ = 0;
 };
 

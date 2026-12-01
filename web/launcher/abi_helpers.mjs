@@ -61,7 +61,7 @@ function blobReader(blob) {
   } };
 }
 
-function createSeekableApkFile(module, path, { size, read }) {
+function createSeekableApkFile(module, path, { size, read, workerReadable }) {
   if (!Number.isSafeInteger(size) || size <= 0 || typeof read !== 'function')
     throw new TypeError('Expected a nonempty seekable APK');
   const { FS } = module;
@@ -89,6 +89,7 @@ function createSeekableApkFile(module, path, { size, read }) {
   // to the host reader. Only ziparchive's directory and requested assets are mapped.
   const node = FS.create(path, 0o444);
   node.usedBytes = size;
+  node.waNativeApk = workerReadable === true;
   node.stream_ops = {
     llseek: node.stream_ops.llseek,
     read: (_, buffer, offset, length, position) => readRange(buffer, offset, length, position),

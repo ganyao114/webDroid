@@ -31,40 +31,55 @@ void LogWrite(wa_host_call_ctx_t& ctx) {
 }
 
 void EabiAtExit(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->exit_handlers.push_back({ctx.args[1], ctx.args[0], ctx.args[2]});
 }
 
 template <int Operation> void Guard(wa_host_call_ctx_t& ctx) {
+    auto& dbt = *ctx.dbt;
+    auto& caller = *CurrentThread(dbt);
     const GuestMemory memory(ctx);
-    auto& owners = ctx.dbt->bionic->once_owners;
+    auto& owners = dbt.bionic->once_owners;
     const auto address = ctx.args[0];
     if constexpr (Operation == 0) {
-        while (!(memory.Read<uint8_t>(address) & 1)) {
-            const auto owner = owners.find(address);
-            if (owner == owners.end()) {
-                ctx.dbt->running->wait = {};
-                owners.emplace(address, ctx.dbt->running->id);
-                ctx.ret0 = 1;
-                return;
+        for (;;) {
+            {
+                std::lock_guard lock(dbt.runtime_meta_mutex);
+                if (memory.Read<uint8_t>(address) & 1) {
+                    caller.wait = {};
+                    return;
+                }
+                const auto [owner, inserted] = owners.try_emplace(address, caller.id);
+                if (inserted) {
+                    caller.wait = {};
+                    ctx.ret0 = 1;
+                    return;
+                }
+                if (owner->second == caller.id) throw GuestFault{WA_ERR_BUSY};
+                ArmWait(dbt, WaitKind::Guard, address);
             }
-            if (owner->second == ctx.dbt->running->id || Park(*ctx.dbt, WaitKind::Guard, address))
-                throw GuestFault{WA_ERR_BUSY};
+            if (Park(dbt, WaitKind::Guard, address)) throw GuestFault{WA_ERR_BUSY};
         }
-        ctx.dbt->running->wait = {};
     } else {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
         memory.Write<uint8_t>(address, Operation == 1);
         owners.erase(address);
-        Wake(*ctx.dbt, WaitKind::Guard, address);
+        Wake(dbt, WaitKind::Guard, address);
     }
 }
 
 void Abort(wa_host_call_ctx_t& ctx) {
-    if (!ctx.dbt->bionic->abort_message.empty())
-        std::fprintf(stderr, "Guest abort: %s\n", ctx.dbt->bionic->abort_message.c_str());
+    std::string message;
+    {
+        std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
+        message = ctx.dbt->bionic->abort_message;
+    }
+    if (!message.empty()) std::fprintf(stderr, "Guest abort: %s\n", message.c_str());
     throw GuestFault{WA_ERR_FAULT};
 }
 
 void AbortMessage(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->bionic->abort_message = GuestMemory(ctx).String(ctx.args[0], 4096, true);
 }
 
@@ -73,7 +88,10 @@ void LogAssert(wa_host_call_ctx_t& ctx) {
     const auto tag = ctx.args[1] ? mem.String(ctx.args[1], 255, true) : "Android";
     const auto message = ctx.args[2] ? FormatGuest(ctx, ctx.args[2], 3, std::nullopt, 4095) :
         ctx.args[0] ? "Assertion failed: " + mem.String(ctx.args[0], 4095, true) : "Assertion failed";
-    ctx.dbt->bionic->abort_message = '[' + tag + "] " + message;
+    {
+        std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
+        ctx.dbt->bionic->abort_message = '[' + tag + "] " + message;
+    }
     Abort(ctx);
 }
 
@@ -108,6 +126,7 @@ uint64_t PropertyHandle(wa_dbt& dbt, std::string_view name) {
     if (!Property(dbt, name)) return 0;
     // The prop_info identity is stable for the lifetime of this guest process.
     const auto handle = InternString(dbt, name);
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     dbt.bionic->property_handles.try_emplace(handle, GuestProperty{.name = std::string(name)});
     return handle;
 }
@@ -136,6 +155,7 @@ void PropertyForeach(wa_host_call_ctx_t& ctx) {
 
 void PropertyRead(wa_host_call_ctx_t& ctx) {
     const auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     const auto entry = dbt.bionic->property_handles.find(ctx.args[0]);
     if (entry == dbt.bionic->property_handles.end()) return Fail(ctx, EINVAL);
     const std::string_view name = entry->second.name;
@@ -148,13 +168,18 @@ void PropertyRead(wa_host_call_ctx_t& ctx) {
 
 void PropertyReadCallback(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    const auto entry = dbt.bionic->property_handles.find(ctx.args[0]);
-    if (entry == dbt.bionic->property_handles.end() || !ctx.args[1]) throw GuestFault{WA_ERR_FAULT};
-    auto& property = entry->second;
-    const auto value = Property(dbt, property.name).value_or("");
-    if (property.value != value) {
-        property.value = value;
-        property.serial += 2;
+    GuestProperty property;
+    {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
+        const auto entry = dbt.bionic->property_handles.find(ctx.args[0]);
+        if (entry == dbt.bionic->property_handles.end() || !ctx.args[1]) throw GuestFault{WA_ERR_FAULT};
+        auto& stored = entry->second;
+        const auto value = Property(dbt, stored.name).value_or("");
+        if (stored.value != value) {
+            stored.value = value;
+            stored.serial += 2;
+        }
+        property = stored;
     }
     const GuestMemory mem(ctx);
     GuestBuffer name(dbt, property.name.size() + 1);
@@ -195,6 +220,7 @@ uint64_t CopyString(wa_dbt& dbt, std::string_view text) {
 }
 
 uint64_t InternString(wa_dbt& dbt, std::string_view text) {
+    std::lock_guard lock(dbt.bionic->strings_mutex);
     auto& strings = dbt.bionic->strings;
     const auto found = strings.find(text);
     if (found != strings.end())

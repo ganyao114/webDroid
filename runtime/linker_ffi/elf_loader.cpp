@@ -2,6 +2,8 @@
 #include "boot_profile.h"
 #include "elf_image.h"
 
+#include <shared_mutex>
+
 #include "softmmu_internal.h"
 
 #include <algorithm>
@@ -323,7 +325,10 @@ template <typename Word> class Loader {
         if (status != WA_OK)
             return status;
         const auto mapped_base = image.base;
-        dbt->images.reserve(dbt->images.size() + 1);
+        {
+            std::lock_guard lock(dbt->images_rwlock);
+            dbt->images.reserve(dbt->images.size() + 1);
+        }
         status = mappings.Map(file_id, file.read_ahead);
         if (status == WA_OK) status = Relocate();
         if (status == WA_OK && !image.tls_initial.empty())
@@ -341,8 +346,11 @@ template <typename Word> class Loader {
             const auto headers = FileBytes(phoff, image.phnum * sizeof(Program), program_headers);
             CheckGuest(wa_softmmu_write(dbt->mmu, image.phdr, headers.data(), headers.size()));
         }
-        dbt->images.push_back(std::move(image));
-        ++dbt->image_loads;
+        {
+            std::lock_guard lock(dbt->images_rwlock);
+            dbt->images.push_back(std::move(image));
+            ++dbt->image_loads;
+        }
         struct Rollback {
             wa_dbt& dbt;
             uint64_t base, before, end;
@@ -350,15 +358,28 @@ template <typename Word> class Loader {
             ~Rollback() {
                 if (committed) return;
                 HideElf(dbt, base);
+                std::lock_guard lock(dbt.runtime_meta_mutex);
                 std::erase_if(dbt.exit_handlers, [&](const auto& handler) {
                     return (handler.function >= before && handler.function < end) ||
                         (handler.dso >= before && handler.dso < end);
                 });
             }
         } rollback{*dbt, mapped_base, bias, bias + segments.back().vaddr + segments.back().memsz};
-        InitializeThreadTls(*dbt, dbt->bionic->main, dbt->images.back());
-        for (auto& [id, thread] : dbt->bionic->threads)
-            InitializeThreadTls(*dbt, thread, dbt->images.back());
+        {
+            std::lock_guard lock(dbt->images_rwlock);
+            const auto& added = dbt->images.back();
+            if (added.tls_id) {
+                std::vector<GuestThread*> threads;
+                {
+                    std::lock_guard scheduler_lock(dbt->scheduler_mutex);
+                    for (auto& [id, thread] : dbt->bionic->threads)
+                        if (thread.thread_pointer) threads.push_back(&thread);
+                }
+                // Thread teardown clears its TLS allocation under images_rwlock.
+                InitializeThreadTls(*dbt, dbt->bionic->main, added);
+                for (auto* thread : threads) InitializeThreadTls(*dbt, *thread, added);
+            }
+        }
         status = RunInitializers(name);
         if (status != WA_OK) return status;
         rollback.committed = true;
@@ -946,12 +967,12 @@ template <typename Word> class Loader {
             return WA_ERR_INVALID;
         if (!init && !length) return WA_OK;
         const BootProfile::LibraryCall profile(name, &BootProfile::Library::constructors,
-                                               dbt->stats.insns_executed);
+                                               Counters(*dbt).stats.insns_executed);
 
         if (init) {
             const auto status = CallInitializer(*dbt, bias + init);
             if (status != WA_OK) {
-                if (error) *error = "DT_INIT stopped at guest PC " + std::to_string(dbt->last_pc);
+                if (error) *error = "DT_INIT stopped at guest PC " + std::to_string(Counters(*dbt).last_pc);
                 return status;
             }
         }
@@ -965,7 +986,7 @@ template <typename Word> class Loader {
                 continue;
             status = CallInitializer(*dbt, address);
             if (status != WA_OK) {
-                if (error) *error = ".init_array stopped at guest PC " + std::to_string(dbt->last_pc);
+                if (error) *error = ".init_array stopped at guest PC " + std::to_string(Counters(*dbt).last_pc);
                 return status;
             }
         }
@@ -1034,6 +1055,7 @@ int32_t wa::dbt::LoadElf(wa_dbt& dbt, uint32_t file_id, const ElfFile& file, uin
 }
 
 void wa::dbt::HideElf(wa_dbt& dbt, uint64_t base) {
+    std::lock_guard lock(dbt.images_rwlock);
     std::erase_if(dbt.images, [&](const auto& image) {
         if (image.base != base) return false;
         ++dbt.image_unloads;
@@ -1044,6 +1066,7 @@ void wa::dbt::HideElf(wa_dbt& dbt, uint64_t base) {
 }
 
 uint64_t wa::dbt::FindElfSymbol(const wa_dbt& dbt, uint64_t base, std::string_view name) {
+    std::shared_lock lock(dbt.images_rwlock);
     for (const auto& image : dbt.images) {
         if (base && image.base != base) continue;
         if (const auto it = image.exports.find(name); it != image.exports.end()) return it->second;
@@ -1052,6 +1075,7 @@ uint64_t wa::dbt::FindElfSymbol(const wa_dbt& dbt, uint64_t base, std::string_vi
 }
 
 uint64_t wa::dbt::FindElfSymbolInScope(const wa_dbt& dbt, uint64_t base, std::string_view name) {
+    std::shared_lock lock(dbt.images_rwlock);
     for (const auto& image : dbt.images) {
         if (image.base != base) continue;
         if (const auto found = image.exports.find(name); found != image.exports.end()) return found->second;

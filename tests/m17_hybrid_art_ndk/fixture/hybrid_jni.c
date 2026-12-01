@@ -362,6 +362,8 @@ static jboolean post_surface(JNIEnv* env, jclass unused, jobject surface, jboole
     ARect dirty = {0, 0, 3, 2};
     const int format = rgb565 ? WINDOW_FORMAT_RGB_565 : WINDOW_FORMAT_RGBA_8888;
     jboolean ok = valid && ANativeWindow_getWidth(window) == 3 && ANativeWindow_getHeight(window) == 2 &&
+        ANativeWindow_setBuffersGeometry(window, 4, 3, format) == 0 &&
+        ANativeWindow_getWidth(window) == 4 && ANativeWindow_getHeight(window) == 3 &&
         abi->perform(window, 0, 0x33) == 0 && ANativeWindow_setBuffersGeometry(window, 3, 2, format) == 0 &&
         ANativeWindow_getFormat(window) == format &&
         ANativeWindow_lock(window, &buffer, &dirty) == 0;

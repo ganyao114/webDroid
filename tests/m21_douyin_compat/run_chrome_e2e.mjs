@@ -12,16 +12,28 @@ import { defaultWasmBuild, douyinPage, stageM9Browser } from '../m9_launcher3_ch
 const { values } = parseArgs({ options: {
   help: { type: 'boolean', short: 'h' }, 'wasm-build': { type: 'string' }, 'host-build': { type: 'string' },
   chrome: { type: 'string' }, headed: { type: 'boolean' }, timeout: { type: 'string' },
+  perf: { type: 'boolean' }, 'cpu-profile': { type: 'string' }, 'chrome-trace': { type: 'string' },
   'screenshot-dir': { type: 'string' }, width: { type: 'string' }, height: { type: 'string' },
 } });
 
 const rateSettingsBudget = 45_000;
-const minVideoUploadsPerSecond = 18;
-const minAudioFramesPerSecond = 30_000;
+const minVideoUploadsPerSecond = 22;
+const minAudioFramesPerSecond = 45_600;
+const maxAudioUnderrunFrames = 480;
 const privacyTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
 const networkErrors = new Set(['网络错误', '当前无网络，请检查后重试', '网络不稳定']);
 const newDecoderTrace = () => ({ videoToolbox: 0, ffmpeg: 0 });
 const playbackMarkPrefix = 'douyin-playback-sample-';
+
+function tracedDecoder({ name, cat, args }) {
+  if (cat !== 'media') return;
+  if (name === 'FFmpegVideoDecoder' ||
+      typeof args?.decoder === 'string' && args.decoder.startsWith('FFmpegVideoDecoder (')) return 'ffmpeg';
+  // The GPU output identifies the actual decoder even if selection initially reported "Unknown".
+  if (name === 'MojoVideoDecoderService::OnDecoderOutput' && typeof args?.video_frame === 'string' &&
+      args.video_frame.includes('MacosVideoToolbox') && /\blabel: VideoToolboxVideoDecoder\b/.test(args.video_frame))
+    return 'videoToolbox';
+}
 // An omitted ByteVC1 setting leaves Douyin's default in effect. The media
 // traces below verify which decoder actually played each video.
 const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 &&
@@ -34,6 +46,8 @@ const guestLoginActivity = 'com.ss.android.ugc.aweme.account.business.login.DYLo
 const hasGuestLoginSheet = labels => labels.some(({ text }) => text === '登录后，体验完整功能') ||
   labels.some(({ text }) => text === '一键登录') && labels.some(({ text }) => text === '其他方式登录');
 const hasGuestLogin = ({ labels, stats }) => stats?.activity === guestLoginActivity || hasGuestLoginSheet(labels);
+const hasBlockingPrompt = snapshot => snapshot.stats?.inputModal || hasGuestLogin(snapshot) ||
+  hasUpdateDialog(snapshot.labels) || hasYouthPrompt(snapshot.labels);
 const nativePlaybackLogs = {
   tlsVerifierCalls: /<tls_openssl\.c verify_custom_callbak \d+> try do verify call/g,
   tlsOpenFailures: /<tls_openssl\.c vcn_tls_open \d+> open fail/g,
@@ -76,12 +90,15 @@ async function run() {
   const report = { viewport, errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
     nativePlayback: newNativePlayback(), tlsDiagnostics: [], warmNetworkErrors: [] };
   let warmBoot = false;
-  let server, browser, send, last, stopDecoderTrace, pageReady = false;
+  let server, browser, cdp, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
   let lastPromptTap = -Infinity;
   let guestLoginAttempt;
   const playbackMarks = new Map();
   const videoToolboxFrames = [];
+  const foregroundSessions = new Set();
+  const pthreadSessions = new Set();
+  let decoderTrace;
   const captureError = message => {
     const error = String(message);
     if (!report.errors.includes(error)) report.errors.push(error);
@@ -91,7 +108,7 @@ async function run() {
     await stageM9Browser(stage, { wasmBuild, hostBuild: values['host-build'], includeDouyin: true });
     server = await startServer({ root: stage });
     browser = await launchChrome({ buildDir: wasmBuild, chromePath: values.chrome, headless: !values.headed });
-    const { cdp } = browser;
+    ({ cdp } = browser);
     ({ product: report.chrome } = await cdp.send('Browser.getVersion'));
     assert.match(report.chrome, /^(?:Headless)?Chrome\/158\./);
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -101,13 +118,19 @@ async function run() {
     const observed = new Set([sessionId]);
     const autoAttach = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
       filter: [{ type: 'worker' }] };
-    cdp.on('Target.attachedToTarget', ({ sessionId: child }, parent) => {
+    cdp.on('Target.attachedToTarget', ({ sessionId: child, targetInfo }, parent) => {
       if (!observed.has(parent)) return;
       observed.add(child);
+      if (targetInfo.url.endsWith('/web/launcher/foreground_worker.mjs')) foregroundSessions.add(child);
+      if (/\/build\/android_system(?:_large)?\.mjs$/.test(targetInfo.url)) pthreadSessions.add(child);
       void (async () => {
         await cdp.send('Runtime.enable', {}, child);
         await cdp.send('Target.setAutoAttach', autoAttach, child);
       })().catch(error => captureError(error.message));
+    });
+    cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
+      foregroundSessions.delete(sessionId);
+      pthreadSessions.delete(sessionId);
     });
     cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }, session) => {
       if (observed.has(session)) captureError(exceptionDetails.exception?.description ?? exceptionDetails.text);
@@ -147,38 +170,20 @@ async function run() {
     await send('Target.setAutoAttach', autoAttach);
     await send('Emulation.setDeviceMetricsOverride', { ...viewport, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
-    let decoderTrace;
     cdp.on('Tracing.dataCollected', ({ value }) => {
       if (!decoderTrace) return;
-      for (const { name, cat, ts, args } of value) {
+      for (const event of value) {
+        const { name, cat, ts } = event;
         if (cat === 'blink.user_timing' && name.startsWith(playbackMarkPrefix)) {
           playbackMarks.set(name, ts);
-        } else if (cat === 'media' && (name === 'FFmpegVideoDecoder' ||
-            typeof args?.decoder === 'string' && args.decoder.startsWith('FFmpegVideoDecoder ('))) {
-          ++decoderTrace.ffmpeg;
-        } else if (cat === 'media' && name === 'MojoVideoDecoderService::OnDecoderOutput' &&
-            typeof args?.video_frame === 'string' && args.video_frame.includes('MacosVideoToolbox') &&
-            /\blabel: VideoToolboxVideoDecoder\b/.test(args.video_frame)) {
-          // Chrome may label the first decoder selection "Unknown Video Decoder"
-          // before Mojo has initialized it. The GPU's output identifies the
-          // decoder that actually produced each frame.
-          ++decoderTrace.videoToolbox;
-          if (warmBoot) videoToolboxFrames.push(ts);
+          continue;
         }
+        const decoder = tracedDecoder(event);
+        if (!decoder) continue;
+        ++decoderTrace[decoder];
+        if (warmBoot && decoder === 'videoToolbox') videoToolboxFrames.push(ts);
       }
     });
-    async function startDecoderTrace(trace, categories) {
-      decoderTrace = trace;
-      await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' });
-      stopDecoderTrace = async () => {
-        stopDecoderTrace = undefined;
-        const [, [traceResult]] = await Promise.all([cdp.send('Tracing.end'),
-          once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10_000) })]);
-        decoderTrace = undefined;
-        assert(!traceResult?.dataLossOccurred, 'Chrome dropped media trace events');
-      };
-    }
-
     await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace(), 'media');
     report.cold = await boot('cold');
     const consent = await waitFor('the cold launch privacy consent', ({ labels }) =>
@@ -242,8 +247,7 @@ async function run() {
     }
     await waitFor('returning user recommendation feed', snapshot => {
       assert(!hasPrivacyDialog(snapshot.labels), 'Warm boot requested privacy consent again');
-      return !hasGuestLogin(snapshot) && !hasUpdateDialog(snapshot.labels) && !hasYouthPrompt(snapshot.labels) &&
-        hasRecommendationFeed(snapshot.labels);
+      return !hasBlockingPrompt(snapshot) && hasRecommendationFeed(snapshot.labels);
     }, dismissBlockingDialog);
     // An unmapped key gives the web audio context a trusted gesture without tapping the guest UI.
     await pressKey('F2', 113);
@@ -254,23 +258,34 @@ async function run() {
     const first = await playback('video 1', hardwareEnabled, undefined, async snapshot => {
       const { labels, stats, time } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
+      if (!stats || time - lastRefreshMs < 20_000 || stats.inputEventsProcessed < refreshInput ||
+          stats.decoded > 0 || !hasRecommendationFeed(labels)) return;
       const retry = labels.some(({ text }) => networkErrors.has(text)) &&
         labels.find(({ text }) => text === '重试');
-      if (!retry || time - lastRefreshMs < 20_000 || stats?.inputEventsProcessed < refreshInput ||
-          stats?.decoded > 0 || !hasRecommendationFeed(labels)) return;
+      // A restored feed can stay empty without showing a retry button.
+      const pullToRefresh = !retry && !report.feedPullToRefresh && !stats.configured && !feedAuthor(labels);
+      if (!retry && !pullToRefresh) return;
       lastRefreshMs = time;
-      refreshInput = stats.inputEventsProcessed + 2;
       report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
-      await touch('touchStart', retry);
-      await touch('touchEnd');
+      if (retry) {
+        refreshInput = stats.inputEventsProcessed + 2;
+        await touch('touchStart', retry);
+        await touch('touchEnd');
+      } else {
+        report.feedPullToRefresh = true;
+        refreshInput = stats.inputEventsProcessed + 3;
+        await swipe(.32, .72);
+      }
     });
     report.video1 = first.metrics;
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
+    const swipeStarted = performance.now();
     await swipe(.78, .27);
     const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats }) =>
       stats.inputEventsProcessed >= inputBeforeSwipe + 3 && stats.configured >= 2 &&
       feedAuthor(labels) !== first.author);
     report.video2 = second.metrics;
+    report.video2TransitionMs = performance.now() - swipeStarted;
     report.lastMetrics = metrics(last.stats);
     report.swipeInputEvents = last.stats.inputEventsProcessed - inputBeforeSwipe;
     report.swipeRgbDifference = rgbDifference(first.pixels, second.pixels);
@@ -278,7 +293,9 @@ async function run() {
     await stopDecoderTrace();
     report.video1DecoderTrace = tracePlayback(first);
     report.video2DecoderTrace = tracePlayback(second);
+    if (values.perf) await measureWarmPlayback();
     await evaluate('douyinTest.app.close()');
+    report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
     assert.equal(candidate.storage, 'keva', 'Cold boot did not persist the decoder settings in Keva');
     assert.equal(report.warmRateSettings?.storage, 'keva', 'Warm boot did not restore the decoder settings from Keva');
@@ -296,12 +313,28 @@ async function run() {
     assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= rateSettingsBudget,
       'Douyin did not save its rate settings within 45 seconds of the consent tap');
     assert.deepEqual(report.errors, []);
-    report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
+    if (values.perf) {
+      const perf = report.performance;
+      assert(perf.decoderTrace.videoToolbox > 0 && perf.decoderTrace.ffmpeg === 0,
+        'The 15-second interval did not use VideoToolbox exclusively');
+      assert(perf.foregroundCpuPercent < 55, `Foreground utilization was ${perf.foregroundCpuPercent}%`);
+      assert(perf.tickP95Ms < 10, `tickAsync p95 was ${perf.tickP95Ms} ms`);
+      assert(perf.workers.length === 4 && perf.workers.every(worker => worker.instructions > 0),
+        'All four workers must execute native instructions during the interval');
+      assert.equal(perf.peakExecuting, 4, 'The four native workers did not execute concurrently');
+      assert(perf.offloadedInstructionShare > .25, 'Native instruction offload was at most 25%');
+      assert(perf.videoUploadsPerSecond >= minVideoUploadsPerSecond, 'Warm performance video upload rate was low');
+      assert(perf.audioFramesPerSecond >= minAudioFramesPerSecond, 'Warm performance PCM frame rate was low');
+      assert(perf.audioUnderrunFrames <= maxAudioUnderrunFrames, 'Warm performance audio underruns exceeded 10 ms');
+    }
     console.log(JSON.stringify({ ...report, ok: true }, null, 2));
   } catch (error) {
     const failure = { error: error.message, lastPhase: last?.phase, lastActivity: last?.stats?.activity,
       lastLabels: last?.labels.map(label => label.text), lastMetrics: last?.stats && metrics(last.stats) };
     await stopDecoderTrace?.().catch(traceError => { report.decoderTraceError = traceError.message; });
+    if (values.perf && warmBoot && !report.performance && (last?.stats?.videoUploads || last?.stats?.bitmap_uploads)) {
+      await measureWarmPlayback().catch(perfError => { report.performanceError = perfError.message; });
+    }
     if (report.cold && !report.warm && report.errors.length === 0 &&
         (!last?.url || new URL(last.url).searchParams.get('boot') !== 'warm')) {
       try {
@@ -318,6 +351,84 @@ async function run() {
     if (pageReady) await evaluate('globalThis.douyinTest?.app?.close()').catch(() => {});
     await browser?.close();
     await server?.close();
+  }
+
+  async function startDecoderTrace(trace, categories) {
+    decoderTrace = trace;
+    await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' });
+    stopDecoderTrace = async () => {
+      stopDecoderTrace = undefined;
+      await endTrace();
+      decoderTrace = undefined;
+    };
+  }
+
+  async function endTrace() {
+    const [, [result]] = await Promise.all([cdp.send('Tracing.end'),
+      once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(45_000) })]);
+    assert(!result?.dataLossOccurred, 'Chrome dropped trace events');
+    return result;
+  }
+
+  async function readPerformanceTrace(stream) {
+    const events = [];
+    const decoder = new TextDecoder();
+    let header = '';
+    let started = false;
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    let fragments = [];
+    try {
+      for (;;) {
+        const page = await cdp.send('IO.read', { handle: stream, size: 1024 * 1024 });
+        let data = page.base64Encoded ?
+          decoder.decode(Buffer.from(page.data, 'base64'), { stream: !page.eof }) : page.data;
+        if (!started) {
+          header += data;
+          const match = /"traceEvents"\s*:\s*\[/.exec(header);
+          if (!match) {
+            assert(!page.eof, 'Chrome omitted the trace events');
+            continue;
+          }
+          data = header.slice(match.index + match[0].length);
+          header = '';
+          started = true;
+        }
+        let start = 0;
+        for (let i = 0; i < data.length; ++i) {
+          const character = data[i];
+          if (!depth) {
+            if (character === ']') return events;
+            if (character === '{') {
+              start = i;
+              depth = 1;
+            }
+          } else if (quoted) {
+            if (escaped) escaped = false;
+            else if (character === '\\') escaped = true;
+            else if (character === '"') quoted = false;
+          } else if (character === '"') {
+            quoted = true;
+          } else if (character === '{') {
+            ++depth;
+          } else if (character === '}' && !--depth) {
+            fragments.push(data.slice(start, i + 1));
+            const event = fragments.join('');
+            fragments = [];
+            if (event.includes('RunTask') || event.includes('WA playback ') ||
+                event.includes('WA foreground ') || event.includes('WA native pthread ') ||
+                event.includes('MojoVideoDecoderService::OnDecoderOutput') || event.includes('FFmpegVideoDecoder')) {
+              events.push(JSON.parse(event));
+            }
+          }
+        }
+        if (depth) fragments.push(data.slice(start));
+        assert(!page.eof, 'Chrome truncated the trace events');
+      }
+    } finally {
+      await cdp.send('IO.close', { handle: stream });
+    }
   }
 
   async function evaluate(expression) {
@@ -454,8 +565,16 @@ async function run() {
   }
 
   async function dismissBlockingDialog(snapshot) {
-    if (!hasGuestLogin(snapshot)) return dismissFeedPrompt(snapshot);
     const { stats, time } = snapshot;
+    if (!hasGuestLogin(snapshot)) {
+      if (await dismissFeedPrompt(snapshot)) return true;
+      if (!stats?.inputModal) return false;
+      if (time - lastPromptTap >= 2000) {
+        lastPromptTap = time;
+        await evaluate('douyinTest.app.sendBack()');
+      }
+      return true;
+    }
     if (!stats) return true;
     const activity = stats.activity;
     const previous = guestLoginAttempt?.activity === activity ? guestLoginAttempt : undefined;
@@ -532,8 +651,8 @@ async function run() {
       const { stats, labels } = snapshot;
       assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
       const currentAuthor = feedAuthor(labels);
-      if (!currentAuthor || !stats || !matches(snapshot) || hasGuestLogin(snapshot) || hasUpdateDialog(labels) ||
-          hasYouthPrompt(labels) || !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
+      if (!currentAuthor || !stats || !matches(snapshot) || hasBlockingPrompt(snapshot) ||
+          !hasRecommendationFeed(labels) || labels.some(({ text }) => networkErrors.has(text))) {
         start = undefined;
         return;
       }
@@ -569,7 +688,8 @@ async function run() {
       // The acceptance checks still require the WebCodecs path for both videos.
       const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
       if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5 &&
-          videoUploadsPerSecond >= minVideoUploadsPerSecond && audioFramesPerSecond >= minAudioFramesPerSecond) {
+          videoUploadsPerSecond >= minVideoUploadsPerSecond && audioFramesPerSecond >= minAudioFramesPerSecond &&
+          audioUnderrunFrames <= maxAudioUnderrunFrames) {
         delete report.lastPlaybackInterval;
         return { ...image, startMark: start.mark, mark: snapshot.mark, author, metrics: interval };
       }
@@ -579,6 +699,200 @@ async function run() {
     }, async snapshot => {
       if (!await dismissBlockingDialog(snapshot)) await onPending?.(snapshot);
     }, { budget: hardwareEnabled ? timeout : Math.min(timeout, 60_000), tracePlaybackSamples: true });
+  }
+
+  async function measureWarmPlayback() {
+    const foreground = [...foregroundSessions].at(-1);
+    assert(foreground, 'Missing the foreground worker trace target');
+    const inForeground = async expression => {
+      const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
+        expression, returnByValue: true,
+      }, foreground);
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value;
+    };
+    const sample = mark => evaluate(`(performance.mark(${JSON.stringify(mark)}), {
+      time: performance.now(), stats: douyinTest.app.stats()
+    })`);
+    const profilePath = values['cpu-profile'] && resolve(values['cpu-profile']);
+    const tracePath = values['chrome-trace'] && resolve(values['chrome-trace']);
+    const profiler = (method, params = {}, commandTimeout) =>
+      cdp.send(`Profiler.${method}`, params, foreground, commandTimeout);
+
+    await cdp.send('Tracing.start', {
+      traceConfig: { includedCategories: ['toplevel', 'blink.user_timing', 'media'], excludedCategories: ['*'] },
+      transferMode: 'ReturnAsStream',
+    });
+    const readTrace = stopDecoderTrace = async () => {
+      stopDecoderTrace = undefined;
+      const { stream } = await endTrace();
+      assert(stream, 'Chrome omitted the performance trace stream');
+      return readPerformanceTrace(stream);
+    };
+    await inForeground("performance.mark('WA foreground sample')");
+    await Promise.allSettled([...pthreadSessions].map((session, index) =>
+      cdp.send('Runtime.evaluate', { expression: `performance.mark('WA native pthread ${index}')` }, session)));
+    if (profilePath) {
+      await profiler('enable');
+      await profiler('setSamplingInterval', { interval: 1000 });
+      await profiler('start');
+    }
+    let before, after, startMark, endMark, tlsBefore, tlsAfter, foregroundMeasures, profile;
+    try {
+      for (let attempt = 1; ; ++attempt) {
+        startMark = `WA playback start ${attempt}`;
+        endMark = `WA playback end ${attempt}`;
+        await inForeground('globalThis.waDbtTiming = { ticks: [], pumps: [] };');
+        before = await sample(startMark);
+        tlsBefore = report.warmNativePlayback.tlsOpenFailures;
+        const end = performance.now() + 15_000;
+        let blocked = false;
+        while (performance.now() < end) {
+          await delay(Math.min(500, end - performance.now()));
+          const snapshot = await evaluate(`(() => {
+            const stats = douyinTest.app.stats();
+            return { stats: { inputModal: stats?.inputModal, activity: stats?.activity }, labels: douyinTest.app.labels() };
+          })()`);
+          if (hasBlockingPrompt(snapshot)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          after = await sample(endMark);
+          break;
+        }
+        report.performanceModalInterruptions = (report.performanceModalInterruptions ?? 0) + 1;
+        assert(report.performanceModalInterruptions < 3, 'Prompts repeatedly paused the performance interval');
+        const paused = await waitFor('the playback prompt to close', snapshot =>
+          !hasBlockingPrompt(snapshot) && snapshot.stats, dismissBlockingDialog, { budget: 10_000 });
+        await waitFor('video and audio to resume after the playback prompt', snapshot => {
+          const { stats } = snapshot;
+          return !hasBlockingPrompt(snapshot) && stats?.audio_frames > paused.audio_frames &&
+            (stats.videoUploads > paused.videoUploads || stats.bitmap_uploads > paused.bitmap_uploads);
+        }, dismissBlockingDialog, { budget: 10_000 });
+      }
+      tlsAfter = report.warmNativePlayback.tlsOpenFailures;
+      foregroundMeasures = await inForeground(`(() => {
+        const timing = globalThis.waDbtTiming;
+        globalThis.waDbtTiming = undefined;
+        return timing;
+      })()`);
+    } finally {
+      if (profilePath) {
+        try {
+          ({ profile } = await profiler('stop', {}, 60_000));
+        } finally {
+          await profiler('disable');
+        }
+      }
+    }
+    const { ticks, pumps } = foregroundMeasures;
+    const performanceTrace = await readTrace().catch(error => {
+      report.performanceTraceError = error.message;
+      return [];
+    });
+    if (profile) await writeFile(profilePath, JSON.stringify(profile));
+    if (tracePath) await writeFile(tracePath, JSON.stringify({ traceEvents: performanceTrace }));
+
+    const marker = name => performanceTrace.find(event => event.name === name);
+    const start = marker(startMark)?.ts;
+    const end = marker(endMark)?.ts;
+    const measureThread = worker => {
+      if (!worker || !(start < end)) return {};
+      const tasks = performanceTrace.filter(event => event.pid === worker.pid && event.tid === worker.tid &&
+        event.cat === 'toplevel' && event.ph === 'X' && event.name.endsWith('RunTask') &&
+        event.ts < end && event.ts + event.dur > start).sort((a, b) => a.ts - b.ts || b.dur - a.dur);
+      const cpuTime = tasks.every(task => typeof task.tdur === 'number');
+      let used = 0, cursor = start;
+      for (const task of tasks) {
+        const left = Math.max(cursor, task.ts), right = Math.min(end, task.ts + task.dur);
+        if (right <= left) continue;
+        used += (right - left) * (cpuTime ? task.tdur / task.dur : 1);
+        cursor = right;
+      }
+      return { processId: worker.pid, threadId: worker.tid, taskCount: tasks.length,
+        activeMsPerSecond: used * 1000 / (end - start),
+        measurement: cpuTime && tasks.length ? 'Chrome trace thread duration' : 'Chrome trace task wall duration' };
+    };
+    const foregroundTrace = measureThread(marker('WA foreground sample'));
+    const playbackDecoderTrace = newDecoderTrace();
+    for (const event of performanceTrace) {
+      if (!(event.ts >= start && event.ts < end)) continue;
+      const decoder = tracedDecoder(event);
+      if (decoder) ++playbackDecoderTrace[decoder];
+    }
+    const backgroundPthreads = performanceTrace.filter(event => event.name?.startsWith('WA native pthread '))
+      .map(measureThread);
+    if (!foregroundTrace.taskCount && !report.performanceTraceError)
+      report.performanceTraceError = 'Missing the 15-second foreground CPU trace';
+    ticks.sort((a, b) => a - b);
+    pumps.sort((a, b) => a - b);
+    const quantile = (samples, q) => samples[Math.max(0, Math.ceil(q * samples.length) - 1)];
+    const elapsed = (after.time - before.time) / 1000;
+    const beginning = before.stats.nativePool;
+    const finish = after.stats.nativePool;
+    const workers = finish?.workers?.map((worker, index) => {
+      const previous = beginning?.workers?.[index];
+      return { index, activeMsPerSecond: (worker.activeMs - (previous?.activeMs ?? 0)) / elapsed,
+        instructions: worker.instructions - (previous?.instructions ?? 0),
+        threads: Object.entries(worker.threads).map(([name, activity]) => ({
+          name, activeMs: activity.activeMs - (previous?.threads?.[name]?.activeMs ?? 0),
+          instructions: activity.instructions - (previous?.threads?.[name]?.instructions ?? 0),
+        })).filter(thread => thread.activeMs > 0).sort((a, b) => b.activeMs - a.activeMs) };
+    }) ?? [];
+    const offloaded = workers.reduce((total, worker) => total + worker.instructions, 0);
+    const foregroundInstructions = (finish?.foregroundInstructions ?? 0) - (beginning?.foregroundInstructions ?? 0);
+    report.performance = {
+      elapsed, foregroundCpuPercent: foregroundTrace.taskCount ? foregroundTrace.activeMsPerSecond / 10 : undefined,
+      foregroundCpuMeasurement: foregroundTrace.measurement, foregroundTaskCount: foregroundTrace.taskCount,
+      cpuProfile: profilePath, chromeTrace: tracePath,
+      tickSamples: ticks.length, tickP50Ms: quantile(ticks, .5), tickP95Ms: quantile(ticks, .95),
+      pumpSamples: pumps.length, pumpP95Ms: quantile(pumps, .95), pumpMaxMs: pumps.at(-1),
+      peakExecuting: finish?.peakExecuting, workers, backgroundPthreads, offloadedInstructions: offloaded,
+      offloadedInstructionShare: offloaded / (offloaded + foregroundInstructions),
+      handoffs: Object.entries(finish?.handoffs ?? {}).map(([symbol, count]) => ({
+        symbol, count: count - (beginning?.handoffs?.[symbol] ?? 0),
+      })).filter(entry => entry.count).sort((a, b) => b.count - a.count),
+      videoUploadsPerSecond: (after.stats.videoUploads - before.stats.videoUploads) / elapsed,
+      bitmapUploadsPerSecond: (after.stats.bitmap_uploads - before.stats.bitmap_uploads) / elapsed,
+      audioFramesPerSecond: (after.stats.audio_frames - before.stats.audio_frames) / elapsed,
+      audioUnderrunFrames: after.stats.audio_underrun_frames - before.stats.audio_underrun_frames,
+      tlsErrors: report.tlsDiagnostics.length,
+      warmTlsOpenFailuresDuringMeasurement: tlsAfter - tlsBefore,
+      decoderTrace: playbackDecoderTrace,
+    };
+    for (const worker of workers)
+      worker.instructionShare = worker.instructions / (offloaded + foregroundInstructions);
+    const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    await mkdir(screenshotDir, { recursive: true });
+    report.performance.screenshot = join(screenshotDir, 'p21_douyin_warm_performance.png');
+    await writeFile(report.performance.screenshot, Buffer.from(data, 'base64'));
+
+    const drawer = await waitFor('comments entry', snapshot => {
+      const entry = snapshot.labels.find(({ text, x }) => /评论/.test(text) && x > width * .72);
+      return entry && !hasGuestLogin(snapshot) && entry;
+    }, undefined, { budget: 1500, allowTimeout: true });
+    if (!drawer) {
+      report.performance.comments = 'Entry unavailable';
+      return;
+    }
+    await touch('touchStart', drawer);
+    await touch('touchEnd');
+    const comments = await waitFor('warm comment drawer', snapshot => {
+      if (hasGuestLogin(snapshot)) return 'Login gated';
+      if (snapshot.labels.some(({ text }) => /条评论|说点什么|暂无评论/.test(text))) return 'Opened';
+    }, undefined, { budget: 6000, allowTimeout: true });
+    report.performance.comments = comments ?? 'Drawer did not open';
+    if (comments === 'Opened') {
+      await swipe(.83, .49);
+      await pressKey('Escape', 27);
+      const closed = await waitFor('comment drawer closed', snapshot =>
+        hasRecommendationFeed(snapshot.labels) &&
+        !snapshot.labels.some(({ text }) => /条评论|说点什么|暂无评论/.test(text)),
+      undefined, { budget: 6000, allowTimeout: true });
+      report.performance.comments = closed ? 'Opened, scrolled and closed' : 'Opened and scrolled';
+    }
   }
 
   async function save(number, screenshot) {
@@ -595,7 +909,7 @@ function metrics(stats) {
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
     'javaTier1Attempts', 'javaTier1Compiles', 'javaTier1Calls', 'javaTier1Bytes', 'javaTier1CompileMs',
     'javaTier1ModuleCount',
-    'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions', 'nativeJitUnitsInstalled',
+    'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions', 'nativeJitUnitsInstalled', 'nativePool',
     'surfaceWidth', 'surfaceHeight',
     'backend', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
     'bitmap_uploads', 'errors', 'unsupported', 'input_dropped', 'audio_error',
@@ -606,7 +920,8 @@ function metrics(stats) {
 if (values.help) {
   console.log(`Run the live Douyin 41.3.0 feed in Chrome 158 with WebGPU.
   node run_chrome_e2e.mjs [--wasm-build DIR] [--host-build DIR] [--chrome BIN] [--headed]
-       [--timeout MS] [--screenshot-dir DIR] [--width PX] [--height PX]`);
+       [--timeout MS] [--screenshot-dir DIR] [--width PX] [--height PX]
+       [--perf [--cpu-profile FILE] [--chrome-trace FILE]]`);
 } else {
   await run();
 }

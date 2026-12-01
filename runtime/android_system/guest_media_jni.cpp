@@ -361,7 +361,7 @@ jint FindByName(JNIEnv* env, jclass, jstring name) {
 
 #ifdef __EMSCRIPTEN__
 MediaCodecs::JavaDequeueCapture::JavaDequeueCapture(MediaCodecs* media, wa_dbt_t& dbt)
-    : media_(media), dbt_(dbt), thread_(dbt.running->id) {
+    : media_(media), dbt_(dbt), thread_(dbt::CurrentThread(dbt)->id) {
     if (media_) previous_ = std::exchange(media_->java_dequeue_, this);
 }
 
@@ -371,13 +371,13 @@ MediaCodecs::JavaDequeueCapture::~JavaDequeueCapture() {
 
 void MediaCodecs::JavaDequeueCapture::WaitAfterCall(bool input, int32_t result) const {
     if (result != TryAgain || !handle_ || input != input_ || dbt::Clock::now() >= deadline_) return;
-    auto& wait = dbt_.running->wait;
+    auto& wait = dbt::CurrentThread(dbt_)->wait;
     if (wait.kind == dbt::WaitKind::None) {
         // The delegate has already returned TRY_AGAIN. When input is waiting
         // on an output the player can drain, let its native caller release
         // the mutex before sleeping for more input. Yield once per progress
         // so repeated polls for the same output still park.
-        const bool drain_output = input && dbt_.running->owned_mutexes && media_->DeferInputWaitForOutput(handle_);
+        const bool drain_output = input && dbt::CurrentThread(dbt_)->owned_mutexes && media_->DeferInputWaitForOutput(handle_);
         wait = {.kind = input ? dbt::WaitKind::MediaCodecInput : dbt::WaitKind::MediaCodecOutput,
                 .address = handle_, .deadline = deadline_, .ready = drain_output, .resume_after_call = true};
     }
@@ -385,7 +385,7 @@ void MediaCodecs::JavaDequeueCapture::WaitAfterCall(bool input, int32_t result) 
 
 void MediaCodecs::NoteJavaDequeue(JNIEnv* env, jobject owner, bool input, int64_t timeout_us, int32_t result) {
     auto* capture = java_dequeue_;
-    if (!capture || capture->dbt_.running->id != capture->thread_) return;
+    if (!capture || dbt::CurrentThread(capture->dbt_)->id != capture->thread_) return;
     capture->handle_ = 0;
     if (result != TryAgain || timeout_us <= 0 || env->ExceptionCheck()) return;
     const auto handle = env->GetLongField(owner, ContextField(env, owner));
@@ -401,7 +401,7 @@ void MediaCodecs::WaitForJavaDequeue(wa_dbt_t& dbt, JNIEnv* env, jobject owner,
                                    bool input, int64_t timeout_us, int32_t result) {
     using namespace std::chrono;
     const auto kind = input ? dbt::WaitKind::MediaCodecInput : dbt::WaitKind::MediaCodecOutput;
-    const auto previous = dbt.running->wait;
+    const auto previous = dbt::CurrentThread(dbt)->wait;
     // The scheduler restarts the JNI call when an output or slot is
     // available, or when the original deadline expires.
     if (previous.kind == kind) dbt::Park(dbt, kind, previous.address, previous.deadline);

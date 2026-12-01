@@ -1793,7 +1793,7 @@ const Field& InstallThread(Runtime& vm) {
         }
         // A native callback may supply the runnable this Java thread is waiting for.
         const auto network_signal = vm.ObserveBrowserNetwork();
-        const auto native_wakeup = vm.RunReadyNativeThreads();
+        const auto native_wakeup = vm.RunReadyNativeThreads(NativeWorkerMode::ManagedWait);
         if (std::exchange(active.fields[park_permit.slot], {}).i() || active.fields[interrupted.slot].i()) {
           return Value{};
         }
@@ -1877,7 +1877,7 @@ const Field& InstallThread(Runtime& vm) {
         const auto deadline = start + std::min(delay, Clock::time_point::max() - start);
         while (Clock::now() < deadline) {
           const auto network_signal = vm.ObserveBrowserNetwork();
-          const auto native = vm.RunReadyNativeThreads();
+          const auto native = vm.RunReadyNativeThreads(NativeWorkerMode::ManagedWait);
           if (clear_interrupt(vm, nullptr, {}).i()) vm.Fail("Ljava/lang/InterruptedException;");
           const auto managed = vm.NextThreadWakeup();
           const auto until = std::min({deadline, native.value_or(deadline), managed.value_or(deadline)});
@@ -2557,6 +2557,11 @@ void InstallAndroid(Runtime& vm) {
 }  // namespace
 
 void InstallPlatform(Runtime& vm) {
+  vm.linker.AddBootNative("Landroid/graphics/SurfaceTexture;", "nativeNotifyWindowSize", "(II)V",
+      [](Runtime& runtime, Object* texture, Values args) {
+        if (runtime.guest_native) runtime.guest_native->UpdateNativeWindowSize(texture, args[0].i(), args[1].i());
+        return Value{};
+      });
   vm.linker.AddBootNative("Landroid/os/Looper;", "checkEmbeddedMainDispatch", "()V",
       [](Runtime& runtime, Object*, Values) -> Value {
         if (runtime.foreground_message_deadline && runtime.suspended_main_dispatch && !runtime.active_worker)

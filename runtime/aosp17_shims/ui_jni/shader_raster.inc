@@ -25,6 +25,11 @@ uint32_t SampleBitmap(const BitmapData& bitmap, jint tile_x, jint tile_y, bool f
     const double px = double(x) - 0.5, py = double(y) - 0.5;
     const double left = std::floor(px), top = std::floor(py);
     const double fx = px - left, fy = py - top;
+    if (fx == 0 && fy == 0) {
+        // At a pixel center the other samples have zero weight.
+        const auto color = pixel(left, top);
+        return color >> 24 ? color : 0;
+    }
     const std::array colors{pixel(left, top), pixel(left + 1, top),
                             pixel(left, top + 1), pixel(left + 1, top + 1)};
     const std::array weights{(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};

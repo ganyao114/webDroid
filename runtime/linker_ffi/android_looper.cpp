@@ -1,4 +1,5 @@
 #include "bionic_internal.h"
+#include "native_workers.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -53,14 +54,15 @@ void DrainWake(NativeLooper& looper) {
 
 template <bool Prepare> void ForThread(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto*& active = dbt.running->native_looper;
+    std::lock_guard lock(dbt.runtime_meta_mutex);
+    auto*& active = CurrentThread(dbt)->native_looper;
     if constexpr (Prepare) {
         if (!active) {
             auto looper = std::make_shared<NativeLooper>(dbt);
             looper->wake_fd = wa_kern_fd_table_eventfd(looper->table, 0, WA_O_NONBLOCK | WA_O_CLOEXEC);
             if (looper->wake_fd < 0) return;
             looper->allow_identifiers = (ctx.args[0] & 1) != 0;
-            looper->owner = dbt.running->id;
+            looper->owner = CurrentThread(dbt)->id;
             const auto id = looper->handle.address;
             const auto entry = dbt.bionic->loopers.emplace(id, std::move(looper)).first;
             active = entry->second.get();
@@ -72,6 +74,7 @@ template <bool Prepare> void ForThread(wa_host_call_ctx_t& ctx) {
 enum class Operation { Acquire, Release, Wake, Add, Remove };
 template <Operation op> void Operate(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     auto& loopers = dbt.bionic->loopers;
     const auto found = loopers.find(ctx.args[0]);
     if (found == loopers.end()) {
@@ -103,7 +106,7 @@ template <Operation op> void Operate(wa_host_call_ctx_t& ctx) {
         } else {
             ctx.ret0 = looper.watches.erase(fd);
         }
-        if (ctx.ret0 == 1 && looper.owner != dbt.running->id) Notify(looper);
+        if (ctx.ret0 == 1 && looper.owner != CurrentThread(dbt)->id) Notify(looper);
     }
 }
 
@@ -134,7 +137,8 @@ int PopResponse(NativeLooper& looper, wa_host_call_ctx_t& ctx, int fallback) {
 int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
     using namespace std::chrono;
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
+    std::unique_lock lock(dbt.runtime_meta_mutex);
     if (!looper.responses.empty()) {
         const auto queued = PopResponse(looper, ctx, kWake);
         if (queued >= 0) return queued;
@@ -167,7 +171,9 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
         fds[index + 1] = {fd, events, 0};
         watches[index++] = {fd, 0, watch};
     }
+    lock.unlock();
     const auto result = PollFds(dbt, fds, millis ? thread.io_deadline : Clock::now(), looper.handle.address);
+    lock.lock();
     if (result >= 0) {
         for (size_t i = 0; i < watches.size(); ++i)
             watches[i].events |= FromPoll(fds[i + 1].revents);
@@ -175,6 +181,14 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
             return response.events && response.watch.callback;
         });
         const auto& main = dbt.bionic->main;
+#ifdef __EMSCRIPTEN__
+        if (callback_ready && CurrentNativeWorker(dbt)) {
+            thread.defer_handoff = true;
+            thread.handoff_symbol = "nested-callback:ALooper_pollOnce";
+            throw GuestFault{kThreadForeground};
+        }
+        if (!dbt.native_workers)
+#endif
         if (callback_ready && thread.resumable && &thread != &main) {
             // A reverse call can acquire a lock held by the synchronous
             // caller. Let that caller reach a blocking boundary or return.
@@ -205,7 +219,9 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
         if (current == looper.watches.end() || current->second.serial != watch.serial) continue;
         const uint64_t args[]{uint32_t(response.fd), uint32_t(response.events), watch.data};
         uint64_t keep;
+        lock.unlock();
         CheckGuest(wa_dbt_call(&dbt, watch.callback, args, std::size(args), &keep));
+        lock.lock();
         if (!static_cast<int32_t>(keep)) {
             const auto after = looper.watches.find(response.fd);
             if (after != looper.watches.end() && after->second.serial == watch.serial) looper.watches.erase(after);
@@ -216,7 +232,7 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
 }
 
 void PollLooper(wa_host_call_ctx_t& ctx) {
-    auto* looper = ctx.dbt->running->native_looper;
+    auto* looper = CurrentThread(*ctx.dbt)->native_looper;
     if (!looper) {
         const GuestMemory memory(ctx);
         if (ctx.args[1]) memory.Write<int32_t>(ctx.args[1], 0);
@@ -230,7 +246,7 @@ void PollLooper(wa_host_call_ctx_t& ctx) {
 
 #ifdef __EMSCRIPTEN__
 bool FastPollLooper(FastHostCall& call) {
-    const auto& thread = *call.dbt.running;
+    const auto& thread = *CurrentThread(call.dbt);
     const auto* looper = thread.native_looper;
     if (looper && (static_cast<int32_t>(call.args[0]) || !looper->watches.empty() ||
                    !looper->responses.empty() || looper->wake_pending.load(std::memory_order_acquire) || looper->callback_turn_deferred ||
@@ -253,7 +269,8 @@ bool FastPollLooper(FastHostCall& call) {
 } // namespace
 
 void DropThreadLooper(wa_dbt& dbt) {
-    auto* looper = std::exchange(dbt.running->native_looper, nullptr);
+    std::lock_guard lock(dbt.runtime_meta_mutex);
+    auto* looper = std::exchange(CurrentThread(dbt)->native_looper, nullptr);
     if (!looper) return;
     looper->owner = 0;
     if (!looper->retained) dbt.bionic->loopers.erase(looper->handle.address);
@@ -277,8 +294,9 @@ void RegisterNativeLooper(wa_dbt& dbt) {
 }
 
 void DropDescriptorFromLoopers(wa_dbt& dbt, int descriptor) {
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     for (const auto& [id, looper] : dbt.bionic->loopers) {
-        if (looper->watches.erase(descriptor) && looper->owner != dbt.running->id) Notify(*looper);
+        if (looper->watches.erase(descriptor) && looper->owner != CurrentThread(dbt)->id) Notify(*looper);
     }
 }
 

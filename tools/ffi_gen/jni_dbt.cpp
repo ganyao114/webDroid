@@ -11,15 +11,23 @@ int32_t bind_jni_stubs(wa_dbt_t* dbt, JniCallbacks& callbacks, JniStubPcs& out) 
     try {
         std::lock_guard lock(dbt->mutex);
         struct Rollback {
-            std::vector<wa::dbt::HostSymbol>& hosts;
+            wa_dbt& dbt;
             const size_t original_size;
             bool committed = false;
 
             ~Rollback() {
-                if (!committed)
-                    hosts.resize(original_size);
+                if (committed) return;
+                std::lock_guard lock(dbt.hosts_mutex);
+                while (dbt.hosts.size() > original_size) {
+                    const auto found = dbt.host_slots_by_name.find(dbt.hosts.back().name);
+                    if (found != dbt.host_slots_by_name.end()) {
+                        found->second.pop_back();
+                        if (found->second.empty()) dbt.host_slots_by_name.erase(found);
+                    }
+                    dbt.hosts.pop_back();
+                }
             }
-        } registration{dbt->hosts, dbt->hosts.size()};
+        } registration{*dbt, dbt->hosts.size()};
 
         JniStubPcs pcs{};
         for (size_t slot = kJniFirstFunctionSlot; slot < kJniTableEntries; ++slot) {

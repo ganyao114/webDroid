@@ -1,4 +1,5 @@
 #include "bionic_internal.h"
+#include "native_workers.h"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -58,7 +59,7 @@ Deadline FdDeadline(int64_t ns) {
 
 int ParkFd(wa_dbt& dbt, WaitKind kind, const fd::DescriptorPtr& descriptor, uint32_t epoch,
            Deadline deadline, int64_t next_probe) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     thread.fd_wait = descriptor;
     thread.fd_epoch = epoch;
     thread.fd_probe = FdDeadline(next_probe);
@@ -76,11 +77,11 @@ void FinishFdWait(GuestThread& thread) {
 }
 
 int32_t PollFds(wa_dbt& dbt, std::span<wa_kern_pollfd_t> fds, Deadline deadline, uint64_t key) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto table = dbt.bionic->fds.get();
     for (;;) {
 #ifdef __EMSCRIPTEN__
-        if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
+        if (dbt.bionic->browser_network && !CurrentNativeWorker(dbt)) PumpBrowserSocketReadiness();
 #endif
         const auto observed = fd::table_epoch(table);
         int64_t next = -1;

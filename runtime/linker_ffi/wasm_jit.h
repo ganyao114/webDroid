@@ -92,7 +92,7 @@ class WasmJit {
     ~WasmJit();
 
     bool Observe(uint64_t pc, bool deadline_worker = false, bool reactor_worker = false) noexcept;
-    bool Prepare(uint64_t pc);
+    bool Prepare(uint64_t pc, bool shared_only = false);
     bool Ready(uint64_t pc) const noexcept;
     void WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_t size) noexcept;
     JitRunResult Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::CpuAccess& memory,

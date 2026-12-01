@@ -29,7 +29,7 @@ namespace wa::softmmu {
 
 struct FilePage {
     // Cloned lazy mappings share a single successful read, even across threads.
-    std::mutex mutex;
+    wa::FutexMutex mutex;
     std::shared_ptr<Bytes> data;
     wa_page_read_fn reader = nullptr;
     void* user = nullptr;
@@ -319,7 +319,7 @@ bool ReadAhead(wa_softmmu_t& mmu, const Entry& fault, uint32_t page) try {
     {
         // Clones share each FilePage. Lock pages in the same order in every
         // MMU, and skip pages another clone has already read.
-        std::array<std::unique_lock<std::mutex>, chunk_pages> locks;
+        std::array<std::unique_lock<wa::FutexMutex>, chunk_pages> locks;
         for (auto i = first; i < end; ++i)
             locks[i - chunk] = std::unique_lock(mmu.Find(i)->file->mutex);
         if (file.data) return false;
@@ -516,6 +516,11 @@ int32_t MapAnon(wa_softmmu_t* mmu, uint64_t address, size_t length, uint32_t pro
         entry.state = prot & WA_PROT_WRITE ? WA_PAGE_PRIVATE_RW : WA_PAGE_SHARED_RO;
         return entry;
     }, conflict);
+}
+
+void CopySharedPage(wa_softmmu_t* mmu, PageBytes& out, const PageBytes& in) {
+    std::lock_guard lock(mmu->mutex);
+    out = in;
 }
 
 int32_t SetPageBytes(wa_softmmu_t* mmu, uint64_t address, std::shared_ptr<PageBytes> bytes) {
@@ -817,6 +822,57 @@ Access CpuAccess::Write(uint64_t address, std::span<const uint8_t> bytes) noexce
         writable_page_readable_ = entry->prot & WA_PROT_READ;
     }
     return access;
+}
+
+Access CpuAccess::AtomicBytes(uint64_t address, size_t size, bool write, void* context,
+                              void (*operation)(void*, uint8_t*)) noexcept try {
+    if (address & (size - 1)) return {WA_ERR_FAULT, address};
+    const auto permission = write ? WA_PROT_READ | WA_PROT_WRITE : WA_PROT_READ;
+    if (address >= kAddressLimit) {
+        if (!ValidSparseRange(address, size)) return {WA_ERR_FAULT, address};
+        const auto access = [&](bool writer) -> Access {
+            auto& sparse = mmu_->sparse;
+            if (sparse.FirstFault(address, address + size, permission)) return {WA_ERR_FAULT, address};
+            auto page = sparse.Backing(address);
+            if (!page && write) {
+                if (!writer) return {WA_ERR_AGAIN, address};
+                page = std::make_shared<Bytes>();
+                sparse.resident.emplace(address & ~uint64_t{kPageMask}, page);
+                ++mmu_->stats.private_pages_allocated;
+            }
+            const auto& bytes = page ? *page : kZeroPage;
+            operation(context, const_cast<uint8_t*>(bytes.data()) + (address & kPageMask));
+            return {};
+        };
+        const auto result = access(false);
+        return result.status == WA_ERR_AGAIN ? WithWriter([&] { return access(true); }) : result;
+    }
+    const auto index = static_cast<uint32_t>(address >> WA_PAGE_SHIFT);
+    const auto exchange = [&](Entry* entry, bool writer) -> Access {
+        if (const auto status = Prepare(*mmu_, entry, index, permission, writer); status != WA_OK)
+            return {status, address};
+        if (write && (NeedsPrivatePage(*entry) || (entry->prot & WA_PROT_EXEC)
+#ifdef __EMSCRIPTEN__
+                       || entry->jit_code
+#endif
+                       )) {
+            if (!writer) return {WA_ERR_AGAIN, address};
+            if (NeedsPrivatePage(*entry)) {
+                InstallPrivatePage(*mmu_, *entry, std::make_shared<Bytes>(entry->ReadBytes()));
+                mmu_->Invalidate({index, index + 1});
+            }
+            mmu_->InvalidateCode(*entry);
+        }
+        auto* bytes = const_cast<uint8_t*>(entry->ReadBytes().data()) + (address & kPageMask);
+        operation(context, bytes);
+        return {WA_OK, 0, write && (entry->prot & WA_PROT_EXEC)};
+    };
+    const auto result = exchange(Translate(index), false);
+    return result.status == WA_ERR_AGAIN ? WithWriter([&] {
+        return exchange(mmu_->Find(index), true);
+    }) : result;
+} catch (const std::bad_alloc&) {
+    return {WA_ERR_NOMEM, address};
 }
 
 Access CpuAccess::FutexWord(uint64_t address, const uint32_t*& word) noexcept {

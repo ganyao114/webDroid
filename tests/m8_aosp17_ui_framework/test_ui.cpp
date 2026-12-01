@@ -662,6 +662,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyLegacyTime") == 1, "Android Time round-trips a fixed-offset timestamp");
     Require(ReadInt(vm, "verifyGenericSuperclass") == 1, "Class reflection parses DEX generic superclass signatures");
     Require(ReadInt(vm, "verifyConcurrentKeySet") == 1, "ConcurrentHashMap exposes a mutable backed key set");
+    Require(ReadInt(vm, "verifyConcurrentMapKeys") == 1, "ConcurrentHashMap enumerates keys across updates");
     Require(ReadInt(vm, "verifyCopiesList") == 1, "Collections.nCopies keeps an immutable repeated-value view");
     Require(ReadInt(vm, "verifyArrayBackedListType") == 1, "Array views and immutable lists have distinct runtime types");
     Require(ReadInt(vm, "verifyPriorityQueue") == 1, "PriorityQueue grows while preserving comparator order");

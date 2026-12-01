@@ -67,6 +67,34 @@ test('reading a failed stream after SO_ERROR still reports the transport error',
   }
 });
 
+test('a browser network wait also wakes for a foreground handoff', async () => {
+  const bridge = createNetBridge({ url: 'ws://localhost/ws-net', worker: { postMessage() {}, terminate() {} } });
+  const foreground = new Int32Array(new SharedArrayBuffer(8));
+  const index = 1;
+  try {
+    const net = bridge.clientSignal();
+    const handoff = Atomics.load(foreground, index);
+    const wait = bridge.waitForClientSignalAsync(net, 1000, foreground, index, handoff);
+    Atomics.add(foreground, index, 1);
+    assert.equal(Atomics.notify(foreground, index), 1);
+    assert.equal(await wait, 'ok');
+    assert.equal(bridge.clientSignal(), net);
+    assert.equal(bridge.waitForClientSignalAsync(net, 1000, foreground, index, handoff), 'not-equal');
+
+    const currentHandoff = Atomics.load(foreground, index);
+    const nextWait = bridge.waitForClientSignalAsync(net, 1000, foreground, index, currentHandoff);
+    Atomics.add(bridge.signals, Signal.CLIENT, 1);
+    assert(Atomics.notify(bridge.signals, Signal.CLIENT) > 0);
+    assert.equal(await nextWait, 'ok');
+    assert.equal(Atomics.load(foreground, index), currentHandoff);
+    assert.equal(bridge.waitForClientSignalAsync(net, 1000, foreground, index, currentHandoff), 'not-equal');
+    assert.equal(bridge.waitForClientSignalAsync(bridge.clientSignal(), 0, foreground, index, currentHandoff),
+      'timed-out');
+  } finally {
+    bridge.close();
+  }
+});
+
 function upgrade(origin, headers = {}) {
   return new Promise((done, fail) => {
     const client = request(`${origin}/ws-net`, { headers: {

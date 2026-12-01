@@ -31,6 +31,7 @@ struct SharedFileDescriptor {
 };
 
 struct SharedFilePage {
+    wa_softmmu_t* mmu = nullptr;
     std::tuple<uint64_t, uint64_t, uint64_t> key;
     std::shared_ptr<SharedFileDescriptor> file;
     softmmu::PageBytes saved{};
@@ -51,7 +52,10 @@ struct SharedFilePage {
     }
 
     int Flush() {
-        if (!file->writable || *bytes == saved) return 0;
+        if (!file->writable) return 0;
+        softmmu::PageBytes snapshot;
+        softmmu::CopySharedPage(mmu, snapshot, *bytes);
+        if (snapshot == saved) return 0;
         struct stat info{};
         if (fstat(file->fd, &info)) return errno;
         const auto end = std::clamp<int64_t>(info.st_size - static_cast<int64_t>(Offset()), 0, WA_PAGE_SIZE);
@@ -59,16 +63,16 @@ struct SharedFilePage {
         // and marking the file dirty before the next app-data snapshot.
         // Preserve other bytes that may have been written through a descriptor.
         for (size_t pos = 0; pos < static_cast<size_t>(end);) {
-            if ((*bytes)[pos] == saved[pos]) {
+            if (snapshot[pos] == saved[pos]) {
                 ++pos;
                 continue;
             }
             auto run = pos + 1;
-            while (run < static_cast<size_t>(end) && (*bytes)[run] != saved[run]) ++run;
-            const auto count = pwrite(file->fd, bytes->data() + pos, run - pos, Offset() + pos);
+            while (run < static_cast<size_t>(end) && snapshot[run] != saved[run]) ++run;
+            const auto count = pwrite(file->fd, snapshot.data() + pos, run - pos, Offset() + pos);
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) return count < 0 ? errno : EIO;
-            std::copy_n(bytes->data() + pos, count, saved.data() + pos);
+            std::copy_n(snapshot.data() + pos, count, saved.data() + pos);
             pos += count;
         }
         return 0;
@@ -139,6 +143,7 @@ int PopulateSharedMapping(wa_dbt& dbt, int fd, bool writable, uint64_t address,
         auto shared = it == state.map_file_pages.end() ? nullptr : it->second.lock();
         if (!shared) {
             shared = std::make_shared<SharedFilePage>();
+            shared->mmu = dbt.mmu;
             shared->key = key;
             shared->file = file;
             if (const int error = shared->Read(shared->saved)) return error;
@@ -155,6 +160,7 @@ int PopulateSharedMapping(wa_dbt& dbt, int fd, bool writable, uint64_t address,
 
 template <bool Wide> void Map(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.bionic->mmap_mutex);
     const GuestMemory raw(ctx.mmu, ctx.arch);
     CallReader args(ctx);
     const auto hint = args.Next(), length = args.Next(), prot = args.Next(), flags = args.Next();
@@ -204,9 +210,7 @@ template <bool Wide> void Map(wa_host_call_ctx_t& ctx) {
             if (shared) return Fail(ctx, ENOTSUP);
             for (uint64_t i = 0; i < size; i += WA_PAGE_SIZE)
                 if (dbt.bionic->map_pages.at(hint + i).shared) return Fail(ctx, ENOTSUP);
-#ifdef __EMSCRIPTEN__
-            softmmu::InvalidateIotlb(dbt.mmu, hint, size);
-#endif
+            CheckGuest(softmmu::Protect(dbt.mmu, hint, size, kReadWriteExecute));
             // In-place replacement preserves the allocation and resets its bytes.
             std::array<uint8_t, WA_PAGE_SIZE> zeros{};
             for (uint64_t i = 0; i < size; i += WA_PAGE_SIZE)
@@ -253,6 +257,7 @@ template <bool Wide> void Map(wa_host_call_ctx_t& ctx) {
                 i += count;
             }
         }
+        CheckGuest(softmmu::Protect(dbt.mmu, address, size, prot));
     } catch (...) {
         if (!replace) {
             Unmap(dbt, address, size);
@@ -272,6 +277,7 @@ void UnmapCall(wa_host_call_ctx_t& ctx) {
         length > kHeapLimit - address)
         return Fail(ctx, EINVAL);
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.bionic->mmap_mutex);
     auto end = address + AlignUp(length, WA_PAGE_SIZE);
     // Only remove pages owned by mmap; munmap ignores holes.
     auto& pages = dbt.bionic->map_pages;
@@ -293,6 +299,7 @@ void Sync(wa_host_call_ctx_t& ctx) {
     if ((address & (WA_PAGE_SIZE - 1)) || (flags & ~(async | invalidate | sync)) ||
         (flags & (async | sync)) == (async | sync)) return Fail(ctx, EINVAL);
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.bionic->mmap_mutex);
     if (!Mapped(dbt, address, length)) return Fail(ctx, ENOMEM);
     std::set<int> files;
     for (uint64_t done = 0; done < length; done += WA_PAGE_SIZE) {
@@ -303,7 +310,8 @@ void Sync(wa_host_call_ctx_t& ctx) {
         if (flags & invalidate) {
             softmmu::PageBytes refreshed;
             if (const auto error = shared->Read(refreshed)) return Fail(ctx, error);
-            *shared->bytes = shared->saved = refreshed;
+            softmmu::CopySharedPage(dbt.mmu, *shared->bytes, refreshed);
+            shared->saved = refreshed;
         }
     }
     for (const auto fd : files)
@@ -331,11 +339,13 @@ void Advise(wa_host_call_ctx_t& ctx) {
     }
     // These hints do not change guest-visible bytes. SoftMMU controls residency.
     if (dbt->heap.ContainsMappedRange(address, length)) return;
+    std::lock_guard lock(dbt->bionic->mmap_mutex);
     if (length && !Mapped(*dbt, address, length)) return Fail(ctx, ENOMEM);
 }
 
 void Protect(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.bionic->mmap_mutex);
     const auto address = ctx.args[0], length = ctx.args[1], prot = ctx.args[2];
     if ((address & (WA_PAGE_SIZE - 1)) || (prot & ~kReadWriteExecute))
         return Fail(ctx, EINVAL);
@@ -359,15 +369,14 @@ void Protect(wa_host_call_ctx_t& ctx) {
         if ((prot & WA_PROT_WRITE) && !page.can_write) return Fail(ctx, EACCES);
         if ((prot & WA_PROT_EXEC) && page.shared) return Fail(ctx, ENOTSUP);
     }
+    CheckGuest(softmmu::Protect(dbt.mmu, address, length, prot));
     for (uint64_t done = 0; done < length; done += WA_PAGE_SIZE)
         dbt.bionic->map_pages.at(address + done).prot = prot;
-#ifdef __EMSCRIPTEN__
-    softmmu::InvalidateIotlb(dbt.mmu, address, length);
-#endif
 }
 
 void Remap(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.bionic->mmap_mutex);
     const GuestMemory raw(ctx.mmu, ctx.arch);
     const auto original = ctx.args[0], before = ctx.args[1], after = ctx.args[2],
                flags = ctx.args[3];
@@ -394,11 +403,13 @@ void Remap(wa_host_call_ctx_t& ctx) {
         std::array<uint8_t, WA_PAGE_SIZE> data;
         for (uint64_t i = 0; i < new_pages; i += WA_PAGE_SIZE) {
             if (i < old_pages) {
-                raw.Read(original + i, data.data(), data.size());
+                CheckGuest(softmmu::Read(dbt.mmu, original + i, data, WA_PROT_NONE).status);
                 raw.Write(replacement + i, data.data(), data.size());
             }
             state.map_pages[replacement + i] =
                 state.map_pages.at(original + std::min(i, old_pages - WA_PAGE_SIZE));
+            CheckGuest(softmmu::Protect(dbt.mmu, replacement + i, WA_PAGE_SIZE,
+                                       state.map_pages.at(replacement + i).prot));
         }
     } catch (...) {
         Unmap(dbt, replacement, new_pages);
@@ -441,26 +452,18 @@ void Mincore(wa_host_call_ctx_t& ctx) {
 
 } // namespace
 
-int32_t CheckMappedAccess(const wa_dbt* dbt, uint64_t address, uint64_t size, unsigned permission) {
+int32_t CheckMappedAccess(const wa_dbt* dbt, uint64_t address, uint64_t size, unsigned) {
     if (!dbt || !size)
         return WA_OK;
     const auto limit = softmmu::AddressLimit(dbt->arch);
     if (address >= limit || size > limit - address)
         return WA_ERR_FAULT;
-    // Sparse anonymous ranges enforce protection directly in SoftMMU.
-    if (address >= softmmu::kAddressLimit) return WA_OK;
-    if (size > softmmu::kAddressLimit - address) return WA_ERR_FAULT;
-    if (address + size <= kHeapBase || address >= kHeapLimit) return WA_OK;
-    const auto& pages = dbt->bionic->map_pages;
-    const auto first = address & ~uint64_t(WA_PAGE_SIZE - 1);
-    for (auto page = pages.lower_bound(first); page != pages.end() && page->first < address + size;
-         ++page)
-        if ((page->second.prot & permission) != permission)
-            return WA_ERR_FAULT;
+    if (address < softmmu::kAddressLimit && size > softmmu::kAddressLimit - address) return WA_ERR_FAULT;
     return WA_OK;
 }
 
 void BionicState::FlushSharedMappings(bool preferences_only) noexcept {
+    std::lock_guard lock(mmap_mutex);
     const auto flush = [](auto first, auto end) {
         for (; first != end; ++first)
             if (const auto page = first->second.lock()) page->Flush();
@@ -483,6 +486,7 @@ void BionicState::FlushSharedMappings(bool preferences_only) noexcept {
 }
 
 int BionicState::FlushSharedFile(int fd) noexcept {
+    std::lock_guard lock(mmap_mutex);
     if (map_file_pages.empty()) return 0;
     struct stat info{};
     if (fstat(fd, &info)) return errno;

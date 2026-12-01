@@ -17,8 +17,16 @@ float BitmapHalfToFloat(uint32_t component) {
     return exponent ? std::ldexp(1 + fraction, exponent - 15) : std::ldexp(fraction, -14);
 }
 
+uint32_t SwapBitmapRedBlue(uint32_t color, uint32_t alpha) {
+    return alpha << 24 | (color & 0xff00u) | ((color & 0xffu) << 16) | ((color >> 16) & 0xffu);
+}
+
 uint64_t PackBitmapPixel(const BitmapData& bitmap, uint32_t color) {
     const uint32_t a = bitmap.has_alpha ? color >> 24 : 255;
+    if (bitmap.config == 5) {
+        if (a == 255 || !bitmap.premultiplied) return SwapBitmapRedBlue(color, a);
+        if (a == 0) return 0;
+    }
     const auto component = [&](unsigned shift) {
         const uint32_t c = (color >> shift) & 255;
         return bitmap.premultiplied ? (c * a + 127) / 255 : c;
@@ -57,6 +65,12 @@ jint UnpackBitmapPixel(const BitmapData& bitmap, uint64_t packed) {
     case 8:
         return output((packed & 1023) / 1023.f, ((packed >> 10) & 1023) / 1023.f,
                       ((packed >> 20) & 1023) / 1023.f, (packed >> 30) / 3.f);
+    case 5: {
+        const uint32_t a = bitmap.has_alpha ? packed >> 24 : 255;
+        if (a == 255 || a == 0 || !bitmap.premultiplied)
+            return bitmap.PutColor(SwapBitmapRedBlue(packed, a));
+        [[fallthrough]];
+    }
     default:
         return output((packed & 255) / 255.f, ((packed >> 8) & 255) / 255.f,
                       ((packed >> 16) & 255) / 255.f, (packed >> 24) / 255.f);

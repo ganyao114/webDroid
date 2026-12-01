@@ -72,6 +72,8 @@ class CpuAccess {
 
     Access Read(uint64_t address, std::span<uint8_t> bytes, uint32_t permission) noexcept;
     Access Write(uint64_t address, std::span<const uint8_t> bytes) noexcept;
+    Access AtomicBytes(uint64_t address, size_t size, bool write, void* context,
+                       void (*operation)(void*, uint8_t*)) noexcept;
     Access FutexWord(uint64_t address, const uint32_t*& word) noexcept;
     // A successful lookup pins the page until MappingEpoch changes or the batch ends.
     Access ExecutablePage(uint64_t address, const PageBytes*& page) noexcept;
@@ -136,6 +138,7 @@ int32_t MapFileLazy(wa_softmmu_t* mmu, uint64_t address, size_t length, uint32_t
 void Unmap(wa_softmmu_t* mmu, uint64_t address, size_t length) noexcept;
 
 // Attach storage to an anonymous writable page. Aliases are confined to this MMU.
+void CopySharedPage(wa_softmmu_t* mmu, PageBytes& out, const PageBytes& in);
 int32_t SetPageBytes(wa_softmmu_t* mmu, uint64_t address, std::shared_ptr<PageBytes> bytes);
 
 } // namespace wa::softmmu

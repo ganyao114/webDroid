@@ -1,14 +1,19 @@
 --- a/frameworks/base/graphics/java/android/graphics/SurfaceTexture.java
 +++ b/frameworks/base/graphics/java/android/graphics/SurfaceTexture.java
-@@ -359,6 +359,7 @@
+@@ -232,2 +232,3 @@
+         mWidth = width;
+         mHeight = height;
++        if (!mReleased) nativeNotifyWindowSize(width, height);
+@@ -359,6 +360,8 @@
       */
      public void release() {
          mReleased = true;
++        nativeNotifyWindowSize(0, 0);
 +        mEmbeddedDecoder = 0;
          mFrame = null;
          mWorkingFrame = null;
          mOnFrameAvailableHandler = null;
-@@ -403,6 +404,43 @@
+@@ -403,6 +406,44 @@
      private Bitmap mFrame;
      private Bitmap mWorkingFrame;
      private long mTimestamp;
@@ -49,6 +54,7 @@
 +
 +    private static native boolean nativeDrawEmbeddedVideo(long canvas, int decoder,
 +            int width, int height, int rotation, boolean cropToFill, int alpha);
++    private native void nativeNotifyWindowSize(int width, int height);
  
      /** @hide */
      public Point getEmbeddedSize() {

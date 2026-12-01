@@ -61,12 +61,15 @@ try {
       body: Buffer.from('<!doctype html><title>Help Center</title><p>Help Center</p>').toString('base64'),
     }, id).then(() => webviewNavigations.add(request.url)).catch(error => errors.push(error.message));
   });
+  const autoAttach = { autoAttach: true, flatten: true, waitForDebuggerOnStart: true,
+    filter: [{ type: 'worker' }, { type: 'iframe' }, { exclude: true }] };
   cdp.on('Target.attachedToTarget', ({ sessionId: child, targetInfo, waitingForDebugger }, parent) => {
     if (!sessions.has(parent)) return;
     sessions.add(child);
     void (async () => {
       try {
         await cdp.send('Runtime.enable', {}, child);
+        if (targetInfo.type === 'worker') await cdp.send('Target.setAutoAttach', autoAttach, child);
         if (targetInfo.type === 'iframe') await Promise.all([
           cdp.send('Log.enable', {}, child), interceptWebViews(child),
         ]);
@@ -189,8 +192,7 @@ try {
     await Promise.all(['Runtime.enable', 'Page.enable', 'Log.enable', 'DOM.enable', 'Page.bringToFront']
       .map(method => send(method)));
     await interceptWebViews(sessionId);
-    await send('Target.setAutoAttach', { autoAttach: true, flatten: true, waitForDebuggerOnStart: true,
-      filter: [{ type: 'worker' }, { type: 'iframe' }, { exclude: true }] });
+    await send('Target.setAutoAttach', autoAttach);
     await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 1080, deviceScaleFactor: 1, mobile: false });
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `{
       const read = Blob.prototype.arrayBuffer;

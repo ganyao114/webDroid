@@ -36,7 +36,7 @@ void Errno(wa_host_call_ctx_t& ctx) {
 
 #ifdef __EMSCRIPTEN__
 bool FastErrno(FastHostCall& call) {
-    call.result = call.dbt.running->errno_address;
+    call.result = CurrentThread(call.dbt)->errno_address;
     return call.result != 0;
 }
 #endif
@@ -101,6 +101,7 @@ template <Environment op> void Env(wa_host_call_ctx_t& ctx) {
         return;
     }
     if constexpr (op == Environment::Get) {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
         ctx.ret0 = EnvironmentValueAddress(dbt, key);
     } else if constexpr (op == Environment::Set) {
         const auto value = mem.String(ctx.args[1]);
@@ -312,6 +313,7 @@ template <bool Local, bool Reentrant> void CalendarTime(wa_host_call_ctx_t& ctx)
     }
     auto address = ctx.args[1];
     if constexpr (!Reentrant) {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
         auto& slot = dbt.bionic->tm;
         if (!slot)
             slot = AllocateGuest(dbt, 56);
@@ -357,6 +359,7 @@ template <bool Calendar> void CalendarText(wa_host_call_ctx_t& ctx) {
         SetErrno(dbt, GuestErrno(errno));
         return;
     }
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     auto& slot = dbt.bionic->ctime;
     if (!slot)
         slot = AllocateGuest(dbt, text.size());
@@ -372,6 +375,7 @@ void DiffTime(wa_host_call_ctx_t& ctx) {
 }
 
 void SetTimezone(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
     tzset();
@@ -391,7 +395,7 @@ void Pid(wa_host_call_ctx_t& ctx) {
 void ParentPid(wa_host_call_ctx_t&) {} // This is the root of the guest process namespace.
 
 void Tid(wa_host_call_ctx_t& ctx) {
-    ctx.ret0 = ctx.dbt->running->id;
+    ctx.ret0 = CurrentThread(*ctx.dbt)->id;
 }
 void Uid(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = 10000;
@@ -452,6 +456,7 @@ template<bool Set> void ResourceLimits(wa_host_call_ctx_t& ctx) {
     constexpr unsigned kStack = 3, kCore = 4, kAddressSpace = 9;
     const auto resource = ctx.args[0];
     if (resource >= std::size(resources)) return Fail(ctx, EINVAL);
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& core = ctx.dbt->bionic->core_limits;
     if constexpr (Set) {
         if (resource != kCore) return Fail(ctx, EOPNOTSUPP);
@@ -467,7 +472,7 @@ template<bool Set> void ResourceLimits(wa_host_call_ctx_t& ctx) {
     } else {
         struct rlimit limit{};
         if (resource == kStack) {
-            limit = {ctx.dbt->running->stack_size, 32 * 1024 * 1024};
+            limit = {CurrentThread(*ctx.dbt)->stack_size, 32 * 1024 * 1024};
         } else if (resource == kAddressSpace) {
             limit = {UINT32_MAX, UINT32_MAX};
         } else if (getrlimit(resources[resource], &limit) < 0) {
@@ -504,7 +509,7 @@ void SystemInfo(wa_host_call_ctx_t& ctx) {
 }
 
 void Nice(wa_host_call_ctx_t& ctx) {
-    auto& value = ctx.dbt->running->nice;
+    auto& value = CurrentThread(*ctx.dbt)->nice;
     const auto increment = static_cast<int32_t>(ctx.args[0]);
     if (increment < 0)
         return Fail(ctx, EPERM);
@@ -533,6 +538,7 @@ int GuestRegexError(int result) {
 }
 
 void CompilePosixRegex(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     const auto flags = static_cast<uint32_t>(ctx.args[2]);
     if (flags & ~0xfu) {
         ctx.ret0 = 16;
@@ -554,6 +560,7 @@ void CompilePosixRegex(wa_host_call_ctx_t& ctx) {
 }
 
 void ExecutePosixRegex(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     const auto& regexes = ctx.dbt->bionic->regexes;
     const auto regex = regexes.find(ctx.args[0]);
     const auto flags = static_cast<uint32_t>(ctx.args[4]);
@@ -578,16 +585,18 @@ void ExecutePosixRegex(wa_host_call_ctx_t& ctx) {
 }
 
 void FreePosixRegex(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->bionic->regexes.erase(ctx.args[0]);
 }
 
 template <bool Set> void ProcessPriority(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     const auto which = static_cast<int32_t>(ctx.args[0]);
     const auto who = static_cast<uint32_t>(ctx.args[1]);
     auto& dbt = *ctx.dbt;
     const auto requested = std::clamp(static_cast<int32_t>(ctx.args[2]), -20, 19);
     if (which == 0) { // PRIO_PROCESS, which addresses Linux threads individually.
-        auto* thread = who ? FindThread(dbt, who) : dbt.running;
+        auto* thread = who ? FindThread(dbt, who) : CurrentThread(dbt);
         if (!thread || thread->exited)
             return Fail(ctx, ESRCH);
         if constexpr (Set) {
@@ -624,8 +633,9 @@ template <bool Max> void Priority(wa_host_call_ctx_t& ctx) {
 }
 
 template <bool Set> void Scheduling(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     const GuestMemory mem(ctx);
-    auto* thread = ctx.args[0] ? FindThread(*ctx.dbt, ctx.args[0]) : ctx.dbt->running;
+    auto* thread = ctx.args[0] ? FindThread(*ctx.dbt, ctx.args[0]) : CurrentThread(*ctx.dbt);
     if (!thread)
         return Fail(ctx, ESRCH);
     if constexpr (Set) {
@@ -643,8 +653,9 @@ template <bool Set> void Scheduling(wa_host_call_ctx_t& ctx) {
 }
 
 void GetAffinity(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     auto& dbt = *ctx.dbt;
-    const auto* thread = ctx.args[0] ? FindThread(dbt, ctx.args[0]) : dbt.running;
+    const auto* thread = ctx.args[0] ? FindThread(dbt, ctx.args[0]) : CurrentThread(dbt);
     if (!thread || thread->exited) return Fail(ctx, ESRCH);
     const GuestMemory mem(ctx);
     const auto size = ctx.args[1];
@@ -665,7 +676,8 @@ void CpuCount(wa_host_call_ctx_t& ctx) {
 void CurrentCpu(wa_host_call_ctx_t&) {} // The single cooperative guest CPU has index zero.
 
 void Prctl(wa_host_call_ctx_t& ctx) {
-    auto& thread = *ctx.dbt->running;
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
+    auto& thread = *CurrentThread(*ctx.dbt);
     const GuestMemory mem(ctx);
     switch (ctx.args[0]) {
     case 3:
@@ -743,7 +755,7 @@ void GetProgramName(wa_host_call_ctx_t& ctx) {
 }
 
 void ExitProcess(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->result = ctx.args[0];
+    CurrentThread(*ctx.dbt)->result = ctx.args[0];
     throw GuestFault{kThreadExited};
 }
 
@@ -752,27 +764,35 @@ void WaitPid(wa_host_call_ctx_t& ctx) {
 }
 
 void OpenLog(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->bionic->log_tag = ctx.args[0] ? GuestMemory(ctx).String(ctx.args[0], 255, true) : "";
 }
 void CloseLog(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->bionic->log_tag.clear();
 }
 void LogMask(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     auto& mask = ctx.dbt->bionic->log_mask;
     ctx.ret0 = mask;
     if (ctx.args[0])
         mask = ctx.args[0] & 0xff;
 }
 void Syslog(wa_host_call_ctx_t& ctx) {
-    const auto& state = *ctx.dbt->bionic;
-    if (!(state.log_mask & (1 << (ctx.args[0] & 7))))
-        return;
+    std::string tag;
+    {
+        std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
+        const auto& state = *ctx.dbt->bionic;
+        if (!(state.log_mask & (1 << (ctx.args[0] & 7)))) return;
+        tag = state.log_tag;
+    }
     const auto message = FormatGuest(ctx, ctx.args[1], 2, {}, 4096);
-    std::fprintf(stderr, "%s%s%s\n", state.log_tag.c_str(), state.log_tag.empty() ? "" : ": ",
+    std::fprintf(stderr, "%s%s%s\n", tag.c_str(), tag.empty() ? "" : ": ",
                  message.c_str());
 }
 
 void Seed(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     ctx.dbt->bionic->random = ctx.args[0];
 }
 
@@ -788,6 +808,7 @@ template <bool Reentrant> void Random(wa_host_call_ctx_t& ctx) {
         ctx.ret0 = NextRandom(state);
         mem.Write<uint32_t>(ctx.args[0], state);
     } else {
+        std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
         ctx.ret0 = NextRandom(ctx.dbt->bionic->random);
     }
 }
@@ -859,6 +880,7 @@ template <bool Reentrant> void Passwd(wa_host_call_ctx_t& ctx) {
     } else {
         if (mem.String(ctx.args[0]) != fields[0])
             return;
+        std::lock_guard lock(dbt.runtime_meta_mutex);
         auto& slot = dbt.bionic->passwd;
         if (!slot)
             slot = AllocateGuest(dbt, 48);
@@ -909,8 +931,8 @@ template <SignalSet op> void Sigset(wa_host_call_ctx_t& ctx) {
 
 template <bool Pthread> void Sigmask(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
-    auto& mask = ctx.dbt->running->signal_mask;
-    const auto old = mask;
+    auto& mask = CurrentThread(*ctx.dbt)->signal_mask;
+    const auto old = mask.load();
     if (ctx.args[1]) {
         const auto bits = mem.ReadWord(ctx.args[1]) & ~UINT64_C(0x40100); // SIGKILL/SIGSTOP
         switch (ctx.args[0]) {
@@ -936,6 +958,7 @@ template <bool Pthread> void Sigmask(wa_host_call_ctx_t& ctx) {
 }
 
 template <bool Simple> void Sigaction(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->runtime_meta_mutex);
     const GuestMemory mem(ctx);
     const auto signo = ctx.args[0];
     if (!signo || signo > kMaxGuestSignal || signo == 9 || signo == 19)
@@ -966,7 +989,7 @@ void Sigaltstack(wa_host_call_ctx_t& ctx) {
     constexpr uint32_t kDisabled = 2, kAutodisarm = 1u << 31;
     constexpr uint64_t kMinSize = 2048;
     const GuestMemory mem(ctx);
-    auto& stack = ctx.dbt->running->signal_stack;
+    auto& stack = CurrentThread(*ctx.dbt)->signal_stack;
     auto next = stack;
     const auto input = ctx.args[0], output = ctx.args[1];
     const auto flags_offset = mem.width(), size_offset = 2 * mem.width();
@@ -988,7 +1011,7 @@ void Sigaltstack(wa_host_call_ctx_t& ctx) {
 }
 
 void Pending(wa_host_call_ctx_t& ctx) {
-    GuestMemory(ctx).WriteWord(ctx.args[0], ctx.dbt->running->pending_signals);
+    GuestMemory(ctx).WriteWord(ctx.args[0], CurrentThread(*ctx.dbt)->pending_signals);
 }
 
 void Raise(wa_host_call_ctx_t& ctx) {
@@ -997,9 +1020,13 @@ void Raise(wa_host_call_ctx_t& ctx) {
     if (!signo || signo > 64)
         return Fail(ctx, EINVAL);
     const auto bit = uint64_t{1} << (signo - 1);
-    const auto handler = dbt.bionic->signals[signo][0];
-    if (dbt.running->signal_mask & bit)
-        dbt.running->pending_signals |= bit;
+    uint64_t handler;
+    {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
+        handler = dbt.bionic->signals[signo][0];
+    }
+    if (CurrentThread(dbt)->signal_mask & bit)
+        CurrentThread(dbt)->pending_signals |= bit;
     else if (handler > 1) {
         const uint64_t args[]{signo, 0, 0};
         uint64_t unused;
@@ -1024,29 +1051,31 @@ void Kill(wa_host_call_ctx_t& ctx) {
 void Sigwait(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
-    auto& pending = dbt.running->pending_signals;
+    auto& pending = CurrentThread(dbt)->pending_signals;
     const auto mask = mem.ReadWord(ctx.args[0]);
     while (!(pending & mask)) {
-        if (const auto error = Park(dbt, WaitKind::Signal, dbt.running->id)) {
+        ArmWait(dbt, WaitKind::Signal, CurrentThread(dbt)->id);
+        if (pending & mask) break;
+        if (const auto error = Park(dbt, WaitKind::Signal, CurrentThread(dbt)->id)) {
             ctx.ret0 = error;
             return;
         }
     }
     const auto signal = std::countr_zero(pending & mask);
     pending &= ~(uint64_t{1} << signal);
-    dbt.running->wait = {};
+    CurrentThread(dbt)->wait = {};
     mem.Write<int32_t>(ctx.args[1], signal + 1);
 }
 
 void Sigsuspend(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto mask = GuestMemory(ctx).ReadWord(ctx.args[0]) & ~UINT64_C(0x40100); // SIGKILL/SIGSTOP.
     struct RestoreMask {
         GuestThread& thread;
         uint64_t previous;
         ~RestoreMask() { thread.signal_mask = previous; }
-    } restore{thread, std::exchange(thread.signal_mask, mask)};
+    } restore{thread, thread.signal_mask.exchange(mask)};
     while (true) {
         const auto pending = thread.pending_signals & ~mask;
         if (!pending) {
@@ -1060,7 +1089,10 @@ void Sigsuspend(wa_host_call_ctx_t& ctx) {
         const auto index = std::countr_zero(pending);
         const uint64_t bit = uint64_t{1} << index;
         thread.pending_signals &= ~bit;
-        const auto [handler, blocked, flags] = dbt.bionic->signals[index + 1];
+        const auto [handler, blocked, flags] = [&] {
+            std::lock_guard lock(dbt.runtime_meta_mutex);
+            return dbt.bionic->signals[index + 1];
+        }();
         if (handler <= 1) continue;
         thread.wait = {};
         thread.signal_mask |= blocked | (flags & 0x40000000 ? 0 : bit); // SA_NODEFER.
@@ -1071,37 +1103,38 @@ void Sigsuspend(wa_host_call_ctx_t& ctx) {
     }
 }
 
-void QueueSignal(wa_dbt& dbt, GuestThread& thread, unsigned signo) {
-    thread.pending_signals |= uint64_t{1} << (signo - 1);
-    Wake(dbt, WaitKind::Signal, thread.id);
-}
-
 void Tgkill(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const auto pid = static_cast<int32_t>(ctx.args[0]);
     const auto tid = static_cast<int32_t>(ctx.args[1]);
     const auto signo = static_cast<uint32_t>(ctx.args[2]);
     if (pid <= 0 || tid <= 0 || signo > 64) return Fail(ctx, EINVAL);
-    auto* thread = pid == 1 ? FindThread(dbt, tid) : nullptr;
-    if (!thread || thread->exited) return Fail(ctx, ESRCH);
-    if (signo) QueueSignal(dbt, *thread, signo);
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        auto* thread = pid == 1 ? FindThread(dbt, tid) : nullptr;
+        if (!thread || thread->exited) return Fail(ctx, ESRCH);
+        if (signo) thread->pending_signals |= uint64_t{1} << (signo - 1);
+    }
+    if (signo) Wake(dbt, WaitKind::Signal, tid);
 }
 
 void PthreadKill(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto* thread = FindThread(dbt, ctx.args[0]);
-    const auto signo = ctx.args[1];
-    if (!thread) {
-        ctx.ret0 = GuestErrno(ESRCH);
-        return;
-    }
-    if (!signo)
-        return;
+    const auto signo = ctx.args[1], id = ctx.args[0];
     if (signo > 64) {
         ctx.ret0 = GuestErrno(EINVAL);
         return;
     }
-    QueueSignal(dbt, *thread, signo);
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        auto* thread = FindThread(dbt, id);
+        if (!thread || thread->exited) {
+            ctx.ret0 = GuestErrno(ESRCH);
+            return;
+        }
+        if (signo) thread->pending_signals |= uint64_t{1} << (signo - 1);
+    }
+    if (signo) Wake(dbt, WaitKind::Signal, id);
 }
 
 void Syscall(wa_host_call_ctx_t& ctx) {
@@ -1121,7 +1154,7 @@ void Syscall(wa_host_call_ctx_t& ctx) {
 } // namespace
 
 std::optional<std::string> GetGuestEnvironment(wa_dbt& dbt, std::string_view name) {
-    std::lock_guard lock(dbt.mutex);
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     const auto address = EnvironmentValueAddress(dbt, name);
     if (!address) return std::nullopt;
     return GuestMemory(dbt.mmu, dbt.arch).String(address);
@@ -1129,7 +1162,7 @@ std::optional<std::string> GetGuestEnvironment(wa_dbt& dbt, std::string_view nam
 
 void SetGuestEnvironment(wa_dbt& dbt, std::string_view name,
                          std::optional<std::string_view> value, bool overwrite) {
-    std::lock_guard lock(dbt.mutex);
+    std::lock_guard lock(dbt.runtime_meta_mutex);
     auto& entries = dbt.bionic->environment;
     const auto existing = entries.find(name);
     if (existing != entries.end() ? (value && !overwrite) : !value) return;

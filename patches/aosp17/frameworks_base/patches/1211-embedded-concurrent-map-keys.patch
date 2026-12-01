@@ -1,0 +1,11 @@
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
+@@ -40,2 +40,4 @@
+ import java.util.Collection;
++import java.util.Collections;
++import java.util.Enumeration;
+ import java.util.HashMap;
+@@ -108 +110,3 @@
++    public Enumeration<K> keys() { return Collections.enumeration(keySet()); }
++
+     private Set<K> keysFromMap() { return super.keySet(); }

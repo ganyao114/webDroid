@@ -769,6 +769,7 @@ struct Session {
             ",\"javaTier1Bytes\":" + std::to_string(tier1.compiled_bytes) +
             ",\"javaTier1ModuleCount\":" + std::to_string(tier1.modules) +
             ",\"javaTier1CompileMs\":" + std::to_string(tier1.compile_ms);
+        if (!native.native_pool.empty()) state += ",\"nativePool\":" + native.native_pool;
         if (boot_attempted) {
             if (boot_profile_json.empty()) boot_profile_json = DescribeBootProfile(boot_profile);
             state += ",\"bootProfile\":" + boot_profile_json;

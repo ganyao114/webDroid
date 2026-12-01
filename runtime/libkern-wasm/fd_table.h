@@ -108,6 +108,7 @@ int32_t register_external(wa_kern_fd_table_t* table, const wa_kern_fd_backend_t&
 int32_t notify(const DescriptorPtr& descriptor, uint32_t mask, uint32_t pulses, bool local,
                bool force = false);
 uint32_t table_epoch(wa_kern_fd_table_t* table);
+const uint32_t* table_epoch_address(wa_kern_fd_table_t* table);
 uint32_t table_local_epoch(wa_kern_fd_table_t* table);
 int64_t shorter(int64_t first, int64_t second);
 void refresh(Descriptor& descriptor, int64_t& next_deadline);

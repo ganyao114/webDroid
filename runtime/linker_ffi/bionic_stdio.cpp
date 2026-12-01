@@ -48,8 +48,8 @@ GuestFile* Stream(wa_host_call_ctx_t& ctx, uint64_t address) {
             return nullptr;
         }
         auto& stream = it->second;
-        if (!stream.owner || stream.owner == dbt.running->id) {
-            dbt.running->wait = {};
+        if (!stream.owner || stream.owner == CurrentThread(dbt)->id) {
+            CurrentThread(dbt)->wait = {};
             return &stream;
         }
         if (const auto error = Park(dbt, WaitKind::File, address)) {
@@ -442,7 +442,7 @@ template <StreamOp op> void Control(wa_host_call_ctx_t& ctx) {
     if constexpr (op == StreamOp::TryLock) {
         const auto found = dbt.bionic->files.find(address);
         if (found != dbt.bionic->files.end() && found->second.owner &&
-            found->second.owner != dbt.running->id) {
+            found->second.owner != CurrentThread(dbt)->id) {
             ctx.ret0 = 1;
             return;
         }
@@ -469,11 +469,11 @@ template <StreamOp op> void Control(wa_host_call_ctx_t& ctx) {
         PosixResult(ctx, std::setvbuf(file->host, nullptr, modes[mode], size));
     }
     if constexpr (op == StreamOp::Lock || op == StreamOp::TryLock) {
-        file->owner = dbt.running->id;
+        file->owner = CurrentThread(dbt)->id;
         ++file->lock_count;
     }
     if constexpr (op == StreamOp::Unlock) {
-        if (file->owner == dbt.running->id && !--file->lock_count) {
+        if (file->owner == CurrentThread(dbt)->id && !--file->lock_count) {
             file->owner = 0;
             Wake(dbt, WaitKind::File, address);
         }

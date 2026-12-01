@@ -85,12 +85,13 @@ void UnpackWindowPixels(std::span<uint8_t> rgba, int32_t format) {
     }
 }
 
-jint WindowExtent(JNIEnv* env, jobject surface, jclass type, bool width) {
+std::pair<jint, jint> WindowSize(JNIEnv* env, jobject surface, jclass type) {
     const auto size = env->GetMethodID(type, "getDefaultSize", "()Landroid/graphics/Point;");
     const auto point = env->CallObjectMethod(surface, size);
-    if (!point) return 0;
-    const auto field = env->GetFieldID(env->GetObjectClass(point), width ? "x" : "y", "I");
-    return env->GetIntField(point, field);
+    if (!point) return {};
+    const auto point_type = env->GetObjectClass(point);
+    return {env->GetIntField(point, env->GetFieldID(point_type, "x", "I")),
+            env->GetIntField(point, env->GetFieldID(point_type, "y", "I"))};
 }
 
 jobject SurfaceTexture(JNIEnv* env, jobject surface, jclass type) {
@@ -154,9 +155,27 @@ jobject HybridJniBridge::NativeWindowSurface(uint64_t window) {
     return found == windows_.end() ? nullptr : found->second.surface;
 }
 
+void HybridJniBridge::UpdateNativeWindowSize(interp::Object* texture, int32_t width, int32_t height) {
+    std::lock_guard lock(windows_mutex_);
+    for (auto& [address, window] : windows_) {
+        if (window.texture != texture) continue;
+        window.width = width;
+        window.height = height;
+    }
+}
+
 template<HybridJniBridge::WindowOp operation>
 int32_t HybridJniBridge::WindowCall(wa_host_call_ctx_t* ctx, void* user) {
     auto& bridge = *static_cast<HybridJniBridge*>(user);
+    if constexpr (operation == WindowOp::Width || operation == WindowOp::Height || operation == WindowOp::Format) {
+        std::lock_guard lock(bridge.windows_mutex_);
+        const auto found = bridge.windows_.find(ctx->args[0]);
+        if (found == bridge.windows_.end()) SetWindowError(*ctx, EINVAL);
+        else if constexpr (operation == WindowOp::Width) ctx->ret0 = found->second.width;
+        else if constexpr (operation == WindowOp::Height) ctx->ret0 = found->second.height;
+        else ctx->ret0 = found->second.format;
+        return WA_OK;
+    }
     auto* env = bridge.Env();
     if (!bridge.jni_.IsVmThread() || env->ExceptionCheck()) return WA_ERR_INVALID;
     try {
@@ -182,15 +201,20 @@ void HybridJniBridge::RegisterNativeWindow() {
         {"ANativeWindow_fromSurface", WindowCall<WindowOp::FromSurface>},
         {"ANativeWindow_acquire", WindowCall<WindowOp::Acquire>},
         {"ANativeWindow_release", WindowCall<WindowOp::Release>},
-        {"ANativeWindow_getWidth", WindowCall<WindowOp::Width>},
-        {"ANativeWindow_getHeight", WindowCall<WindowOp::Height>},
-        {"ANativeWindow_getFormat", WindowCall<WindowOp::Format>},
         {"ANativeWindow_setBuffersGeometry", WindowCall<WindowOp::Geometry>},
         {"ANativeWindow_lock", WindowCall<WindowOp::Lock>},
         {"ANativeWindow_unlockAndPost", WindowCall<WindowOp::Post>},
     };
     for (const auto& function : functions)
         dbt::CheckGuest(wa_dbt_register_symbol(&dbt_, "libandroid.so", function.name, function.function, this));
+    const dbt::Builtin queries[] = {
+        {"ANativeWindow_getWidth", WindowCall<WindowOp::Width>},
+        {"ANativeWindow_getHeight", WindowCall<WindowOp::Height>},
+        {"ANativeWindow_getFormat", WindowCall<WindowOp::Format>},
+    };
+    for (const auto& function : queries)
+        dbt::CheckGuest(dbt::RegisterHost(dbt_, "libandroid.so", function.name, function.function, this,
+                                          false, nullptr, false, dbt::HostAffinity::WorkerSafe));
     const auto hook = [&](std::string_view name, wa_host_symbol_fn function, uint64_t& address) {
         dbt::CheckGuest(dbt::RegisterHost(dbt_, "ANativeWindow", name, function, this, false, &address));
     };
@@ -221,6 +245,8 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         const auto constructor = env->GetMethodID(type, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
         const auto peer = env->NewObjectA(type, constructor, &texture);
         if (!peer) return;
+        const auto [width, height] = WindowSize(env, peer, type);
+        if (env->ExceptionCheck()) return;
         const auto create_abi = [&]<class Word>() {
             NativeWindowAbi<Word> abi;
             abi.inc_ref = static_cast<Word>(window_hooks_.acquire);
@@ -240,7 +266,9 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         auto* global = env->NewGlobalRef(peer);
         if (!global) return;
         try {
-            windows_.emplace(address, GuestWindow{.surface = global, .abi = std::move(storage)});
+            std::lock_guard lock(windows_mutex_);
+            windows_.emplace(address, GuestWindow{.surface = global, .texture = interp::JniBridge::Read(texture.l),
+                                                  .width = width, .height = height, .abi = std::move(storage)});
         } catch (...) {
             jni_.DeleteGlobal(global);
             throw;
@@ -267,21 +295,17 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
             }
             ClearWindowLock(window);
             jni_.DeleteGlobal(window.surface);
+            std::lock_guard lock(windows_mutex_);
             windows_.erase(found);
         }
         return;
-    case WindowOp::Width: case WindowOp::Height:
-        ctx.ret0 = WindowExtent(env, window.surface, type, operation == WindowOp::Width);
-        return;
-    case WindowOp::Format: ctx.ret0 = window.format; return;
     case WindowOp::Query: {
         if (!ctx.args[2]) return SetWindowError(ctx, EINVAL);
         int32_t value;
         const auto query = static_cast<WindowQuery>(ctx.args[1]);
         switch (query) {
-        case WindowQuery::Width: case WindowQuery::Height:
-            value = WindowExtent(env, window.surface, type, query == WindowQuery::Width);
-            break;
+        case WindowQuery::Width: value = window.width; break;
+        case WindowQuery::Height: value = window.height; break;
         case WindowQuery::Format: value = window.format; break;
         case WindowQuery::ConcreteType: value = 1; break; // NATIVE_WINDOW_SURFACE
         case WindowQuery::IsValid:
@@ -328,7 +352,10 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
             const auto size = env->GetMethodID(env->GetObjectClass(texture), "setDefaultBufferSize", "(II)V");
             env->CallVoidMethod(texture, size, width, height);
         }
-        if (!env->ExceptionCheck()) window.format = format ? format : kRgba8888;
+        if (!env->ExceptionCheck()) {
+            std::lock_guard lock(windows_mutex_);
+            window.format = format ? format : kRgba8888;
+        }
         return;
     }
     case WindowOp::Lock: {
@@ -403,7 +430,7 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         ClearWindowLock(window);
         return;
     }
-    case WindowOp::FromSurface: return;
+    case WindowOp::FromSurface: case WindowOp::Width: case WindowOp::Height: case WindowOp::Format: return;
     }
 }
 

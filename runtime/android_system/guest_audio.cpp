@@ -1,4 +1,5 @@
 #include "guest_audio.h"
+#include "kernel_internal.h"
 
 #include "../hal_browser/audio_ring.h"
 
@@ -47,8 +48,21 @@ struct Signal {
     }
 };
 
+#if defined(__EMSCRIPTEN__)
+wa::FutexMutex output_mutex;
+std::unique_ptr<RingStorage> output;
+std::array<Signal, 2> signals;
+#else
+thread_local wa::FutexMutex output_mutex;
 thread_local std::unique_ptr<RingStorage> output;
 thread_local std::array<Signal, 2> signals;
+#endif
+
+wa_audio_ring_header* OutputLocked() {
+    if (!output) output.reset(new (std::nothrow) RingStorage);
+    return output ? &output->header : nullptr;
+}
+
 thread_local std::vector<std::weak_ptr<WorkerPump>> worker_pumps;
 
 float ReadSample(const uint8_t* bytes, Encoding encoding) {
@@ -71,13 +85,19 @@ float ReadSample(const uint8_t* bytes, Encoding encoding) {
 } // namespace
 
 wa_audio_ring_header* Ring() {
-    if (!output) output.reset(new (std::nothrow) RingStorage);
-    return output ? &output->header : nullptr;
+    std::lock_guard lock(output_mutex);
+    return OutputLocked();
 }
 
-Metrics ReadMetrics(Backend backend) { return signals[static_cast<size_t>(backend)].metrics; }
+Metrics ReadMetrics(Backend backend) {
+    std::lock_guard lock(output_mutex);
+    return signals[static_cast<size_t>(backend)].metrics;
+}
 
-void ResetMetrics() { signals = {}; }
+void ResetMetrics() {
+    std::lock_guard lock(output_mutex);
+    signals = {};
+}
 
 void RegisterWorkerPump(const std::shared_ptr<WorkerPump>& pump) { worker_pumps.emplace_back(pump); }
 
@@ -108,7 +128,8 @@ PcmStream::PcmStream(Backend backend, uint32_t rate, uint32_t channels, Encoding
 
 uint32_t PcmStream::Write(std::span<const uint8_t> pcm) {
     if (!SupportsPcm(rate_, channels_, encoding_) || pcm.empty()) return 0;
-    auto* storage = Ring();
+    std::lock_guard lock(output_mutex);
+    auto* storage = OutputLocked();
     if (!storage) return 0;
     Position();
     const auto sample_bytes = SampleBytes(encoding_);

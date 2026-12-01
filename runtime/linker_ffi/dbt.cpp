@@ -1,5 +1,8 @@
 #include "bionic_internal.h"
+#include "elf_image.h"
 #include "boot_profile.h"
+#include "guest_callback.h"
+#include "native_workers.h"
 #include "wasm_jit.h"
 
 #include "runtime/arch/arm32/numeric.h"
@@ -30,14 +33,35 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <shared_mutex>
 #include <type_traits>
 #include <thread>
 #include <utility>
+
+#ifdef __EMSCRIPTEN__
+namespace wa::dbt {
+
+struct NativeCallbackFrame {
+    std::shared_ptr<NativeCallbackFrame> parent;
+    GuestCpu cpu;
+    GuestCallback callback;
+    GuestCallback::Call* call = nullptr;
+    unsigned caller_depth = 0;
+    bool returned = false;
+};
+
+} // namespace wa::dbt
+#endif
 
 namespace {
 
 constinit std::atomic<uint32_t> next_sync_domain{1};
 constinit std::array<std::atomic<bool>, UINT16_MAX + 1> sync_domains{};
+thread_local const wa_dbt* current_dbt = nullptr;
+thread_local wa::dbt::GuestThread* current_thread = nullptr;
+#ifdef __EMSCRIPTEN__
+thread_local wa::dbt::GuestThread* native_slice_thread = nullptr;
+#endif
 
 uint16_t AcquireSyncDomain() {
     auto start = next_sync_domain.load(std::memory_order_relaxed);
@@ -55,14 +79,51 @@ uint16_t AcquireSyncDomain() {
 
 } // namespace
 
+wa::dbt::GuestThread* wa::dbt::CurrentThread(const wa_dbt& dbt) noexcept {
+    return current_dbt == &dbt ? current_thread : &dbt.bionic->main;
+}
+
+wa::dbt::ScopedCurrentThread::ScopedCurrentThread(const wa_dbt& dbt, GuestThread& thread) noexcept
+    : previous_dbt_(std::exchange(current_dbt, &dbt)),
+      previous_thread_(std::exchange(current_thread, &thread)) {}
+
+wa::dbt::ScopedCurrentThread::~ScopedCurrentThread() {
+    current_dbt = previous_dbt_;
+    current_thread = previous_thread_;
+}
+
+wa::dbt::ExecutionCounters& wa::dbt::Counters(wa_dbt& dbt) noexcept {
+#ifdef __EMSCRIPTEN__
+    if (auto* worker = CurrentNativeWorker(dbt)) return worker->counters;
+#endif
+    return dbt.foreground;
+}
+
+const wa::dbt::ExecutionCounters& wa::dbt::Counters(const wa_dbt& dbt) noexcept {
+#ifdef __EMSCRIPTEN__
+    if (auto* worker = CurrentNativeWorker(dbt)) return worker->counters;
+#endif
+    return dbt.foreground;
+}
+
+#ifdef __EMSCRIPTEN__
+wa::dbt::WasmJit* wa::dbt::CurrentJit(wa_dbt& dbt) noexcept {
+    if (auto* worker = CurrentNativeWorker(dbt)) return worker->jit.get();
+    return dbt.wasm_jit.get();
+}
+#endif
+
 wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
-    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()), running(&bionic->main),
+    : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()),
       sync_domain(AcquireSyncDomain()) {
 #ifdef __EMSCRIPTEN__
     bionic->browser_network = wa::dbt::BrowserSocketsEnabled();
 #endif
 }
 wa_dbt::~wa_dbt() {
+#ifdef __EMSCRIPTEN__
+    wa::dbt::StopNativeWorkers(*this);
+#endif
     while (wa_kern_sync_destroy_namespace(wa::dbt::kSyncDomainMask, wa::dbt::SyncKey(*this, 0)) == WA_ERR_AGAIN) {}
     sync_domains[sync_domain].store(false, std::memory_order_release);
     heap.UnmapAll(*this);
@@ -121,7 +182,7 @@ constexpr uint64_t kInitializerBudget = 50'000'000;
 constexpr uint64_t kJniMethodBudget = 2'000'000'000;
 constexpr unsigned kMaxCallDepth = 64;
 
-enum class JitCompilation { Enabled, ReadyOnly, Reactor };
+enum class JitCompilation { Enabled, ReadyOnly, SharedOnly, Reactor };
 
 struct CallDepth {
     explicit CallDepth(unsigned& depth) : depth(depth) { ++depth; }
@@ -180,6 +241,22 @@ int32_t EnsureStack(wa_dbt& dbt, GuestThread& thread) {
     return WA_ERR_NOMEM;
 }
 
+// Scalar fallbacks and generated shared-memory Wasm use the same host atomics.
+template <typename Function>
+void WithAtomicWord(uint8_t* bytes, unsigned size, Function&& function) {
+    switch (size) {
+    case 1: function(reinterpret_cast<uint8_t*>(bytes)); break;
+    case 2: function(reinterpret_cast<uint16_t*>(bytes)); break;
+    case 4: function(reinterpret_cast<uint32_t*>(bytes)); break;
+    default: function(reinterpret_cast<uint64_t*>(bytes)); break;
+    }
+}
+
+wa::FutexMutex& WideAtomicLock(const void* address) {
+    static std::array<wa::FutexMutex, wa::kStripeCount> stripes;
+    return stripes[wa::hash_address(reinterpret_cast<uintptr_t>(address) / 16) % stripes.size()];
+}
+
 struct ExecutionMemory {
     wa_dbt& dbt;
     int32_t status = WA_OK;
@@ -195,39 +272,6 @@ struct ExecutionMemory {
     bool deadline_jit = false;
     bool reactor_jit = false;
 #endif
-
-    struct MappingPermission {
-        uint32_t page = 0, epoch = 0;
-        uint8_t prot = WA_PROT_NONE;
-    };
-    std::array<MappingPermission, 128> permissions{};
-    uint32_t epoch = 1;
-
-    void InvalidatePermissions() {
-        // A host call can change Bionic's mmap permissions or run another guest CPU.
-        if (++epoch == 0) {
-            permissions = {};
-            epoch = 1;
-        }
-    }
-
-    int32_t Check(uint64_t address, size_t bytes, uint32_t permission) {
-        if (!bytes) return WA_OK;
-        if (address < kHeapBase && bytes <= kHeapBase - address) return WA_OK;
-        constexpr uint64_t page_mask = WA_PAGE_SIZE - 1;
-        if (address < kHeapBase || address >= kHeapLimit || bytes > WA_PAGE_SIZE - (address & page_mask))
-            return CheckMappedAccess(&dbt, address, bytes, permission);
-        const auto page = static_cast<uint32_t>(address >> WA_PAGE_SHIFT);
-        auto& cached = permissions[(page ^ (page >> 7)) & (permissions.size() - 1)];
-        if (cached.page != page || cached.epoch != epoch) {
-            const auto& pages = dbt.bionic->map_pages;
-            const auto found = pages.find(address & ~page_mask);
-            const auto allowed = found == pages.end() ? WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC :
-                found->second.prot;
-            cached = {page, epoch, static_cast<uint8_t>(allowed)};
-        }
-        return (cached.prot & permission) == permission ? WA_OK : WA_ERR_FAULT;
-    }
 
     AccessResult Record(wa::softmmu::Access access) {
         if (access.status != WA_OK) {
@@ -251,7 +295,7 @@ struct ExecutionMemory {
     static AccessResult Read(void* opaque, uint64_t address, std::span<uint8_t> bytes,
                              bool) noexcept {
         auto& memory = *static_cast<ExecutionMemory*>(opaque);
-        const auto status = memory.Check(address, bytes.size(), WA_PROT_READ);
+        const auto status = CheckMappedAccess(&memory.dbt, address, bytes.size(), WA_PROT_READ);
         if (status != WA_OK) return memory.Record({status, address});
         return memory.Record(memory.batch ? memory.batch->Read(address, bytes, WA_PROT_READ) :
             wa::softmmu::Read(memory.dbt.mmu, address, bytes));
@@ -260,7 +304,7 @@ struct ExecutionMemory {
     static AccessResult Write(void* opaque, uint64_t address, std::span<const uint8_t> bytes,
                               bool) noexcept {
         auto& memory = *static_cast<ExecutionMemory*>(opaque);
-        const auto status = memory.Check(address, bytes.size(), WA_PROT_WRITE);
+        const auto status = CheckMappedAccess(&memory.dbt, address, bytes.size(), WA_PROT_WRITE);
         if (status != WA_OK) return memory.Record({status, address});
         return memory.Record(memory.batch ? memory.batch->Write(address, bytes) :
             wa::softmmu::Write(memory.dbt.mmu, address, bytes));
@@ -273,27 +317,42 @@ struct ExecutionMemory {
         const auto address = request.address;
         const auto size = request.bits / 8;
         constexpr auto permissions = WA_PROT_READ | WA_PROT_WRITE;
-        const auto status = memory.Check(address, size, permissions);
+        const auto status = CheckMappedAccess(&memory.dbt, address, size, permissions);
         if (status != WA_OK) return memory.Record({status, address});
         if (address & (size - 1)) return memory.Record({WA_ERR_FAULT, address});
 
-        // Keep qualification, observation and replacement under one MMU lock.
         std::optional<wa::softmmu::CpuAccess> lock;
         if (!memory.batch) lock.emplace(memory.dbt.mmu);
         auto& batch = memory.batch ? *memory.batch : *lock;
-        observed = {};
-        const auto access = batch.Read(address, {reinterpret_cast<uint8_t*>(&observed), size},
-                                       WA_PROT_READ);
-        if (access.status != WA_OK) return memory.Record(access);
-
-        const auto old = rt::atomic::Bits(observed);
-        if (request.operation == rt::AtomicOperation::StoreExclusive && !rt::atomic::Matches(request, old))
-            return memory.Record(access);
-        const auto replacement = rt::atomic::Pair(rt::atomic::Replacement(request, old));
-        const auto written = batch.Write(address, {reinterpret_cast<const uint8_t*>(&replacement), size});
+        struct Operation {
+            const rt::AtomicRequest& request;
+            rt::AtomicValue& observed;
+        } operation{request, observed};
+        const auto written = batch.AtomicBytes(address, size, true, &operation, [](void* context, uint8_t* bytes) {
+            auto& [request, observed] = *static_cast<Operation*>(context);
+            const auto size = request.bits / 8;
+            observed = {};
+            const auto replacement = [&](auto old) {
+                return rt::atomic::Pair(rt::atomic::Replacement(request, rt::atomic::Bits(old)));
+            };
+            if (size == 16) {
+                std::lock_guard lock(WideAtomicLock(bytes));
+                std::memcpy(&observed, bytes, size);
+                const auto next = replacement(observed);
+                std::memcpy(bytes, &next, size);
+                return;
+            }
+            WithAtomicWord(bytes, size, [&]<typename Word>(Word* word) {
+                auto old = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+                do {
+                    observed.low = old;
+                } while (!__atomic_compare_exchange_n(word, &old, static_cast<Word>(replacement(observed).low),
+                                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+            });
+        });
 #ifdef __EMSCRIPTEN__
-        if (written.status == WA_OK && memory.dbt.wasm_jit)
-            memory.dbt.wasm_jit->WarmAtomicPage(batch, address, size);
+        if (written.status == WA_OK && CurrentJit(memory.dbt))
+            CurrentJit(memory.dbt)->WarmAtomicPage(batch, address, size);
 #endif
         return memory.Record(written);
     }
@@ -301,7 +360,7 @@ struct ExecutionMemory {
     bool FetchArm64(uint64_t pc, uint32_t& word) {
         const auto base = AlignDown(pc, WA_PAGE_SIZE);
         if (!code_page || code_base != base || code_epoch != batch->MappingEpoch()) {
-            const auto status = Check(pc, sizeof(word), WA_PROT_EXEC);
+            const auto status = CheckMappedAccess(&dbt, pc, sizeof(word), WA_PROT_EXEC);
             const auto access = status == WA_OK ? batch->ExecutablePage(pc, code_page) :
                 wa::softmmu::Access{status, pc};
             if (access.status != WA_OK) {
@@ -818,35 +877,188 @@ rt::frontend::StepResult InterpretArm64Batch(Arm64State& state, ExecutionMemory&
     return out;
 }
 
-int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& context) {
+#ifdef __EMSCRIPTEN__
+bool IsResidencyCall(std::string_view reason) {
+    return reason == "callback" || reason == "network" || reason == "graphics/media";
+}
+
+std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_view library,
+                                  std::string_view name, const wa_host_call_ctx_t& call) {
+    if (library == "libdl.so") return "loader";
+    if (library.starts_with("libEGL") || library.starts_with("libGLES") ||
+        library == "libmediandk.so" || name.starts_with("ANativeWindow_")) return "graphics/media";
+    if (!builtin) return "callback";
+
+    constexpr std::string_view network[] = {
+        "socket", "socketpair", "connect", "bind", "listen", "shutdown", "accept", "accept4",
+        "getsockname", "getpeername", "send", "recv", "sendto", "recvfrom", "sendmsg", "recvmsg",
+        "sendmmsg", "recvmmsg", "setsockopt", "getsockopt", "getaddrinfo", "android_getaddrinfofornet",
+        "gethostbyname", "getnameinfo", "getifaddrs", "res_query", "res_search",
+    };
+    if (std::ranges::find(network, name) != std::end(network)) return "network";
+
+    constexpr std::string_view paths[] = {
+        "open", "open64", "creat", "creat64", "__open_2", "openat", "openat64", "__openat_2",
+        "access", "faccessat", "faccessat2", "stat", "stat64", "lstat", "lstat64", "fstatat",
+        "fstatat64", "statfs", "statvfs", "opendir", "fdopendir", "closedir", "readdir", "readdir64",
+        "rewinddir", "seekdir", "telldir", "getdents64", "mkdir", "mkdirat", "rmdir", "link",
+        "linkat", "unlink", "unlinkat", "remove", "rename", "renameat", "renameat2", "readlink",
+        "readlinkat", "__readlink_chk", "realpath", "truncate", "truncate64", "chmod", "fchmodat",
+        "symlink", "symlinkat", "utime", "utimes", "utimensat", "chdir", "getcwd", "mkstemp",
+        "mkstemp64", "mkstemps", "mkdtemp", "nftw", "scandir", "scandir64", "scandirat", "scandirat64",
+        "fts_open", "fts_read", "fts_set", "fts_close", "tempnam", "tmpnam", "ttyname_r",
+        "fopen", "fopen64", "freopen", "freopen64", "fdopen", "fclose", "tmpfile", "tmpfile64",
+        "setmntent", "getmntent_r", "endmntent", "fsync", "fdatasync", "futimens", "fchmod",
+        "fchown", "chown", "lchown", "fallocate", "fallocate64", "posix_fallocate", "posix_fallocate64",
+        "sendfile", "sendfile64",
+    };
+    if (std::ranges::find(paths, name) != std::end(paths)) return "filesystem";
+    if ((name == "mmap" || name == "mmap64") && !(call.args[3] & 0x20)) return "filesystem";
+    if (name == "msync" || name == "munmap") {
+        const auto start = call.args[0], length = call.args[1];
+        std::lock_guard lock(dbt.bionic->mmap_mutex);
+        const auto& pages = dbt.bionic->map_pages;
+        for (auto page = pages.lower_bound(start); page != pages.end() && page->first - start < length; ++page)
+            if (page->second.shared) return "filesystem";
+    }
+    constexpr std::string_view descriptor_calls[] = {
+        "close", "read", "write", "readv", "writev", "__read_chk", "__write_chk",
+        "pread", "pread64", "pwrite", "pwrite64", "__pread_chk", "__pread64_chk", "__pwrite_chk",
+        "__pwrite64_chk", "lseek", "lseek64", "ftruncate", "ftruncate64", "fstat", "fstat64",
+        "fstatfs", "ioctl", "isatty", "tcgetattr", "tcsetattr", "flock",
+    };
+    const auto descriptor_reason = [&](uint64_t fd) -> std::string_view {
+        const auto descriptor = wa::fd::get(dbt.bionic->fds.get(), static_cast<int32_t>(fd));
+        if (const auto* host = wa::fd::posix_fd(descriptor))
+            return host->detach ? "network" : "platform-fd";
+        return {};
+    };
+    if (std::ranges::find(descriptor_calls, name) != std::end(descriptor_calls) ||
+        ((name == "fcntl" || name == "fcntl64") && FcntlUsesPlatform(call.args[1])))
+        return descriptor_reason(call.args[0]);
+    if ((name == "dup2" || name == "dup3") && call.args[0] != call.args[1])
+        return descriptor_reason(call.args[1]);
+    if (name == "raise" || name == "kill" || name == "sigsuspend" ||
+        name == "__system_property_foreach" || name == "__system_property_read_callback")
+        return "nested-callback";
+    if (library == "liblog.so") return "console";
+    constexpr std::string_view streams[] = {
+        "fread", "fread_unlocked", "__fread_chk", "fwrite", "fwrite_unlocked", "fgetc", "fgetc_unlocked",
+        "getc", "getc_unlocked", "__srget", "getchar", "fputc", "putc", "putc_unlocked",
+        "__swbuf", "putchar", "ungetc", "getwc", "fgetwc", "fputwc", "ungetwc", "puts",
+        "fputs", "fgets", "__fgets_chk", "getline", "fseek", "fseeko", "fseeko64", "ftell", "ftello",
+        "ftello64", "fgetpos", "fgetpos64", "fsetpos", "fsetpos64", "rewind", "fflush", "feof",
+        "ferror", "clearerr", "fileno", "setvbuf", "setbuf", "flockfile", "funlockfile", "ftrylockfile",
+        "fprintf", "vfprintf", "printf", "vprintf", "fscanf", "vfscanf", "perror",
+    };
+    if (std::ranges::find(streams, name) != std::end(streams)) return "platform-stdio";
+    if (name == "qsort_r" || name == "__cxa_finalize" ||
+        name == "exit" || name == "__pthread_cleanup_pop") return "nested-callback";
+    return {};
+}
+#endif
+
+struct ForegroundSlice {
+#ifdef __EMSCRIPTEN__
+    bool allow_callbacks;
+    uint64_t initial_steps;
+    Deadline start;
+
+    void Charge(GuestThread& thread, Deadline now) const noexcept {
+        thread.foreground_residency.Charge(initial_steps - thread.steps_left, now - start);
+    }
+
+    bool ComputeLimitReached(const GuestThread& thread, Deadline now) const noexcept {
+        return thread.foreground_residency.ComputeLimitReached(initial_steps - thread.steps_left, now - start);
+    }
+
+    void Restart(const GuestThread& thread, Deadline now) noexcept {
+        initial_steps = thread.steps_left;
+        start = now;
+    }
+#endif
+};
+
+int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& context,
+                   [[maybe_unused]] ForegroundSlice* slice = nullptr) {
     const auto offset = pc - WA_HOST_STUB_BASE;
     const auto index = offset / WA_HOST_STUB_STRIDE;
-    if (offset % WA_HOST_STUB_STRIDE || index >= dbt.hosts.size() || !dbt.hosts[index].function)
-        return WA_ERR_FAULT;
-
-    if (dbt.defer_callbacks && dbt.running->resumable &&
-        !dbt.hosts[index].builtin && dbt.hosts[index].defer_with_callbacks) {
-        dbt.running->callback_deferred = true;
+    wa_host_symbol_fn function = nullptr;
+    void* user = nullptr;
+    std::string_view name, library;
+    bool builtin, defer;
+    bool worker_safe;
+    {
+        std::shared_lock lock(dbt.hosts_mutex);
+        if (offset % WA_HOST_STUB_STRIDE || index >= dbt.hosts.size() || !dbt.hosts[index].function)
+            return WA_ERR_FAULT;
+        const auto& symbol = dbt.hosts[index];
+        function = symbol.function;
+        user = symbol.user;
+        name = symbol.name;
+        library = symbol.soname;
+        builtin = symbol.builtin;
+        defer = symbol.defer_with_callbacks;
+        worker_safe = symbol.affinity == HostAffinity::WorkerSafe;
+    }
+    auto& thread = *CurrentThread(dbt);
+#ifdef __EMSCRIPTEN__
+    const bool on_pool = CurrentNativeWorker(dbt) != nullptr;
+    const bool requires_callbacks = !builtin && defer && !worker_safe;
+    const auto reason = !worker_safe && (on_pool || slice)
+        ? ForegroundReason(dbt, builtin, library, name, context) : std::string_view{};
+    if (!reason.empty() && (on_pool || (slice && !slice->allow_callbacks && requires_callbacks))) {
+        thread.defer_handoff = requires_callbacks;
+        thread.handoff_symbol = std::string(reason) + ':' + std::string(name);
+        return kThreadForeground;
+    }
+    if (!on_pool && !builtin && !worker_safe && dbt.on_thread_exit) {
+        thread.needs_exit_hook = true;
+    }
+#endif
+    if (!builtin && defer && !worker_safe && thread.resumable && dbt.defer_callbacks) {
+        thread.callback_deferred = true;
         return kThreadParked;
     }
-    // Registration and guest execution can recur inside a callback.
-    const auto function = dbt.hosts[index].function;
-    auto* user = dbt.hosts[index].user;
-    auto& thread = *dbt.running;
     struct RestoreStack {
         GuestThread& thread;
         uint64_t saved;
         ~RestoreStack() { thread.active_sp = saved; }
     } restore{thread, thread.active_sp};
     thread.active_sp = sp;
-    ++dbt.stats.host_calls;
+    ++Counters(dbt).stats.host_calls;
     context.sp = sp;
-    const BootProfile::HostCall profile(dbt.hosts[index].name);
+    const BootProfile::HostCall profile(name);
+#ifdef __EMSCRIPTEN__
+    const bool foreground_call = slice && !reason.empty();
+    const bool retry = thread.wait.kind != WaitKind::None;
+    if (foreground_call) slice->Charge(thread, Clock::now());
+#endif
+    int32_t status;
     try {
-        return function(&context, user);
+        status = function(&context, user);
+#ifdef __EMSCRIPTEN__
+        // A retried descriptor or guard operation can complete before it
+        // calls Park again. Remove the registration for the previous wait.
+        if (dbt.native_workers && thread.wait.kind == WaitKind::None && thread.wake_kind != WaitKind::None)
+            dbt.native_workers->Disarm(thread);
+#endif
     } catch (const GuestFault& fault) {
-        return fault.status;
+        status = fault.status;
     }
+#ifdef __EMSCRIPTEN__
+    if (status == kThreadParked && native_slice_thread == &thread && thread.resumable && !on_pool) {
+        // This trap still owns its wait. Retry it on the required worker.
+        thread.foreground_wait = !reason.empty() || wa::fd::posix_fd(thread.fd_wait);
+        thread.defer_handoff = thread.foreground_wait && requires_callbacks;
+    }
+    if (foreground_call) {
+        const auto now = Clock::now();
+        if (IsResidencyCall(reason)) thread.foreground_residency.NoteCall(now, retry);
+        slice->Restart(thread, now);
+    }
+#endif
+    return status;
 }
 
 struct JumpBuffer {
@@ -858,7 +1070,7 @@ struct JumpBuffer {
 static_assert(sizeof(JumpBuffer) <= 256);
 
 template<class State> int32_t RestoreJump(wa_dbt& dbt, State& state) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const GuestMemory mem(dbt.mmu, dbt.arch);
     const auto saved = mem.Read<JumpBuffer>(thread.jump_buffer);
     if (saved.thread != thread.id || !saved.depth || saved.depth > thread.depth)
@@ -886,7 +1098,7 @@ template<class State> int32_t RestoreJump(wa_dbt& dbt, State& state) {
 }
 
 template<class State> void SaveJump(wa_dbt& dbt, const State& state) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     JumpBuffer saved{};
     saved.thread = thread.id;
     saved.depth = thread.depth;
@@ -907,21 +1119,21 @@ template<class State> void SaveJump(wa_dbt& dbt, const State& state) {
 }
 
 template<int SaveMask> void SetJump(wa_host_call_ctx_t& ctx) {
-    auto& thread = *ctx.dbt->running;
+    auto& thread = *CurrentThread(*ctx.dbt);
     thread.jump_buffer = ctx.args[0];
     if (!thread.jump_buffer) throw GuestFault{WA_ERR_FAULT};
     thread.jump_save_mask = SaveMask == -1 ? ctx.args[1] != 0 : SaveMask != 0;
 }
 
 void LongJump(wa_host_call_ctx_t& ctx) {
-    auto& thread = *ctx.dbt->running;
+    auto& thread = *CurrentThread(*ctx.dbt);
     thread.jump_buffer = ctx.args[0];
     thread.jump_value = uint32_t(ctx.args[1]);
     if (!thread.jump_value) thread.jump_value = 1;
     throw GuestFault{kThreadJumped};
 }
 
-int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm32State& state) {
+int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm32State& state, ForegroundSlice* policy = nullptr) {
     wa_host_call_ctx_t context{};
     context.dbt = &dbt;
     context.mmu = dbt.mmu;
@@ -933,8 +1145,8 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm32State& state) {
         context.args[i] = bits;
         context.fargs[i] = std::bit_cast<float>(bits);
     }
-    const auto status = InvokeHost(dbt, pc, state.r[13], context);
-    if (dbt.running->jump_value) return RestoreJump(dbt, state);
+    const auto status = InvokeHost(dbt, pc, state.r[13], context, policy);
+    if (CurrentThread(dbt)->jump_value) return RestoreJump(dbt, state);
     if (status != WA_OK && status != kThreadYielded)
         return status;
     state.fpscr = context.fp_control;
@@ -944,14 +1156,14 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm32State& state) {
         state.r[0] = std::bit_cast<uint32_t>(static_cast<float>(context.fret0));
     state.pc = Arm32PC(state.r[14], state.fpscr);
     state.reservation_valid = 0;
-    if (dbt.running->jump_buffer) SaveJump(dbt, state);
+    if (CurrentThread(dbt)->jump_buffer) SaveJump(dbt, state);
 #ifdef __EMSCRIPTEN__
-    if (dbt.running->wait.resume_after_call) return kThreadParked;
+    if (CurrentThread(dbt)->wait.resume_after_call) return kThreadParked;
 #endif
     return status;
 }
 
-int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state) {
+int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state, ForegroundSlice* policy = nullptr) {
     wa_host_call_ctx_t context{};
     context.dbt = &dbt;
     context.mmu = dbt.mmu;
@@ -965,8 +1177,8 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state) {
         context.args[i] = state.gprs[i];
         context.fargs[i] = scalar;
     }
-    const auto status = InvokeHost(dbt, pc, state.gprs[31], context);
-    if (dbt.running->jump_value) return RestoreJump(dbt, state);
+    const auto status = InvokeHost(dbt, pc, state.gprs[31], context, policy);
+    if (CurrentThread(dbt)->jump_value) return RestoreJump(dbt, state);
     if (status != WA_OK && status != kThreadYielded)
         return status;
     state.fpcr = context.fp_control;
@@ -983,15 +1195,15 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state) {
     }
     state.pc = state.gprs[30];
     state.reservation_valid = 0;
-    if (dbt.running->jump_buffer) SaveJump(dbt, state);
+    if (CurrentThread(dbt)->jump_buffer) SaveJump(dbt, state);
 #ifdef __EMSCRIPTEN__
-    if (dbt.running->wait.resume_after_call) return kThreadParked;
+    if (CurrentThread(dbt)->wait.resume_after_call) return kThreadParked;
 #endif
     return status;
 }
 
-// Only one guest CPU runs at a time. A switch clears the outgoing CPU's
-// monitor, so an exclusive store can only complete within one execution slice.
+// The monitor is local to a run slice. Store-exclusive compares and updates
+// the pinned host bytes atomically, including when another CPU ran in parallel.
 struct Exclusive {
     uint64_t address = 0;
     unsigned size = 0;
@@ -1009,43 +1221,67 @@ struct Exclusive {
             return WA_OK;
         }
         if (target & (bytes - 1)) {
-            memory.dbt.last_fault_address = target;
+            Counters(memory.dbt).last_fault_address = target;
             return WA_ERR_FAULT;
         }
-        std::array<uint8_t, 16> actual{};
-        if (ExecutionMemory::Read(&memory, target, std::span(actual).first(bytes), false).status != AccessStatus::Completed) {
-            memory.dbt.last_fault_address = memory.fault_address;
-            return memory.status;
+        struct Operation {
+            Exclusive& monitor;
+            std::array<uint8_t, 16> desired{};
+            unsigned bytes;
+            bool load;
+            bool stored = false;
+        } operation{*this, {}, bytes, load};
+        if (!load) {
+            const auto value = read_reg(first);
+            std::memcpy(operation.desired.data(), &value, element_size);
+            if (pair) {
+                const auto high = read_reg(second);
+                std::memcpy(operation.desired.data() + element_size, &high, element_size);
+            }
+        }
+        std::optional<wa::softmmu::CpuAccess> lock;
+        if (!memory.batch) lock.emplace(memory.dbt.mmu);
+        auto& batch = memory.batch ? *memory.batch : *lock;
+        const auto access = batch.AtomicBytes(target, bytes, !load, &operation, [](void* context, uint8_t* data) {
+            auto& op = *static_cast<Operation*>(context);
+            if (op.bytes == 16) {
+                std::lock_guard lock(WideAtomicLock(data));
+                if (op.load) std::memcpy(op.monitor.observed.data(), data, op.bytes);
+                else if ((op.stored = !std::memcmp(data, op.monitor.observed.data(), op.bytes)))
+                    std::memcpy(data, op.desired.data(), op.bytes);
+                return;
+            }
+            WithAtomicWord(data, op.bytes, [&]<typename Word>(Word* word) {
+                if (op.load) {
+                    const auto value = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+                    std::memcpy(op.monitor.observed.data(), &value, sizeof(value));
+                } else {
+                    Word expected, desired;
+                    std::memcpy(&expected, op.monitor.observed.data(), sizeof(expected));
+                    std::memcpy(&desired, op.desired.data(), sizeof(desired));
+                    op.stored = __atomic_compare_exchange_n(word, &expected, desired, false,
+                                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                }
+            });
+        });
+        if (access.status != WA_OK) {
+            Counters(memory.dbt).last_fault_address = access.fault_address;
+            return access.status;
         }
         if (load) {
             uint64_t value = 0;
-            std::memcpy(&value, actual.data(), element_size);
+            std::memcpy(&value, observed.data(), element_size);
             write_reg(first, value);
             if (pair) {
                 value = 0;
-                std::memcpy(&value, actual.data() + element_size, element_size);
+                std::memcpy(&value, observed.data() + element_size, element_size);
                 write_reg(second, value);
             }
             address = target;
             size = bytes;
-            observed = actual;
             state.reservation_valid = 1;
         } else {
-            if (actual == observed) {
-                const auto value = read_reg(first);
-                std::memcpy(actual.data(), &value, element_size);
-                if (pair) {
-                    const auto value = read_reg(second);
-                    std::memcpy(actual.data() + element_size, &value, element_size);
-                }
-                if (ExecutionMemory::Write(&memory, target, std::span(actual).first(bytes), false).status != AccessStatus::Completed) {
-                    memory.dbt.last_fault_address = memory.fault_address;
-                    return memory.status;
-                }
-                write_reg(status_reg, 0);
-            } else {
-                write_reg(status_reg, 1);
-            }
+            write_reg(status_reg, !operation.stored);
         }
         return WA_OK;
     }
@@ -1068,9 +1304,8 @@ struct Arm64JitExclusive {
         if (address & (sizeof(Word) - 1)) return false;
         const auto* bytes = host.ResidentRead(address, sizeof(Word));
         if (!bytes) return false;
-        Word current;
-        std::memcpy(&current, bytes, sizeof(current));
         if (load) {
+            const auto current = __atomic_load_n(reinterpret_cast<const Word*>(bytes), __ATOMIC_SEQ_CST);
             monitor.address = address;
             monitor.size = sizeof(Word);
             monitor.observed = {};
@@ -1081,14 +1316,12 @@ struct Arm64JitExclusive {
         }
         Word expected;
         std::memcpy(&expected, monitor.observed.data(), sizeof(expected));
-        if (current == expected) {
-            auto* writable = host.ResidentWrite(address, sizeof(Word));
-            if (!writable) return false;
-            const auto replacement = static_cast<Word>(value);
-            std::memcpy(writable, &replacement, sizeof(replacement));
-        }
+        auto* writable = host.ResidentWrite(address, sizeof(Word));
+        if (!writable) return false;
+        const bool stored = __atomic_compare_exchange_n(reinterpret_cast<Word*>(writable), &expected,
+            static_cast<Word>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         state.reservation_valid = 0;
-        result = current != expected;
+        result = !stored;
         return true;
     }
 
@@ -1195,7 +1428,7 @@ int32_t StateService(ExecutionMemory& memory, Exclusive& exclusive, Arm32State& 
     return WA_OK;
 }
 
-int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc) {
+int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc, ForegroundSlice* policy = nullptr) {
     // Linux ARM64 exposes these calls with the same arguments as their Bionic thunks.
     using Call = std::pair<uint64_t, std::string_view>;
     constexpr Call calls[] = {
@@ -1212,18 +1445,19 @@ int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc) {
         state.reservation_valid = 0;
         return WA_OK;
     }
-    const auto symbol = std::ranges::find_if(dbt.hosts, [&](const auto& entry) {
-        return entry.builtin && entry.soname == "libc.so" && entry.name == call->second && entry.function;
-    });
-    if (symbol == dbt.hosts.end()) return WA_ERR_NOSYS;
+    const auto stub = FindVirtualSymbol(dbt, "libc.so", call->second);
+    if (!stub) return WA_ERR_NOSYS;
 
     wa_host_call_ctx_t context{.dbt = &dbt, .mmu = dbt.mmu, .arch = WA_ARCH_ARM64};
     std::copy_n(std::begin(state.gprs), 6, context.args);
     const GuestMemory memory(context);
-    const auto errno_address = dbt.running->errno_address;
+    const auto errno_address = CurrentThread(dbt)->errno_address;
     const int previous_errno = errno_address ? memory.Read<int32_t>(errno_address) : 0;
-    const auto status = InvokeHost(dbt, symbol->address, state.gprs[31], context);
-    if (status != WA_OK) return status;
+    const auto status = InvokeHost(dbt, stub, state.gprs[31], context, policy);
+    if (status != WA_OK) {
+        state.pc = pc;
+        return status;
+    }
     if (context.ret0 == UINT64_MAX) {
         context.ret0 = -int64_t(memory.Read<int32_t>(ErrnoAddress(dbt)));
         SetErrno(dbt, previous_errno);
@@ -1243,8 +1477,10 @@ template <typename State> uint64_t GuestAddress(uint64_t pc) {
 
 template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, uint64_t slice,
                                      const GuestWait* caller_wait, [[maybe_unused]] Deadline deadline,
-                                     [[maybe_unused]] JitCompilation compilation) {
-    auto& thread = *dbt.running;
+                                     [[maybe_unused]] JitCompilation compilation,
+                                     ForegroundSlice* foreground) {
+    auto& thread = *CurrentThread(dbt);
+    auto& counters = Counters(dbt);
     auto* profile = BootProfile::active;
     ExecutionMemory memory{dbt};
     Exclusive exclusive;
@@ -1252,11 +1488,11 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         return IsSyntheticPc(GuestAddress<State>(pc));
     }};
 #ifdef __EMSCRIPTEN__
-    if (!dbt.wasm_jit && !dbt.wasm_jit_unavailable) {
+    if (!CurrentNativeWorker(dbt) && !dbt.wasm_jit && !dbt.wasm_jit_unavailable) {
         dbt.wasm_jit.reset(new (std::nothrow) WasmJit(dbt));
         dbt.wasm_jit_unavailable = !dbt.wasm_jit;
     }
-    auto* jit = dbt.wasm_jit.get();
+    auto* jit = CurrentJit(dbt);
     Arm64JitExclusive jit_exclusive{memory, exclusive, cpu};
     JitExclusiveAccess jit_exclusive_access;
     if constexpr (std::is_same_v<State, Arm64State>)
@@ -1264,7 +1500,8 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
     memory.deadline_jit = thread.notification_deadline != kNoDeadline &&
                           thread.notification_deadline > Clock::now();
     memory.reactor_jit = compilation == JitCompilation::Reactor;
-    const bool compile_jit = compilation != JitCompilation::ReadyOnly;
+    const bool shared_only = compilation == JitCompilation::SharedOnly;
+    const bool compile_jit = compilation != JitCompilation::ReadyOnly && !shared_only;
     constexpr uint64_t kChainBudget = 65536;
     std::optional<wa::softmmu::CpuAccess> batch;
     uint64_t release_at = 0;
@@ -1283,11 +1520,11 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
     };
     const auto prepare_jit = [&] {
         if (!jit) return false;
-        if (!compile_jit) return jit->Ready(state.pc);
+        if (!compile_jit && !shared_only) return jit->Ready(state.pc);
         if (!jit->Observe(state.pc, memory.deadline_jit, memory.reactor_jit)) return false;
         if (jit->Ready(state.pc)) return true;
         release();
-        return jit->Prepare(state.pc);
+        return jit->Prepare(state.pc, shared_only);
     };
     uint64_t next_deadline_check = slice;
 #endif
@@ -1295,12 +1532,15 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
         const auto pc = GuestAddress<State>(state.pc);
         if (pc == WA_EXIT_SENTINEL_PC)
             return WA_OK;
-        dbt.last_pc = pc;
+        counters.last_pc = pc;
         if (thread.steps_left == 0)
             return WA_ERR_TIMEDOUT;
 #ifdef __EMSCRIPTEN__
         if (deadline != kNoDeadline && slice <= next_deadline_check) {
-            if (Clock::now() >= deadline) slice = 0;
+            const auto now = Clock::now();
+            if (now >= deadline || (foreground && foreground->ComputeLimitReached(thread, now))) {
+                slice = 0;
+            }
             next_deadline_check = slice - std::min<uint64_t>(slice, 1024);
         }
 #endif
@@ -1316,10 +1556,9 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
 #endif
             --thread.steps_left;
             --slice;
-            const auto status = RunHost(dbt, pc, state);
+            const auto status = RunHost(dbt, pc, state, foreground);
             if (status != WA_OK)
                 return status;
-            memory.InvalidatePermissions();
             // Resume a synchronous caller as soon as its worker wakes it.
             // The host call has completed, so the worker resumes at its return PC.
             if (caller_wait && caller_wait->ready) slice = 0;
@@ -1336,8 +1575,8 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
             auto result = jit->Run(cpu, state.pc, static_cast<uint32_t>(allowance), locked, caller_wait,
                                    jit_exclusive_access);
             if (result.status != WA_OK) {
-                dbt.last_pc = GuestAddress<State>(state.pc);
-                dbt.last_fault_address = cpu.run.fault_address;
+                counters.last_pc = GuestAddress<State>(state.pc);
+                counters.last_fault_address = cpu.run.fault_address;
                 state.reservation_valid = 0;
                 return result.status;
             }
@@ -1350,28 +1589,27 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                 thread.steps_left -= result.ticks;
                 slice -= result.ticks;
                 if (caller_wait && caller_wait->ready) slice = 0;
-                dbt.stats.blocks_executed += result.entries;
-                dbt.stats.insns_executed += instructions;
+                counters.stats.blocks_executed += result.entries;
+                counters.stats.insns_executed += instructions;
                 if constexpr (std::is_same_v<State, Arm64State>) {
                     if (profile) profile->arm64_instructions += instructions;
                     if (exit == rt::ExitValue(rt::NativeExit::Syscall)) {
-                        dbt.last_pc = state.pc - 4;
+                        counters.last_pc = state.pc - 4;
                         release();
-                        const auto status = Arm64Syscall(dbt, state, dbt.last_pc);
+                        const auto status = Arm64Syscall(dbt, state, counters.last_pc, foreground);
                         if (status != WA_OK) return status;
-                        memory.InvalidatePermissions();
                         if (caller_wait && caller_wait->ready) slice = 0;
                         continue;
                     }
                 }
                 if (service || exit == rt::ExitValue(rt::NativeExit::UnsupportedAtomic)) {
-                    ++dbt.jit_tier0_exits;
+                    ++counters.jit_tier0_exits;
                     interpreter_budget = 1;
                 } else if (exit == rt::ExitValue(rt::NativeExit::GuestEvents)) {
                     if (!slice || !thread.steps_left || !cpu.run.slice_ticks) continue;
                     interpreter_budget = std::min(interpreter_budget, uint64_t(cpu.run.slice_ticks));
                 } else if (exit && exit != state.pc) {
-                    dbt.last_pc = GuestAddress<State>(state.pc);
+                    counters.last_pc = GuestAddress<State>(state.pc);
                     return WA_ERR_NOSYS;
                 } else {
                     continue;
@@ -1402,21 +1640,21 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                 return next;
             }
         }();
-        ++dbt.tier0_dispatches;
+        ++counters.tier0_dispatches;
         thread.steps_left -= step.instructions;
         slice -= step.instructions;
-        dbt.stats.insns_executed += step.instructions;
-        dbt.stats.tier0_insns += step.instructions;
+        counters.stats.insns_executed += step.instructions;
+        counters.stats.tier0_insns += step.instructions;
         if (profile) profile->dbt_stats.tier0_insns += step.instructions;
         if constexpr (std::is_same_v<State, Arm64State>) {
-            dbt.stats.blocks_executed += std::exchange(memory.blocks_executed, 0);
+            counters.stats.blocks_executed += std::exchange(memory.blocks_executed, 0);
             if (profile) {
                 profile->arm64_instructions += step.instructions;
                 profile->arm64_fast_instructions += memory.fast_instructions;
             }
             memory.fast_instructions = 0;
         } else {
-            dbt.stats.blocks_executed += step.instructions != 0;
+            counters.stats.blocks_executed += step.instructions != 0;
         }
         switch (step.kind) {
         case StepKind::Completed:
@@ -1424,18 +1662,17 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                 return WA_ERR_INTERNAL;
             break;
         case StepKind::Fault:
-            dbt.last_pc = GuestAddress<State>(step.pc);
-            dbt.last_fault_address = step.fault_address ? step.fault_address : memory.fault_address;
+            counters.last_pc = GuestAddress<State>(step.pc);
+            counters.last_fault_address = step.fault_address ? step.fault_address : memory.fault_address;
             return memory.status == WA_OK ? WA_ERR_FAULT : memory.status;
         case StepKind::Service:
-            dbt.last_pc = GuestAddress<State>(step.pc);
+            counters.last_pc = GuestAddress<State>(step.pc);
             if constexpr (std::is_same_v<State, Arm64State>) {
                 if (step.service == rt::ExitValue(rt::NativeExit::Syscall)) {
 #ifdef __EMSCRIPTEN__
                     release();
 #endif
-                    if (const auto status = Arm64Syscall(dbt, state, step.pc); status != WA_OK) return status;
-                    memory.InvalidatePermissions();
+                    if (const auto status = Arm64Syscall(dbt, state, step.pc, foreground); status != WA_OK) return status;
                     break;
                 }
             }
@@ -1443,7 +1680,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
             if (const auto status = StateService(memory, exclusive, state); status != WA_OK) return status;
             break;
         default:
-            dbt.last_pc = GuestAddress<State>(step.pc);
+            counters.last_pc = GuestAddress<State>(step.pc);
             return WA_ERR_NOTSUP;
         }
     }
@@ -1498,17 +1735,13 @@ void ReadResult(wa_guest_arch_t arch, const GuestCpu& cpu, wa_guest_call_result_
 }
 
 struct ActiveThread {
-    wa_dbt& dbt;
+    ScopedCurrentThread current;
     GuestThread& thread;
-    GuestThread* previous;
     bool was_running;
     explicit ActiveThread(wa_dbt& dbt, GuestThread& thread)
-        : dbt(dbt), thread(thread), previous(std::exchange(dbt.running, &thread)),
+        : current(dbt, thread), thread(thread),
           was_running(std::exchange(thread.running, true)) {}
-    ~ActiveThread() {
-        thread.running = was_running;
-        dbt.running = previous;
-    }
+    ~ActiveThread() { thread.running = was_running; }
 };
 
 bool Runnable(const GuestThread& thread) {
@@ -1661,10 +1894,11 @@ bool IsReactorBackgroundWorker(const GuestThread& thread) {
 bool SleepUntilProgress(wa_dbt& dbt) {
     auto& state = *dbt.bionic;
 #ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) return dbt.native_workers->WaitForProgress(*CurrentThread(dbt));
     const auto observed = state.browser_network ? BrowserNetworkSignal() : 0;
     if (state.browser_network) {
         ExpireWaits(dbt);
-        if (dbt.running->wait.ready) return true;
+        if (CurrentThread(dbt)->wait.ready) return true;
     }
 #endif
     const auto now = Clock::now();
@@ -1677,7 +1911,7 @@ bool SleepUntilProgress(wa_dbt& dbt) {
     for (const auto& [id, thread] : state.threads) check(thread);
     if (deadline == kNoDeadline) return false;
 #ifdef __EMSCRIPTEN__
-    if (state.browser_network) WaitForBrowserNetwork(observed, deadline);
+    if (state.browser_network) WaitForBrowserNetwork(dbt, observed, deadline);
     else if (wa_kern_is_ui_thread()) YieldToBrowserIfNeeded();
     else
 #endif
@@ -1688,18 +1922,19 @@ bool SleepUntilProgress(wa_dbt& dbt) {
 
 int32_t RunSlice(wa_dbt& dbt, GuestThread& thread, GuestCpu& cpu, bool resumable,
                  const GuestWait* caller_wait = nullptr, uint64_t quantum = kTimeSlice,
-                 Deadline deadline = kNoDeadline, JitCompilation compilation = JitCompilation::Enabled) {
+                 Deadline deadline = kNoDeadline, JitCompilation compilation = JitCompilation::Enabled,
+                 ForegroundSlice* foreground = nullptr) {
     const CallDepth frame{thread.depth};
     thread.resumable = resumable;
-    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, quantum, caller_wait, deadline, compilation)
-                                     : Run(dbt, cpu, cpu.arm64, quantum, caller_wait, deadline, compilation);
+    return dbt.arch == WA_ARCH_ARM32 ? Run(dbt, cpu, cpu.arm32, quantum, caller_wait, deadline, compilation, nullptr)
+        : Run(dbt, cpu, cpu.arm64, quantum, caller_wait, deadline, compilation, foreground);
 }
 
 int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
              wa_guest_call_result_t& result, uint64_t budget) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     if (thread.depth == kMaxCallDepth) return WA_ERR_OVERFLOW;
-    if (!thread.depth) dbt.last_fault_address = 0;
+    if (!thread.depth) Counters(dbt).last_fault_address = 0;
     ThreadPointer(dbt);
     GuestCpu cpu;
     auto status = InitCpu(dbt, thread, cpu, entry, args);
@@ -1712,7 +1947,7 @@ int32_t Call(wa_dbt& dbt, uint64_t entry, const wa_guest_call_frame_t& args,
     };
 #endif
     if (thread.depth) {
-        ++dbt.stats.reverse_callbacks;
+        ++Counters(dbt).stats.reverse_callbacks;
         const bool resumable = thread.resumable;
         struct RestoreFlag {
             bool& flag;
@@ -1881,7 +2116,7 @@ int32_t CompileUnit(wa_dbt& dbt, const WasmCodeRegion& code, wasm::CompileOption
     const rt::frontend::ReadyEntryLookup ready{&dbt, [](void* ptr, uint64_t pc) noexcept {
         const auto& owner = *static_cast<wa_dbt*>(ptr);
         return IsSyntheticPc(owner.arch == WA_ARCH_ARM32 ? uint64_t(rt::arm32::Location{pc}.Address()) : pc) ||
-               owner.wasm_jit->Ready(pc);
+               CurrentJit(*static_cast<wa_dbt*>(ptr))->Ready(pc);
     }};
 #endif
     auto built = [&] {
@@ -1974,6 +2209,54 @@ std::span<const uint8_t> wa::dbt::CompileForegroundWasm(wa_dbt& dbt, uint64_t ke
 }
 #endif
 
+void wa::dbt::InvokeGuestCallback(wa_host_call_ctx_t& ctx, GuestCallback (*routine)(wa_host_call_ctx_t)) {
+    auto& dbt = *ctx.dbt;
+#ifdef __EMSCRIPTEN__
+    auto& thread = *CurrentThread(dbt);
+    const bool suspend = native_slice_thread == &thread && thread.resumable;
+    std::shared_ptr<NativeCallbackFrame> frame;
+    if (suspend && thread.native_callback && thread.native_callback->returned &&
+        thread.native_callback->caller_depth == thread.depth) {
+        frame = thread.native_callback;
+        thread.native_callback = frame->parent;
+    }
+    auto callback = frame ? std::move(frame->callback) : routine(ctx);
+#else
+    auto callback = routine(ctx);
+#endif
+    while (auto* request = callback.Resume()) {
+#ifdef __EMSCRIPTEN__
+        if (suspend) {
+            request->status = WA_ERR_INVALID;
+            if (!ValidEntry(dbt.arch, request->entry) || request->args.size() > 6) continue;
+            request->status = WA_ERR_OVERFLOW;
+            if (thread.depth >= kMaxCallDepth) continue;
+            try {
+                if (!frame) frame = std::make_shared<NativeCallbackFrame>();
+                wa_guest_call_frame_t arguments{};
+                std::ranges::copy(request->args, arguments.gpr);
+                request->status = InitCpu(dbt, thread, frame->cpu, request->entry, arguments);
+            } catch (const GuestFault& fault) {
+                request->status = fault.status;
+            } catch (const std::bad_alloc&) {
+                request->status = WA_ERR_NOMEM;
+            }
+            if (request->status != WA_OK) continue;
+            frame->parent = thread.native_callback;
+            frame->callback = std::move(callback);
+            frame->call = request;
+            frame->caller_depth = thread.depth;
+            frame->returned = false;
+            thread.native_callback = std::move(frame);
+            ++Counters(dbt).stats.reverse_callbacks;
+            throw GuestFault{kThreadGuestCallback};
+        }
+#endif
+        request->status = wa_dbt_call(&dbt, request->entry, request->args.data(), request->args.size(), &request->result);
+    }
+    ctx.ret0 = callback.Result();
+}
+
 void wa::dbt::RegisterGuestJumps(wa_dbt& dbt) {
     const Builtin c[] = {
         {"_setjmp", Dispatch<SetJump<0>>}, {"setjmp", Dispatch<SetJump<1>>},
@@ -2004,24 +2287,178 @@ int32_t wa::dbt::StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine,
     return status;
 }
 
+GuestThread& wa::dbt::PublishThread(wa_dbt& dbt, std::map<uint64_t, GuestThread>::node_type node) {
+    // A dlopen may have published a TLS image between StartThread and this insertion.
+    auto& thread = node.mapped();
+    try {
+        std::shared_lock images(dbt.images_rwlock);
+        for (const auto& image : dbt.images) InitializeThreadTls(dbt, thread, image);
+        std::lock_guard lock(dbt.scheduler_mutex);
+#ifdef __EMSCRIPTEN__
+        if (dbt.native_workers) dbt.native_workers->Publish(thread);
+        else NoteWorkerWake(dbt, thread);
+#endif
+        dbt.bionic->threads.insert(std::move(node));
+    } catch (...) {
+        ReleaseThread(dbt, thread);
+        throw;
+    }
+    return thread;
+}
+
+#ifdef __EMSCRIPTEN__
+void wa::dbt::FinishNativeGuest(wa_dbt& dbt, GuestThread& thread) {
+    RunThreadDestructors(dbt);
+    if (thread.needs_exit_hook && dbt.on_thread_exit)
+        dbt.on_thread_exit(dbt.thread_exit_context, thread.id);
+    ReleaseThread(dbt, thread);
+}
+
+int32_t wa::dbt::RunNativeGuest(wa_dbt& dbt, GuestThread& thread, Deadline deadline, bool foreground,
+                               bool allow_callbacks) {
+    ActiveThread active(dbt, thread);
+    if (thread.foreground_exit) {
+        FinishNativeGuest(dbt, thread);
+        return thread.status;
+    }
+    if (thread.wait.resume_after_call) {
+        thread.wait = {};
+        dbt.native_workers->Disarm(thread);
+    }
+    thread.steps_left = kCallBudget;
+    int32_t status;
+    for (;;) {
+        const auto pending = thread.native_callback;
+        auto* frame = pending && pending->returned ? pending->parent.get() : pending.get();
+        auto& cpu = frame ? frame->cpu : *thread.cpu;
+        const auto execute = [&]() -> int32_t {
+            struct RestoreDepth {
+                unsigned& depth;
+                unsigned saved;
+                GuestThread* caller;
+                ~RestoreDepth() {
+                    depth = saved;
+                    native_slice_thread = caller;
+                }
+            } restore{thread.depth, std::exchange(thread.depth, frame ? frame->caller_depth : 0),
+                      std::exchange(native_slice_thread, &thread)};
+            if (foreground) {
+                const auto now = Clock::now();
+                auto& residency = thread.foreground_residency;
+                residency.ExpireQuiet(now);
+                ForegroundSlice slice{allow_callbacks, thread.steps_left, now};
+                const bool pending_call = std::exchange(thread.foreground_call_pending, false);
+                const bool retry_wait = std::exchange(thread.foreground_wait, false);
+                const bool startup = !dbt.bionic->media_playing;
+                const bool file_relay = startup && (pending_call || retry_wait) &&
+                    (thread.handoff_symbol.starts_with("filesystem:") || thread.handoff_symbol.starts_with("platform-fd:"));
+                thread.defer_handoff = false;
+                if (pending_call || retry_wait) {
+                    // A relay or a foreground retry stopped at the call's original PC.
+                    thread.resumable = true;
+                    const CallDepth depth{thread.depth};
+                    auto& state = cpu.arm64;
+                    const auto pc = state.pc;
+                    const auto trap_status = IsSyntheticPc(pc) ? RunHost(dbt, pc, state, &slice)
+                                                                : Arm64Syscall(dbt, state, pc, &slice);
+                    if (trap_status != WA_OK) return trap_status;
+                }
+                // A startup reader can continue draining buffered socket data
+                // in this turn while the pool learns its foreground affinity.
+                const auto after_call = Clock::now();
+                const bool cold_socket = startup && thread.last_socket_read != Deadline{} &&
+                                         after_call - thread.last_socket_read < kRecentSocketRead;
+                auto slice_end = deadline;
+                auto instructions = cold_socket ? kBrowserReactorTimeSlice : kTimedWakeTimeSlice;
+                if (!residency.resident && !cold_socket) {
+                    if (!file_relay) return kThreadYielded;
+                    // Adjacent file calls can share a relay during startup
+                    // without keeping the thread on the foreground worker.
+                    slice_end = std::min(deadline, after_call + std::chrono::microseconds(250));
+                    instructions = 16'384;
+                }
+                const auto compilation = residency.resident || cold_socket ? JitCompilation::Reactor
+                                                                           : JitCompilation::SharedOnly;
+                const auto status = RunSlice(dbt, thread, cpu, true, nullptr, instructions, slice_end, compilation, &slice);
+                slice.Charge(thread, Clock::now());
+                return status;
+            }
+            const bool reactor = thread.notification_deadline != kNoDeadline &&
+                                 thread.notification_deadline > Clock::now();
+            return RunSlice(dbt, thread, cpu, true, nullptr, 1048576, deadline,
+                            reactor ? JitCompilation::Reactor : JitCompilation::Enabled);
+        };
+        try {
+            status = execute();
+        } catch (const GuestFault& fault) {
+            status = fault.status;
+        } catch (const std::bad_alloc&) {
+            status = WA_ERR_NOMEM;
+        } catch (...) {
+            status = WA_ERR_INTERNAL;
+        }
+        if (status == kThreadYielded || status == kThreadForeground || status == kThreadParked) return status;
+        if (status == kThreadGuestCallback) {
+            if (foreground) return kThreadYielded;
+            continue;
+        }
+        if (!frame) break;
+        frame->call->status = status;
+        if (status == WA_OK) frame->call->result = cpu.arm64.gprs[0];
+        frame->returned = true;
+        if (foreground) return kThreadYielded;
+    }
+    thread.resumable = false;
+    ResetKernWait(dbt, thread);
+    thread.wait = {};
+    dbt.native_workers->Disarm(thread);
+    thread.status = status == kThreadExited ? WA_OK : status;
+    if (status == WA_OK) {
+        wa_guest_call_result_t result{};
+        ReadResult(dbt.arch, *thread.cpu, result);
+        thread.result = result.gpr[0];
+    }
+    if (!foreground && (thread.needs_exit_hook || !thread.tls_keys.empty() ||
+        !thread.cleanup_handlers.empty() || !thread.thread_exit_handlers.empty() || thread.dns_request)) {
+        thread.foreground_exit = true;
+        thread.defer_handoff = true;
+        thread.handoff_symbol = "thread-exit:destructors";
+        return kThreadForeground;
+    }
+    FinishNativeGuest(dbt, thread);
+    return thread.status;
+}
+#endif
+
 void wa::dbt::ReleaseThread(wa_dbt& dbt, GuestThread& thread) {
     ResetKernWait(dbt, thread);
 #ifdef __EMSCRIPTEN__
     if (const auto request = std::exchange(thread.dns_request, 0)) CancelBrowserDns(request);
+    thread.native_callback.reset();
 #endif
-    const auto stack_base = std::exchange(thread.stack_base, 0);
+    uint64_t stack_base;
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        stack_base = std::exchange(thread.stack_base, 0);
+    }
     if (thread.owns_stack && stack_base)
         softmmu::Unmap(dbt.mmu, stack_base - WA_PAGE_SIZE, thread.stack_size + WA_PAGE_SIZE);
     FreeGuest(dbt, std::exchange(thread.errno_address, 0));
     FreeGuest(dbt, std::exchange(thread.host_entry, 0));
     FreeGuest(dbt, std::exchange(thread.host_errno_address, 0));
-    FreeGuest(dbt, std::exchange(thread.thread_pointer, 0));
+    {
+        std::shared_lock lock(dbt.images_rwlock);
+        FreeGuest(dbt, std::exchange(thread.thread_pointer, 0));
+    }
     for (const auto& [control, address] : thread.emutls) FreeGuest(dbt, address);
     thread.emutls.clear();
     thread.cpu.reset();
 }
 
 Deadline wa::dbt::NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks) {
+#ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) return dbt.native_workers->NextForegroundWake(allow_callbacks);
+#endif
     const auto now = Clock::now();
     auto wakeup = kNoDeadline;
     for (const auto& [id, thread] : dbt.bionic->threads) {
@@ -2047,10 +2484,11 @@ static Deadline NextReactorDeadline(const wa_dbt& dbt, Deadline now) {
 }
 
 bool wa::dbt::HasReactorDeadline(const wa_dbt& dbt, Deadline now) {
-    return NextReactorDeadline(dbt, now) != kNoDeadline;
+    return !dbt.native_workers && NextReactorDeadline(dbt, now) != kNoDeadline;
 }
 
 bool wa::dbt::HasDeadlineHandoff(const wa_dbt& dbt, Deadline now) {
+    if (dbt.native_workers) return dbt.native_workers->NextForegroundWake(true) <= now;
     const auto pending = [now](const GuestThread& thread) {
         const auto& wait = thread.wait;
         return wait.short_condition && (wait.ready || (wait.wake_dependency && wait.deadline > now));
@@ -2063,6 +2501,17 @@ bool wa::dbt::HasDeadlineHandoff(const wa_dbt& dbt, Deadline now) {
 
 bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_callbacks,
                              [[maybe_unused]] Deadline deadline) {
+#ifdef __EMSCRIPTEN__
+    if (!dbt.native_workers_initialized && BrowserEventLoopTurn::Active() &&
+        CurrentThread(dbt) == &dbt.bionic->main &&
+        std::ranges::none_of(dbt.bionic->threads, [](const auto& entry) { return entry.second.running; }))
+        InitializeNativeWorkers(dbt);
+    if (dbt.native_workers) {
+        if (CurrentNativeWorker(dbt)) return false;
+        if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
+        return dbt.native_workers->RunForeground(selection, allow_callbacks && !dbt.defer_callbacks, deadline);
+    }
+#endif
     struct RestoreCallbacks {
         bool& defer;
         bool previous;
@@ -2090,7 +2539,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     if (selection == WorkerSelection::Deadline ||
         (expedite_only && !timed_condition && !state.signaled_pending)) return false;
 #endif
-    const auto& wait = dbt.running->wait;
+    const auto& wait = CurrentThread(dbt)->wait;
     const auto* caller_wait = wait.kind == WaitKind::None ? nullptr : &wait;
     if (caller_wait && caller_wait->ready) return false;
     const auto select = [&](uint64_t after, auto eligible, [[maybe_unused]] bool allow_background = false) {
@@ -2484,7 +2933,7 @@ bool wa::dbt::PumpBrowserCriticalWorkers(wa_dbt& dbt, bool allow_callbacks, Dead
 
 void wa::dbt::RefreshEpollNotifications(wa_dbt& dbt) {
     auto& state = *dbt.bionic;
-    if (!state.browser_network) return;
+    if (!state.browser_network || dbt.native_workers) return;
     const auto epoch = fd::table_local_epoch(state.fds.get());
     if (std::exchange(state.local_poll_signal, epoch) == epoch) return;
     const auto notify = [&](GuestThread& thread) {
@@ -2502,12 +2951,12 @@ void wa::dbt::RefreshEpollNotifications(wa_dbt& dbt) {
 }
 
 void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     thread.last_socket_read = Clock::now();
     thread.socket_read_since_condition = true;
     // An event loop can read immediately from a continuously readable socket.
     // Reward progress even when the preceding poll did not need to park.
-    if (thread.running && thread.cpu) {
+    if (!dbt.native_workers && thread.running && thread.cpu) {
         thread.io_burst = true;
         thread.io_burst_slices = kBrowserIoBurstSlices;
         dbt.bionic->signaled_pending = true;
@@ -2515,9 +2964,44 @@ void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
 }
 #endif
 
+void wa::dbt::ArmWait(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
+    auto& thread = *CurrentThread(dbt);
+    if (thread.wait.kind != WaitKind::None) return;
+    thread.wait = {kind, address, deadline};
+#ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        dbt.native_workers->Arm(thread);
+    }
+#endif
+}
+
 int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     auto& wait = thread.wait;
+#ifdef __EMSCRIPTEN__
+    if (auto* pool = dbt.native_workers.get()) {
+        ArmWait(dbt, kind, address, deadline);
+        if (wait.kind != kind || wait.address != address) return GuestErrno(EDEADLK);
+        if (!pool->RefreshCurrentWait(thread) && thread.resumable) throw GuestFault{kThreadParked};
+        if (!wait.ready && CurrentNativeWorker(dbt)) return GuestErrno(EDEADLK);
+        auto next_media_pump = Clock::now();
+        while (!wait.ready) {
+            if (Clock::now() >= next_media_pump && dbt.bionic->pump_wait_media) {
+                dbt.bionic->pump_wait_media();
+                next_media_pump = Clock::now() + kIoPollInterval;
+            }
+            if (!RunReadyWorker(dbt) && !wait.ready && !pool->WaitForProgress(thread)) {
+                wait.error = GuestErrno(EDEADLK);
+                break;
+            }
+        }
+        const auto error = wait.error;
+        wait = {};
+        pool->Disarm(thread);
+        return error;
+    }
+#endif
     if (wait.kind == WaitKind::None) {
 #ifdef __EMSCRIPTEN__
         // Attribute a readiness notification to the producer before it parks
@@ -2618,7 +3102,7 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
 }
 
 void wa::dbt::Yield(wa_dbt& dbt) {
-    if (dbt.running->resumable) throw GuestFault{kThreadYielded};
+    if (CurrentThread(dbt)->resumable) throw GuestFault{kThreadYielded};
     RunReadyWorker(dbt);
 }
 
@@ -2631,7 +3115,7 @@ bool wa::dbt::IsExecutable(const wa_dbt& dbt, uint64_t entry) {
 
 int32_t wa::dbt::PrepareJitStack(wa_dbt& dbt, uint64_t& sp) {
     std::lock_guard lock(dbt.mutex);
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     if (thread.depth) return WA_ERR_BUSY;
     const auto status = EnsureStack(dbt, thread);
     if (status == WA_OK)
@@ -2644,7 +3128,7 @@ int32_t wa::dbt::DispatchHostStub(wa_dbt& dbt, uint64_t address, void* state) {
         return WA_ERR_FAULT;
     try {
         std::lock_guard lock(dbt.mutex);
-        auto& thread = *dbt.running;
+        auto& thread = *CurrentThread(dbt);
         if (thread.depth) return WA_ERR_BUSY;
         // Reverse callbacks inherit the JIT frame's stack through InvokeHost.
         thread.steps_left = kCallBudget;
@@ -2781,8 +3265,8 @@ int32_t wa::dbt::CallJniMethod(wa_dbt& dbt, uint64_t entry, const wa_guest_call_
 #ifdef __EMSCRIPTEN__
         dbt.bionic->browser_network &&
 #endif
-        dbt.running->depth) {
-        const ScopedCallBudget budget(*dbt.running, kJniMethodBudget);
+        CurrentThread(dbt)->depth) {
+        const ScopedCallBudget budget(*CurrentThread(dbt), kJniMethodBudget);
         return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
     }
     return CallAbi(&dbt, entry, &frame, &result, kJniMethodBudget);
@@ -2798,7 +3282,7 @@ int32_t wa::dbt::CallInitializer(wa_dbt& dbt, uint64_t entry, const wa_guest_cal
     std::lock_guard lock(dbt.mutex);
     // An initializer can run inside dlopen from another guest native call.
     // Its watchdog allowance is independent of the caller's remaining steps.
-    const ScopedCallBudget budget(*dbt.running, kInitializerBudget);
+    const ScopedCallBudget budget(*CurrentThread(dbt), kInitializerBudget);
     return CallAbi(&dbt, entry, &frame, &result, kInitializerBudget);
 }
 
@@ -2834,8 +3318,8 @@ int32_t wa::dbt::CompileWasmLocation(wa_dbt& dbt, uint64_t pc, uint8_t** out_byt
         std::memcpy(buffer, bytes.data(), bytes.size());
         *out_bytes = buffer;
         *out_length = bytes.size();
-        ++dbt.stats.wasm_units_compiled;
-        dbt.stats.wasm_bytes_emitted += bytes.size();
+        ++Counters(dbt).stats.wasm_units_compiled;
+        Counters(dbt).stats.wasm_bytes_emitted += bytes.size();
         return WA_OK;
     } catch (const std::bad_alloc&) {
         return WA_ERR_NOMEM;
@@ -2852,5 +3336,11 @@ void wa_dbt_get_stats(const wa_dbt_t* dbt, wa_dbt_stats_t* out_stats) {
     if (!dbt || !out_stats)
         return;
     std::lock_guard lock(dbt->mutex);
-    *out_stats = dbt->stats;
+#ifdef __EMSCRIPTEN__
+    if (dbt->native_workers) {
+        *out_stats = dbt->native_workers->ReadCounters().stats;
+        return;
+    }
+#endif
+    *out_stats = dbt->foreground.stats;
 }

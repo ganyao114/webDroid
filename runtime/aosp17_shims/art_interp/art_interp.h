@@ -79,6 +79,7 @@ struct GuestNativeStats {
   uint64_t tier0_dispatches = 0;
   uint64_t tier0_instructions = 0;
   uint64_t jit_units_installed = 0;
+  std::string native_pool;
 };
 
 struct GuestNativeImage {
@@ -95,7 +96,7 @@ struct GuestNativeHeapStats {
   uint64_t allocated = 0;
 };
 
-enum class NativeWorkerMode { All, Deadline, ForegroundDeadline, Checkpoint };
+enum class NativeWorkerMode { All, Deadline, ForegroundDeadline, Checkpoint, ManagedWait };
 
 struct PlatformMemoryStats {
   int64_t total = 0;
@@ -121,6 +122,7 @@ class GuestNativeLibraries {
   virtual GuestNativeHeapStats HeapStats() const = 0;
   virtual std::vector<GuestNativeImage> Images() const = 0;
   virtual std::string ProcessMaps() const = 0;
+  virtual void UpdateNativeWindowSize(Object*, int32_t, int32_t) {}
   virtual std::optional<std::chrono::steady_clock::time_point> RunReadyThreads(
       std::chrono::milliseconds budget, bool allow_callbacks, NativeWorkerMode mode) = 0;
 #ifdef __EMSCRIPTEN__

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "elf_image.h"
+#include "kernel_internal.h"
 
 #include <array>
 #include <list>
@@ -46,6 +47,7 @@ class ApkEntryCache {
     void RemoveInflater(ApkEntryReader& reader) noexcept;
     void AddCheckpoint();
 
+    wa::FutexMutex mutex_;
     const bool large_;
     std::array<Window, 16> compressed_{};
     std::vector<Window> inflated_;
@@ -77,6 +79,7 @@ class ApkEntryReader {
     const std::span<const uint8_t> apk_;
     ApkEntryCache* const cache_;
     const uint64_t cache_id_;
+    const bool worker_readable_;
     const std::string name_;
     std::unique_ptr<Deflate> deflate_;
     // Preserve the checksummed prefix and replay accounting if the cursor

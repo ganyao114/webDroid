@@ -8,6 +8,7 @@ import { sceneLabels } from './scene_labels.mjs';
 
 const textCapacity = 16 * 1024;
 const busy = -16;
+const overflow = -75;
 const orientations = ['flexible', 'portrait', 'landscape'];
 
 function withBytes(module, bytes, call) {
@@ -58,6 +59,7 @@ export function isLegacyCubeApk(module, bytes, packageName) {
 export class ForegroundActivityAbi {
   #created = false;
   #scratch;
+  #scratchCapacity = textCapacity;
 
   constructor(module) {
     this.module = module;
@@ -223,7 +225,17 @@ export class ForegroundActivityAbi {
   }
 
   state() {
-    const length = this.#check('state_json', this.#call('state_json', this.#scratch, textCapacity));
+    let length = this.#call('state_json', this.#scratch, this.#scratchCapacity);
+    while (length === overflow) {
+      const capacity = this.#scratchCapacity * 2;
+      const scratch = capacity <= 0xffffffff && this.module._malloc(capacity) >>> 0;
+      if (!scratch) throw new Error('Could not grow the foreground Activity status buffer');
+      this.module._free(this.#scratch);
+      this.#scratch = scratch;
+      this.#scratchCapacity = capacity;
+      length = this.#call('state_json', scratch, capacity);
+    }
+    this.#check('state_json', length);
     const state = JSON.parse(this.memory.refresh().utf8(this.#scratch, length));
     const stats = this.module.waApkDex?.stats;
     if (stats) {

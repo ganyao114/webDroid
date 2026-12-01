@@ -1950,3 +1950,4 @@ patches/1207-embedded-audio-playback-callbacks.patch
 patches/1208-gainmap-sdk-annotation.patch
 patches/1209-themed-resource-cache-lock-order.patch
 patches/1210-embedded-window-recording-canvas.patch
+patches/1211-embedded-concurrent-map-keys.patch

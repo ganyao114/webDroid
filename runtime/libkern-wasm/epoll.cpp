@@ -86,7 +86,7 @@ int32_t epoll_scan(const DescriptorPtr& poller, std::span<wa_epoll_event_t> outp
 
     const uint64_t delivery = output.empty() ? 0 : ++epoll.delivery;
     int32_t count = 0;
-    const auto scan = [&](bool local_only) {
+    const auto scan = [&](bool local_only, size_t limit, bool advance_cursor) {
         size_t index = epoll.cursor;
         for (size_t i = 0; i < epoll.watches.size(); ++i) {
             auto& watch = *epoll.watches[index];
@@ -104,7 +104,7 @@ int32_t epoll_scan(const DescriptorPtr& poller, std::span<wa_epoll_event_t> outp
             }
             output[count++] = {events, 0, watch.event.data};
             watch.delivered = delivery;
-            epoll.cursor = index;
+            if (advance_cursor) epoll.cursor = index;
             watch.initial = false;
             watch.seen = target->sequence;
             watch.local_seen = target->local_sequence;
@@ -112,14 +112,20 @@ int32_t epoll_scan(const DescriptorPtr& poller, std::span<wa_epoll_event_t> outp
                 watch.armed = false;
                 watch.interest.store(0, std::memory_order_relaxed);
             }
-            if (static_cast<size_t>(count) == output.size()) break;
+            if (static_cast<size_t>(count) == limit) break;
         }
     };
     if (prefer_local && !output.empty()) {
-        scan(true);
-        if (count && (finish_local_handoff || static_cast<size_t>(count) == output.size())) return count;
+        if (finish_local_handoff) {
+            scan(true, output.size(), true);
+            if (count) return count;
+        } else if (output.size() > 1) {
+            // A repeatedly signaled local FD must not restart round robin at
+            // the same point or fill every slot before socket readiness runs.
+            scan(true, 1, false);
+        }
     }
-    scan(false);
+    scan(false, output.size(), true);
     return count;
 }
 

@@ -62,15 +62,18 @@ if(EMSCRIPTEN)
     target_link_options(test_m1_dbt_elf PRIVATE -sENVIRONMENT=node -sNODERAWFS=1
         -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1)
 
-    add_executable(test_m1_dbt_elf_shared test_m1_dbt_elf.cpp)
+    add_executable(test_m1_dbt_elf_shared test_m1_dbt_elf.cpp
+        ../../runtime/linker_ffi/native_worker_browser.cpp)
+    target_compile_definitions(test_m1_dbt_elf_shared PRIVATE WA_TEST_NATIVE_WORKERS=1)
     add_dependencies(test_m1_dbt_elf_shared wa_m1_dbt_elf_fixtures)
     set_target_properties(test_m1_dbt_elf_shared PROPERTIES SUFFIX ".mjs")
     target_link_libraries(test_m1_dbt_elf_shared PRIVATE wa_linker_ffi svm_wasm svm_arm64_numeric)
     target_include_directories(test_m1_dbt_elf_shared PRIVATE
         "../../runtime/linker_ffi" "../../runtime/softmmu_opfs")
     target_compile_options(test_m1_dbt_elf_shared PRIVATE ${dbt_test_flags} -pthread)
-    target_link_options(test_m1_dbt_elf_shared PRIVATE -pthread -sENVIRONMENT=web,worker,node
+    target_link_options(test_m1_dbt_elf_shared PRIVATE -pthread -Wl,--wrap=emscripten_futex_wait -sENVIRONMENT=web,worker,node
         -sMODULARIZE=1 -sEXPORT_ES6=1 -sINITIAL_MEMORY=33554432 -sSTACK_SIZE=1048576
+        "-sPTHREAD_POOL_SIZE=(Module['waDbtNativeWorkerCount']||0)"
         -sEXPORTED_RUNTIME_METHODS=FS,callMain,wasmMemory)
     add_test(NAME test_m1_dbt_elf_shared COMMAND "${WA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/smoke_shared_dispatcher.mjs"
@@ -100,7 +103,7 @@ add_executable(test_apk_entry_seek test_apk_entry_seek.cpp
 add_dependencies(test_apk_entry_seek wa_zip_seek_fixture)
 target_include_directories(test_apk_entry_seek PRIVATE "../../runtime/android_system"
     "../../runtime/linker_ffi" "../../runtime/softmmu_opfs")
-target_link_libraries(test_apk_entry_seek PRIVATE wa_softmmu)
+target_link_libraries(test_apk_entry_seek PRIVATE wa_softmmu wa_libkern)
 if(EMSCRIPTEN)
     target_compile_options(test_apk_entry_seek PRIVATE ${dbt_test_flags})
     target_link_options(test_apk_entry_seek PRIVATE -sENVIRONMENT=node -sNODERAWFS=1

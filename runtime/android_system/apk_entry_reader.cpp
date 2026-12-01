@@ -15,6 +15,25 @@
 #include <emscripten/heap.h>
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+
+EM_JS_DEPS(wa_native_apk_backing, "$FS");
+EM_JS(bool, HasNativeApkBacking, (int fd), {
+    return FS.getStream(fd)?.node?.waNativeApk === true;
+});
+EM_JS(int, ReadNativeApkBacking, (void* output, size_t length, double offset), {
+    const backing = Module['waDbtApkAccess'];
+    if (!backing) return -1;
+    try {
+        const start = output >>> 0;
+        return backing.read(HEAPU8.subarray(start, start + length), { at: offset });
+    } catch {
+        return 0;
+    }
+});
+#endif
+
 namespace wa::system {
 namespace {
 
@@ -234,12 +253,21 @@ void ApkEntryCache::AddCheckpoint() {
 }
 
 void ApkEntryCache::TrimInflaters() noexcept {
+    std::lock_guard lock(mutex_);
     while (!inflaters_.empty()) inflaters_.back()->ReleaseInflateState();
 }
 
 ApkEntryReader::ApkEntryReader(int fd, const ApkZipEntry& entry,
                                std::span<const uint8_t> apk, ApkEntryCache* cache, std::string_view name)
-    : fd_(fd), entry_(entry), apk_(apk), cache_(cache), cache_id_(cache ? ++cache->next_entry_ : 0),
+    : fd_(fd), entry_(entry), apk_(apk), cache_(cache), cache_id_(cache ? [&] {
+          std::lock_guard lock(cache->mutex_);
+          return ++cache->next_entry_;
+      }() : 0),
+#ifdef __EMSCRIPTEN__
+      worker_readable_(fd >= 0 && apk.empty() && HasNativeApkBacking(fd)),
+#else
+      worker_readable_(false),
+#endif
       name_(name) {}
 
 ApkEntryReader::~ApkEntryReader() { ReleaseInflateState(); }
@@ -275,6 +303,17 @@ bool ApkEntryReader::ReadCompressed(void* output, size_t count, uint64_t offset)
     const auto max_file_offset = uint64_t(std::numeric_limits<off_t>::max());
     if (position > max_file_offset || count > max_file_offset - position) return false;
     size_t done = 0;
+#ifdef __EMSCRIPTEN__
+    if (worker_readable_) {
+        while (done < count) {
+            const auto got = ReadNativeApkBacking(static_cast<uint8_t*>(output) + done, count - done,
+                                                 static_cast<double>(position + done));
+            if (got < 0) break; // Foreground uses its existing mounted source and metrics.
+            if (!got) return false;
+            done += static_cast<size_t>(got);
+        }
+    }
+#endif
     while (done < count) {
         const auto got = pread(fd_, static_cast<uint8_t*>(output) + done, count - done,
                                static_cast<off_t>(position + done));
@@ -287,37 +326,41 @@ bool ApkEntryReader::ReadCompressed(void* output, size_t count, uint64_t offset)
     return true;
 }
 
-int64_t ApkEntryReader::Read(void* output, size_t count, uint64_t offset) try {
+int64_t ApkEntryReader::Read(void* output, size_t count, uint64_t offset) {
     if (offset > Size() || count > Size() - offset) return WA_ERR_FAULT;
     if (!count) return 0;
     if (entry_.method == ApkZipEntry::Stored) {
         return ReadCompressed(output, count, offset) ? static_cast<int64_t>(count) : WA_ERR_FAULT;
     }
     if (entry_.method != ApkZipEntry::Deflated) return WA_ERR_NOTSUP;
-    for (size_t done = 0; done < count;) {
-        const auto base = offset - offset % Deflate::kChunkSize;
-        auto chunk = cache_ ? cache_->Get(ApkEntryCache::Contents::Inflated, cache_id_, base) :
-            std::span<const uint8_t>{};
-        if (chunk.empty()) {
-            if (!deflate_) deflate_ = std::make_unique<Deflate>(Size(), cache_ ? cache_->CheckpointsPerEntry() : 128);
-            if (cache_) cache_->UseInflater(*this);
-            if (!deflate_->Seek(*this, offset)) {
-                ReleaseInflateState();
-                return WA_ERR_FAULT;
+    std::unique_lock<wa::FutexMutex> cache_lock;
+    if (cache_) cache_lock = std::unique_lock(cache_->mutex_);
+    try {
+        for (size_t done = 0; done < count;) {
+            const auto base = offset - offset % Deflate::kChunkSize;
+            auto chunk = cache_ ? cache_->Get(ApkEntryCache::Contents::Inflated, cache_id_, base) :
+                std::span<const uint8_t>{};
+            if (chunk.empty()) {
+                if (!deflate_) deflate_ = std::make_unique<Deflate>(Size(), cache_ ? cache_->CheckpointsPerEntry() : 128);
+                if (cache_) cache_->UseInflater(*this);
+                if (!deflate_->Seek(*this, offset)) {
+                    ReleaseInflateState();
+                    return WA_ERR_FAULT;
+                }
+                chunk = std::span(deflate_->chunk).first(deflate_->chunk_size);
+                if (cache_) cache_->Put(ApkEntryCache::Contents::Inflated, cache_id_, base, chunk);
             }
-            chunk = std::span(deflate_->chunk).first(deflate_->chunk_size);
-            if (cache_) cache_->Put(ApkEntryCache::Contents::Inflated, cache_id_, base, chunk);
+            const size_t start = offset - base;
+            const size_t size = std::min(count - done, chunk.size() - start);
+            std::memcpy(static_cast<uint8_t*>(output) + done, chunk.data() + start, size);
+            offset += size;
+            done += size;
         }
-        const size_t start = offset - base;
-        const size_t size = std::min(count - done, chunk.size() - start);
-        std::memcpy(static_cast<uint8_t*>(output) + done, chunk.data() + start, size);
-        offset += size;
-        done += size;
+        return count;
+    } catch (const std::bad_alloc&) {
+        ReleaseInflateState();
+        return WA_ERR_NOMEM;
     }
-    return count;
-} catch (const std::bad_alloc&) {
-    ReleaseInflateState();
-    return WA_ERR_NOMEM;
 }
 
 dbt::ElfFile ApkEntryReader::Elf() {

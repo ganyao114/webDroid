@@ -70,7 +70,10 @@ function runGuest(work, workerTurn = false) {
 
 async function pumpGuestWorkers() {
   compositor.codec.pump();
+  const timing = globalThis.waDbtTiming;
+  const start = timing && performance.now();
   const delay = await abi.pumpWorkersAsync();
+  if (timing) timing.pumps.push(performance.now() - start);
   compositor.codec.pump();
   scheduleWorkerPump(delay);
 }
@@ -113,6 +116,18 @@ function scheduleWorkerPump(delay = 0) {
       workerTimer = setTimeout(pumpWorkers, delay);
     }
   }
+}
+
+function wakeNativeWorkers() {
+  if (!pumping) return;
+  if (guestWork) {
+    pendingPump = 0;
+    return;
+  }
+  // The shared foreground signal already delivered a browser turn.
+  clearTimeout(workerTimer);
+  workerMessage = undefined;
+  pumpWorkers();
 }
 
 async function watchInput(input) {
@@ -180,7 +195,8 @@ serveWorker({
           largeApk: true,
           initialMemory,
           yieldForeground,
-          waitForNetwork: (observed, timeout) => netBridge.waitForClientSignalAsync(observed, timeout),
+          wakeNativeWorkers,
+          waitForNetwork: (...args) => netBridge.waitForClientSignalAsync(...args),
           // Guest libraries use stderr for diagnostics and startup messages.
           // ABI failures propagate as worker errors with the foreground status.
           printErr: message => console.warn(`Android stderr: ${message}`),
@@ -193,7 +209,8 @@ serveWorker({
       module._wa_kern_set_ui_thread(1);
       await cache.hydrate(module);
       module.waNetBridge = netBridge;
-      const source = measureApkReads(apkSize, read);
+      module.waDbtApkHandle = handle;
+      const source = { ...measureApkReads(apkSize, read), workerReadable: true };
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;
@@ -213,14 +230,16 @@ serveWorker({
           display = { width, height, densityDpi };
           abi.resize(display);
         }
-        if (await abi.tickAsync(Math.max(0, performance.now() - startedAt))) {
-          frameInfo = abi.frameInfo();
-          const now = performance.now();
-          if (frameInfo.activityRevision !== activityRevision || now - refreshedAt >= 200) {
-            state = abi.state();
-            activityRevision = frameInfo.activityRevision;
-            refreshedAt = now;
-          }
+        const timing = globalThis.waDbtTiming;
+        const start = performance.now();
+        const changed = await abi.tickAsync(Math.max(0, start - startedAt));
+        if (timing) timing.ticks.push(performance.now() - start);
+        if (changed) frameInfo = abi.frameInfo();
+        const now = performance.now();
+        if (frameInfo.activityRevision !== activityRevision || now - refreshedAt >= 200) {
+          state = abi.state();
+          activityRevision = frameInfo.activityRevision;
+          refreshedAt = now;
         }
         // A frame can wake Java, native threads, or media even after an idle pump.
         scheduleWorkerPump();

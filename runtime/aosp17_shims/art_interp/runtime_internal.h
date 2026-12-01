@@ -649,6 +649,7 @@ struct Runtime {
                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
                        const Object* preferred_thread = nullptr, bool cpu_timed = false);
   std::optional<std::chrono::steady_clock::time_point> RunReadyNativeThreads(
+      NativeWorkerMode mode = NativeWorkerMode::All,
       std::chrono::milliseconds budget = std::chrono::milliseconds(5), bool allow_callbacks = true);
   std::optional<std::chrono::steady_clock::time_point> RunNativeWorkers(
       std::chrono::milliseconds budget, bool allow_callbacks, NativeWorkerMode mode);

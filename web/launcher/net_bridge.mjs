@@ -416,8 +416,13 @@ class NetBridge {
     Atomics.wait(this.signals, Signal.CLIENT, observed, timeout);
   }
 
-  waitForClientSignalAsync(observed, timeout) {
-    return Atomics.waitAsync(this.signals, Signal.CLIENT, observed, timeout).value;
+  waitForClientSignalAsync(observed, timeout, foreground, index, foregroundObserved) {
+    if (!foreground) return Atomics.waitAsync(this.signals, Signal.CLIENT, observed, timeout).value;
+    if (this.clientSignal() !== observed) return 'not-equal';
+    const handoff = Atomics.waitAsync(foreground, index, foregroundObserved, timeout);
+    if (!handoff.async) return handoff.value;
+    const network = Atomics.waitAsync(this.signals, Signal.CLIENT, observed, timeout);
+    return network.async ? Promise.race([network.value, handoff.value]) : network.value;
   }
 
   async ready(timeout = 3000) {

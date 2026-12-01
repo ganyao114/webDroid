@@ -1,4 +1,5 @@
 #include "binder_transport.h"
+#include "fd_table.h"
 #include "platform.h"
 #include "wasmandroid/jit_registry.h"
 #include "wasmandroid/libkern_fd.h"
@@ -356,6 +357,39 @@ void test_epoll() {
     CHECK(std::memcmp(received.data() + 100, large.data(), 300) == 0);
     CHECK(std::memcmp(received.data() + 400, large.data(), 8600) == 0);
     CHECK(wa_vfs_close(pipefd[0]) == WA_OK && wa_vfs_close(pipefd[1]) == WA_OK);
+}
+
+void test_epoll_local_priority_fairness() {
+    const auto table = std::unique_ptr<wa_kern_fd_table_t, decltype(&wa_kern_fd_table_destroy)>(
+        wa_kern_fd_table_create(), wa_kern_fd_table_destroy);
+    CHECK(table);
+    const auto epoll = wa_kern_fd_table_epoll_create(table.get(), 0);
+    const auto local = wa_kern_fd_table_eventfd(table.get(), 0, WA_O_NONBLOCK);
+    CHECK(epoll >= 0 && local >= 0);
+    const wa_epoll_event_t local_event{WA_EPOLLIN, 0, 0};
+    CHECK(wa_kern_fd_table_epoll_ctl(table.get(), epoll, WA_EPOLL_CTL_ADD, local, &local_event) == WA_OK);
+
+    constexpr uint32_t socket_count = 4;
+    for (uint32_t i = 1; i <= socket_count; ++i) {
+        const auto socket = wa::fd::register_external(table.get(), {}, nullptr, WA_O_RDONLY);
+        CHECK(socket >= 0);
+        const wa_epoll_event_t event{WA_EPOLLIN, 0, i};
+        CHECK(wa_kern_fd_table_epoll_ctl(table.get(), epoll, WA_EPOLL_CTL_ADD, socket, &event) == WA_OK);
+        CHECK(wa::fd::notify(wa::fd::get(table.get(), socket), WA_EPOLLIN, 0, false) == WA_OK);
+    }
+
+    const auto poller = wa::fd::get(table.get(), epoll);
+    uint32_t seen = 0;
+    constexpr uint64_t signal = 1;
+    for (uint32_t turn = 0; turn < socket_count; ++turn) {
+        CHECK(wa_kern_fd_table_write(table.get(), local, &signal, sizeof(signal)) == sizeof(signal));
+        std::array<wa_epoll_event_t, 2> output{};
+        int64_t next = -1;
+        CHECK(wa::fd::epoll_scan(poller, output, next, /*prefer_local=*/true) == output.size());
+        CHECK(output[0].data == 0 && output[1].data > 0 && output[1].data <= socket_count);
+        seen |= 1u << (output[1].data - 1);
+    }
+    CHECK(seen == (1u << socket_count) - 1);
 }
 
 void test_fd_scale() {
@@ -917,6 +951,7 @@ int main() {
     test_sync_namespaces();
     test_futex_bitsets();
     test_epoll();
+    test_epoll_local_priority_fairness();
     test_fd_scale();
     test_instance_fd_tables();
     test_timer_and_external_fds();

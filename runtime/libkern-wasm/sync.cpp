@@ -121,17 +121,9 @@ Stripe& stripe_for(uint64_t address) {
 
 class StripeLocks {
 public:
-    StripeLocks(Stripe& a, Stripe& b)
-        : first_(std::min(&a, &b)->mutex, std::defer_lock) {
-        if (wa::lock_for_role(first_) && &a != &b) {
-            second_ = std::unique_lock(std::max(&a, &b)->mutex, std::defer_lock);
-            if (!wa::lock_for_role(second_)) {
-                first_.unlock();
-            }
-        }
+    StripeLocks(Stripe& a, Stripe& b) : first_(std::min(&a, &b)->mutex) {
+        if (&a != &b) second_ = std::unique_lock(std::max(&a, &b)->mutex);
     }
-
-    explicit operator bool() const { return first_.owns_lock(); }
 
 private:
     std::unique_lock<wa::FutexMutex> first_;
@@ -219,9 +211,6 @@ int32_t withdraw(Waiter& waiter, bool cancel) {
         auto& stripe = *waiter.stripe.load(std::memory_order_acquire);
         auto& other = waiter.condition ? stripe_for(waiter.mutex_address) : stripe;
         StripeLocks locks(stripe, other);
-        if (!locks) {
-            return WA_ERR_AGAIN;
-        }
         if (ready(waiter)) {
             break;
         }
@@ -302,10 +291,7 @@ int32_t acquire(Key key, uint64_t owner, uint32_t type, int64_t timeout, wa_kern
     Pending pending;
     auto& stripe = stripe_for(key.address);
     {
-        std::unique_lock lock(stripe.mutex, std::defer_lock);
-        if (!wa::lock_for_role(lock)) {
-            return WA_ERR_AGAIN;
-        }
+        std::lock_guard lock(stripe.mutex);
         Object* object = stripe.find(key);
         if (!object) {
             if (key.kind == Kind::Sem) {
@@ -373,10 +359,7 @@ int32_t acquire(Key key, uint64_t owner, uint32_t type, int64_t timeout, wa_kern
 
 int32_t destroy(Key key) {
     auto& stripe = stripe_for(key.address);
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     if (const auto* object = stripe.find(key)) {
         if (object->owner || object->readers || object->condition_refs || !object->waiters.empty()) {
             return WA_ERR_BUSY;
@@ -389,10 +372,7 @@ int32_t destroy(Key key) {
 
 int32_t init(Key key, uint32_t value, uint32_t limit = UINT32_MAX) try {
     auto& stripe = stripe_for(key.address);
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     if (stripe.find(key)) {
         return WA_ERR_BUSY;
     }
@@ -411,10 +391,7 @@ int32_t signal_cond(uint64_t address, bool all) {
     for (;;) {
         uint64_t mutex_address;
         {
-            std::unique_lock lock(stripe.mutex, std::defer_lock);
-            if (!wa::lock_for_role(lock)) {
-                return WA_ERR_AGAIN;
-            }
+            std::lock_guard lock(stripe.mutex);
             const auto* cond = stripe.find(key);
             if (!cond || cond->waiters.empty()) {
                 return 0;
@@ -423,9 +400,6 @@ int32_t signal_cond(uint64_t address, bool all) {
         }
         auto& other = stripe_for(mutex_address);
         StripeLocks locks(stripe, other);
-        if (!locks) {
-            return WA_ERR_AGAIN;
-        }
         auto* cond = stripe.find(key);
         if (!cond || cond->waiters.empty()) {
             return 0;
@@ -523,10 +497,7 @@ extern "C" int32_t wa_kern_mutex_unlock(uint64_t address, uint64_t owner) {
 extern "C" int32_t wa_kern_mutex_unlock_owner(uint64_t address, uint64_t owner, uint64_t* next_owner) {
     auto& stripe = stripe_for(address);
     WakeBatch wakes;
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     auto* mutex = stripe.find({address, Kind::Mutex});
     if (!owner || !mutex) {
         return WA_ERR_INVALID;
@@ -557,8 +528,7 @@ extern "C" int32_t wa_kern_sync_destroy_namespace(uint64_t mask, uint64_t value)
     WakeBatch wakes;
     std::array<std::unique_lock<wa::FutexMutex>, wa::kStripeCount> locks;
     for (size_t i = 0; i < stripes.size(); ++i) {
-        locks[i] = std::unique_lock(stripes[i].mutex, std::defer_lock);
-        if (!wa::lock_for_role(locks[i])) return WA_ERR_AGAIN;
+        locks[i] = std::unique_lock(stripes[i].mutex);
     }
     // Conditions can refer to a lock in a different stripe or namespace.
     // Drop those references while both objects are still present.
@@ -602,9 +572,6 @@ extern "C" int32_t wa_kern_cond_wait(uint64_t address, uint64_t mutex_address, u
     {
         WakeBatch wakes;
         StripeLocks locks(stripe, other);
-        if (!locks) {
-            return WA_ERR_AGAIN;
-        }
         auto* mutex = other.find({mutex_address, Kind::Mutex});
         if (!mutex || !owner || mutex->owner != owner) {
             return WA_ERR_PERM;
@@ -674,10 +641,7 @@ extern "C" int32_t wa_kern_rwlock_trywrlock(uint64_t address, uint64_t owner) {
 extern "C" int32_t wa_kern_rwlock_unlock(uint64_t address, uint64_t owner) {
     auto& stripe = stripe_for(address);
     WakeBatch wakes;
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     auto* object = stripe.find({address, Kind::Rwlock});
     if (!object) {
         return WA_ERR_INVALID;
@@ -721,10 +685,7 @@ extern "C" int32_t wa_kern_sem_trywait(uint64_t address) {
 extern "C" int32_t wa_kern_sem_post(uint64_t address) {
     auto& stripe = stripe_for(address);
     WakeBatch wakes;
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     auto* sem = stripe.find({address, Kind::Sem});
     if (!sem) {
         return WA_ERR_INVALID;
@@ -745,10 +706,7 @@ extern "C" int32_t wa_kern_sem_getvalue(uint64_t address, uint32_t* value) {
         return WA_ERR_FAULT;
     }
     auto& stripe = stripe_for(address);
-    std::unique_lock lock(stripe.mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock)) {
-        return WA_ERR_AGAIN;
-    }
+    std::lock_guard lock(stripe.mutex);
     const auto* sem = stripe.find({address, Kind::Sem});
     if (!sem) {
         return WA_ERR_INVALID;
@@ -773,10 +731,7 @@ extern "C" int32_t wa_kern_barrier_wait(uint64_t address, wa_kern_wait_t* wait) 
     auto& stripe = stripe_for(address);
     {
         WakeBatch wakes;
-        std::unique_lock lock(stripe.mutex, std::defer_lock);
-        if (!wa::lock_for_role(lock)) {
-            return WA_ERR_AGAIN;
-        }
+        std::lock_guard lock(stripe.mutex);
         const Key key{address, Kind::Barrier};
         auto* barrier = stripe.find(key);
         if (!barrier) {
@@ -821,10 +776,7 @@ extern "C" int32_t wa_kern_futex_wait_bitset(uint64_t address, uint32_t expected
     auto& stripe = stripe_for(address);
     Pending pending;
     {
-        std::unique_lock lock(stripe.mutex, std::defer_lock);
-        if (!wa::lock_for_role(lock)) {
-            return WA_ERR_AGAIN;
-        }
+        std::lock_guard lock(stripe.mutex);
         uint32_t value;
         const int32_t status = load(context, address, &value);
         if (status != WA_OK) {
@@ -875,9 +827,6 @@ int32_t requeue(uint64_t from, uint64_t to, uint32_t max_wake, uint32_t max_requ
     const Key target{to, Kind::Futex};
     WakeBatch wakes;
     StripeLocks locks(stripe, other);
-    if (!locks) {
-        return WA_ERR_AGAIN;
-    }
     if (load) {
         uint32_t value;
         const auto status = load(context, from, &value);

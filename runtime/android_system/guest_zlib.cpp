@@ -1,6 +1,7 @@
 #include "guest_zlib.h"
 
 #include "bionic_internal.h"
+#include "dbt_internal.h"
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -56,7 +57,7 @@ GuestZlib::Stream::~Stream() {
     }
 }
 
-template<bool encode> int GuestZlib::Initialize(wa_host_call_ctx_t& ctx, bool default_window) {
+template<bool encode> int GuestZlib::Streams::Initialize(wa_host_call_ctx_t& ctx, bool default_window) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
     const auto base = args.Next();
@@ -77,7 +78,7 @@ template<bool encode> int GuestZlib::Initialize(wa_host_call_ctx_t& ctx, bool de
         return Z_VERSION_ERROR;
     if (!base || mem.ReadWord(base + Allocate * mem.width()) || mem.ReadWord(base + Release * mem.width()))
         return Z_STREAM_ERROR;
-    const auto [it, fresh] = streams_.try_emplace(base, encode);
+    const auto [it, fresh] = streams.try_emplace(base, encode);
     if (!fresh) return Z_STREAM_ERROR;
     try {
         auto& data = it->second.data;
@@ -89,20 +90,20 @@ template<bool encode> int GuestZlib::Initialize(wa_host_call_ctx_t& ctx, bool de
             result = inflateInit2(&data, bits);
         }
         if (result == Z_OK) Publish(ctx, data);
-        else streams_.erase(it);
+        else streams.erase(it);
         return result;
     } catch (...) {
-        streams_.erase(it);
+        streams.erase(it);
         throw;
     }
 }
 
-int GuestZlib::Process(wa_host_call_ctx_t& ctx, bool encode) {
+int GuestZlib::Streams::Process(wa_host_call_ctx_t& ctx, bool encode) {
     const GuestMemory mem(ctx);
     const auto base = ctx.args[0];
     const auto word = mem.width();
-    const auto it = streams_.find(base);
-    if (it == streams_.end() || it->second.encode != encode) return Z_STREAM_ERROR;
+    const auto it = streams.find(base);
+    if (it == streams.end() || it->second.encode != encode) return Z_STREAM_ERROR;
     const auto in = mem.ReadWord(base + NextIn * word), out = mem.ReadWord(base + NextOut * word);
     const auto available_in = mem.Read<uint32_t>(base + AvailableIn * word);
     const auto available_out = mem.Read<uint32_t>(base + AvailableOut * word);
@@ -129,10 +130,10 @@ int GuestZlib::Process(wa_host_call_ctx_t& ctx, bool encode) {
     return result;
 }
 
-int GuestZlib::Reset(wa_host_call_ctx_t& ctx, Operation op) {
-    const auto it = streams_.find(ctx.args[0]);
+int GuestZlib::Streams::Reset(wa_host_call_ctx_t& ctx, Operation op) {
+    const auto it = streams.find(ctx.args[0]);
     const bool encode = op == Operation::DeflateReset;
-    if (it == streams_.end() || it->second.encode != encode) return Z_STREAM_ERROR;
+    if (it == streams.end() || it->second.encode != encode) return Z_STREAM_ERROR;
     auto& data = it->second.data;
     int result;
     if (encode) result = deflateReset(&data);
@@ -142,14 +143,14 @@ int GuestZlib::Reset(wa_host_call_ctx_t& ctx, Operation op) {
     return result;
 }
 
-int GuestZlib::End(wa_host_call_ctx_t& ctx, bool encode) {
-    const auto it = streams_.find(ctx.args[0]);
-    if (it == streams_.end() || it->second.encode != encode) return Z_STREAM_ERROR;
+int GuestZlib::Streams::End(wa_host_call_ctx_t& ctx, bool encode) {
+    const auto it = streams.find(ctx.args[0]);
+    if (it == streams.end() || it->second.encode != encode) return Z_STREAM_ERROR;
     auto& data = it->second.data;
     const auto result = encode ? deflateEnd(&data) : inflateEnd(&data);
     const GuestMemory mem(ctx);
     mem.WriteWord(ctx.args[0] + State * mem.width(), 0);
-    streams_.erase(it);
+    streams.erase(it);
     return result;
 }
 
@@ -241,6 +242,7 @@ int32_t GuestZlib::Dispatch(wa_host_call_ctx_t* ctx, void* user) {
         } else if constexpr (op == Operation::CompileFlags) {
             ctx->ret0 = CompileFlags(*ctx);
         } else if constexpr (op == Operation::CrcTable) {
+            std::lock_guard lock(bridge.crc_mutex_);
             if (!bridge.crc_table_) {
                 constexpr size_t bytes = 256 * sizeof(z_crc_t);
                 dbt::GuestBuffer table(*ctx->dbt, bytes);
@@ -248,24 +250,28 @@ int32_t GuestZlib::Dispatch(wa_host_call_ctx_t* ctx, void* user) {
                 bridge.crc_table_ = std::exchange(table.address, 0);
             }
             ctx->ret0 = bridge.crc_table_;
-        } else if constexpr (op == Operation::DeflateBound) {
-            const auto it = bridge.streams_.find(ctx->args[0]);
-            auto* stream = it != bridge.streams_.end() && it->second.encode ? &it->second.data : nullptr;
-            ctx->ret0 = deflateBound_z(stream, ctx->args[1]);
         } else if constexpr (op >= Operation::GzipOpen) {
             bridge.Gzip(*ctx, op);
-        } else if constexpr (op == Operation::DeflateInit || op == Operation::InflateInit ||
-                      op == Operation::DeflateInitDefault || op == Operation::InflateInitDefault) {
-            constexpr bool encode = op == Operation::DeflateInit || op == Operation::DeflateInitDefault;
-            constexpr bool default_window = op == Operation::DeflateInitDefault || op == Operation::InflateInitDefault;
-            ctx->ret0 = bridge.Initialize<encode>(*ctx, default_window);
-        } else if constexpr (op == Operation::Deflate || op == Operation::Inflate) {
-            ctx->ret0 = bridge.Process(*ctx, op == Operation::Deflate);
-        } else if constexpr (op == Operation::DeflateReset || op == Operation::InflateReset ||
-                             op == Operation::InflateResetWindow) {
-            ctx->ret0 = bridge.Reset(*ctx, op);
         } else {
-            ctx->ret0 = bridge.End(*ctx, op == Operation::DeflateEnd);
+            auto& shard = bridge.streams_[wa::hash_address(ctx->args[0]) % bridge.streams_.size()];
+            std::lock_guard lock(shard.mutex);
+            if constexpr (op == Operation::DeflateBound) {
+                const auto it = shard.streams.find(ctx->args[0]);
+                auto* stream = it != shard.streams.end() && it->second.encode ? &it->second.data : nullptr;
+                ctx->ret0 = deflateBound_z(stream, ctx->args[1]);
+            } else if constexpr (op == Operation::DeflateInit || op == Operation::InflateInit ||
+                                 op == Operation::DeflateInitDefault || op == Operation::InflateInitDefault) {
+                constexpr bool encode = op == Operation::DeflateInit || op == Operation::DeflateInitDefault;
+                constexpr bool default_window = op == Operation::DeflateInitDefault || op == Operation::InflateInitDefault;
+                ctx->ret0 = shard.Initialize<encode>(*ctx, default_window);
+            } else if constexpr (op == Operation::Deflate || op == Operation::Inflate) {
+                ctx->ret0 = shard.Process(*ctx, op == Operation::Deflate);
+            } else if constexpr (op == Operation::DeflateReset || op == Operation::InflateReset ||
+                                 op == Operation::InflateResetWindow) {
+                ctx->ret0 = shard.Reset(*ctx, op);
+            } else {
+                ctx->ret0 = shard.End(*ctx, op == Operation::DeflateEnd);
+            }
         }
         return WA_OK;
     } catch (const dbt::GuestFault& fault) {
@@ -298,7 +304,7 @@ void GuestZlib::Register(wa_dbt_t* dbt) {
         {"gzputs", Dispatch<Operation::GzipPuts>}, {"gzrewind", Dispatch<Operation::GzipRewind>},
     };
     for (const auto& [name, thunk] : functions)
-        dbt::CheckGuest(wa_dbt_register_symbol(dbt, "libz.so", name, thunk, this));
+        dbt::CheckGuest(dbt::RegisterHost(*dbt, "libz.so", name, thunk, this, !std::string_view(name).starts_with("gz")));
 }
 
 } // namespace wa::system

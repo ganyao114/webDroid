@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <dirent.h>
 #include <functional>
+#include <list>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -36,13 +37,15 @@ inline constexpr auto kNoDeadline = Deadline::max();
 
 #ifdef __EMSCRIPTEN__
 bool BrowserSocketsEnabled();
+bool BrowserNetworkClosed();
 int32_t BrowserNetworkSignal();
-void WaitForBrowserNetwork(int32_t observed, Deadline until);
+void WaitForBrowserNetwork(wa_dbt& dbt, int32_t observed, Deadline until);
 void YieldToBrowserIfNeeded();
 class BrowserEventLoopTurn {
   public:
     BrowserEventLoopTurn();
     ~BrowserEventLoopTurn();
+    static bool Active() noexcept;
     BrowserEventLoopTurn(const BrowserEventLoopTurn&) = delete;
     BrowserEventLoopTurn& operator=(const BrowserEventLoopTurn&) = delete;
 
@@ -59,7 +62,7 @@ void PumpBrowserSocketReadiness();
 #endif
 
 inline constexpr int32_t kThreadParked = 1, kThreadYielded = 2, kThreadExited = 3,
-                         kThreadJumped = 4;
+                         kThreadJumped = 4, kThreadForeground = 5, kThreadGuestCallback = 6;
 inline constexpr uint64_t kTlsCapacity = 256 * 1024;
 
 // A blocked trap keeps its PC and registers in GuestCpu. After wakeup the
@@ -102,6 +105,53 @@ struct GuestWait {
 #endif
 };
 struct GuestCpu;
+#ifdef __EMSCRIPTEN__
+struct NativeCallbackFrame;
+
+struct ForegroundResidency {
+    static constexpr unsigned kPromotionCalls = 3;
+    static constexpr uint64_t kPromotionGap = 500'000;
+    static constexpr uint64_t kComputeLimit = 4'000'000;
+    static constexpr uint64_t kHardComputeLimit = 8'000'000;
+    static constexpr auto kComputeTime = std::chrono::milliseconds(50);
+    static constexpr auto kQuietTime = std::chrono::milliseconds(4000);
+
+    bool ComputeLimitReached(uint64_t instructions, Clock::duration elapsed) const noexcept {
+        const auto total = instructions_since_call + instructions;
+        return resident && (total >= kHardComputeLimit ||
+                            (total >= kComputeLimit && compute_since_call + elapsed >= kComputeTime));
+    }
+
+    void Charge(uint64_t instructions, Clock::duration elapsed) noexcept {
+        if (!streak) return;
+        if (ComputeLimitReached(instructions, elapsed) ||
+            (!resident && instructions_since_call + instructions >= kPromotionGap)) {
+            *this = {};
+            return;
+        }
+        instructions_since_call += instructions;
+        if (resident) compute_since_call += elapsed;
+    }
+
+    void ExpireQuiet(Deadline now) noexcept {
+        if (streak && now - last_call >= kQuietTime) *this = {};
+    }
+
+    void NoteCall(Deadline now, bool retry) noexcept {
+        if (!retry && streak < kPromotionCalls) resident = ++streak == kPromotionCalls;
+        if (!streak) return;
+        last_call = now;
+        instructions_since_call = 0;
+        compute_since_call = {};
+    }
+
+    bool resident = false;
+    unsigned streak = 0;
+    uint64_t instructions_since_call = 0;
+    Clock::duration compute_since_call{};
+    Deadline last_call{};
+};
+#endif
 struct NativeLooper;
 struct GuestSignalStack {
     uint64_t address = 0, size = 0;
@@ -117,15 +167,17 @@ struct GuestThread {
     uint64_t id = 1;
     uint64_t stack_base = 0, stack_size = 1 << 20, active_sp = 0, steps_left = 0;
     bool owns_stack = true;
-    uint64_t errno_address = 0, thread_pointer = 0, result = 0, joiner = 0;
+    uint64_t errno_address = 0, thread_pointer = 0, result = 0, joiner = 0; // TLS allocation is guarded by images_rwlock.
     uint64_t host_entry = 0, host_errno_address = 0;
     NativeLooper* native_looper = nullptr;
-    uint64_t locale = 0, signal_mask = 0, pending_signals = 0;
+    uint64_t locale = 0;
+    std::atomic<uint64_t> signal_mask{0}, pending_signals{0};
     GuestSignalStack signal_stack;
     int policy = 0, priority = 0, nice = 0, egl_error = 0x3000, gl_error = 0;
     bool dumpable = true;
     std::string name = "guest";
     uint32_t mbstate = 0;
+    uint64_t strtok_save = 0;
     unsigned depth = 0;
     int32_t status = WA_OK;
     bool detached = false, exited = false, running = false, resumable = false;
@@ -139,6 +191,24 @@ struct GuestThread {
     uint32_t fd_epoch = 0;
     Deadline fd_probe = kNoDeadline;
 #ifdef __EMSCRIPTEN__
+    enum class Queue { None, Ready, HandoffPriority, Running, Parked, Foreground };
+    Queue queue = Queue::None; // Protected by scheduler_mutex.
+    std::list<GuestThread*>::iterator queue_position;
+    std::shared_ptr<NativeCallbackFrame> native_callback;
+    WaitKind wake_kind = WaitKind::None;
+    uint64_t wake_address = 0;
+    std::atomic<bool> wake_pending{false};
+    bool foreground_wait = false;
+    bool foreground_running = false; // Protected by scheduler_mutex while the thread is running.
+    // Owned by the executing worker, or by the scheduler while queued.
+    ForegroundResidency foreground_residency;
+    bool foreground_call_pending = false;
+    bool defer_handoff = false;
+    bool foreground_exit = false;
+    bool needs_exit_hook = false;
+    bool jni_attached = false;
+    bool jni_pending_exception = false;
+    std::string handoff_symbol;
     uint32_t dns_request = 0;
     Deadline last_epoll_activity{};
     Deadline last_socket_read{};
@@ -238,9 +308,12 @@ struct BionicState {
     uint64_t last_signaled = 1;
     unsigned expedited_slices = 0;
     bool signaled_pending = false;
+    wa::FutexMutex keys_mutex;
+    uint32_t next_key = 1;
     std::map<uint32_t, uint64_t> keys;
     std::map<uint64_t, uint64_t> once_owners;
     std::map<uint64_t, GuestFile> files;
+    mutable wa::FutexMutex mmap_mutex;
     std::map<uint64_t, uint64_t> map_allocations;
     std::map<uint64_t, GuestMappingPage> map_pages;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::weak_ptr<SharedFilePage>> map_file_pages;
@@ -248,6 +321,7 @@ struct BionicState {
     std::map<uint64_t, std::shared_ptr<GuestFileTree>> file_trees;
     std::map<uint64_t, std::shared_ptr<NativeLooper>> loopers;
     std::map<uint64_t, std::shared_ptr<PosixRegex>> regexes;
+    wa::FutexMutex strings_mutex;
     std::map<std::string, uint64_t, std::less<>> strings;
     std::map<std::string, uint64_t, std::less<>> environment;
     std::function<std::optional<GuestMountedFile>(std::string_view)> find_guest_file;
@@ -261,11 +335,11 @@ struct BionicState {
     std::set<uint64_t> locales;
     uint64_t stdio = 0, environ = 0, environ_array = 0, localeconv = 0, setlocale = 0;
     uint64_t timezone = 0, daylight = 0, tzname = 0;
-    uint64_t strtok_save = 0, tm = 0, ctime = 0, passwd = 0, servent = 0, tmpnam = 0;
+    uint64_t tm = 0, ctime = 0, passwd = 0, servent = 0, tmpnam = 0;
     std::string abort_message;
     std::string log_tag;
     std::string cwd;
-    bool finalizing_process = false;
+    std::atomic<bool> finalizing_process{false};
     int log_mask = 0xff;
     uint32_t random = 1;
     BionicState();
@@ -359,6 +433,15 @@ struct HostFdRef {
     operator int() const { return raw; }
 };
 HostFdRef HostFd(const wa_dbt& dbt, uint64_t descriptor);
+constexpr bool FcntlUsesPlatform(uint64_t command) {
+    switch (command) {
+    case WA_F_GETFD: case WA_F_SETFD: case WA_F_GETFL:
+    case WA_F_DUPFD: case WA_F_DUPFD_CLOEXEC:
+        return false;
+    default:
+        return true;
+    }
+}
 int64_t NativeFdResult(int64_t result);
 void KernelResult(wa_host_call_ctx_t& ctx, int64_t result);
 Deadline FdDeadline(int64_t ns);
@@ -380,6 +463,7 @@ uint64_t InternString(wa_dbt& dbt, std::string_view text);
 
 GuestThread* FindThread(wa_dbt& dbt, uint64_t id);
 int32_t StartThread(wa_dbt& dbt, GuestThread& thread, uint64_t routine, uint64_t argument);
+GuestThread& PublishThread(wa_dbt& dbt, std::map<uint64_t, GuestThread>::node_type thread);
 void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
 void ResetKernWait(wa_dbt& dbt, GuestThread& thread);
 void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, bool notified, bool expire = false);
@@ -396,6 +480,7 @@ bool HasReactorDeadline(const wa_dbt& dbt, Deadline now);
 bool HasDeadlineHandoff(const wa_dbt& dbt, Deadline now);
 #endif
 int Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);
+void ArmWait(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline = kNoDeadline);
 Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic);
 void Yield(wa_dbt& dbt);
 uint64_t ThreadPointer(wa_dbt& dbt);

@@ -14,7 +14,7 @@ if(IS_DIRECTORY "${AOSP17_SOURCE_DIR}")
     add_library(wa_android_system_apk OBJECT apk_loader.cpp apk_dex.cpp apk_entry_reader.cpp)
     target_include_directories(wa_android_system_apk PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../../include" ../linker_ffi)
-    target_link_libraries(wa_android_system_apk PRIVATE aosp17_libandroidfw aosp17_art_hgraph)
+    target_link_libraries(wa_android_system_apk PRIVATE aosp17_libandroidfw aosp17_art_hgraph wa_libkern)
     add_library(wa_android_system_binder OBJECT binder_service_entry.cpp)
     target_link_libraries(wa_android_system_binder PRIVATE
         aosp17_servicemanager aosp17_libbinder aosp17_libandroidfw)
@@ -139,6 +139,11 @@ if(EMSCRIPTEN)
 
     function(wa_add_android_system_wasm target memory stack)
         add_executable(${target} system_entry.cpp)
+        target_sources(${target} PRIVATE ../linker_ffi/native_worker_browser.cpp)
+        target_include_directories(${target} PRIVATE ../linker_ffi)
+        target_compile_options(${target} PRIVATE -pthread)
+        target_link_options(${target} PRIVATE -pthread -Wl,--wrap=emscripten_futex_wait -sDEFAULT_PTHREAD_STACK_SIZE=524288
+            "-sPTHREAD_POOL_SIZE=(Module['waDbtNativeWorkerCount']||0)")
         set_target_properties(${target} PROPERTIES SUFFIX ".mjs"
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
         target_link_libraries(${target} PRIVATE wa_libkern wa_linker_ffi wa_hal_browser svm_wasm

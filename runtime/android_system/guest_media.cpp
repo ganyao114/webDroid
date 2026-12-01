@@ -1,6 +1,7 @@
 #include "guest_media.h"
 
 #include "bionic_internal.h"
+#include "native_workers.h"
 #include "bionic_math.h"
 #include "hybrid_jni_bridge.h"
 
@@ -314,6 +315,14 @@ bool MediaCodecs::DeferInputWaitForOutput(uint32_t handle) {
 }
 
 void MediaCodecs::WakeNativeWaiters(wa_dbt_t& dbt) {
+    if (dbt.native_workers) {
+        dbt.native_workers->WakeMediaWaiters([this](dbt::WaitKind kind, uint64_t address) {
+            const auto* codec = Get(address);
+            return !codec || codec->state != Decoder::State::Started || codec->error ||
+                (kind == dbt::WaitKind::MediaCodecInput ? CanDequeueInput(*codec) : CanDequeueOutput(*codec));
+        });
+        return;
+    }
     for (auto& [id, thread] : dbt.bionic->threads) {
         auto& wait = thread.wait;
         const bool input = wait.kind == dbt::WaitKind::MediaCodecInput;

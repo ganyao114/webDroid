@@ -1,5 +1,7 @@
 #include "bionic_internal.h"
+#include "guest_callback.h"
 #include "softmmu_internal.h"
+#include "native_workers.h"
 
 #include <cerrno>
 #include <climits>
@@ -56,7 +58,7 @@ int32_t DiscardKernWait(wa_kern_wait_t& wait, uint64_t* mutex = nullptr) {
 }
 
 int32_t AwaitKernWait(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadline) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     if (thread.wait.kind != WaitKind::None &&
         (thread.wait.kind != kind || thread.wait.address != address)) return WA_ERR_DEADLK;
     const auto error = Park(dbt, kind, address, deadline);
@@ -81,6 +83,9 @@ Deadline TimespecDeadline(int64_t sec, int64_t ns, bool monotonic, bool relative
 }
 
 void RefreshKernWaits(wa_dbt& dbt, WaitKind kind, std::optional<uint64_t> address = std::nullopt) {
+#ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) return;
+#endif
     const auto refresh = [&](GuestThread& thread) {
         if (thread.wait.kind == kind && (!address || thread.wait.address == *address))
             RefreshKernWait(dbt, thread, true);
@@ -90,7 +95,10 @@ void RefreshKernWaits(wa_dbt& dbt, WaitKind kind, std::optional<uint64_t> addres
 }
 
 void RefreshMutexHandoff(wa_dbt& dbt, uint64_t owner) {
-    if (owner && owner != dbt.running->id) {
+#ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) return;
+#endif
+    if (owner && owner != CurrentThread(dbt)->id) {
         if (auto* thread = FindThread(dbt, owner)) RefreshKernWait(dbt, *thread, true);
     }
 }
@@ -119,6 +127,7 @@ bool ValidStackSize(const GuestMemory& mem, uint64_t size, bool owned) {
 }
 
 void GetAttributes(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     const auto* thread = FindThread(*ctx.dbt, ctx.args[0]);
     if (!thread || thread->exited)
         return ErrorResult(ctx, ESRCH);
@@ -151,6 +160,7 @@ void SetStackBounds(wa_host_call_ctx_t& ctx) {
 }
 
 void GetThreadId(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     const auto* thread = FindThread(*ctx.dbt, ctx.args[0]);
     if (!thread || thread->exited)
         return Fail(ctx, ESRCH);
@@ -158,10 +168,11 @@ void GetThreadId(wa_host_call_ctx_t& ctx) {
 }
 
 void ThreadCpuClock(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     const auto* thread = FindThread(*ctx.dbt, ctx.args[0]);
     if (!thread || thread->exited) return ErrorResult(ctx, ESRCH);
     // Guest pthreads share a host thread. Its CPU clock is available to the current caller.
-    if (thread != ctx.dbt->running) return ErrorResult(ctx, ENOTSUP);
+    if (thread != CurrentThread(*ctx.dbt)) return ErrorResult(ctx, ENOTSUP);
     GuestMemory(ctx).Write<int32_t>(ctx.args[1], 3); // Bionic CLOCK_THREAD_CPUTIME_ID.
 }
 
@@ -208,18 +219,20 @@ void Create(wa_host_call_ctx_t& ctx) {
             CheckMappedAccess(&dbt, stack_base, stack, WA_PROT_READ | WA_PROT_WRITE) != WA_OK)) ||
         !IsExecutable(dbt, ctx.args[2]))
         return ErrorResult(ctx, EINVAL);
-    if (state.next_thread > UINT32_MAX)
-        return ErrorResult(ctx, EAGAIN);
-
-    const auto id = state.next_thread++;
-    auto it = state.threads.try_emplace(id).first;
-    auto& worker = it->second;
+    uint64_t id;
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        if (state.next_thread > UINT32_MAX) return ErrorResult(ctx, EAGAIN);
+        id = state.next_thread++;
+    }
+    std::map<uint64_t, GuestThread> pending;
+    auto& worker = pending.try_emplace(id).first->second;
     worker.id = id;
     worker.owns_stack = !stack_base;
     worker.stack_base = stack_base;
     worker.stack_size = stack_base ? stack : AlignUp(stack, WA_PAGE_SIZE);
     worker.detached = detached;
-    worker.signal_mask = dbt.running->signal_mask;
+    worker.signal_mask.store(CurrentThread(dbt)->signal_mask.load());
     bool started = false;
     try {
         started = StartThread(dbt, worker, ctx.args[2], ctx.args[3]) == WA_OK;
@@ -227,23 +240,21 @@ void Create(wa_host_call_ctx_t& ctx) {
             mem.WriteWord(ctx.args[0], id);
     } catch (const GuestFault& fault) {
         ReleaseThread(dbt, worker);
-        state.threads.erase(it);
         if (fault.status == WA_ERR_NOMEM)
             return ErrorResult(ctx, EAGAIN);
         throw;
     } catch (...) {
         ReleaseThread(dbt, worker);
-        state.threads.erase(it);
         throw;
     }
     if (started) {
+        PublishThread(dbt, pending.extract(id));
 #ifdef __EMSCRIPTEN__
-        NoteWorkerWake(dbt, worker);
+        if (dbt.native_workers) return;
 #endif
         Yield(dbt);
     } else {
         ReleaseThread(dbt, worker);
-        state.threads.erase(it);
         ErrorResult(ctx, EAGAIN);
     }
 }
@@ -251,51 +262,62 @@ void Create(wa_host_call_ctx_t& ctx) {
 void Join(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const auto id = ctx.args[0];
-    const auto self = dbt.running->id;
-    if (id == self)
-        return ErrorResult(ctx, EDEADLK);
-    auto* worker = FindThread(dbt, id);
-    if (!worker)
-        return ErrorResult(ctx, ESRCH);
-    if (worker->detached || (worker->joiner && worker->joiner != self))
-        return ErrorResult(ctx, EINVAL);
-    worker->joiner = self;
-    while (!worker->exited) {
+    auto& caller = *CurrentThread(dbt);
+    if (id == caller.id) return ErrorResult(ctx, EDEADLK);
+    for (;;) {
+        {
+            std::lock_guard lock(dbt.scheduler_mutex);
+            auto* worker = FindThread(dbt, id);
+            if (!worker) return ErrorResult(ctx, ESRCH);
+            if (worker->detached || (worker->joiner && worker->joiner != caller.id))
+                return ErrorResult(ctx, EINVAL);
+            if (worker->exited) {
+                caller.wait = {};
+#ifdef __EMSCRIPTEN__
+                caller.wake_kind = WaitKind::None;
+#endif
+                if (ctx.args[1]) GuestMemory(ctx).WriteWord(ctx.args[1], worker->result);
+                const auto status = worker->status;
+                dbt.bionic->threads.erase(id);
+                CheckGuest(status);
+                return;
+            }
+            worker->joiner = caller.id;
+#ifdef __EMSCRIPTEN__
+            if (dbt.native_workers && caller.wait.kind == WaitKind::None) {
+                caller.wait = {WaitKind::Join, id};
+                dbt.native_workers->Arm(caller);
+            }
+#endif
+        }
         if (const auto error = Park(dbt, WaitKind::Join, id)) {
-            worker->joiner = 0;
+            std::lock_guard lock(dbt.scheduler_mutex);
+            if (auto* worker = FindThread(dbt, id)) worker->joiner = 0;
             ctx.ret0 = error;
             return;
         }
     }
-    dbt.running->wait = {};
-    if (ctx.args[1])
-        GuestMemory(ctx).WriteWord(ctx.args[1], worker->result);
-    const auto status = worker->status;
-    dbt.bionic->threads.erase(id);
-    CheckGuest(status);
 }
 
 void Detach(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    std::lock_guard lock(dbt.scheduler_mutex);
     const auto id = ctx.args[0];
     auto* thread = FindThread(dbt, id);
-    if (!thread)
-        return ErrorResult(ctx, ESRCH);
-    if (thread->detached || thread->joiner)
-        return ErrorResult(ctx, EINVAL);
+    if (!thread) return ErrorResult(ctx, ESRCH);
+    if (thread->detached || thread->joiner) return ErrorResult(ctx, EINVAL);
     thread->detached = true;
-    if (thread->exited)
-        dbt.bionic->threads.erase(id);
+    if (thread->exited) dbt.bionic->threads.erase(id);
 }
 
 void Self(wa_host_call_ctx_t& ctx) {
-    ctx.ret0 = ctx.dbt->running->id;
+    ctx.ret0 = CurrentThread(*ctx.dbt)->id;
 }
 void Equal(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = ctx.args[0] == ctx.args[1];
 }
 void Exit(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->result = ctx.args[0];
+    CurrentThread(*ctx.dbt)->result = ctx.args[0];
     throw GuestFault{kThreadExited};
 }
 
@@ -309,14 +331,14 @@ int32_t TryMutex(wa_dbt& dbt, uint64_t key, uint32_t type) {
     // The Bionic mutex word reserves 11 bits for recursive acquisitions.
     constexpr uint32_t depth_limit = 0x800;
     uint32_t depth = 0;
-    const auto status = wa_kern_mutex_trylock_depth(key, dbt.running->id, type, depth_limit, &depth);
-    if (status == WA_OK && depth == 1) ++dbt.running->owned_mutexes;
+    const auto status = wa_kern_mutex_trylock_depth(key, CurrentThread(dbt)->id, type, depth_limit, &depth);
+    if (status == WA_OK && depth == 1) ++CurrentThread(dbt)->owned_mutexes;
     if (status == WA_ERR_AGAIN) return WA_ERR_BUSY;
     return status == WA_ERR_OVERFLOW ? WA_ERR_AGAIN : status;
 }
 
 int32_t LockMutex(wa_dbt& dbt, GuestMemory mem, uint64_t address, uint64_t timeout, bool try_only) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     if (thread.kern_wait._state) {
         const auto status = AwaitKernWait(dbt, WaitKind::Mutex, address, thread.wait.deadline);
         if (status == WA_OK) ++thread.owned_mutexes;
@@ -344,12 +366,12 @@ int32_t LockMutex(wa_dbt& dbt, GuestMemory mem, uint64_t address, uint64_t timeo
 }
 
 int32_t UnlockMutex(wa_dbt& dbt, uint64_t address) {
-    const auto self = dbt.running->id;
+    const auto self = CurrentThread(dbt)->id;
     uint64_t next_owner = 0;
     const auto status = wa_kern_mutex_unlock_owner(SyncKey(dbt, address), self, &next_owner);
     if (status != WA_OK) return status;
     if (next_owner != self) {
-        --dbt.running->owned_mutexes;
+        --CurrentThread(dbt)->owned_mutexes;
         RefreshMutexHandoff(dbt, next_owner);
     }
     return WA_OK;
@@ -374,7 +396,7 @@ bool FastUnlockMutex(FastHostCall& call) {
 }
 
 bool FastSelf(FastHostCall& call) {
-    call.result = call.dbt.running->id;
+    call.result = CurrentThread(call.dbt)->id;
     return true;
 }
 #endif
@@ -427,7 +449,7 @@ template <SmallAttr op> void SmallAttributes(wa_host_call_ctx_t& ctx) {
 enum class Cond { Init, Destroy, Wait, Timed, Signal, Broadcast };
 template <Cond op> void Condition(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const GuestMemory mem(ctx);
     const auto address = ctx.args[0], key = SyncKey(dbt, address);
     if constexpr (op == Cond::Init) {
@@ -483,7 +505,7 @@ template <Cond op> void Condition(wa_host_call_ctx_t& ctx) {
 enum class Rw { Init, Destroy, Read, TryRead, TimedRead, Write, TryWrite, TimedWrite, Unlock };
 template <Rw op> void ReadWriteLock(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const GuestMemory mem(ctx);
     const auto address = ctx.args[0], key = SyncKey(dbt, address);
     if constexpr (op == Rw::Init) {
@@ -536,51 +558,74 @@ template <Rw op> void ReadWriteLock(wa_host_call_ctx_t& ctx) {
     }
 }
 
-void Once(wa_host_call_ctx_t& ctx) {
+GuestCallback InitializeOnce(wa_host_call_ctx_t ctx) {
     auto& dbt = *ctx.dbt;
+    auto& thread = *CurrentThread(dbt);
     const GuestMemory mem(ctx);
     const auto address = ctx.args[0];
-    while (true) {
-        const auto flags = mem.Read<uint32_t>(address);
-        if (flags == 2) {
-            dbt.running->wait = {};
-            return;
+    for (;;) {
+        {
+            std::lock_guard lock(dbt.runtime_meta_mutex);
+            const auto flags = mem.Read<uint32_t>(address);
+            if (flags == 2) {
+                thread.wait = {};
+                co_return 0;
+            }
+            if (!flags) {
+                dbt.bionic->once_owners[address] = thread.id;
+                mem.Write<uint32_t>(address, 1);
+                thread.wait = {};
+                break;
+            }
+            const auto owner = dbt.bionic->once_owners.find(address);
+            if (owner == dbt.bionic->once_owners.end() || owner->second == thread.id)
+                co_return Error(EDEADLK);
+            ArmWait(dbt, WaitKind::Once, address);
         }
-        if (flags == 0)
-            break;
-        const auto owner = dbt.bionic->once_owners.find(address);
-        if (owner == dbt.bionic->once_owners.end() || owner->second == dbt.running->id)
-            return ErrorResult(ctx, EDEADLK);
-        if (const auto error = Park(dbt, WaitKind::Once, address)) {
-            ctx.ret0 = error;
-            return;
-        }
+        if (const auto error = Park(dbt, WaitKind::Once, address)) co_return error;
     }
-    dbt.bionic->once_owners[address] = dbt.running->id;
-    mem.Write<uint32_t>(address, 1);
-    uint64_t unused = 0;
-    const auto status = wa_dbt_call(&dbt, ctx.args[1], nullptr, 0, &unused);
-    mem.Write<uint32_t>(address, status == WA_OK ? 2 : 0);
-    dbt.bionic->once_owners.erase(address);
-    Wake(dbt, WaitKind::Once, address);
+    int32_t status = WA_OK;
+    try {
+        co_await GuestCallback::Call{ctx.args[1]};
+    } catch (const GuestFault& fault) {
+        status = fault.status;
+    }
+    {
+        std::lock_guard lock(dbt.runtime_meta_mutex);
+        mem.Write<uint32_t>(address, status == WA_OK ? 2 : 0);
+        dbt.bionic->once_owners.erase(address);
+        Wake(dbt, WaitKind::Once, address);
+    }
     CheckGuest(status);
+    co_return 0;
+}
+
+void Once(wa_host_call_ctx_t& ctx) {
+    InvokeGuestCallback(ctx, InitializeOnce);
 }
 
 void KeyCreate(wa_host_call_ctx_t& ctx) {
-    auto& keys = ctx.dbt->bionic->keys;
-    for (uint32_t key = 1; key <= 128; ++key) {
-        if (keys.contains(key))
-            continue;
-        GuestMemory(ctx).Write<uint32_t>(ctx.args[0], key);
-        keys.emplace(key, ctx.args[1]);
-        return;
+    auto& dbt = *ctx.dbt;
+    uint32_t key;
+    {
+        std::lock_guard lock(dbt.bionic->keys_mutex);
+        if (!dbt.bionic->next_key) return ErrorResult(ctx, EAGAIN);
+        key = dbt.bionic->next_key++;
+        dbt.bionic->keys.emplace(key, ctx.args[1]);
     }
-    ErrorResult(ctx, EAGAIN);
+    try {
+        GuestMemory(ctx).Write<uint32_t>(ctx.args[0], key);
+    } catch (...) {
+        std::lock_guard lock(dbt.bionic->keys_mutex);
+        dbt.bionic->keys.erase(key);
+        throw;
+    }
 }
 
 uint64_t GetSpecific(const wa_dbt& dbt, uint32_t key) {
+    std::lock_guard lock(dbt.bionic->keys_mutex);
     if (!dbt.bionic->keys.contains(key)) return 0;
-    const auto& values = dbt.running->tls_keys;
+    const auto& values = CurrentThread(dbt)->tls_keys;
     const auto it = values.find(key);
     return it == values.end() ? 0 : it->second;
 }
@@ -599,28 +644,24 @@ bool FastGetSpecific(FastHostCall& call) {
 enum class Key { Set, Delete };
 template <Key op> void KeyAccess(wa_host_call_ctx_t& ctx) {
     auto& state = *ctx.dbt->bionic;
+    std::lock_guard lock(state.keys_mutex);
     const auto key = static_cast<uint32_t>(ctx.args[0]);
     if (!state.keys.contains(key)) return ErrorResult(ctx, EINVAL);
-    auto& values = ctx.dbt->running->tls_keys;
     if constexpr (op == Key::Set) {
-        if (ctx.args[1])
-            values[key] = ctx.args[1];
-        else
-            values.erase(key);
+        auto& values = CurrentThread(*ctx.dbt)->tls_keys;
+        if (ctx.args[1]) values[key] = ctx.args[1];
+        else values.erase(key);
     } else {
         state.keys.erase(key);
-        state.main.tls_keys.erase(key);
-        for (auto& [id, thread] : state.threads)
-            thread.tls_keys.erase(key);
     }
 }
 
 void AtThreadExit(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->thread_exit_handlers.push_back({ctx.args[0], ctx.args[1], ctx.args[2]});
+    CurrentThread(*ctx.dbt)->thread_exit_handlers.push_back({ctx.args[0], ctx.args[1], ctx.args[2]});
 }
 
 template <bool Push> void Cleanup(wa_host_call_ctx_t& ctx) {
-    auto& handlers = ctx.dbt->running->cleanup_handlers;
+    auto& handlers = CurrentThread(*ctx.dbt)->cleanup_handlers;
     if constexpr (Push) {
         handlers.push_back({ctx.args[0], {ctx.args[1], ctx.args[2], 0}});
     } else if (!handlers.empty() && handlers.back().first == ctx.args[0]) {
@@ -636,7 +677,7 @@ template <bool Push> void Cleanup(wa_host_call_ctx_t& ctx) {
 enum class Sem { Init, Destroy, Wait, Try, Timed, Post, Get };
 template <Sem op> void Semaphore(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto address = ctx.args[0], key = SyncKey(dbt, address);
     const GuestMemory mem(ctx);
     int32_t status;
@@ -716,7 +757,7 @@ void ClockSleep(wa_host_call_ctx_t& ctx) {
 
     const auto now = Clock::now();
     auto& dbt = *ctx.dbt;
-    const auto& wait = dbt.running->wait;
+    const auto& wait = CurrentThread(dbt)->wait;
     const auto duration = seconds(std::min<int64_t>(sec, 8'000'000'000)) + nanoseconds(ns);
     auto deadline = wait.deadline;
     if (wait.kind == WaitKind::None) {
@@ -742,7 +783,7 @@ void SchedYield(wa_host_call_ctx_t& ctx) {
 enum class Barrier { Init, Destroy, Wait };
 template <Barrier op> void ThreadBarrier(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto address = ctx.args[0], key = SyncKey(dbt, address);
     int32_t status;
     if constexpr (op == Barrier::Init) {
@@ -763,13 +804,15 @@ template <Barrier op> void ThreadBarrier(wa_host_call_ctx_t& ctx) {
 }
 
 void GetScheduler(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     auto& dbt = *ctx.dbt;
-    const auto* thread = ctx.args[0] ? FindThread(dbt, ctx.args[0]) : dbt.running;
+    const auto* thread = ctx.args[0] ? FindThread(dbt, ctx.args[0]) : CurrentThread(dbt);
     if (!thread || thread->exited) return Fail(ctx, ESRCH);
     ctx.ret0 = thread->policy;
 }
 
 template <bool Set> void Sched(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     auto* thread = FindThread(*ctx.dbt, ctx.args[0]);
     if (!thread)
         return ErrorResult(ctx, ESRCH);
@@ -789,6 +832,7 @@ template <bool Set> void Sched(wa_host_call_ctx_t& ctx) {
 }
 
 void Name(wa_host_call_ctx_t& ctx) {
+    std::lock_guard lock(ctx.dbt->scheduler_mutex);
     auto* thread = FindThread(*ctx.dbt, ctx.args[0]);
     if (!thread)
         return ErrorResult(ctx, ESRCH);
@@ -829,7 +873,7 @@ void ResetKernWait(wa_dbt& dbt, GuestThread& thread) {
 
 void FutexSyscall(wa_host_call_ctx_t& ctx, bool time64) {
     auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const GuestMemory mem(ctx);
     const auto address = ctx.args[1], key = SyncKey(dbt, address);
     const auto command = ctx.args[2] & 127;
@@ -929,7 +973,8 @@ GuestThread* FindThread(wa_dbt& dbt, uint64_t id) {
 
 #ifdef __EMSCRIPTEN__
 void NoteWorkerWake(wa_dbt& dbt, GuestThread& thread) {
-    auto& caller = *dbt.running;
+    if (dbt.native_workers) return;
+    auto& caller = *CurrentThread(dbt);
     if (!dbt.bionic->browser_network || &thread == &caller || !thread.cpu) return;
     const auto now = Clock::now();
     auto& notifications = caller.worker_notifications;
@@ -954,8 +999,8 @@ void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, [[maybe_unused]] bool not
     const bool signaled = notified && mutex && !wait.reacquire_mutex;
     if (signaled) {
         if (wait.short_condition) ++dbt.bionic->condition_wakes;
-        if (wait.reactor_condition && dbt.running != &thread) {
-            thread.network_wait_producer = dbt.running->id;
+        if (wait.reactor_condition && CurrentThread(dbt) != &thread) {
+            thread.network_wait_producer = CurrentThread(dbt)->id;
             thread.network_condition = wait.address;
         }
         NoteWorkerWake(dbt, thread);
@@ -974,13 +1019,16 @@ void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, [[maybe_unused]] bool not
 }
 
 uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
+#ifdef __EMSCRIPTEN__
+    if (dbt.native_workers) return dbt.native_workers->Wake(kind, address, all);
+#endif
     const auto wake = [&](GuestThread& thread) {
         auto& wait = thread.wait;
         if (wait.kind != kind || wait.address != address || wait.ready)
             return false;
 #ifdef __EMSCRIPTEN__
-        if (wait.reactor_condition && dbt.running != &thread) {
-            thread.network_wait_producer = dbt.running->id;
+        if (wait.reactor_condition && CurrentThread(dbt) != &thread) {
+            thread.network_wait_producer = CurrentThread(dbt)->id;
             thread.network_condition = address;
         }
 #endif
@@ -988,7 +1036,7 @@ uint64_t Wake(wa_dbt& dbt, WaitKind kind, uint64_t address, bool all) {
         dbt.bionic->signaled_pending = true;
 #ifdef __EMSCRIPTEN__
         if (wait.short_condition) ++dbt.bionic->condition_wakes;
-        const auto deadline = dbt.running->notification_deadline;
+        const auto deadline = CurrentThread(dbt)->notification_deadline;
         if (kind == WaitKind::Cond || kind == WaitKind::Mutex || kind == WaitKind::Sem ||
             kind == WaitKind::Futex || kind == WaitKind::EventRead ||
             (deadline != kNoDeadline && deadline > Clock::now() && kind != WaitKind::Epoll))
@@ -1011,7 +1059,7 @@ Deadline GuestDeadline(const GuestMemory& mem, uint64_t address, bool monotonic)
 }
 
 void RunThreadDestructors(wa_dbt& dbt) {
-    auto& thread = *dbt.running;
+    auto& thread = *CurrentThread(dbt);
     const auto invoke = [&dbt](const ExitHandler& handler) {
         if (handler.function) {
             uint64_t ignored;
@@ -1032,11 +1080,16 @@ void RunThreadDestructors(wa_dbt& dbt) {
         bool called = false;
         for (auto key = thread.tls_keys.begin(); key != thread.tls_keys.end();) {
             const auto id = key->first;
-            const auto destructor = dbt.bionic->keys.find(id);
-            if (destructor != dbt.bionic->keys.end() && key->second && destructor->second) {
+            uint64_t destructor = 0;
+            {
+                std::lock_guard lock(dbt.bionic->keys_mutex);
+                const auto found = dbt.bionic->keys.find(id);
+                if (found != dbt.bionic->keys.end()) destructor = found->second;
+            }
+            if (key->second && destructor) {
                 const auto argument = key->second;
                 thread.tls_keys.erase(key);
-                invoke({destructor->second, argument, 0});
+                invoke({destructor, argument, 0});
                 key = thread.tls_keys.upper_bound(id);
                 called = true;
             } else {

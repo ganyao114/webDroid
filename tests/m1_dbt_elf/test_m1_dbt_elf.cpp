@@ -27,6 +27,11 @@
 #ifdef __EMSCRIPTEN__
 #include "runtime/exit.h"
 #include "wasm_jit.h"
+#ifdef WA_TEST_NATIVE_WORKERS
+#include "native_workers.h"
+#include <pthread.h>
+extern "C" void wa_dbt_configure_native_workers(unsigned count);
+#endif
 #include <emscripten.h>
 #endif
 
@@ -977,7 +982,7 @@ void TestArm64HintsAndBitOperations() {
     CHECK(thread_pointer != 0);
     for (size_t i = 0; i < instructions.size(); ++i) WarmJitUnit(*dbt->wasm_jit, pc(i));
     const auto before = DbtStats(dbt.get());
-    const auto exits_before = dbt->jit_tier0_exits;
+    const auto exits_before = dbt->foreground.jit_tier0_exits;
     const wa_guest_call_frame_t args{.gpr = {0x11223344, 0x0123456789abcdef}};
     constexpr uint64_t fill = 0x5a5a5a5a5a5a5a5a;
     const std::array<uint64_t, instructions.size()> expected{
@@ -993,7 +998,7 @@ void TestArm64HintsAndBitOperations() {
     CHECK(Call(dbt.get(), pc(4), {0, 0}) == 64);
     const auto after = DbtStats(dbt.get());
     CHECK(after.jit_entries - before.jit_entries == instructions.size() + 2);
-    CHECK(after.tier0_insns == before.tier0_insns && dbt->jit_tier0_exits == exits_before);
+    CHECK(after.tier0_insns == before.tier0_insns && dbt->foreground.jit_tier0_exits == exits_before);
 }
 
 void TestArm64ExclusiveLowering() {
@@ -1025,7 +1030,7 @@ void TestArm64ExclusiveLowering() {
     auto& jit = *(dbt->wasm_jit = std::make_unique<WasmJit>(*dbt));
     for (size_t i = 0; i < functions.size(); ++i) WarmJitUnit(jit, pc(i));
     const auto before = DbtStats(dbt.get());
-    const auto exits_before = dbt->jit_tier0_exits;
+    const auto exits_before = dbt->foreground.jit_tier0_exits;
     const wa_guest_call_frame_t args{.gpr = {data, 0, replacement, 0, 0, data + 16}};
     for (size_t i = 0; i < functions.size(); ++i) {
         const unsigned width = 8u << (i / 10);
@@ -1043,16 +1048,16 @@ void TestArm64ExclusiveLowering() {
     }
     const auto after = DbtStats(dbt.get());
     CHECK(after.jit_entries - before.jit_entries == functions.size());
-    CHECK(after.tier0_insns == before.tier0_insns && dbt->jit_tier0_exits == exits_before);
+    CHECK(after.tier0_insns == before.tier0_insns && dbt->foreground.jit_tier0_exits == exits_before);
 
     auto misaligned = args;
     ++misaligned.gpr[0];
     wa_guest_call_result_t result{};
     CHECK(wa_dbt_call_abi(dbt.get(), pc(30), &misaligned, &result) == WA_ERR_FAULT);
-    CHECK(dbt->last_pc == pc(30) && dbt->last_fault_address == data + 1);
+    CHECK(dbt->foreground.last_pc == pc(30) && dbt->foreground.last_fault_address == data + 1);
     OK(wa::softmmu::Protect(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ));
     CHECK(wa_dbt_call_abi(dbt.get(), pc(30), &args, &result) == WA_ERR_FAULT);
-    CHECK(dbt->last_pc == pc(30) + 8 && dbt->last_fault_address == data);
+    CHECK(dbt->foreground.last_pc == pc(30) + 8 && dbt->foreground.last_fault_address == data);
     OK(wa::softmmu::Protect(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
 
     // Translate one half of the sequence, with the other half on a cold page.
@@ -1357,7 +1362,7 @@ void TestUnitGrowthAndInvalidation() {
     CHECK(Call(dbt.get(), first) == 7);
     for (unsigned i = 0; i < unit_count; ++i) WarmJitUnit(jit, pool + i * 8);
     WarmJitUnit(jit, collision);
-    CHECK(dbt->jit_units_installed == unit_count + 3);
+    CHECK(dbt->foreground.jit_units_installed == unit_count + 3);
     CHECK(jit.Ready(first) && jit.Ready(collision) && jit.Ready(target));
     for (unsigned i = 0; i < unit_count; ++i) CHECK(jit.Ready(pool + i * 8));
     CHECK(Call(dbt.get(), collision) == 9);
@@ -1879,9 +1884,94 @@ void TestForegroundJitMemory() {
 }
 #endif
 
+#ifdef WA_TEST_NATIVE_WORKERS
+void TestNativeWorkers(const char* fixture, unsigned worker_count) {
+    wa_dbt_configure_native_workers(worker_count);
+    wa_kern_set_ui_thread(1);
+    std::ifstream input(fixture, std::ios::binary);
+    CHECK(input.good());
+    BackingFile file{.bytes = {std::istreambuf_iterator<char>(input), {}}, .file_id = 42};
+    Mmu mmu(wa_softmmu_create(BackingFile::Read, &file), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    wa::dbt::InitializeNativeWorkers(*dbt);
+    CHECK(bool(dbt->native_workers) == bool(worker_count));
+
+    RoutedSymbol route{WA_ARCH_ARM64, dbt.get(), mmu.get()};
+    OK(wa_dbt_register_symbol(dbt.get(), "libwa_virtual.so", "wa_fixture_route", RoutedSymbol::Call, &route));
+    uint64_t base = 0;
+    OK(wa_dbt_load_elf(dbt.get(), file.file_id, file.bytes.data(), file.bytes.size(), 0x12000000, &base));
+
+    struct Callback {
+        pthread_t owner;
+        uint64_t nested_entry;
+        unsigned calls = 0;
+        static int32_t Invoke(wa_host_call_ctx_t* ctx, void* arg) {
+            auto& self = *static_cast<Callback*>(arg);
+            CHECK(pthread_equal(pthread_self(), self.owner));
+            CHECK(Call(ctx->dbt, self.nested_entry) == 19);
+            ++self.calls;
+            ctx->ret0 = ctx->args[0] ^ 0x4827;
+            return WA_OK;
+        }
+    } callback{pthread_self(), Find(dbt.get(), "wa_get_data")};
+    uint64_t stub = 0;
+    OK(wa::dbt::RegisterHost(*dbt, "", "wa_test_pool_callback", Callback::Invoke, &callback, false, &stub));
+
+    constexpr unsigned iterations = 8 * 1024 * 1024;
+    const auto checksum = [](uint64_t seed, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+        }
+        return seed;
+    };
+    uint64_t expected = 0;
+    for (uint64_t i = 0; i < 16; ++i) expected ^= checksum(0x913 + i, iterations);
+    CHECK(Call(dbt.get(), Find(dbt.get(), "wa_native_worker_compute"), {0x913, 8192}) == checksum(0x913, 8192));
+    const auto entry = Find(dbt.get(), "wa_native_workers_check");
+    const auto start = wa::dbt::Clock::now();
+    const auto status = Call(dbt.get(), entry, {iterations, stub, expected});
+    const auto ms = std::chrono::duration<double, std::milli>(wa::dbt::Clock::now() - start).count();
+    if (status) std::cerr << "Guest pool fixture returned " << status << '\n';
+    CHECK(status == 0 && callback.calls == 4);
+    std::cout << "pool " << worker_count << ' ' << ms << ' ' << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+    if (worker_count) {
+        const auto relay = Find(dbt.get(), "wa_native_workers_relay");
+        CHECK(Call(dbt.get(), relay) == 0);
+        std::cout << "relay " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        const auto nested = Find(dbt.get(), "wa_native_workers_nested");
+        CHECK(Call(dbt.get(), nested, {stub}) == 0 && callback.calls == 5);
+        std::cout << "nested " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
+        uint64_t probe = 0;
+        const auto on_pool = +[](wa_host_call_ctx_t* ctx, void*) -> int32_t {
+            ctx->ret0 = wa::dbt::CurrentNativeWorker(*ctx->dbt) != nullptr;
+            return WA_OK;
+        };
+        OK(wa::dbt::RegisterHost(*dbt, "", "wa_test_pool_location", on_pool, nullptr, false, &probe,
+                                 false, wa::dbt::HostAffinity::WorkerSafe));
+        const auto residency = Find(dbt.get(), "wa_native_workers_residency");
+        const auto affinity_status = Call(dbt.get(), residency, {stub, probe});
+        if (affinity_status) std::cerr << "Guest residency fixture returned " << affinity_status << '\n';
+        CHECK(affinity_status == 0 && callback.calls == 17);
+        std::cout << "residency " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+    }
+    dbt.reset();
+    wa_kern_set_ui_thread(0);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef WA_TEST_NATIVE_WORKERS
+    if (argc == 4 && std::string_view(argv[1]) == "--native-pool") {
+        TestNativeWorkers(argv[2], static_cast<unsigned>(std::stoul(argv[3])));
+        return 0;
+    }
+#endif
 #ifdef __EMSCRIPTEN__
     if (argc == 2 && std::string_view(argv[1]) == "--region-only") {
         TestJitRegionDensity();

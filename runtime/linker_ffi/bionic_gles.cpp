@@ -12,14 +12,14 @@ constexpr int kEglBadDisplay = 0x3008;
 constexpr int kEglBadParameter = 0x300c;
 
 void Unavailable(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->gl_error = 0x0502; // GL_INVALID_OPERATION
+    CurrentThread(*ctx.dbt)->gl_error = 0x0502; // GL_INVALID_OPERATION
 }
 void InvalidLocation(wa_host_call_ctx_t& ctx) {
     Unavailable(ctx);
     ctx.ret0 = UINT32_MAX;
 }
 void NoGlContext(wa_host_call_ctx_t& ctx) {
-    ctx.ret0 = std::exchange(ctx.dbt->running->gl_error, 0);
+    ctx.ret0 = std::exchange(CurrentThread(*ctx.dbt)->gl_error, 0);
 }
 void WaitFailed(wa_host_call_ctx_t& ctx) {
     Unavailable(ctx);
@@ -30,27 +30,27 @@ void EglDisplay(wa_host_call_ctx_t& ctx) {
     if (!ctx.args[0])
         ctx.ret0 = 1;
     else
-        ctx.dbt->running->egl_error = kEglBadParameter;
+        CurrentThread(*ctx.dbt)->egl_error = kEglBadParameter;
 }
 
 void EglUnavailable(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->egl_error = ctx.args[0] == 1 ? kEglNotInitialized : kEglBadDisplay;
+    CurrentThread(*ctx.dbt)->egl_error = ctx.args[0] == 1 ? kEglNotInitialized : kEglBadDisplay;
 }
 
 void EglError(wa_host_call_ctx_t& ctx) {
-    ctx.ret0 = ctx.dbt->running->egl_error;
-    ctx.dbt->running->egl_error = kEglSuccess;
+    ctx.ret0 = CurrentThread(*ctx.dbt)->egl_error;
+    CurrentThread(*ctx.dbt)->egl_error = kEglSuccess;
 }
 
 void EglBind(wa_host_call_ctx_t& ctx) {
     if (ctx.args[0] == 0x30a0)
         ctx.ret0 = 1; // EGL_OPENGL_ES_API
     else
-        ctx.dbt->running->egl_error = kEglBadParameter;
+        CurrentThread(*ctx.dbt)->egl_error = kEglBadParameter;
 }
 
 void EglReleaseThread(wa_host_call_ctx_t& ctx) {
-    ctx.dbt->running->egl_error = kEglSuccess;
+    CurrentThread(*ctx.dbt)->egl_error = kEglSuccess;
     ctx.ret0 = 1;
 }
 

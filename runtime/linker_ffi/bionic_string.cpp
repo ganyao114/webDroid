@@ -1,4 +1,5 @@
 #include "bionic_internal.h"
+#include "guest_callback.h"
 
 #include <strings.h>
 
@@ -353,7 +354,7 @@ template <Span op> void StringSpan(wa_host_call_ctx_t& ctx) {
 
 template <bool Reentrant, bool Separate = false> void Tokenize(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
-    auto& saved = ctx.dbt->bionic->strtok_save;
+    auto& saved = CurrentThread(*ctx.dbt)->strtok_save;
     auto address = Separate ? mem.ReadWord(ctx.args[0]) : ctx.args[0];
     if (!address && !Separate)
         address = Reentrant ? mem.ReadWord(ctx.args[2]) : saved;
@@ -379,7 +380,7 @@ template <bool Reentrant, bool Separate = false> void Tokenize(wa_host_call_ctx_
         ctx.ret0 = address + first;
 }
 
-template <bool Binary> void FindElement(wa_host_call_ctx_t& ctx) {
+template <bool Binary> GuestCallback Search(wa_host_call_ctx_t ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
     const auto key = args.Next(), base = args.Next(), count_arg = args.Next();
@@ -387,24 +388,25 @@ template <bool Binary> void FindElement(wa_host_call_ctx_t& ctx) {
     const auto count = Binary ? count_arg : mem.ReadWord(count_arg);
     if (!width || width > UINT32_MAX || count > UINT32_MAX / width || base > UINT32_MAX ||
         count * width > UINT32_MAX - base)
-        return;
+        co_return 0;
     uint64_t from = 0, end = count;
     while (from < end) {
         const auto index = Binary ? from + (end - from) / 2 : from;
         const auto entry = base + index * width;
         const uint64_t arguments[] = {key, entry};
-        uint64_t result;
-        CheckGuest(wa_dbt_call(ctx.dbt, compare, arguments, 2, &result));
+        const auto result = co_await GuestCallback::Call{compare, arguments};
         const auto order = static_cast<int32_t>(result);
-        if (!order) {
-            ctx.ret0 = entry;
-            return;
-        }
+        if (!order) co_return entry;
         if (Binary && order < 0)
             end = index;
         else
             from = index + 1;
     }
+    co_return 0;
+}
+
+template <bool Binary> void FindElement(wa_host_call_ctx_t& ctx) {
+    InvokeGuestCallback(ctx, Search<Binary>);
 }
 
 void Assert(wa_host_call_ctx_t& ctx) {
