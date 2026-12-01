@@ -144,23 +144,29 @@ export class TextureSources {
     if (!refresh && old?.frame === this.frame) return old.texture;
     const p = this.module._wa_bitmap_acquire(this.bitmaps, id) >>> 0;
     if (!p) return null;
-    const m = this.memory.refresh();
+    let width, height, generation, upload;
     try {
-      const entry = this.entry(id, m.u32(p + 4), m.u32(p + 8));
-      if (!entry) return null;
-      const generation = m.u32(p + 16);
-      if (entry.generation !== generation) {
+      const m = this.memory.refresh();
+      width = m.u32(p + 4);
+      height = m.u32(p + 8);
+      generation = m.u32(p + 16);
+      if (!old || old.generation !== generation || old.texture.width !== width || old.texture.height !== height) {
         const bytes = m.u32(p + 20);
         if (this.raw.length < bytes) this.raw = new Uint8Array(2 ** Math.ceil(Math.log2(bytes)));
         this.raw.set(m.bytes.subarray(p + 24, p + 24 + bytes));
-        this.backend.uploadBytes(entry.texture, this.raw.subarray(0, bytes));
-        entry.generation = generation;
-        ++this.bitmapUploads;
+        upload = this.raw.subarray(0, bytes);
       }
-      return entry.texture;
     } finally {
       this.module._wa_bitmap_release(this.bitmaps, p);
     }
+    const entry = this.entry(id, width, height);
+    if (!entry) return null;
+    if (upload) {
+      this.backend.uploadBytes(entry.texture, upload);
+      entry.generation = generation;
+      ++this.bitmapUploads;
+    }
+    return entry.texture;
   }
 
   source(id, video) {
@@ -237,17 +243,18 @@ class LayerState {
 }
 
 export class DisplayListRenderer {
-  constructor(memory, scene, backend, { codec, webview } = {}) {
+  constructor(memory, scene, backend, { codec, webview, reportLabels } = {}) {
     this.packet = new FramePacket(memory);
     this.backend = backend;
     this.atlas = new AtlasCache(backend, memory.module._wa_sf_font_metrics(scene) >>> 0);
     this.textures = new TextureSources(backend, memory, scene, codec);
     this.webview = webview;
+    this.reportLabels = reportLabels;
     this.instances = new Float32Array(256 * INSTANCE_FLOATS);
     this.clips = new Float32Array(CLIPS_PER_ROW * CLIP_FLOATS);
     this.clipBounds = new Float64Array((CLIPS_PER_ROW + 1) * 4);
     this.batches = [];
-    this.planeOrder = new Uint8Array(MAX_LAYERS + 1);
+    this.planeOrder = [0];
     this.states = Array.from({ length: MAX_LAYERS }, () => new LayerState());
     this.layerIds = new Map();
     this.stack = Array.from({ length: 64 }, () => new Float64Array(7));
@@ -501,13 +508,28 @@ export class DisplayListRenderer {
           break;
         }
         case Op.TEXT: {
+          const color = m.u32(q + 32);
+          if (!(color >>> 24)) break;
           const entry = this.atlas.text(m, q + 40, m.u32(q + 4), m.f32(q + 20), m.u32(q + 24),
-            m.u32(q + 32), m.u32(q + 36), this.atlasScale(mat));
+            color, m.u32(q + 36), this.atlasScale(mat));
           if (!entry) break;
           const limit = m.f32(q + 16);
           const scaleX = limit > 0 && entry.advance > limit ? limit / entry.advance : 1;
           const align = m.u32(q + 28) * 0.5;
-          this.textured(mat, clip, a, entry, m.f32(q + 8) - entry.advance * scaleX * align, m.f32(q + 12), scaleX);
+          const x = m.f32(q + 8) - entry.advance * scaleX * align, y = m.f32(q + 12);
+          const before = this.count;
+          this.textured(mat, clip, a, entry, x, y, scaleX);
+          if (this.labels && this.count !== before) {
+            // Use the drawn text extent, including alignment and maxWidth.
+            // An alignment anchor can be outside the clip while the glyphs are visible.
+            bounds(this.bounds, mat, x + entry.left * scaleX, y + entry.top, entry.width * scaleX, entry.height);
+            const c = clip * 4, b = this.clipBounds;
+            const left = Math.max(this.bounds[0], b[c]), top = Math.max(this.bounds[1], b[c + 1]);
+            const right = Math.min(this.bounds[2], b[c + 2]), bottom = Math.min(this.bounds[3], b[c + 3]);
+            if (left < right && top < bottom) {
+              this.labels.push({ text: entry.text, x: (left + right) / 2, y: (top + bottom) / 2 });
+            }
+          }
           break;
         }
       }
@@ -521,9 +543,14 @@ export class DisplayListRenderer {
   }
 
   build(pointer, scale) {
-    const packet = this.packet.read(pointer);
+    return this.buildFrame(this.packet.read(pointer), scale);
+  }
+
+  buildFrame(packet, scale) {
     const m = packet.memory;
     this.count = this.batchCount = this.clipCount = this.plane = 0;
+    this.planeOrder.length = 1;
+    if (this.reportLabels) this.labels = [];
     this.scale = scale;
     this.clipBounds[0] = this.clipBounds[1] = 0;
     this.clipBounds[2] = packet.width;
@@ -599,7 +626,8 @@ export class DisplayListRenderer {
           0, flipY ? 1 : 0, 1, flipY ? -1 : 1);
       }
     }
-    this.webview?.finishLayout(inputModal);
+    this.inputModal = inputModal;
+    this.webview?.finishLayout?.(inputModal);
     return this;
   }
 

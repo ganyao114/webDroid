@@ -25,8 +25,9 @@ const shellFiles = ['index.html', 'launcher.css', 'launcher_playground.mjs', 'ru
 const launcherFiles = ['abi_helpers.mjs', 'app_data.mjs', 'app_data_worker.mjs', 'assets.mjs', 'boot_cache.mjs', 'foreground_apk.mjs', 'foreground_java_apk.mjs',
   'foreground_worker_apk.mjs', 'foreground_worker.mjs', 'launcher_host.mjs', 'net_bridge.mjs',
   'net_bridge_protocol.mjs', 'net_bridge_worker.mjs', 'scene_labels.mjs'];
-const sfFiles = ['abi', 'atlas_cache', 'backend_common', 'compositor', 'display_list', 'input_ime',
-  'mediacodec_bridge', 'shaders', 'webgl2_backend', 'webgpu_backend', 'webview_iframe'];
+const sfFiles = ['abi', 'atlas_cache', 'backend_common', 'compositor', 'compositor_client', 'compositor_worker',
+  'display_list', 'input_ime', 'mediacodec_bridge', 'shaders', 'shared_scene', 'webgl2_backend', 'webgpu_backend',
+  'webview_iframe'];
 
 async function firstFile(paths, required = true) {
   for (const path of paths) {
@@ -113,9 +114,14 @@ export async function stageM9Browser(root, {
     try {
       await link(apk, destination);
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const [source, staged] = await Promise.all([stat(apk), lstat(destination)]);
-      if (source.dev !== staged.dev || source.ino !== staged.ino) throw error;
+      if (error.code === 'EXDEV') {
+        await copyFile(apk, destination);
+      } else {
+        if (error.code !== 'EEXIST') throw error;
+        const [source, staged] = await Promise.all([stat(apk), lstat(destination)]);
+        if (source.dev !== staged.dev && staged.isFile()) await copyFile(apk, destination);
+        else if (source.dev !== staged.dev || source.ino !== staged.ino) throw error;
+      }
     }
   }
   await writeFile(join(root, 'build', manifestName), JSON.stringify({

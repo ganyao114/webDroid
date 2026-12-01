@@ -1,9 +1,10 @@
 import { Memory } from '../surfaceflinger/abi.mjs';
+import { CompositorClient, CompositorOutput } from '../surfaceflinger/compositor_client.mjs';
 import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
-import { centerForegroundSurface, createForegroundSurface } from './foreground_java_apk.mjs';
+import { centerForegroundSurface, createForegroundSurface, foregroundViewport } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
@@ -27,12 +28,23 @@ async function stageApk(blob, signal) {
       }
     }
   };
+  let writable;
+  const abort = () => { void writable.abort(signal.reason).catch(() => {}); };
   try {
-    await blob.stream().pipeTo(await handle.createWritable(), { signal });
+    writable = await handle.createWritable();
+    signal.throwIfAborted();
+    signal.addEventListener('abort', abort, { once: true });
+    // Let OPFS write the Blob directly instead of copying each chunk through JavaScript.
+    await writable.write(blob);
+    signal.throwIfAborted();
+    await writable.close();
     return { handle, remove };
   } catch (error) {
+    await writable?.abort(error).catch(() => {});
     await remove();
     throw error;
+  } finally {
+    signal.removeEventListener('abort', abort);
   }
 }
 
@@ -40,13 +52,13 @@ export class ForegroundWorkerApk {
   #abort = new AbortController();
   #staging;
   #worker;
+  #compositor;
   #networkSignals;
   #observer;
   #host;
   #input;
   #audio;
-  #webview;
-  #overlays = new Map();
+  #output;
   #size;
   #back;
   #backPending = false;
@@ -59,18 +71,35 @@ export class ForegroundWorkerApk {
   constructor(options) { this.options = options; }
 
   async start(blob) {
+    try {
+      await this.#start(blob);
+    } catch (error) {
+      if (this.#abort.signal.aborted) return;
+      await this.close().catch(this.options.onError);
+      throw error;
+    }
+  }
+
+  async #start(blob) {
     const { surface, assets, packages, launch, locale, backend, viewport, initialMemory } = this.options;
     const { signal } = this.#abort;
-    this.#staging = stageApk(blob, signal);
-    const { handle } = await this.#staging;
     if (signal.aborted) return;
+    this.#staging = stageApk(blob, signal);
     const { host, canvas } = createForegroundSurface(surface, launch);
     this.#host = host;
-    const offscreen = canvas.transferControlToOffscreen();
     const worker = this.#worker = new WorkerClient(workerUrl, `foreground-${launch.package}`);
+    const onError = error => { if (!signal.aborted) this.options.onError(error); };
+    const compositor = this.#compositor = new CompositorClient(canvas, {
+      name: `compositor-${launch.package}`, onError,
+      onFrame: frame => {
+        if (signal.aborted) {
+          for (const { image } of frame.overlays ?? []) image.close();
+        } else this.#receiveFrame(frame, canvas);
+      },
+    });
     worker.worker.addEventListener('message', ({ data }) => {
-      try { this.#receive(data, canvas); }
-      catch (error) { this.options.onError(error); }
+      try { this.#receiveState(data, canvas); }
+      catch (error) { onError(error); }
     }, { signal });
     worker.worker.addEventListener('error', event => {
       if (this.#ready) this.options.onError(new Error(event.message));
@@ -78,11 +107,30 @@ export class ForegroundWorkerApk {
     const { frameworkDex, fallbackDex, resources } = assets;
     const catalog = [...(packages ?? [])].filter(([name]) => name !== launch.apkName);
     this.#size = viewport();
-    const { memory, networkSignals, input, audioRing, webviewRequests, webviewEvents } = await worker.request('open', {
-      handle, canvas: offscreen, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
-      packages: catalog, launch, locale, backend, initialMemory,
-    }, [offscreen]);
+    const { port1, port2 } = new MessageChannel();
+    const signals = new Int32Array(new SharedArrayBuffer(8));
+    let opened;
+    try {
+      // GPU setup, Wasm compilation and OPFS staging can all run before guest boot.
+      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })]).then(([{ handle }]) => {
+        if (signal.aborted) return;
+        return worker.request('open', {
+          handle, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
+          packages: catalog, launch, locale, fonts: port1, signals,
+        }, [port1]);
+      });
+      [opened] = await Promise.all([foreground, compositor.prepare(backend, port2)]);
+      if (signal.aborted) return;
+      await compositor.open({ scene: opened.compositorScene, size: opened.display, signals });
+    } finally {
+      port1.close();
+      port2.close();
+    }
     if (signal.aborted) return;
+    this.#size = opened.display;
+    this.#state = { orientation: opened.orientation };
+    centerForegroundSurface(host, viewport(), this.#size);
+    const { compositorScene: { memory, input }, networkSignals, audioRing, webviewRequests, webviewEvents } = opened;
     this.#networkSignals = networkSignals;
     const audio = this.#audio = new PcmAudioOutput({ wasmMemory: { buffer: memory } }, audioRing);
     for (const event of ['pointerdown', 'pointerup', 'keydown']) {
@@ -90,9 +138,10 @@ export class ForegroundWorkerApk {
     }
     const shared = new Memory({ HEAPU8: new Uint8Array(memory) });
     const writer = new AndroidInputWriter(shared, input, { wakeOnWrite: true });
-    this.#webview = new BrowserIframeWebViewProvider(shared, webviewRequests, webviewEvents, host, {
+    const webview = new BrowserIframeWebViewProvider(shared, webviewRequests, webviewEvents, host, {
       readFile: (id, url) => worker.request('readWebViewFile', { id, url }),
     });
+    this.#output = new CompositorOutput(canvas, host, webview);
     // The guest clock starts after boot. Rebase DOM input to the same clock as worker ticks.
     const startedAt = performance.now();
     const guestTime = time => Math.max(0, time - startedAt);
@@ -112,12 +161,12 @@ export class ForegroundWorkerApk {
     this.#observer = new ResizeObserver(() => {
       const available = viewport();
       centerForegroundSurface(host, available, this.#size);
-      void worker.request('resize', { size: available }).catch(error => {
-        if (!signal.aborted) this.options.onError(error);
-      });
+      void worker.request('resize', { size: available }).catch(onError);
+      void compositor.resize(foregroundViewport(available, this.#state?.orientation)).catch(onError);
     });
     this.#observer.observe(surface);
-    await worker.request('start', { timeOrigin: performance.timeOrigin + startedAt });
+    await Promise.all([compositor.start(), worker.request('start', { timeOrigin: performance.timeOrigin + startedAt })]);
+    if (signal.aborted) return;
     const document = surface.ownerDocument;
     const flushAppData = () => {
       void worker.request('flushAppData').catch(error => {
@@ -130,37 +179,43 @@ export class ForegroundWorkerApk {
     document.defaultView.addEventListener('pagehide', flushAppData, { signal });
   }
 
-  #receive({ type, state, snapshot, labels, size, inputRead, layout, inputModal, overlays, message }, canvas) {
+  #receiveState({ type, state, snapshot, message }, canvas) {
     if (type === 'error') this.options.onError(new Error(message));
-    if (type !== 'frame') return;
-    this.#state = { ...this.#state, ...snapshot, ...state, inputModal, surfaceWidth: size.width, surfaceHeight: size.height };
-    if (labels) this.#labels = labels;
+    if (type !== 'state') return;
+    const orientation = this.#state?.orientation;
+    this.#state = { ...this.#state, ...snapshot, ...state };
+    if (state.orientation !== orientation) {
+      const size = foregroundViewport(this.options.viewport(), state.orientation);
+      void this.#compositor.resize(size).catch(error => {
+        if (!this.#abort.signal.aborted) this.options.onError(error);
+      });
+    }
+    this.#syncInput(canvas);
+  }
+
+  #receiveFrame(frame, canvas) {
+    const { stats, labels, size, inputModal } = frame;
     if (size.width !== this.#size.width || size.height !== this.#size.height)
       centerForegroundSurface(this.#host, this.options.viewport(), size);
     this.#size = size;
-    if (state.finishing) {
-      for (const { image } of overlays ?? []) image.close();
-      this.options.onFinish();
-      return;
-    }
+    this.#output.present(frame);
+    const { frames: compositorSamples, ...presentation } = stats;
+    this.#state = { ...this.#state, ...presentation, compositorSamples, inputModal,
+      surfaceWidth: size.width, surfaceHeight: size.height };
+    if (labels) this.#labels = labels;
+    this.#syncInput(canvas);
+  }
+
+  #syncInput(canvas) {
+    const state = this.#state;
+    if (state.finishing) return this.options.onFinish();
+    if (!state.presentedFrames || !state.package) return;
     if (this.#backPending) this.#backPending = !this.#back();
-    this.#webview.pump();
-    if (layout.length) {
-      const rect = canvas.getBoundingClientRect();
-      const sx = rect.width / size.width, sy = rect.height / size.height;
-      for (const [id, layer, order, alpha, width, height, matrix, clipPath] of layout) {
-        const [a, b, c, d, x, y] = matrix;
-        this.#webview.layout(id, layer, order, alpha, width, height,
-          [sx * a, sy * b, sx * c, sy * d, sx * x, sy * y], clipPath);
-      }
-    }
-    this.#webview.finishLayout(inputModal);
-    if (overlays) this.#presentOverlays(canvas, overlays);
     const active = canvas.ownerDocument.activeElement;
     if (!state.imeFocused && active === this.#input.editor) canvas.focus({ preventScroll: true });
     if (active !== canvas && active !== this.#input.editor) {
       this.#tap = undefined;
-    } else if (this.#tap && state.imeFocused && ((inputRead - this.#tap.end) | 0) >= 0) {
+    } else if (this.#tap && state.imeFocused && ((state.inputEventsProcessed - this.#tap.end) | 0) >= 0) {
       // Android can post the focus change after the tick that consumes the tap.
       this.#input.focusIME(this.#tap.x, this.#tap.y);
       this.#tap = undefined;
@@ -172,42 +227,15 @@ export class ForegroundWorkerApk {
     }
   }
 
-  #presentOverlays(canvas, overlays) {
-    if (!overlays.length && !this.#overlays.size) return;
-    const active = new Set();
-    for (const { plane, order, image } of overlays) {
-      active.add(plane);
-      let output = this.#overlays.get(plane);
-      if (!output) {
-        output = canvas.ownerDocument.createElement('canvas');
-        Object.assign(output.style, {
-          position: 'absolute', inset: '0', width: '100%', height: '100%', objectFit: 'fill', pointerEvents: 'none',
-        });
-        this.#host.append(output);
-        this.#overlays.set(plane, output);
-      }
-      output.style.zIndex = String(order);
-      if (output.width !== image.width) output.width = image.width;
-      if (output.height !== image.height) output.height = image.height;
-      output.getContext('bitmaprenderer').transferFromImageBitmap(image);
-    }
-    for (const [plane, output] of this.#overlays) {
-      if (active.has(plane)) continue;
-      output.remove();
-      this.#overlays.delete(plane);
-    }
-    canvas.style.opacity = active.has(0) ? '0' : '';
-  }
-
   stats() { return this.#audio ? { ...this.#state, ...this.#audio.stats() } : this.#state; }
   labels() { return this.#labels; }
-  pixels() { return this.#ready ? this.#worker.request('pixels') : null; }
+  pixels() { return this.#ready ? this.#compositor.pixels() : null; }
   sendBack() {
     if (!this.#ready || this.#abort.signal.aborted) return false;
     this.#backPending = !this.#back();
     return true;
   }
-  holdFrame() { return this.#worker?.request('hold'); }
+  holdFrame() { return Promise.all([this.#worker?.request('hold'), this.#compositor?.stop()]); }
 
   close() {
     if (this.#abort.signal.aborted) return this.#shutdown;
@@ -215,11 +243,10 @@ export class ForegroundWorkerApk {
     this.#observer?.disconnect();
     this.#input?.dispose();
     this.#audio?.dispose();
-    this.#webview?.dispose();
-    this.#input = this.#audio = this.#webview = this.#back = undefined;
+    this.#output?.dispose();
+    this.#input = this.#audio = this.#output = this.#back = undefined;
     this.#state = undefined;
     this.#labels = [];
-    this.#overlays.clear();
     this.#host?.remove();
     this.#shutdown = this.#dispose();
     return this.#shutdown;
@@ -230,22 +257,44 @@ export class ForegroundWorkerApk {
     const closeTransport = () => {
       if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
     };
-    let transportTimer;
-    try {
-      if (worker && this.#ready) {
-        try { await worker.request('prepareShutdown'); }
+    let transportTimer, shutdownTimer;
+    let appDataSaved = false;
+    let shutdownPhase = 'saving foreground app data';
+    const shutdown = async () => {
+      // A synchronous socket wait can delay the worker's first shutdown reply.
+      transportTimer = setTimeout(closeTransport, 10_000);
+      if (this.#ready) {
+        try { appDataSaved = await worker.request('prepareShutdown') === true; }
         catch { /* Shutdown still attempts the final app-data save. */ }
       }
-      if (worker) {
-        // Give pending I/O a chance to finish after the app-data snapshot.
-        // Closing the transport wakes socket calls that still hold the guest stack.
-        transportTimer = setTimeout(closeTransport, 3000);
-        await worker.request('shutdown');
-      }
+      // Give pending I/O a chance to finish after the app-data snapshot.
+      clearTimeout(transportTimer);
+      transportTimer = setTimeout(closeTransport, 3000);
+      shutdownPhase = 'draining foreground work';
+      await worker.request('drain');
+      // The suspended guest call can still need the decoder until it drains.
+      // Release shared-heap reads before destroying the scene.
+      shutdownPhase = 'releasing the foreground compositor';
+      await this.#compositor?.close().catch(error => this.options.onError(error));
+      shutdownPhase = 'closing the foreground app';
+      await worker.request('shutdown');
+      return 'graceful';
+    };
+    try {
+      if (worker) return await Promise.race([shutdown(), new Promise((resolve, reject) => {
+        shutdownTimer = setTimeout(() => {
+          // A stuck native call can outlive network cancellation. Once the
+          // app-data snapshot is committed, terminate the isolated process.
+          if (appDataSaved && shutdownPhase === 'draining foreground work') resolve('terminated');
+          else reject(new Error(`Timed out ${shutdownPhase}`));
+        }, 20_000);
+      })]);
     } finally {
       clearTimeout(transportTimer);
+      clearTimeout(shutdownTimer);
       closeTransport();
       worker?.close();
+      this.#compositor?.terminate();
       const staged = await this.#staging?.catch(() => null);
       await staged?.remove();
     }

@@ -1,5 +1,7 @@
 #include "dex_wasm_jit.h"
+#include "dex_wasm_cache.h"
 #include "jni_bridge.h"
+#include "dex/dex_file.h"
 #include "dex/standard_dex_file.h"
 
 #include <algorithm>
@@ -9,6 +11,8 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+
+#include <emscripten/emscripten.h>
 
 namespace {
 
@@ -22,6 +26,59 @@ constexpr auto kRange = "(IIIJI)I";
 constexpr auto kRangeImpl = "Lwasmandroid/jit/DexWasmProbe$RangeImplementation;";
 constexpr uint32_t kTryAllocateImport = 10, kStringHashImport = 11, kStringEqualsImport = 12,
                    kManagedDispatchImport = 13;
+
+EM_JS(int, TestDexWasmCache, (int mode), {
+  if (mode === 0) {
+    const records = Module['testDexRecords'] = new Map();
+    Module['waJavaJitCache'] = { put(dex, method, bytes) {
+      if (!records.has(dex)) records.set(dex, new Map());
+      records.get(dex).set(method, bytes);
+    } };
+  } else if (mode === 1) {
+    const seed = process.env.WA_TEST_JAVA_JIT_SEED;
+    if (seed) {
+      const records = [...Module['testDexRecords']].flatMap(([dex, methods]) => [...methods].map(([id, bytes]) =>
+        [dex, id, Buffer.from(bytes).toString('base64')]));
+      require('node:fs').writeFileSync(seed, JSON.stringify(records));
+    }
+    const restore = process.env.WA_TEST_JAVA_JIT_RELOAD;
+    const records = restore ? new Map() : structuredClone(Module['testDexRecords']);
+    if (restore) {
+      for (const [dex, id, body] of JSON.parse(require('node:fs').readFileSync(restore, 'utf8'))) {
+        if (!records.has(dex)) records.set(dex, new Map());
+        records.get(dex).set(id, Buffer.from(body, 'base64'));
+      }
+    }
+    Module['waJavaJitCache'] = { loaded: true, get: (dex, id) => records.get(dex)?.get(id),
+      discard: (dex, id) => records.get(dex)?.delete(id), put() {} };
+  } else if (mode === 2) {
+    delete Module['waJavaJitCache'];
+    delete Module['testDexRecords'];
+  } else {
+    return Module['testDexRecords'].size;
+  }
+  return 0;
+});
+
+EM_JS(double, PromotionCpuMicros, (), {
+  const usage = process.threadCpuUsage?.() ?? process.cpuUsage();
+  return usage.user + usage.system;
+});
+
+EM_JS(void, ReplaceTestDexWasmRecord, (uint32_t checksum, uint32_t dexSize, uint32_t method,
+                                      const uint8_t* bytes, size_t size), {
+  const cache = Module['waJavaJitCache'];
+  const get = cache.get;
+  const discard = cache.discard;
+  const prefix = `${dexSize}:${checksum}:`;
+  const matches = (dex, id) => id === method && dex.startsWith(prefix);
+  const invalid = HEAPU8.slice(bytes >>> 0, (bytes >>> 0) + size);
+  cache.get = (dex, id) => matches(dex, id) ? get(dex, id) && invalid : get(dex, id);
+  cache.discard = (dex, id) => {
+    discard(dex, id);
+    if (matches(dex, id)) cache.get = get;
+  };
+});
 
 void Check(bool condition, std::string_view detail) {
   if (!condition) throw std::runtime_error(std::string(detail));
@@ -206,6 +263,45 @@ void Arithmetic(Fixture& tier0, Fixture& jit) {
   jit.vm.SetInlineCachesEnabled(true);
   differential("intMath", "(III)I", args);
   Check(math.stats.tier1_hits == hits + 1, "Reenabling caches reuses the compiled method");
+}
+
+void UnaryArithmetic(Fixture& jit) {
+  using I = art::Instruction;
+  using CodeItem = art::StandardDexFile::CodeItem;
+  struct Case {
+    I::Code opcode;
+    const char* signature;
+    const char* shorty;
+    Value input, expected;
+  };
+  const Case cases[] = {
+      {I::NEG_INT, "(I)I", "II", Value::Int(29), Value::Int(-29)},
+      {I::NOT_INT, "(I)I", "II", Value::Int(29), Value::Int(~29)},
+      {I::NEG_LONG, "(J)J", "JJ", Value::Long(INT64_MIN), Value::Long(INT64_MIN)},
+      {I::NOT_LONG, "(J)J", "JJ", Value::Long(INT64_MIN), Value::Long(INT64_MAX)},
+      {I::NEG_FLOAT, "(F)F", "FF", Value::Float(0.0f), Value::Float(-0.0f)},
+      {I::NEG_DOUBLE, "(D)D", "DD", Value::Double(1.75), Value::Double(-1.75)},
+  };
+  auto& runtime = jit.runtime;
+  for (const auto& test : cases) {
+    const uint16_t registers = test.shorty[0] == 'J' || test.shorty[0] == 'D' ? 2 : 1;
+    constexpr uint32_t units = 2;
+    constexpr auto header_bytes = CodeItem::InsnsOffset();
+    std::array<uint32_t, (header_bytes + units * sizeof(uint16_t)) / 4> storage{};
+    auto* bytes = reinterpret_cast<uint8_t*>(storage.data());
+    std::memcpy(bytes + CodeItem::RegistersSizeOffset(), &registers, sizeof(registers));
+    std::memcpy(bytes + CodeItem::InsSizeOffset(), &registers, sizeof(registers));
+    std::memcpy(bytes + header_bytes - sizeof(units), &units, sizeof(units));
+    const uint16_t insns[]{static_cast<uint16_t>(test.opcode),
+                           static_cast<uint16_t>(registers == 2 ? I::RETURN_WIDE : I::RETURN)};
+    std::memcpy(bytes + header_bytes, insns, sizeof(insns));
+    Method method{&runtime.linker.Resolve(kProbe), "unary", test.signature, test.shorty, art::kAccStatic};
+    method.code = reinterpret_cast<const art::dex::CodeItem*>(storage.data());
+    runtime.PromoteDexWasm(method);
+    Check(method.jit_slot, "Unary DEX opcode emits a valid Wasm function");
+    Check(runtime.Invoke(method, nullptr, std::span(&test.input, 1)).bits() == test.expected.bits(),
+          "Compiled unary DEX opcode preserves Java arithmetic");
+  }
 }
 
 void MemoryAndTypes(Fixture& fixture) {
@@ -948,8 +1044,10 @@ void CooperativeWorkers(Fixture& fixture) {
   for (int mode = 0; mode <= 5; ++mode) {
     const int iterations = mode == 3 ? 2'000'000 : 100;
     fixture.Call("start", "(II)V", {Value::Int(mode), Value::Int(iterations)});
-    vm.PumpManagedWorkers(8ms);
-    Check(stage() == (mode == 3 ? 0 : 1), "Worker suspended before its final store");
+    // Each fixture suspends explicitly, including the loop that expires its
+    // budget from JNI. Leave time to reach that point on a busy test runner.
+    vm.PumpManagedWorkers(250ms);
+    Check(stage() == (mode == 3 ? 0 : 1), "Worker suspended before its final store in mode " + std::to_string(mode));
     Check(std::ranges::any_of(runtime.workers, [&](const auto& worker) {
             return std::ranges::any_of(worker.frames, [&](const auto& frame) {
               return frame.method == (mode == 5 ? &inline_worker : &child);
@@ -1001,14 +1099,100 @@ void GuestExit(Fixture& fixture) {
   throw std::runtime_error("System.exit returned");
 }
 
+void PersistentCache(char** argv) {
+  const auto prepare = [](Fixture& fixture) {
+    Check(fixture.Call("catchRoots", "(I)I", {Value{}}).i() == 137, "Resolve exception and GC sites");
+    Check(fixture.Call("inlineLeaves", kCross, {Value::Ref(fixture.peer), Value::Int(5)}).i() == 31,
+          "Resolve cross-DEX field and method sites");
+    const double started = PromotionCpuMicros();
+    for (auto* target : {&fixture.MethodAt("readStored", "()I", false, kPeer),
+                         &fixture.MethodAt("setStored", "(I)V", false, kPeer),
+                         &fixture.MethodAt("leafStatic", "(I)I"), &fixture.MethodAt("catchRoots", "(I)I"),
+                         &fixture.MethodAt("inlineLeaves", kCross)}) {
+      fixture.runtime.PromoteDexWasm(*target);
+      Check(target->jit_slot, "Install the persisted method");
+    }
+    for (const auto* owner : {kProbe, kPeer}) {
+      for (auto& [name, method] : fixture.runtime.linker.Resolve(owner).methods)
+        fixture.runtime.PromoteDexWasm(method, /*immediate=*/false);
+      fixture.runtime.FlushDexWasm();
+    }
+    return (PromotionCpuMicros() - started) / 1000;
+  };
+
+  // Prime the Wasm compiler and the C++ emitter before measuring a fresh VM.
+  {
+    Fixture priming(argv, true);
+    prepare(priming);
+  }
+  Fixture direct(argv, true);
+  const auto direct_cpu = prepare(direct);
+  const auto baseline = direct.vm.GetTier1Stats();
+
+  Fixture cold(argv, true);
+  TestDexWasmCache(0);
+  const auto cold_cpu = prepare(cold);
+  const auto cold_stats = cold.vm.GetTier1Stats();
+  Check(cold_stats.compilations == baseline.compilations && !TestDexWasmCache(3),
+        "Cold compilation defers serialization until flush");
+  cold.vm.FlushDexWasmCache();
+  Check(TestDexWasmCache(3) >= 2, "Serialize methods from the two fixture DEX files");
+
+  Fixture warm(argv, true);
+  Check(&warm.runtime != &cold.runtime && warm.peer != cold.peer &&
+            warm.MethodAt("catchRoots", "(I)I").code != cold.MethodAt("catchRoots", "(I)I").code,
+        "Reload in an independently allocated VM and DEX heap");
+  TestDexWasmCache(1);
+  const auto warm_cpu = prepare(warm);
+  const auto stats = warm.vm.GetTier1Stats();
+  std::cout << "Java Wasm cache " << baseline.compile_ms << " ms direct, " << cold_stats.compile_ms
+            << " ms cold, " << stats.compile_ms << " ms warm with " << stats.cache_hits << " hits\n";
+  std::cout << "Java Wasm promotion CPU " << direct_cpu << " ms direct, " << cold_cpu
+            << " ms cold, " << warm_cpu << " ms warm\n";
+  Check(stats.cache_hits >= 5 && stats.compilations < baseline.compilations,
+        "Hydrate saved methods without repeating DEX compilation");
+  warm.vm.Collect();
+  Check(warm.Call("catchRoots", "(I)I", {Value{}}).i() == 137 &&
+            warm.Call("catchRoots", "(I)I", {Value::Int(3)}).i() == 3,
+        "Cached handlers and safepoints preserve catch-only roots in the new VM");
+  Check(warm.Call("inlineLeaves", kCross, {Value::Ref(warm.peer), Value::Int(-8)}).i() == -21 &&
+            warm.Call("inlineLeaves", kCross, {Value::Ref(warm.override_peer), Value::Int(1)}).i() == 38,
+        "Cached field and invoke bindings use the warm VM and preserve receiver guards");
+  warm.Compiled("catchRoots", "(I)I");
+  warm.Compiled("inlineLeaves", kCross);
+
+  Fixture damaged(argv, true);
+  TestDexWasmCache(1);
+  auto& valid = damaged.MethodAt("leafStatic", "(I)I");
+  auto& invalid = damaged.MethodAt("intMath", "(III)I");
+  const auto& dex = invalid.owner->dex->GetHeader();
+  // A valid record envelope with a body that the Wasm engine will reject.
+  const auto unusable = EncodeDexWasmCacheRecord(kDexWasmFast, false, std::array<uint8_t, 2>{0, 0xff}, {}, {}, {});
+  ReplaceTestDexWasmRecord(dex.checksum_, dex.file_size_, invalid.index, unusable.data(), unusable.size());
+  damaged.runtime.PromoteDexWasm(invalid, /*immediate=*/false);
+  damaged.runtime.PromoteDexWasm(valid, /*immediate=*/false);
+  damaged.runtime.FlushDexWasm();
+  Check(valid.jit_slot && !invalid.jit_slot && !invalid.jit_attempted && damaged.vm.GetTier1Stats().cache_hits == 1,
+        "An engine rejection leaves the other restored method installed");
+  damaged.runtime.PromoteDexWasm(invalid);
+  Check(invalid.jit_slot && damaged.vm.GetTier1Stats().compilations == 1, "Recompile the rejected method");
+  TestDexWasmCache(2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) return 2;
+  const bool cache_only = argc == 6 && std::string_view(argv[5]) == "--persistent-cache";
+  if (argc != 5 && !cache_only) return 2;
   Fixture tier0(argv, false);
   Fixture jit(argv, true);
   try {
+    if (cache_only) {
+      PersistentCache(argv);
+      return 0;
+    }
     Arithmetic(tier0, jit);
+    UnaryArithmetic(jit);
     MemoryAndTypes(jit);
     CompactArrays(tier0, jit);
     ArrayCopies(tier0, jit);
@@ -1025,11 +1209,12 @@ int main(int argc, char** argv) {
     LoopsAndCollection(tier0, jit);
     CooperativeWorkers(jit);
     MainLoopBudget(tier0, jit);
+    PersistentCache(argv);
     Check(!jit.runtime.jit_unwind && !jit.runtime.active_trace && !jit.runtime.register_top,
           "The compiled unwind channel and frame stack are empty");
     GuestExit(jit);
     const auto stats = jit.vm.GetTier1Stats();
-    std::cout << "Verified 18 DEX-to-Wasm test groups with " << stats.compilations
+    std::cout << "Verified 19 DEX-to-Wasm test groups with " << stats.compilations
               << " compiled methods in " << stats.modules << " modules\n";
   } catch (const ManagedException&) {
     std::cerr << jit.vm.ExceptionSummary() << '\n' << tier0.vm.ExceptionSummary() << '\n';

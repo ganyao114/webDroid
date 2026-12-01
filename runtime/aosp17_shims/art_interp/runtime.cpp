@@ -1020,8 +1020,15 @@ Object* Runtime::NewArray(Class& cls, int32_t length) {
   if (length < 0) Fail("Ljava/lang/NegativeArraySizeException;", std::to_string(length));
   try {
     Object* array = heap.Allocate(*this, cls);
-    array->AllocateArrayElements(length);
-    return array;
+    for (;;) {
+      try {
+        array->AllocateArrayElements(length);
+        return array;
+      } catch (const std::bad_alloc&) {
+        RootScope pinned(*this, {}, array);
+        if (!heap.RecoverAllocation(*this)) throw;
+      }
+    }
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
   }
@@ -1035,13 +1042,16 @@ Object* Runtime::NewString(std::u16string text) {
 }
 
 Object* Runtime::Intern(Object* string) {
-  auto [it, inserted] = interned.try_emplace(string->text, string);
-  return it->second;
+  // Unordered-map key addresses remain stable across rehashes. Link any
+  // additional keys for this object so sweep only visits dead strings.
+  auto [it, inserted] = interned.try_emplace(string->text, InternedString{string, string->interned_key});
+  if (inserted) string->interned_key = &it->first;
+  return it->second.object;
 }
 
 Object* Runtime::InternLiteral(std::u16string text) {
   const auto it = interned.find(text);
-  Object* string = it == interned.end() ? Intern(NewString(std::move(text))) : it->second;
+  Object* string = it == interned.end() ? Intern(NewString(std::move(text))) : it->second.object;
   if (!string->dex_literal) {
     dex_literals.push_back(string);
     string->dex_literal = true;
@@ -1393,6 +1403,10 @@ void Vm::LoadApkDexFiles(const std::string& apk_path, bool fallback) {
 }
 DexStats Vm::GetDexStats() const { return runtime_->linker.GetDexStats(); }
 Tier1Stats Vm::GetTier1Stats() const { return runtime_->tier1; }
+
+#ifdef __EMSCRIPTEN__
+void Vm::FlushDexWasmCache() { runtime_->FlushDexWasmCache(); }
+#endif
 std::string Vm::DexLocation(std::string_view descriptor) const {
   return runtime_->linker.DexLocation(descriptor);
 }
@@ -1550,10 +1564,7 @@ std::optional<std::chrono::steady_clock::time_point> Vm::NextManagedWorkerWakeup
 void Vm::SetHostAddressLookup(HostAddressLookup lookup) { runtime_->host_address_lookup = lookup; }
 void Vm::SetHostStreamSockets(const HostStreamSockets& sockets) { runtime_->host_stream_sockets = sockets; }
 GcStats Vm::Collect() { return runtime_->heap.Collect(*runtime_); }
-void Vm::CollectIfNeeded() {
-  if (!runtime_->gc_paused && runtime_->heap.ShouldCollect(runtime_->options.gc_interval))
-    Collect();
-}
+void Vm::CollectIfNeeded() { runtime_->heap.CollectIfNeeded(*runtime_); }
 GcStats Vm::HeapStats() const { return runtime_->heap.Stats(); }
 MethodStats Vm::GetMethodStats(std::string_view owner, std::string_view name, std::string_view signature) {
   return runtime_->linker.FindMethod(runtime_->linker.Resolve(owner), name, signature, true).ReportStats();
@@ -1597,6 +1608,7 @@ size_t Vm::ExecutedOpcodeCount() const { return std::ranges::count(runtime_->exe
 uint64_t Vm::NativeCalls(std::string_view owner) const { return runtime_->jni->Calls(owner); }
 bool Vm::HasClass(std::string_view descriptor) const { return runtime_->linker.HasClass(descriptor); }
 void Vm::SetGcPaused(bool paused) { runtime_->gc_paused = paused; }
+void Vm::SetGcLatencySensitive(bool active) { runtime_->heap.SetLatencySensitive(active); }
 void Vm::SetInlineCachesEnabled(bool enabled) { runtime_->inline_caches = enabled; }
 
 ScopedHandleScope::ScopedHandleScope(Vm& vm) : roots_(std::make_unique<RootScope>(*vm.runtime_)) {}

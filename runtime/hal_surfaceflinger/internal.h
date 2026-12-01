@@ -28,9 +28,15 @@ struct wa_canvas {
     uint8_t *data;
 };
 
+typedef struct wa_bitmap_slot {
+    uint32_t id;
+    wa_bitmap_view_t *view;
+} wa_bitmap_slot_t;
+
 struct wa_bitmap_store {
     uint32_t lock, generation, bytes;
-    wa_bitmap_view_t *entries[WA_BITMAP_SLOTS];
+    wa_bitmap_slot_t entries[WA_BITMAP_SLOTS];
+    wa_bitmap_view_t *browser_reader, *retired;
 };
 
 struct wa_font_face_ref {
@@ -39,7 +45,7 @@ struct wa_font_face_ref {
 };
 
 struct wa_sf {
-    uint32_t published, frame_locks[2], sequence;
+    uint32_t published, frame_locks[3], sequence;
     uint32_t viewport_w, viewport_h, density_dpi;
     int32_t txn_error;
     uint32_t in_transaction, retain_identical_frames;
@@ -49,6 +55,7 @@ struct wa_sf {
     uint8_t *lists[WA_SF_MAX_LAYERS][2];
     wa_canvas_t canvas;
     wa_frame_storage_t frames[2];
+    wa_frame_storage_t *browser_frame;
     wa_bitmap_store_t bitmaps;
     wa_input_ring_t input;
     wa_sf_vsync_t vsync;
@@ -56,6 +63,7 @@ struct wa_sf {
     wa_font_advances_t advances[WA_FONT_FACE_COUNT][WA_FONT_WEIGHT_COUNT];
     struct wa_font_face_ref *custom_fonts;
     wa_codec_requests_t *codec_requests;
+    uint32_t codec_signal, browser_reader;
     wa_codec_events_t codec_events;
     wa_webview_requests_t webview_requests;
     wa_webview_events_t webview_events;

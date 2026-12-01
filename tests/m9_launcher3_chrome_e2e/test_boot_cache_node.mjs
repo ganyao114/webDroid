@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 
 import { CACHE_SCHEMA_VERSION, JIT_FORMAT_VERSION, createBootCache, deriveApkKey } from '../../web/launcher/boot_cache.mjs';
@@ -14,6 +17,8 @@ const pc = 0xf123456789abcdefn;
 const hash = 0xff98765432101234n;
 const missing = () => new DOMException('File missing', 'NotFoundError');
 const quota = () => new DOMException('Storage full', 'QuotaExceededError');
+const javaDex = '32768:1234:0123456789abcdef0123456789abcdef01234567';
+const javaOptions = { javaJit: { apk, abi: 'runtime-abi', classpath: [apk] } };
 
 function installStorage(t, indexedDB, navigator) {
   for (const [name, value] of Object.entries({ indexedDB, navigator })) {
@@ -78,6 +83,123 @@ function indexedDb() {
   };
   return state;
 }
+
+test('Java JIT restores a large method index without decoding or compiling its bodies', async t => {
+  installStorage(t, indexedDb(), undefined);
+  t.mock.method(WebAssembly, 'compile', () => assert.fail('Loading the index must not compile Wasm'));
+  const cold = createBootCache(packageName, apk, javaOptions);
+  for (let method = 0; method < 10_000; ++method) cold.javaJit.put(javaDex, method, Uint8Array.of(method & 255));
+  cold.javaJit.put(`${javaDex}b`, 25, Uint8Array.of(99));
+  await cold.flush({});
+  cold.close();
+
+  const warm = createBootCache(packageName, apk, javaOptions);
+  const module = {};
+  await warm.hydrate(module);
+  await warm.javaJit.ready;
+  assert.equal(module.waJavaJitCache, warm.javaJit);
+  assert.equal(warm.stats.javaTier1CacheLoaded, 10_001);
+  assert.deepEqual(warm.javaJit.get(javaDex, 25), Uint8Array.of(25));
+  assert.deepEqual(warm.javaJit.get(`${javaDex}b`, 25), Uint8Array.of(99));
+  assert.equal(warm.javaJit.get(javaDex, 10_000), undefined);
+  warm.close();
+});
+
+test('Java JIT invalidates on incompatible APK, classpath or runtime ABI', async t => {
+  installStorage(t, indexedDb(), undefined);
+  const cold = createBootCache(packageName, apk, javaOptions);
+  cold.javaJit.put(javaDex, 1, wasm);
+  await cold.flush({});
+  cold.close();
+
+  const changed = apk.slice();
+  changed[5000] = 1;
+  assert.equal(await deriveApkKey(packageName, changed), await deriveApkKey(packageName, apk));
+  for (const overrides of [{ apk: changed }, { abi: 'other-runtime' }, { classpath: [changed] }]) {
+    const warm = createBootCache(packageName, apk, { javaJit: { ...javaOptions.javaJit, ...overrides } });
+    await warm.javaJit.ready;
+    assert.equal(warm.stats.javaTier1CacheLoaded, 0);
+    assert.equal(warm.javaJit.get(javaDex, 1), undefined);
+    warm.close();
+  }
+});
+
+test('Java JIT keys staged APK copies by the ZIP index and merges saves', async t => {
+  installStorage(t, indexedDb(), undefined);
+  const archive = apk.slice();
+  const directory = 20_000;
+  const end = archive.length - 22;
+  const view = new DataView(archive.buffer);
+  view.setUint32(directory, 0x02014b50, true);
+  view.setUint32(end, 0x06054b50, true);
+  view.setUint32(end + 12, 46, true);
+  view.setUint32(end + 16, directory, true);
+  const launch = (bytes, lastModified) => createBootCache(packageName, bytes, {
+    javaJit: { ...javaOptions.javaJit, apk: new File([bytes], `${lastModified}.apk`, { lastModified }) },
+  });
+  const first = launch(archive, 10);
+  const second = launch(archive, 20);
+  first.javaJit.put(javaDex, 1, wasm);
+  second.javaJit.put(javaDex, 2, wasm);
+  await Promise.all([first.flush({}), second.flush({})]);
+  first.close();
+  second.close();
+  const warm = launch(archive, 30);
+  await warm.javaJit.ready;
+  assert.equal(warm.stats.javaTier1CacheLoaded, 2);
+  assert.deepEqual(warm.javaJit.get(javaDex, 1), wasm);
+  warm.close();
+
+  archive[directory + 16] ^= 1;
+  const changed = launch(archive, 40);
+  await changed.javaJit.ready;
+  assert.equal(changed.stats.javaTier1CacheLoaded, 0);
+  changed.close();
+});
+
+const wasmBuild = fileURLToPath(new URL('../../build-wasm/', import.meta.url));
+const jitFixture = join(wasmBuild, 'tests/m7_aosp17_art_interp');
+const dexWasmTest = join(jitFixture, 'test_dex_wasm_jit.js');
+test('IndexedDB Java JIT records execute in a fresh Wasm Runtime with less compilation', {
+  skip: !fs.existsSync(dexWasmTest) && 'Build the Wasm test_dex_wasm_jit target to run this test',
+}, async t => {
+  installStorage(t, indexedDb(), undefined);
+  const folder = fs.mkdtempSync(join(tmpdir(), 'wa-java-jit-test-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const seed = join(folder, 'seed.json');
+  const reload = join(folder, 'reload.json');
+  const run = env => promisify(execFile)(process.execPath, [dexWasmTest,
+    join(wasmBuild, 'runtime/android_system/upstream-framework/aosp17_upstream_framework.jar'),
+    join(wasmBuild, 'runtime/android_system/aosp17-ui/aosp17_framework_core.dex'),
+    join(jitFixture, 'fixtures/dex-wasm-jit/peer/classes.dex'),
+    join(jitFixture, 'fixtures/dex-wasm-jit/probe/classes.dex'),
+    '--persistent-cache',
+  ], { env: { ...process.env, ...env } });
+  const seeded = await run({ WA_TEST_JAVA_JIT_SEED: seed });
+  const records = JSON.parse(fs.readFileSync(seed, 'utf8'));
+  assert(records.length > 5);
+  const cold = createBootCache(packageName, apk, javaOptions);
+  for (const [dex, id, record] of records) cold.javaJit.put(dex, id, Uint8Array.from(Buffer.from(record, 'base64')));
+  await cold.flush({});
+  cold.close();
+  const warm = createBootCache(packageName, apk, javaOptions);
+  await warm.javaJit.ready;
+  assert.equal(warm.stats.javaTier1CacheLoaded, records.length);
+  fs.writeFileSync(reload, JSON.stringify(records.map(([dex, id]) =>
+    [dex, id, Buffer.from(warm.javaJit.get(dex, id)).toString('base64')])));
+  const { stdout } = await run({ WA_TEST_JAVA_JIT_RELOAD: reload });
+  assert.match(stdout, /Java Wasm cache .* ms warm with \d+ hits/);
+  let directCpu = 0, warmCpu = 0;
+  for (const output of [seeded.stdout, stdout]) {
+    const sample = output.match(/Java Wasm promotion CPU ([\d.]+) ms direct, [\d.]+ ms cold, ([\d.]+) ms warm/);
+    assert(sample, output);
+    directCpu += Number(sample[1]);
+    warmCpu += Number(sample[2]);
+    t.diagnostic(sample[0]);
+  }
+  assert(warmCpu < directCpu, `Warm promotion used ${warmCpu} ms of CPU versus ${directCpu} ms direct`);
+  warm.close();
+});
 
 function opfs() {
   const directories = new Map();

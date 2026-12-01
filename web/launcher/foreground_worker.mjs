@@ -1,33 +1,43 @@
-import { loadAospRoboto } from '../surfaceflinger/atlas_cache.mjs';
-import { createSurfaceFlingerCompositor } from '../surfaceflinger/compositor.mjs';
+import { Memory } from '../surfaceflinger/abi.mjs';
+import { loadAospRoboto, shareSurfaceFonts } from '../surfaceflinger/atlas_cache.mjs';
+import { AndroidInputWriter } from '../surfaceflinger/input_ime.mjs';
+import { CodecProgress, shareSurfaceFlingerScene, signalCompositorProgress, Vsync } from '../surfaceflinger/shared_scene.mjs';
 import { serveWorker } from '../workers/worker_rpc.mjs';
-import { measureApkReads } from './abi_helpers.mjs';
+import { javaJitCacheAbi, measureApkReads } from './abi_helpers.mjs';
 import { loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
 import { bootForegroundActivity, foregroundViewport } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
-import { SceneLabelReader } from './scene_labels.mjs';
 
-let abi, compositor, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
+let module, abi, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
+let input, compositorSignals, releaseFonts, refreshState;
 let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
 let pumping = false, guestWork, pendingTick = false;
+let workerPumpChannel, yieldChannel, resumeGuest;
 const noWorkerWakeup = 0x7fffffff;
 const frameInterval = 1000 / 60;
 let pendingPump = noWorkerWakeup;
 let lastTick = -Infinity;
-const workerPumpChannel = new MessageChannel();
-const yieldChannel = new MessageChannel();
-let resumeGuest;
-yieldChannel.port1.onmessage = () => {
-  const resume = resumeGuest;
-  resumeGuest = undefined;
-  resume();
-};
 const yieldForeground = () => new Promise(resolve => {
   resumeGuest = resolve;
   yieldChannel.port2.postMessage(0);
 });
+
+function startWorkerChannels() {
+  workerPumpChannel = new MessageChannel();
+  workerPumpChannel.port1.onmessage = ({ data }) => {
+    if (data !== workerMessage) return;
+    workerMessage = undefined;
+    pumpWorkers();
+  };
+  yieldChannel = new MessageChannel();
+  yieldChannel.port1.onmessage = () => {
+    const resume = resumeGuest;
+    resumeGuest = undefined;
+    resume();
+  };
+}
 
 function stopWorkerPump() {
   pumping = false;
@@ -37,10 +47,14 @@ function stopWorkerPump() {
   workerMessage = undefined;
   pendingTick = false;
   pendingPump = noWorkerWakeup;
+  if (compositorSignals) {
+    signalCompositorProgress(compositorSignals, Vsync);
+    signalCompositorProgress(compositorSignals, CodecProgress);
+  }
 }
 
 function hasPendingInput() {
-  const { ring } = compositor.input;
+  const { ring } = input;
   return ring.writeIndex !== ring.readIndex;
 }
 
@@ -55,7 +69,6 @@ function runGuest(work, workerTurn = false) {
   // guest execution serialized while the compositor presents committed frames.
   guestWork = work().catch(error => {
     stopWorkerPump();
-    compositor.stop();
     self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
   }).finally(() => {
     guestWork = undefined;
@@ -69,12 +82,16 @@ function runGuest(work, workerTurn = false) {
 }
 
 async function pumpGuestWorkers() {
-  compositor.codec.pump();
+  const frames = frameInfo.frames;
   const timing = globalThis.waDbtTiming;
   const start = timing && performance.now();
   const delay = await abi.pumpWorkersAsync();
   if (timing) timing.pumps.push(performance.now() - start);
-  compositor.codec.pump();
+  if (pendingTick) {
+    // A suspended native pump can already have run the queued Java frame.
+    refreshState();
+    if (frameInfo.frames !== frames && !hasPendingInput()) pendingTick = false;
+  }
   scheduleWorkerPump(delay);
 }
 
@@ -88,12 +105,6 @@ function pumpWorkers() {
   }
   runGuest(pumpGuestWorkers, true);
 }
-
-workerPumpChannel.port1.onmessage = ({ data }) => {
-  if (data !== workerMessage) return;
-  workerMessage = undefined;
-  pumpWorkers();
-};
 
 function scheduleWorkerPump(delay = 0) {
   if (!pumping || delay === noWorkerWakeup) return;
@@ -130,16 +141,38 @@ function wakeNativeWorkers() {
   pumpWorkers();
 }
 
-async function watchInput(input) {
-  if (!(input.ring.memory.buffer instanceof SharedArrayBuffer)) return;
-  let write = input.ring.writeIndex;
-  while (pumping && compositor?.input === input) {
+async function watchInput(reader) {
+  let write = reader.ring.writeIndex;
+  while (pumping && reader === input) {
     if (hasPendingInput() && !frameInfo.mainThreadWaiting && performance.now() - lastTick >= frameInterval) {
       pendingTick = true;
       if (!guestWork) runTick();
     }
-    await input.waitForWrite(write);
-    write = input.ring.writeIndex;
+    await reader.waitForWrite(write);
+    write = reader.ring.writeIndex;
+  }
+}
+
+async function watchCompositor(index, onProgress) {
+  const signals = compositorSignals;
+  let observed = Atomics.load(signals, index);
+  while (pumping && signals === compositorSignals) {
+    await Atomics.waitAsync(signals, index, observed).value;
+    observed = Atomics.load(signals, index);
+    if (pumping && signals === compositorSignals) onProgress();
+  }
+}
+
+function onVsync() {
+  // An input wake can already have run the tick for this presentation.
+  const now = performance.now();
+  if (now - lastTick < frameInterval / 2) return;
+  pendingTick = true;
+  if (!guestWork) runTick();
+  else {
+    abi.queueFrame(Math.max(0, now - startedAt));
+    // A suspended native worker can run a guest frame before it returns.
+    refreshState();
   }
 }
 
@@ -161,22 +194,52 @@ function dispose() {
   bootCache?.close();
   bootCache = undefined;
   try {
-    compositor?.dispose();
+    releaseFonts?.();
   } finally {
     try {
       abi?.dispose();
     } finally {
       netBridge?.close();
       access?.close();
-      compositor = abi = access = netBridge = state = frameInfo = tickGuest = undefined;
+      for (const channel of [workerPumpChannel, yieldChannel]) {
+        channel?.port1.close();
+        channel?.port2.close();
+      }
+      workerPumpChannel = yieldChannel = resumeGuest = undefined;
+      input = compositorSignals = releaseFonts = refreshState = undefined;
+      module = abi = access = netBridge = state = frameInfo = tickGuest = undefined;
     }
   }
 }
 
 serveWorker({
-  async open({ handle, canvas, size, assets, packages, launch, locale, backend, initialMemory }) {
+  async prepare({ initialMemory }) {
+    try {
+      startWorkerChannels();
+      netBridge = createNetBridge();
+      [module] = await Promise.all([
+        loadAndroidSystem({
+          largeApk: true,
+          initialMemory,
+          yieldForeground,
+          wakeNativeWorkers,
+          waitForNetwork: (...args) => netBridge.waitForClientSignalAsync(...args),
+          printErr: message => console.warn(`Android stderr: ${message}`),
+        }),
+        loadAospRoboto({ fonts: self.fonts, defaultView: self }),
+        netBridge.ready(),
+      ]);
+      module._wa_kern_set_ui_thread(1);
+      module.waNetBridge = netBridge;
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  },
+  async open({ handle, size, assets, packages, launch, locale, fonts, signals }) {
     let failed = false;
     try {
+      releaseFonts = shareSurfaceFonts(fonts);
       const apk = handle.createSyncAccessHandle({ mode: 'read-only' }).then(opened => {
         if (failed) {
           opened.close();
@@ -185,134 +248,73 @@ serveWorker({
         access = opened;
         return { size: opened.getSize(), read: (target, offset) => opened.read(target, { at: offset }) };
       });
-      // Wait briefly for cache preloading in parallel with instantiation so warm
-      // launches hydrate before synchronous boot blocks the worker event loop.
-      const cache = bootCache = createBootCache(launch.package, apk, { dex: true, appData: true });
-      netBridge = createNetBridge();
-      const cacheBudget = new Promise(resolve => setTimeout(resolve, 250));
-      const [module, , { size: apkSize, read }] = await Promise.all([
-        loadAndroidSystem({
-          largeApk: true,
-          initialMemory,
-          yieldForeground,
-          wakeNativeWorkers,
-          waitForNetwork: (...args) => netBridge.waitForClientSignalAsync(...args),
-          // Guest libraries use stderr for diagnostics and startup messages.
-          // ABI failures propagate as worker errors with the foreground status.
-          printErr: message => console.warn(`Android stderr: ${message}`),
-        }),
-        loadAospRoboto({ fonts: self.fonts, defaultView: self }),
-        apk,
-        Promise.race([cache.ready.catch(() => {}), cacheBudget]),
-        netBridge.ready(),
-      ]);
-      module._wa_kern_set_ui_thread(1);
-      await cache.hydrate(module);
-      module.waNetBridge = netBridge;
+      // Warm launches hydrate before synchronous boot blocks the worker event loop.
+      const cache = bootCache = createBootCache(launch.package, apk, { dex: true, appData: true, javaJit: {
+        abi: () => javaJitCacheAbi(module),
+        classpath: [assets.frameworkDex, assets.fallbackDex].filter(Boolean),
+      } });
+      let cacheTimer;
+      const preload = Promise.race([cache.ready.catch(() => {}), new Promise(resolve => {
+        cacheTimer = setTimeout(resolve, 250);
+      })]);
+      const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, preload)])
+        .finally(() => clearTimeout(cacheTimer));
       module.waDbtApkHandle = handle;
       const source = { ...measureApkReads(apkSize, read), workerReadable: true };
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;
       const scene = abi.scene;
+      const compositorScene = shareSurfaceFlingerScene(module, scene);
+      compositorSignals = signals;
+      input = new AndroidInputWriter(new Memory(module), compositorScene.input);
       viewport = size;
       let display = foregroundViewport(size, started.state.orientation);
       state = started.state;
       frameInfo = abi.frameInfo();
-      let replacedCanvas, labelSequence, labels, sentState, sentFrameInfo, sentAt = -Infinity;
-      const labelReader = new SceneLabelReader();
-      let refreshedAt = -Infinity;
+      let sentState, sentFrameInfo, sentAt = -Infinity;
+      let refreshedAt = performance.now();
       let activityRevision = frameInfo.activityRevision;
-      let layout = [], inputModal = false;
       tickGuest = async () => {
-        const { width, height, dpi: densityDpi } = compositor;
+        const { width, height, densityDpi } = foregroundViewport(viewport, frameInfo.orientation);
         if (width !== display.width || height !== display.height || densityDpi !== display.densityDpi) {
           display = { width, height, densityDpi };
           abi.resize(display);
         }
         const timing = globalThis.waDbtTiming;
         const start = performance.now();
-        const changed = await abi.tickAsync(Math.max(0, start - startedAt));
+        await abi.tickAsync(Math.max(0, start - startedAt));
         if (timing) timing.ticks.push(performance.now() - start);
-        if (changed) frameInfo = abi.frameInfo();
+        refreshState();
+        // A frame can wake Java, native threads, or media even after an idle pump.
+        scheduleWorkerPump();
+      };
+      refreshState = () => {
+        frameInfo = abi.frameInfo();
         const now = performance.now();
         if (frameInfo.activityRevision !== activityRevision || now - refreshedAt >= 200) {
           state = abi.state();
           activityRevision = frameInfo.activityRevision;
           refreshedAt = now;
         }
-        // A frame can wake Java, native threads, or media even after an idle pump.
-        scheduleWorkerPump();
+        if (state === sentState && now - sentAt < 200 &&
+            frameInfo.inputEventsProcessed === sentFrameInfo.inputEventsProcessed &&
+            frameInfo.imeFocused === sentFrameInfo.imeFocused &&
+            frameInfo.mainThreadWaiting === sentFrameInfo.mainThreadWaiting &&
+            frameInfo.finishing === sentFrameInfo.finishing &&
+            frameInfo.videoActive === sentFrameInfo.videoActive) return;
+        cache.scheduleFlush(module, () => frameInfo.videoActive);
+        self.postMessage({
+          type: 'state', snapshot: state !== sentState ? state : undefined,
+          state: { ...frameInfo, ...source.stats, ...cache.stats, bootHeapEndBytes,
+            freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
+        });
+        sentAt = now;
+        sentFrameInfo = frameInfo;
+        sentState = state;
       };
-      compositor = await createSurfaceFlingerCompositor({
-        module, scene, canvas, preferredBackend: backend,
-        viewport: () => foregroundViewport(viewport, frameInfo.orientation),
-        webviewLayout: {
-          beginLayout() { layout = []; },
-          layout(...geometry) {
-            layout.push(geometry);
-            return true;
-          },
-          finishLayout(modal) { inputModal = modal; },
-        },
-        createOverlayCanvas: () => new OffscreenCanvas(1, 1),
-        onCanvasChanged: next => { replacedCanvas = next; },
-        onCodecProgress: () => scheduleWorkerPump(),
-        onError: error => {
-          stopWorkerPump();
-          self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
-        },
-        onVsync() {
-          // An input wake can already have run the tick for this presentation.
-          if (performance.now() - lastTick < frameInterval / 2) return;
-          pendingTick = true;
-          if (!guestWork) runTick();
-          else abi.queueFrame(Math.max(0, performance.now() - startedAt));
-        },
-        onPresented(packet, planeOrder, output, usedOutputs, drawn) {
-          if (!state) return;
-          frameInfo = abi.frameInfo();
-          const now = performance.now();
-          cache.scheduleFlush(module, () => frameInfo.videoActive || compositor.codec.playing);
-          if (!drawn && state === sentState && now - sentAt < 200 &&
-              frameInfo.inputEventsProcessed === sentFrameInfo.inputEventsProcessed &&
-              frameInfo.imeFocused === sentFrameInfo.imeFocused &&
-              frameInfo.mainThreadWaiting === sentFrameInfo.mainThreadWaiting &&
-              frameInfo.finishing === sentFrameInfo.finishing &&
-              frameInfo.videoActive === sentFrameInfo.videoActive) return;
-          const stats = compositor.stats();
-          let nextLabels;
-          if (packet.sequence !== labelSequence) {
-            labelSequence = packet.sequence;
-            const found = labelReader.read(packet);
-            if (!labels || labels.length !== found.length || labels.some(({ text, x, y }, i) =>
-              found[i].text !== text || found[i].x !== x || found[i].y !== y)) nextLabels = labels = found;
-          }
-          const overlays = drawn ? [] : undefined;
-          if (overlays) {
-            if (replacedCanvas) overlays.push({ plane: 0, order: 0, image: replacedCanvas.transferToImageBitmap() });
-            for (let plane = 1; plane < output.length; ++plane) {
-              if (usedOutputs[plane]) overlays.push({ plane, order: planeOrder[plane],
-                image: output[plane].transferToImageBitmap() });
-            }
-          }
-          self.postMessage({
-            type: 'frame', labels: nextLabels, layout, inputModal, overlays,
-            inputRead: frameInfo.inputEventsProcessed,
-            size: { width: packet.width, height: packet.height },
-            snapshot: state !== sentState ? state : undefined,
-            state: { ...stats, ...frameInfo, ...source.stats, ...cache.stats, bootHeapEndBytes,
-              sceneSequence: packet.sequence,
-              presentedFrames: compositor.frame,
-              freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
-          }, overlays?.map(({ image }) => image));
-          sentAt = now;
-          sentFrameInfo = frameInfo;
-          sentState = state;
-        },
-      });
       void watchNetwork(netBridge);
-      return { memory: module.wasmMemory.buffer, networkSignals: netBridge.signals, input: module._wa_sf_input(scene),
+      return { compositorScene, display, orientation: frameInfo.orientation, networkSignals: netBridge.signals,
         audioRing: module._wa_guest_audio_ring?.() >>> 0,
         webviewRequests: module._wa_sf_webview_requests(scene), webviewEvents: module._wa_sf_webview_events(scene) };
     } catch (error) {
@@ -325,53 +327,60 @@ serveWorker({
     startedAt = timeOrigin - performance.timeOrigin;
     pumping = true;
     lastTick = -Infinity;
-    compositor.start();
-    void watchInput(compositor.input);
+    refreshState();
+    void watchInput(input);
+    void watchCompositor(Vsync, onVsync);
+    void watchCompositor(CodecProgress, scheduleWorkerPump);
     scheduleWorkerPump();
   },
   resize({ size }) { viewport = size; },
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
-  pixels() { return compositor.pixels(); },
-  hold() { compositor.stop(); stopWorkerPump(); },
-  flushAppData() { if (abi) return bootCache?.flushAppData(abi.module); },
+  hold() { stopWorkerPump(); },
+  flushAppData() {
+    if (abi && bootCache) return Promise.all([bootCache.flushAppData(abi.module), bootCache.flushJavaJit(abi.module)]);
+  },
   async prepareShutdown() {
-    compositor?.stop();
     stopWorkerPump();
     bootCache?.stopScheduling();
     if (guestWork) await Promise.race([guestWork, new Promise(resolve => setTimeout(resolve, 1500))]);
     // A suspended JNI call can still be draining I/O. Save the files already
     // visible to the guest before waiting for that call to finish.
     if (abi && bootCache) {
+      let appDataSaved = false;
       let timeout;
       try {
-        // A slow optional DEX write must leave time for the final app-data commit.
-        await Promise.race([bootCache.flush(abi.module), new Promise(resolve => {
+        const appData = bootCache.flushAppData(abi.module, { required: true })
+          ?.then(() => { appDataSaved = true; });
+        const artifacts = Promise.resolve().then(() => bootCache.flushBoot(abi.module));
+        await Promise.race([Promise.allSettled([appData, artifacts]), new Promise(resolve => {
           timeout = setTimeout(resolve, 7000);
         })]);
       } finally {
         clearTimeout(timeout);
       }
+      return appDataSaved;
     }
   },
+  async drain() {
+    stopWorkerPump();
+    await guestWork;
+  },
   async shutdown() {
-    compositor?.stop();
     stopWorkerPump();
     bootCache?.stopScheduling();
     await guestWork;
     try {
       if (abi) {
         const { module } = abi;
+        await bootCache?.flushJavaJit(module);
+        delete module.waJavaJitCache;
         bootCache?.closeBootArtifacts();
         try {
           await abi.disposeAsync();
         } finally {
           abi = undefined;
-          try { compositor?.dispose(); }
-          finally {
-            compositor = undefined;
-            // Java shutdown hooks and native unmaps can write private files.
-            await bootCache?.flushAppData(module, { required: true });
-          }
+          // Java shutdown hooks and native unmaps can write private files.
+          await bootCache?.flushAppData(module, { required: true });
         }
       }
     } finally {

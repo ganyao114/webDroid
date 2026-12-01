@@ -80,7 +80,8 @@ export async function runLauncher3E2E(options = {}) {
   globalThis.__waM9Launcher = {
     get request() { return milestones.request; },
     acknowledge: milestones.acknowledge,
-    snapshot: () => ({ phase: host?.phase, state: host?.state(), stats: host?.stats(), app: host?.app }),
+    snapshot: () => ({ phase: host?.phase, state: host?.state(), stats: host?.stats(), app: host?.app,
+      error: error?.stack, pageErrors }),
     close,
   };
   globalThis.addEventListener('error', event => fail(event.error ?? event.message), { signal });

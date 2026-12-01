@@ -98,6 +98,22 @@ void wa_sf_frame_release(wa_sf_t *sf, const wa_sf_frame_packet_t *frame);
 const wa_sf_frame_layer_t *wa_sf_frame_layers(const wa_sf_frame_packet_t *frame);
 const uint8_t *wa_sf_frame_list(const wa_sf_frame_packet_t *frame, const wa_sf_frame_layer_t *layer);
 
+/* Read-side layout for one browser compositor sharing a Wasm heap. The scene
+ * and all addresses in this descriptor must outlive the compositor. */
+struct wa_bitmap_view;
+typedef struct wa_sf_browser_scene {
+    uint32_t *published, *frame_locks;
+    const wa_sf_frame_packet_t *frames[3];
+    struct wa_bitmap_view **bitmap_reader;
+    uint32_t *bitmap_generation;
+    const void *bitmap_entries;
+    uint32_t bitmap_slots;
+    const void *codec_requests_pointer;
+    const void *codec_events, *codec_signal, *input, *vsync, *font_metrics, *font_advances;
+} wa_sf_browser_scene_t;
+
+int32_t wa_sf_browser_scene(wa_sf_t *sf, wa_sf_browser_scene_t *out);
+
 enum wa_canvas_opcode {
     WA_CANVAS_SAVE = 1, WA_CANVAS_RESTORE, WA_CANVAS_TRANSLATE, WA_CANVAS_SCALE,
     WA_CANVAS_ROTATE, WA_CANVAS_CLIP_RECT, WA_CANVAS_CLIP_ROUND_RECT, WA_CANVAS_DRAW_COLOR,

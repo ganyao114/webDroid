@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
 import { launchChrome } from '../../tools/chrome_harness/cdp_client.mjs';
+import { calibrateHost, scaleTimeoutBudget } from '../../tools/chrome_harness/perf_standard.mjs';
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { defaultWasmBuild, page, stageM9Browser } from './stage_browser.mjs';
 
@@ -32,7 +33,8 @@ The default Wasm build is build-wasm and the default timeout is 90000 ms.`);
 
 async function run() {
   const wasmBuild = resolve(values['wasm-build'] ?? defaultWasmBuild);
-  const timeout = Number(values.timeout ?? 90_000);
+  const hostContention = calibrateHost();
+  const timeout = scaleTimeoutBudget(Number(values.timeout ?? 90_000), hostContention.hostScale);
   const backend = values.backend ?? 'auto';
   const screenshots = {};
   const cdpErrors = [];
@@ -53,6 +55,14 @@ async function run() {
     assert(/^(?:Headless)?Chrome\/158\./.test(chrome), `Expected Google Chrome 158, received ${chrome}`);
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
     ({ sessionId: session } = await cdp.send('Target.attachToTarget', { targetId, flatten: true }));
+    const appWorkers = new Set();
+    cdp.on('Target.attachedToTarget', ({ sessionId, targetInfo }, parent) => {
+      if (parent === session && /\/(foreground_worker|compositor_worker|m6_apk_worker)\.mjs$/.test(targetInfo.url))
+        appWorkers.add(sessionId);
+    });
+    cdp.on('Target.detachedFromTarget', ({ sessionId }) => appWorkers.delete(sessionId));
+    await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
+      filter: [{ type: 'worker' }] }, session);
     cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }, targetSession) => {
       if (targetSession === session) cdpErrors.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
     });
@@ -71,7 +81,7 @@ async function run() {
     while (!record) {
       const event = await cdp.waitFor(session, next, Math.max(1, timeLeft - performance.now()));
       if (event.result) {
-        record = { chrome, ...event.result, screenshots, page_errors: [...new Set([...event.result.page_errors, ...cdpErrors])] };
+        record = { chrome, hostContention, ...event.result, screenshots, page_errors: [...new Set([...event.result.page_errors, ...cdpErrors])] };
         break;
       }
       const { id, step, ...details } = event.request;
@@ -81,6 +91,10 @@ async function run() {
     }
 
     assert.equal(await evaluate('globalThis.__waM9Launcher.close()', true), true, 'Launcher3 shutdown failed');
+    const shutdownDeadline = performance.now() + 5_000;
+    while (appWorkers.size && performance.now() < shutdownDeadline) await delay(25);
+    record.workersAfterClose = appWorkers.size;
+    assert.equal(record.workersAfterClose, 0, 'Closing Launcher3 must release its Chrome workers');
     record.page_errors = [...new Set([...record.page_errors, ...cdpErrors])];
     assert.equal(record.ok, true, record.error);
     assert.equal(record.booted, true);
@@ -95,6 +109,7 @@ async function run() {
     assert.equal(record.roboto_font_loaded, true);
     assert.equal(record.isolated, true);
     assert(['webgpu', 'webgl2'].includes(record.backend), 'No active launcher GPU backend');
+    assert.equal(record.compositorWorker, true, 'Launcher3 did not present from the compositor worker');
     if (backend !== 'auto') assert.equal(record.backend, backend);
     assert(record.frames >= 120 && record.avg_fps >= 50, `Launcher3 averaged ${record.avg_fps} FPS`);
     assert(record.distinct_colors >= 40, `Launcher3 home drew ${record.distinct_colors} colors`);

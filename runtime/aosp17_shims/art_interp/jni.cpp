@@ -741,9 +741,10 @@ void JniBridge::RetainNativePeer(jobject peer, std::shared_ptr<void> allocation)
 }
 
 void JniBridge::SweepNativePeers() {
-  std::erase_if(native_peers_, [](const auto& entry) { return !entry.first->marked; });
+  const auto& heap = runtime_.heap;
+  std::erase_if(native_peers_, [&](const auto& entry) { return !heap.IsLiveForCollection(entry.first); });
   for (const auto& [address, reference] : weak_globals_) {
-    if (reference->object && !reference->object->marked) reference->object = nullptr;
+    if (reference->object && !heap.IsLiveForCollection(reference->object)) reference->object = nullptr;
   }
 }
 

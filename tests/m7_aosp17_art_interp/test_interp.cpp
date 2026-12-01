@@ -62,6 +62,155 @@ void CheckParkPermit(Vm& vm) {
   Expect(woke_parked_thread, "Unpark resumes an already parked continuation");
 }
 
+void CheckPartitionedGc() {
+  constexpr size_t kInterval = 4096;
+  constexpr size_t kGraphSize = 256 * 1024;
+  constexpr auto kNode = "Lorg/wasmandroid/interp/GcNode;";
+  constexpr auto kQueue = "Ljava/lang/ref/ReferenceQueue;";
+  Vm vm({.gc_interval = kInterval});
+  auto* env = vm.JniEnv();
+  auto& jni = JniBridge::From(env);
+  auto& runtime = jni.Vm();
+  ScopedHandleScope roots(vm);
+
+  vm.SetGcPaused(true);
+  auto& node = runtime.linker.Define(kNode, "Ljava/lang/Object;");
+  const auto& next = runtime.linker.AddField(node, "next", kNode, false);
+  runtime.linker.Resolve(kNode);
+  const auto allocate = [&] { return runtime.heap.Allocate(runtime, node); };
+  auto* head = roots.Hold(allocate());
+  auto* tail = head;
+  for (size_t i = 1; i < kGraphSize; ++i) {
+    auto* child = allocate();
+    tail->fields[next.slot] = Value::Ref(child);
+    tail = child;
+  }
+  tail->fields[next.slot] = Value::Ref(head);
+  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 1));
+  auto elements = array->ReferenceArray();
+  auto* native = roots.Hold(allocate());
+  auto& queue_type = runtime.linker.Define(kQueue, "Ljava/lang/Object;");
+  runtime.linker.AddField(queue_type, "lock", "Ljava/lang/Object;", false);
+  auto* queue = roots.Hold(runtime.heap.Allocate(runtime, runtime.linker.Resolve(kQueue)));
+  auto* reference = roots.Hold(runtime.heap.Allocate(runtime, runtime.linker.Resolve("Ljava/lang/ref/WeakReference;")));
+  auto* old_cycle = allocate();
+  old_cycle->fields[next.slot] = Value::Ref(old_cycle);
+  auto old_local = jni.Local(old_cycle);
+  auto old_weak = jni.Weak(old_cycle);
+  const auto initial = vm.Collect();
+  env->DeleteLocalRef(old_local);
+  vm.SetGcPaused(false);
+
+  std::array<Object*, 6> young;
+  for (auto& object : young) object = allocate();
+  head->native_values.push_back(Value::Ref(young[0]));
+  tail->fields[next.slot] = Value::Ref(young[1]);
+  young[1]->fields[next.slot] = Value::Ref(head);
+  elements[0] = young[2];
+  native->payload = Value::Ref(young[3]);
+  native->table = std::make_unique<HashEntries>();
+  native->table->order.push_back(young[4]);
+  auto global = jni.Global(young[5]);
+  auto local = jni.Local(allocate());
+  auto local_weak = jni.Weak(jni.Read(local));
+  std::array<jweak, young.size()> young_weak;
+  std::ranges::transform(young, young_weak.begin(), [&](Object* object) { return jni.Weak(object); });
+  auto native_peer = jni.Local(allocate());
+  auto resource = std::make_shared<int>(1);
+  std::weak_ptr<int> native_resource = resource;
+  jni.RetainNativePeer(native_peer, std::move(resource));
+  env->DeleteLocalRef(native_peer);
+
+  auto* cycle = allocate();
+  auto* peer = allocate();
+  cycle->fields[next.slot] = Value::Ref(peer);
+  peer->fields[next.slot] = Value::Ref(cycle);
+  auto cycle_weak = jni.Weak(cycle);
+  reference->weak_referent = cycle;
+  reference->weak_queue = queue;
+  auto* temporary = runtime.Intern(runtime.NewString(u"temporary intern"));
+  temporary->SetText(u"temporary alias");
+  Expect(runtime.Intern(temporary) == temporary, "Intern a second key for one string");
+  auto* literal = runtime.InternLiteral(u"rooted DEX literal");
+  auto literal_weak = jni.Weak(literal);
+
+  const auto collect_minor = [&] {
+    while (!runtime.heap.ShouldCollect(kInterval)) allocate();
+    const auto start = std::chrono::steady_clock::now();
+    vm.CollectIfNeeded();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
+  std::array<double, 24> pauses;
+  pauses.front() = collect_minor();
+  Expect(!jni.Read(cycle_weak) && !reference->weak_referent && reference->weak_enqueued &&
+             queue->native_values.size() == 1 && queue->native_values.front().ref() == reference,
+         "A minor collection clears and enqueues a weak reference to a young cycle");
+  Expect(!runtime.interned.contains(u"temporary intern") && !runtime.interned.contains(u"temporary alias"),
+         "A minor collection removes every weak intern key for a dead string");
+  Expect(native_resource.expired(), "A minor collection releases the native peer of a dead young object");
+  for (size_t i = 0; i < young.size(); ++i) {
+    Expect(jni.Read(young_weak[i]) == young[i], "A minor collection traces old slots and JNI globals");
+  }
+  Expect(jni.Read(local_weak) == jni.Read(local), "A JNI local keeps a nursery object alive");
+  env->DeleteLocalRef(local);
+  auto* replacement = allocate();
+  elements[0] = replacement;
+  auto replacement_weak = jni.Weak(replacement);
+  for (size_t i = 1; i < pauses.size(); ++i) {
+    if (i == 2) env->DeleteGlobalRef(global);
+    pauses[i] = collect_minor();
+  }
+  Expect(!jni.Read(local_weak) && !jni.Read(young_weak[2]) && jni.Read(replacement_weak) == replacement,
+         "Rescanning an old array observes mutations through a span held across collection");
+  Expect(jni.Read(old_weak) == old_cycle && jni.Read(literal_weak) == literal,
+         "Minor collections retain old cycles and rooted DEX literals");
+  Expect(jni.Read(young_weak[5]) == young[5], "Two minor collections promote the object held by a JNI global");
+
+  const auto churn = vm.HeapStats();
+  Equal(churn.minor_count - initial.minor_count, pauses.size(), "Minor collections during sustained churn");
+  Equal(churn.major_count, initial.major_count, "Nursery churn preserves major collection headroom");
+  Expect(churn.reclaimed > kGraphSize && churn.pause_p95_ms > 0 && churn.pause_max_ms >= churn.pause_p95_ms,
+         "Reclaimed nursery allocations and reported ordered pause statistics");
+  std::ranges::sort(pauses);
+  std::printf("GC stress %zu live graph nodes, %zu minors, minor p95 %.3f ms, minor max %.3f ms\n",
+              kGraphSize, pauses.size(), pauses[pauses.size() - 1 - pauses.size() / 20], pauses.back());
+
+  auto* link = head;
+  for (size_t i = 0; i < kGraphSize; ++i) link = link->fields[next.slot].ref();
+  Expect(link == young[1] && link->fields[next.slot].ref() == head, "The large live cycle survived the minor traces");
+  const auto full = vm.Collect();
+  Equal(full.collections, full.minor_count + full.major_count, "GC counts sum to total collections");
+  Expect(full.major_count == initial.major_count + 1 && !jni.Read(old_weak) && !jni.Read(young_weak[5]) &&
+             jni.Read(replacement_weak) == replacement && jni.Read(literal_weak) == literal,
+         "A major collection clears dead old objects and preserves live graphs and literals");
+
+  vm.SetGcPaused(true);
+  auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+  auto* extra = roots.Hold(runtime.NewArray(*array->type, kGraphSize));
+  for (auto*& item : extra->ReferenceArray()) item = runtime.heap.Allocate(runtime, plain);
+  const auto large = vm.Collect();
+  vm.SetGcPaused(false);
+  auto* young_in_old_array = allocate();
+  elements[0] = young_in_old_array;
+  auto young_in_old_array_weak = jni.Weak(young_in_old_array);
+  for (size_t i = 0; i < kGraphSize; ++i) runtime.heap.Allocate(runtime, plain);
+  Equal(vm.HeapStats().collections, large.collections, "Large heaps have more allocation headroom");
+  for (size_t i = 0; i < 8 * kGraphSize && !runtime.heap.ShouldCollect(kInterval); ++i) {
+    runtime.heap.Allocate(runtime, plain);
+  }
+  Expect(runtime.heap.ShouldCollect(kInterval), "Large heaps still have a finite allocation budget");
+  vm.SetGcLatencySensitive(true);
+  vm.CollectIfNeeded();
+  Equal(vm.HeapStats().collections, large.collections, "Latency-sensitive work gets additional large-heap headroom");
+  vm.SetGcLatencySensitive(false);
+  vm.CollectIfNeeded();
+  const auto grown = vm.HeapStats();
+  Equal(grown.minor_count, large.minor_count, "A large old generation bypasses the conservative minor scan");
+  Equal(grown.major_count, large.major_count + 1, "Exhausting large-heap headroom starts a major collection");
+  Expect(grown.reclaimed > large.reclaimed && jni.Read(young_in_old_array_weak) == young_in_old_array,
+         "The large-heap trace reclaims garbage and follows direct writes through old array aliases");
+}
+
 void Text(Vm& vm, const Object* result, std::string_view expected, std::string_view context) {
   const std::string actual = result ? vm.StringUtf8(result) : "<null>";
   if (actual != expected) {
@@ -519,6 +668,7 @@ void CheckAssetManager(Vm& vm, const char* base) {
 }
 
 void Run(Vm& vm, char** argv) {
+  CheckPartitionedGc();
   CheckParkPermit(vm);
   CheckVerifiedLoad(vm, argv[1]);
   vm.LoadDexFile(argv[2]);

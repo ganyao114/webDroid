@@ -3,9 +3,11 @@
 #ifdef __EMSCRIPTEN__
 
 #include "dex_execution.h"
+#include "dex_wasm_cache.h"
 
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -25,8 +27,10 @@ static_assert(std::is_standard_layout_v<Object>);
 
 using I = art::Instruction;
 using DexExit = Runtime::DexExit;
+using Binding = DexWasmBindingKind;
 
 enum class Status : int32_t { Returned, Unwind, Interpret, Checkpoint };
+enum class CacheMode : int { Disabled, Record, Restore };
 
 static_assert(std::is_standard_layout_v<DexWasmFrame>);
 static_assert(std::is_standard_layout_v<DexWasmEntry>);
@@ -206,7 +210,18 @@ EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
     env.rt_managed = managed;
     dispatchSlot = addFunction(invoke);
     if (!Module['javaJitTables']) Module['javaJitTables'] = new Map();
-    Module['javaJitTables'].set(runtime, {table, imports: {env}, dispatchSlot, end: 1});
+    const dexes = new Map();
+    const dexKey = (signature, checksum, size) => {
+      let key = dexes.get(signature);
+      if (key === undefined) {
+        key = `${size}:${checksum}:`;
+        const start = signature >>> 0;
+        for (let i = start; i < start + 20; ++i) key += HEAPU8[i].toString(16).padStart(2, '0');
+        dexes.set(signature, key);
+      }
+      return key;
+    };
+    Module['javaJitTables'].set(runtime, {table, imports: {env}, dispatchSlot, end: 1, dexKey});
     return dispatchSlot;
   } catch {
     if (dispatchSlot) removeFunction(dispatchSlot);
@@ -218,19 +233,52 @@ EM_JS(bool, InstallDexWasm, (Runtime* runtime, uint32_t first, uint32_t count,
                              const uint8_t* bytes, size_t size), {
   const state = Module['javaJitTables'].get(runtime);
   const {table, imports} = state;
-  let installed = 0;
   try {
     const module = new WebAssembly.Module(HEAPU8.subarray(bytes >>> 0, (bytes >>> 0) + size));
-    const exports = new WebAssembly.Instance(module, imports).exports;
     const end = first + count;
     if (end > table.length) table.grow(Math.max(table.length, end - table.length));
-    for (; installed < count; ++installed) table.set(first + installed, exports['f' + installed]);
+    // The active element segment installs the entire batch in the call table.
+    new WebAssembly.Instance(module, imports);
     state.end = end;
     return true;
   } catch {
-    for (let i = 0; i < installed; ++i) table.set(first + i, null);
     return false;
   }
+});
+
+EM_JS(int, DexWasmCacheMode, (), {
+  const cache = Module['waJavaJitCache'];
+  return cache ? cache.loaded ? 2 : 1 : 0;
+});
+
+EM_JS(size_t, ReadDexWasmCache, (Runtime* runtime, const uint8_t* signature, uint32_t checksum,
+    uint32_t dexSize, uint32_t method, uint8_t* out, size_t capacity), {
+  try {
+    const key = Module['javaJitTables'].get(runtime).dexKey(signature, checksum, dexSize);
+    const bytes = Module['waJavaJitCache'].get(key, method);
+    if (!(bytes instanceof Uint8Array)) return 0;
+    if (bytes.length <= (capacity >>> 0)) HEAPU8.set(bytes, out >>> 0);
+    return bytes.length;
+  } catch {
+    return 0;
+  }
+});
+
+EM_JS(bool, SaveDexWasmCache, (Runtime* runtime, const uint8_t* signature, uint32_t checksum,
+    uint32_t dexSize, uint32_t method, const uint8_t* bytes, size_t size), {
+  try {
+    const key = Module['javaJitTables'].get(runtime).dexKey(signature, checksum, dexSize);
+    Module['waJavaJitCache'].put(key, method, HEAPU8.slice(bytes >>> 0, (bytes >>> 0) + size));
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+EM_JS(void, DiscardDexWasmCache, (Runtime* runtime, const uint8_t* signature, uint32_t checksum,
+    uint32_t dexSize, uint32_t method), {
+  const key = Module['javaJitTables'].get(runtime).dexKey(signature, checksum, dexSize);
+  Module['waJavaJitCache'].discard(key, method);
 });
 
 EM_JS(void, ReleaseDexWasmTable, (Runtime* runtime), {
@@ -506,6 +554,7 @@ Bytes MakeDispatchModule(Runtime& runtime, bool shared_memory) {
 }
 
 constexpr auto kFastExcluded = art::kAccSynchronized | art::kAccDeclaredSynchronized;
+constexpr uint32_t kStaticInitialized = 1, kStaticManaged = 2;
 constexpr std::array kStorageTypes{'I', 'J', 'L', 'Z', 'B', 'C', 'S'};
 constexpr std::array kArrayLoads{LoadI32, LoadI64, LoadI32, Load8U, Load8S, Load16U, Load16S};
 constexpr std::array kArrayStores{StoreI32, StoreI64, StoreI32, Store8, Store8, Store16, Store16};
@@ -536,8 +585,8 @@ struct Unary {
   WasmOp op;
 };
 constexpr std::array kUnary{
-    Unary{'I', 'I', I32Sub}, Unary{'J', 'J', I64Sub}, Unary{'F', 'F', F32Neg}, Unary{'D', 'D', F64Neg},
-    Unary{'I', 'I', I32Xor}, Unary{'J', 'J', I64Xor},
+    Unary{'I', 'I', I32Sub}, Unary{'I', 'I', I32Xor}, Unary{'J', 'J', I64Sub}, Unary{'J', 'J', I64Xor},
+    Unary{'F', 'F', F32Neg}, Unary{'D', 'D', F64Neg},
     Unary{'I', 'J', ExtendI32S}, Unary{'I', 'F', F32ConvertI32S}, Unary{'I', 'D', F64ConvertI32S},
     Unary{'J', 'I', WrapI64}, Unary{'J', 'F', F32ConvertI64S}, Unary{'J', 'D', F64ConvertI64S},
     Unary{'F', 'I', NumericPrefix}, Unary{'F', 'J', NumericPrefix}, Unary{'F', 'D', PromoteF32},
@@ -667,7 +716,7 @@ class RegisterSet {
 
 class Compiler : private WasmWriter {
  public:
-  Compiler(Runtime& runtime, Method& method)
+  Compiler(Runtime& runtime, Method& method, bool capture = false)
       : runtime_(runtime), method_(method), cache_(*method.code_cache), code_(cache_.code),
         dex_(*method.owner->dex), size_(code_.InsnsSizeInCodeUnits()), registers_(code_.RegistersSize()),
         string_class_(runtime.linker.FindLinkedClass("Ljava/lang/String;")),
@@ -675,7 +724,7 @@ class Compiler : private WasmWriter {
         access_offsets_(size_ + 1), spill_at_(size_, -1), emitted_spills_(size_),
         narrow_access_(registers_), wide_access_(registers_),
         uses_bits_(registers_), uses_ref_(registers_), locals_(registers_), dirty_(registers_ + 2),
-        fast_(!(method.flags & kFastExcluded)) {}
+        fast_(!(method.flags & kFastExcluded)), capture_(capture) {}
 
   std::optional<DexWasmFunction> Compile();
 
@@ -751,7 +800,7 @@ class Compiler : private WasmWriter {
   bool EmitDirectInvoke(uint32_t pc, const InvokeSite& site);
   bool EmitInlinedInvoke(uint32_t pc, const InvokeSite& site);
   void EmitOperation(uint32_t pc, std::optional<Operand> result);
-  void GuardClassLayout(uint32_t receiver_class, const Class& owner);
+  void GuardClassLayout(uint32_t receiver_class, const Class& owner, Binding binding, uint32_t pc, const void* target);
   void EmitSlowInvoke(uint32_t pc);
   void LoadResult(uint32_t slots, uint32_t result_index);
 
@@ -774,9 +823,15 @@ class Compiler : private WasmWriter {
   void WriteMemory(uint32_t pointer, uint32_t offset, Operand value);
   void Narrow(char type);
   void Clear(uint32_t local);
-  void CountAt(const uint64_t& counter);
   void CountDirect();
   void IncrementCheckpoints();
+
+  void Pointer(const void* address, Binding kind, uint32_t pc = 0, uint32_t argument = 0,
+               const void* target = nullptr);
+  void RuntimePointer(const void* address) { Pointer(address, Binding::Runtime, Address(address) - Address(&runtime_)); }
+  void Require(Binding kind, uint32_t pc, uint32_t argument, const void* target = nullptr) {
+    if (capture_) captures_.push_back({kDexWasmNoPatch, kind, pc, argument, target});
+  }
 
   void Exit(Status status) { Int(static_cast<int32_t>(status)); Op(Return); }
   void CallHelper(Function function);
@@ -823,11 +878,25 @@ class Compiler : private WasmWriter {
   uint32_t result_bits_ = 0, wide_temp_ = 0, wide_rhs_ = 0;
   uint32_t first_double_ = 0, local_end_ = 0, inline_locals_ = 0, instruction_nesting_ = 0;
   bool fast_;
+  bool capture_;
+  std::vector<DexWasmCapture> captures_;
   bool definitions_in_slots_ = false;
   bool has_monitors_ = false;
   bool has_backedge_ = false;
   uint32_t dispatch_label_ = 0;
 };
+
+void Compiler::Pointer(const void* address, Binding kind, uint32_t pc, uint32_t argument, const void* target) {
+  if (!capture_) {
+    Int(Address(address));
+    return;
+  }
+  Op(ConstI32);
+  const size_t offset = body_.data.size();
+  captures_.push_back({static_cast<uint32_t>(offset), kind, pc, argument, target});
+  body_.data.resize(offset + 5);
+  WriteDexWasmAddress(body_.data.data() + offset, Address(address));
+}
 
 bool Compiler::MarkLocal(uint32_t reg, char type, bool materialize) {
   const bool wide = IsWide(type) || type == 'W';
@@ -916,27 +985,30 @@ bool IsKotlinNullCheck(const Method& target) {
       code.InstructionAt(nonnull).Opcode() == I::RETURN_VOID;
 }
 
-std::optional<InvokeSite> Compiler::ReadInvoke(uint32_t pc, const I& insn) const {
-  const auto& site = cache_.invokes[cache_.site_indices[pc]];
+std::optional<InvokeSite> DescribeInvoke(const Method& method, const Class* string_class, uint32_t pc,
+                                         const I& insn) {
+  const auto& cache = *method.code_cache;
+  const auto& dex = *method.owner->dex;
+  const auto& site = cache.invokes[cache.site_indices[pc]];
   const bool range = site.operands.range;
   const auto op = static_cast<I::Code>(insn.Opcode() - (range ? I::INVOKE_VIRTUAL_RANGE - I::INVOKE_VIRTUAL : 0));
   const auto index = range ? insn.VRegB_3rc() : insn.VRegB_35c();
-  if (index >= dex_.NumMethodIds()) return {};
-  const auto& id = dex_.GetMethodId(index);
-  const auto shorty = dex_.GetMethodShortyView(id);
-  const auto owner = dex_.GetMethodDeclaringClassDescriptorView(id);
-  const auto name = dex_.GetMethodNameView(id);
+  if (index >= dex.NumMethodIds()) return {};
+  const auto& id = dex.GetMethodId(index);
+  const auto shorty = dex.GetMethodShortyView(id);
+  const auto owner = dex.GetMethodDeclaringClassDescriptorView(id);
+  const auto name = dex.GetMethodNameView(id);
   const Method* resolved = site.declaration;
   auto intrinsic = Intrinsic::None;
-  if (op == I::INVOKE_VIRTUAL && owner == "Ljava/lang/String;" && string_class_) {
+  if (op == I::INVOKE_VIRTUAL && owner == "Ljava/lang/String;" && string_class) {
     if (name == "length" && shorty == "I") intrinsic = Intrinsic::StringLength;
     if (name == "isEmpty" && shorty == "Z") intrinsic = Intrinsic::StringIsEmpty;
     if (name == "charAt" && shorty == "CI") intrinsic = Intrinsic::StringCharAt;
     if (name == "hashCode" && shorty == "I") intrinsic = Intrinsic::StringHash;
     if (name == "equals" && shorty == "ZL") {
-      const auto* params = dex_.GetProtoParameters(dex_.GetProtoId(id.proto_idx_));
+      const auto* params = dex.GetProtoParameters(dex.GetProtoId(id.proto_idx_));
       if (params && params->Size() == 1 &&
-          dex_.GetTypeDescriptorView(params->GetTypeItem(0).type_idx_) == "Ljava/lang/Object;")
+          dex.GetTypeDescriptorView(params->GetTypeItem(0).type_idx_) == "Ljava/lang/Object;")
         intrinsic = Intrinsic::StringEquals;
     }
   } else if (op == I::INVOKE_VIRTUAL && owner == "Ljava/lang/Object;" && name == "getClass" &&
@@ -977,6 +1049,10 @@ std::optional<InvokeSite> Compiler::ReadInvoke(uint32_t pc, const I& insn) const
     }
   }
   return InvokeSite{site, op, shorty, intrinsic};
+}
+
+std::optional<InvokeSite> Compiler::ReadInvoke(uint32_t pc, const I& insn) const {
+  return DescribeInvoke(method_, string_class_, pc, insn);
 }
 
 Object* Compiler::ResolvedLiteral(uint32_t pc, I::Code op) const {
@@ -1573,7 +1649,7 @@ void Compiler::HandleUnwind(uint32_t pc, bool branch_to_dispatch) {
 void Compiler::SideExit(uint32_t pc, Status status) {
   FlushLive(pc);
   if (fast_) {
-    Int(Address(&runtime_.jit_throw_pc));
+    RuntimePointer(&runtime_.jit_throw_pc);
     Int(pc);
     Store(0);
   } else {
@@ -1583,7 +1659,7 @@ void Compiler::SideExit(uint32_t pc, Status status) {
 }
 
 void Compiler::IncrementCheckpoints() {
-  Int(Address(&runtime_.worker_checkpoints));
+  RuntimePointer(&runtime_.worker_checkpoints);
   Get(kTemp2);
   Store(0);
 }
@@ -1593,7 +1669,7 @@ void Compiler::EmitCheckpoint(uint32_t pc, bool entry, bool guard) {
     Get(kBounded);
     Begin(If);
   }
-  Int(Address(&runtime_.worker_checkpoints));
+  RuntimePointer(&runtime_.worker_checkpoints);
   Load(0);
   Int(1);
   Op(I32Add);
@@ -1615,16 +1691,6 @@ void Compiler::EmitCheckpoint(uint32_t pc, bool entry, bool guard) {
   Close();
   if (fast_) IncrementCheckpoints();
   if (guard) Close();
-}
-
-void Compiler::CountAt(const uint64_t& counter) {
-  const auto address = Address(&counter);
-  Int(address);
-  Int(address);
-  LoadWide(0);
-  Long(1);
-  Op(I64Add);
-  StoreWide(0);
 }
 
 void Compiler::EmitReturn(std::optional<Operand> result) {
@@ -1892,10 +1958,11 @@ void Compiler::EmitOperation(uint32_t pc, std::optional<Operand> result) {
   definitions_in_slots_ |= nested_ == instruction_nesting_;
 }
 
-void Compiler::GuardClassLayout(uint32_t receiver_class, const Class& owner) {
+void Compiler::GuardClassLayout(uint32_t receiver_class, const Class& owner, Binding binding,
+                                uint32_t pc, const void* target) {
   Begin(Block);
   Get(receiver_class);
-  Int(Address(&owner));
+  Pointer(&owner, binding, pc, 0, target);
   Op(I32Eq);
   BranchTo(BrIf, 0);
   Get(receiver_class);
@@ -1906,7 +1973,7 @@ void Compiler::GuardClassLayout(uint32_t receiver_class, const Class& owner) {
   Get(receiver_class);
   Load(MemberOffset(owner, &Class::jit_superclasses));
   Load(owner.jit_super_depth * sizeof(Class*));
-  Int(Address(&owner));
+  Pointer(&owner, binding, pc, 0, target);
   Op(I32Ne);
   BranchTo(BrIf, 1);
   Close();
@@ -1923,7 +1990,7 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
 
   uint32_t offset = 0;
   if (field.is_static) {
-    Int(Address(&field.resolved->value));
+    Pointer(&field.resolved->value, Binding::StaticField, pc, 0, field.resolved);
     Set(kTemp0);
   } else {
     Begin(Block);
@@ -1934,7 +2001,7 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
     BranchTo(BrIf, 0);
     ObjectClass(kTemp0);
     Set(kTemp1);
-    GuardClassLayout(kTemp1, *field.resolved->owner);
+    GuardClassLayout(kTemp1, *field.resolved->owner, Binding::FieldOwner, pc, field.resolved);
     Get(kTemp0);
     Load(offsetof(Object, jit_fields_data));
     Set(kTemp0);
@@ -2017,7 +2084,7 @@ void Compiler::EmitArray(uint32_t pc, const I& insn) {
     Op(I32Ne);
     if (const auto* object_class = runtime_.linker.FindLinkedClass("Ljava/lang/Object;")) {
       Get(kTemp1);
-      Int(Address(object_class));
+      Pointer(object_class, Binding::ObjectClass);
       Op(I32Ne);
       Op(I32And);
     }
@@ -2095,7 +2162,7 @@ void Compiler::EmitFillArray(uint32_t pc, const I& insn) {
     Op(I32Eqz);
     BranchTo(BrIf, 0);
     Get(kTemp0);
-    Int(Address(payload->data));
+    Pointer(payload->data, Binding::DexData, Address(payload->data) - Address(code_.Insns()));
     Int(count * width);
     CopyMemory();
   }
@@ -2105,27 +2172,34 @@ void Compiler::EmitFillArray(uint32_t pc, const I& insn) {
   Close();
 }
 
+const Class* NewInstanceType(Runtime& runtime, const Method& method, const I& insn, const void* resolved) {
+  if (resolved) return static_cast<const Class*>(resolved);
+  const auto index = insn.VRegB_21c();
+  const auto& dex = *method.owner->dex;
+  return index < dex.NumTypeIds() ? runtime.linker.FindLinkedClass(dex.GetTypeDescriptorView(art::dex::TypeIndex(index)))
+                                  : nullptr;
+}
+
+bool CanInlineAllocation(const Class* type, const Class* string_class) {
+  if (!type || type->kind != 'L' || type == string_class || (type->flags & (art::kAccAbstract | art::kAccInterface)))
+    return false;
+  static const auto finalize = MemberKey("finalize", "()V");
+  const auto* method = type->FindVirtual(finalize);
+  return !method || !method->owner->super;
+}
+
 void Compiler::EmitNewInstance(uint32_t pc, const I& insn) {
   const Operand result{insn.VRegA_21c(), 'L'};
-  const auto* type = static_cast<const Class*>(cache_.members[cache_.site_indices[pc]].resolved);
-  const auto index = insn.VRegB_21c();
-  if (!type && index < dex_.NumTypeIds())
-    type = runtime_.linker.FindLinkedClass(dex_.GetTypeDescriptorView(art::dex::TypeIndex(index)));
-  if (!type || type->kind != 'L' || type == string_class_ ||
-      (type->flags & (art::kAccAbstract | art::kAccInterface))) {
-    EmitOperation(pc, result);
-    return;
-  }
-  static const auto finalize = MemberKey("finalize", "()V");
-  if (const auto* method = type->FindVirtual(finalize); method && method->owner->super) {
+  const auto* type = NewInstanceType(runtime_, method_, insn, cache_.members[cache_.site_indices[pc]].resolved);
+  if (!CanInlineAllocation(type, string_class_)) {
     EmitOperation(pc, result);
     return;
   }
 
   Begin(Block);
   Begin(Block);
-  Int(Address(&runtime_));
-  Int(Address(type));
+  RuntimePointer(&runtime_);
+  Pointer(type, Binding::NewInstance, pc, 0, type);
   CallHelper(Function::TryAllocate);
   Tee(kTemp0);
   Op(I32Eqz);
@@ -2142,7 +2216,8 @@ void Compiler::EmitObjectOperation(uint32_t pc, const I& insn) {
   switch (const auto op = insn.Opcode(); op) {
     case I::CONST_STRING: case I::CONST_STRING_JUMBO: case I::CONST_CLASS:
       if (auto* literal = ResolvedLiteral(pc, op)) {
-        Int(Address(literal));
+        const void* type = op == I::CONST_CLASS ? cache_.members[cache_.site_indices[pc]].resolved : nullptr;
+        Pointer(literal, Binding::Literal, pc, 0, type);
         Write(insn.VRegA(), 'L');
       } else {
         EmitOperation(pc, Operand{uint32_t(insn.VRegA()), 'L'});
@@ -2179,7 +2254,7 @@ void Compiler::EmitObjectOperation(uint32_t pc, const I& insn) {
         BranchTo(BrIf, 0);
       }
       ObjectClass(kTemp0);
-      Int(Address(target));
+      Pointer(target, Binding::Type, pc, 0, target);
       Op(I32Eq);
       if (instance) {
         Begin(If);
@@ -2211,7 +2286,7 @@ void Compiler::EmitSlowInvoke(uint32_t pc) {
 }
 
 void Compiler::GuardCallDepth() {
-  Int(Address(&runtime_.call_depth));
+  RuntimePointer(&runtime_.call_depth);
   Load(0);
   Int(Runtime::kMaxCallDepth);
   Op(I32LtU);
@@ -2222,7 +2297,7 @@ void Compiler::GuardCallDepth() {
 void Compiler::GuardInlineCheckpoint() {
   Get(kBounded);
   Begin(If);
-  Int(Address(&runtime_.worker_checkpoints));
+  RuntimePointer(&runtime_.worker_checkpoints);
   Load(0);
   Int(1);
   Op(I32Add);
@@ -2443,7 +2518,7 @@ void Compiler::EmitIntrinsic(uint32_t pc, const InvokeSite& site) {
   if (kind == Intrinsic::GetClass) {
     const auto& receiver = site.cache.receivers.front();
     Tee(kTemp1);
-    Int(Address(receiver.receiver));
+    Pointer(receiver.receiver, Binding::InlineReceiver, pc, 0, receiver.receiver);
     Op(I32Ne);
     BranchTo(BrIf, 0);
     Get(kTemp1);
@@ -2453,7 +2528,7 @@ void Compiler::EmitIntrinsic(uint32_t pc, const InvokeSite& site) {
     BranchTo(BrIf, 0);
     Get(kTemp1);
   } else {
-    Int(Address(string_class_));
+    Pointer(string_class_, Binding::StringClass);
     Op(I32Ne);
     BranchTo(BrIf, 0);
     if (kind == Intrinsic::StringCharAt) {
@@ -2495,7 +2570,7 @@ void Compiler::EmitIntrinsic(uint32_t pc, const InvokeSite& site) {
       Op(I32Eqz);
       BranchTo(BrIf, 0);
       ObjectClass(kTemp1);
-      Int(Address(string_class_));
+      Pointer(string_class_, Binding::StringClass);
       Op(I32Ne);
       BranchTo(BrIf, 0);
       Get(kTemp0);
@@ -2547,16 +2622,14 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
     else Load(offset);
   };
   const auto guard_nonzero = [&] { Op(I32Eqz); BranchTo(BrIf, 0); };
-  const auto depth = Address(&runtime_.call_depth);
   const auto change_depth = [&](WasmOp op) {
-    Int(depth);
-    Int(depth);
+    RuntimePointer(&runtime_.call_depth);
+    RuntimePointer(&runtime_.call_depth);
     Load(0);
     Int(1);
     Op(op);
     Store(0);
   };
-  const auto heap_top = Address(&runtime_.jit_frame_top);
 
   Begin(Block);
   Begin(Block);
@@ -2566,10 +2639,13 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
   GuardCallDepth();
   if (is_static) {
     if (known) {
-      Int(Address(known));
+      uint32_t facts = 0;
+      if (known->owner->init_state == InitState::Initialized) facts |= kStaticInitialized;
+      if (known->jit_kind == kDexWasmManaged) facts |= kStaticManaged;
+      Pointer(known, Binding::StaticCallee, pc, facts, known);
       Set(kCallee);
     } else {
-      Int(Address(&site.cache.declaration));
+      Pointer(&site.cache.declaration, Binding::InvokeDeclarationSlot, pc);
       Load(0);
       Tee(kCallee);
       guard_nonzero();
@@ -2588,7 +2664,7 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
     ObjectClass(kTemp0);
     if (use_vtable) {
       Set(kTemp0);
-      GuardClassLayout(kTemp0, *site.cache.owner);
+      GuardClassLayout(kTemp0, *site.cache.owner, Binding::VirtualOwner, pc, &site.cache);
       Get(kTemp0);
       Load(MemberOffset(*site.cache.owner, &Class::jit_virtual_methods));
       Load(declaration->virtual_slot * sizeof(Method*));
@@ -2596,13 +2672,14 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
     } else if (polymorphic) {
       Set(kTemp0);
       Begin(Block);
-      for (const auto& entry : site.cache.receivers) {
+      for (uint32_t i = 0; i < site.cache.receivers.size(); ++i) {
+        const auto& entry = site.cache.receivers[i];
         Get(kTemp0);
-        Int(Address(&entry.receiver));
+        Pointer(&entry.receiver, Binding::InvokeReceiverSlot, pc, i);
         Load(0);
         Op(I32Eq);
         Begin(If);
-        Int(Address(&entry.target));
+        Pointer(&entry.target, Binding::InvokeTargetSlot, pc, i);
         Load(0);
         Set(kCallee);
         BranchTo(Br, 1);
@@ -2611,11 +2688,11 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
       BranchTo(Br, 1);
       Close();
     } else {
-      Int(Address(&receiver.receiver));
+      Pointer(&receiver.receiver, Binding::InvokeReceiverSlot, pc);
       Load(0);
       Op(I32Ne);
       BranchTo(BrIf, 0);
-      Int(Address(&receiver.target));
+      Pointer(&receiver.target, Binding::InvokeTargetSlot, pc);
       Load(0);
       Set(kCallee);
     }
@@ -2633,13 +2710,13 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
   Op(I32Eq);
   Begin(If, kI32);
   Clear(kCalleeFrame);
-  Int(Address(&runtime_.jit_fast_slots_data));
+  RuntimePointer(&runtime_.jit_fast_slots_data);
   Load(0);
   Op(Else);
-  Int(heap_top);
+  RuntimePointer(&runtime_.jit_frame_top);
   Load(0);
   Set(kTemp0);
-  Int(Address(&runtime_.jit_frame_end));
+  RuntimePointer(&runtime_.jit_frame_end);
   Load(0);
   Get(kTemp0);
   Op(I32Sub);
@@ -2648,12 +2725,12 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
   Tee(kTemp1);
   Op(I32LtU);
   Begin(If);
-  Int(Address(&runtime_.jit_frame_requested));
+  RuntimePointer(&runtime_.jit_frame_requested);
   Get(kTemp1);
   Store(0);
   BranchTo(Br, 2);
   Close();
-  Int(heap_top);
+  RuntimePointer(&runtime_.jit_frame_top);
   Get(kTemp0);
   Get(kTemp1);
   Op(I32Add);
@@ -2730,7 +2807,7 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
   Get(kCalleeSlot);
   Get(kCalleeFrame);
   Get(kBounded);
-  Int(Address(&runtime_));
+  RuntimePointer(&runtime_);
   CallHelper(Function::ManagedDispatch);
   HandleUnwind(pc);
   BranchTo(Br, 1);
@@ -2767,7 +2844,12 @@ bool Compiler::EmitDirectInvoke(uint32_t pc, const InvokeSite& site) {
 }
 
 void Compiler::CountDirect() {
-  CountAt(runtime_.tier1.calls);
+  RuntimePointer(&runtime_.tier1.calls);
+  RuntimePointer(&runtime_.tier1.calls);
+  LoadWide(0);
+  Long(1);
+  Op(I64Add);
+  StoreWide(0);
   const auto offset = offsetof(DexWasmEntry, direct_returns);
   Get(kCalleeEntry);
   Get(kCalleeEntry);
@@ -2863,7 +2945,7 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
     Op(I32Eqz);
     BranchTo(BrIf, 0);
     ObjectClass(kTemp0);
-    Int(Address(receiver.receiver));
+    Pointer(receiver.receiver, Binding::InlineReceiver, pc, 0, receiver.receiver);
     Op(I32Ne);
     BranchTo(BrIf, 0);
   }
@@ -2898,14 +2980,16 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
         SetInvokeResult(pc, type);
       }
     } else if (op >= I::CONST_STRING && op <= I::CONST_CLASS) {
-      Int(Address(leaf.ResolvedLiteral(at, op)));
+      const void* type = op == I::CONST_CLASS ? leaf.cache_.members[leaf.cache_.site_indices[at]].resolved : nullptr;
+      Pointer(leaf.ResolvedLiteral(at, op), Binding::InlineLiteral, pc, at, type);
       Write(insn.VRegA(), 'L');
     } else if (op >= I::IGET && op <= I::SPUT_SHORT) {
       const auto field = *leaf.ReadField(at, insn);
       uint32_t offset = 0;
       if (field.is_static) {
-        Int(Address(&field.resolved->value));
+        Pointer(&field.resolved->value, Binding::InlineStaticField, pc, at, field.resolved);
       } else {
+        Require(Binding::InlineInstanceField, pc, at, field.resolved);
         Read(first_arg, 'L');
         Load(offsetof(Object, jit_fields_data));
         offset = field.resolved->slot * sizeof(Value);
@@ -2924,7 +3008,7 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
   std::swap(uses_bits_, leaf.uses_bits_);
   std::swap(locals_, leaf.locals_);
 
-  Int(Address(target->jit_entry));
+  Pointer(target->jit_entry, Binding::InlineCallee, pc, 0, target);
   Set(kCalleeEntry);
   CountDirect();
   BranchTo(Br, 1);
@@ -2935,8 +3019,10 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
 }
 
 void Compiler::EmitInvoke(uint32_t pc, const InvokeSite& site) {
-  if (site.intrinsic != Intrinsic::None) EmitIntrinsic(pc, site);
-  else if (!EmitInlinedInvoke(pc, site) && !EmitDirectInvoke(pc, site)) EmitSlowInvoke(pc);
+  if (site.intrinsic != Intrinsic::None) {
+    Require(Binding::Intrinsic, pc, static_cast<uint32_t>(site.intrinsic));
+    EmitIntrinsic(pc, site);
+  } else if (!EmitInlinedInvoke(pc, site) && !EmitDirectInvoke(pc, site)) EmitSlowInvoke(pc);
 }
 
 void Compiler::EmitInstruction(uint32_t pc, const I& insn) {
@@ -3010,14 +3096,223 @@ void Compiler::EmitInstruction(uint32_t pc, const I& insn) {
   }
 }
 
+// These fingerprints describe the linked metadata baked into a specialization.
+// The primary cache key uses the DEX content signature and method index. Only
+// specialization sites present in the saved body need to be checked on reuse.
+uint64_t MixIdentity(uint64_t hash, uint64_t value) {
+  return (hash ^ value) * 0x100000001b3ULL;
+}
+
+uint64_t TextIdentity(uint64_t hash, std::string_view text) {
+  for (unsigned char byte : text) hash = MixIdentity(hash, byte);
+  return MixIdentity(hash, text.size());
+}
+
+uint64_t ClassIdentity(const Class* type) {
+  if (!type) return 0;
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  if (type->dex) {
+    const auto& header = type->dex->GetHeader();
+    for (size_t i = 0; i < header.signature_.size(); i += 4) {
+      uint32_t word;
+      std::memcpy(&word, header.signature_.data() + i, sizeof(word));
+      hash = MixIdentity(hash, word);
+    }
+    hash = MixIdentity(hash, header.checksum_);
+    hash = MixIdentity(hash, type->definition);
+  } else {
+    hash = TextIdentity(hash, type->descriptor);
+  }
+  hash = MixIdentity(hash, type->flags);
+  hash = MixIdentity(hash, type->jit_super_depth);
+  return MixIdentity(hash, type->instance_slots);
+}
+
+uint64_t FieldIdentity(const Field& field) {
+  auto hash = TextIdentity(ClassIdentity(field.owner), field.name);
+  hash = TextIdentity(hash, field.type);
+  return MixIdentity(hash, field.slot);
+}
+
+uint64_t MethodIdentity(const Method& method) {
+  auto hash = ClassIdentity(method.owner);
+  if (!method.code || !method.owner->dex) {
+    hash = TextIdentity(hash, method.name);
+    hash = TextIdentity(hash, method.signature);
+  }
+  hash = MixIdentity(hash, method.index);
+  hash = MixIdentity(hash, method.flags);
+  return MixIdentity(hash, method.virtual_slot);
+}
+
+uint64_t VirtualIdentity(const InvokeCache& site) {
+  return MixIdentity(ClassIdentity(site.owner), MethodIdentity(*site.declaration));
+}
+
+uint64_t CaptureIdentity(const DexWasmCapture& capture) {
+  if (!capture.target) return 0;
+  switch (capture.kind) {
+    case Binding::StaticField: case Binding::FieldOwner:
+    case Binding::InlineStaticField: case Binding::InlineInstanceField:
+      return FieldIdentity(*static_cast<const Field*>(capture.target));
+    case Binding::StaticCallee: case Binding::InlineCallee:
+      return MethodIdentity(*static_cast<const Method*>(capture.target));
+    case Binding::VirtualOwner:
+      return VirtualIdentity(*static_cast<const InvokeCache*>(capture.target));
+    default:
+      return ClassIdentity(static_cast<const Class*>(capture.target));
+  }
+}
+
+const I* BindingInstruction(const MethodCodeCache& cache, uint32_t pc) {
+  return pc < cache.site_indices.size() && cache.site_indices[pc] != UINT32_MAX
+      ? &cache.code.InstructionAt(pc) : nullptr;
+}
+
+uint32_t BindDexWasmMember(Runtime& runtime, const Method& method, const DexWasmBinding& binding, uint32_t pc,
+                           const Class* receiver = nullptr) {
+  const auto& cache = *method.code_cache;
+  const auto* insn = BindingInstruction(cache, pc);
+  if (!insn || cache.site_indices[pc] >= cache.members.size()) return 0;
+  const auto op = insn->Opcode();
+  auto* resolved = cache.members[cache.site_indices[pc]].resolved;
+  switch (binding.kind) {
+    case Binding::Literal: case Binding::InlineLiteral:
+      if (op == I::CONST_CLASS) {
+        const auto* type = static_cast<const Class*>(resolved);
+        return type && ClassIdentity(type) == binding.identity ? Address(type->mirror) : 0;
+      }
+      return op == I::CONST_STRING || op == I::CONST_STRING_JUMBO ? Address(resolved) : 0;
+    case Binding::Type:
+      return (op == I::CHECK_CAST || op == I::INSTANCE_OF) && resolved &&
+          ClassIdentity(static_cast<const Class*>(resolved)) == binding.identity ? Address(resolved) : 0;
+    case Binding::NewInstance:
+      if (op == I::NEW_INSTANCE) {
+        const auto* type = NewInstanceType(runtime, method, *insn, resolved);
+        if (CanInlineAllocation(type, runtime.linker.FindLinkedClass("Ljava/lang/String;")) &&
+            ClassIdentity(type) == binding.identity) return Address(type);
+      }
+      return 0;
+    default:
+      if (!(op >= I::IGET && op <= I::SPUT_SHORT) || !resolved) return 0;
+      const auto& field = *static_cast<const Field*>(resolved);
+      if (FieldIdentity(field) != binding.identity) return 0;
+      if (binding.kind == Binding::StaticField || binding.kind == Binding::InlineStaticField)
+        return field.is_static && field.owner->init_state == InitState::Initialized ? Address(&field.value) : 0;
+      if (field.is_static) return 0;
+      if (binding.kind == Binding::InlineInstanceField)
+        return receiver && runtime.linker.IsAssignable(*field.owner, *receiver);
+      return Address(field.owner);
+  }
+}
+
+uint32_t BindDexWasmAddress(Runtime& runtime, const Method& method, const DexWasmBinding& binding) {
+  const auto& cache = *method.code_cache;
+  const auto pc = binding.pc;
+  switch (binding.kind) {
+    case Binding::DexData:
+      return pc < uint64_t{cache.code.InsnsSizeInCodeUnits()} * 2 ? Address(cache.code.Insns()) + pc : 0;
+    case Binding::ObjectClass:
+      return Address(runtime.linker.FindLinkedClass("Ljava/lang/Object;"));
+    case Binding::StringClass:
+      return Address(runtime.linker.FindLinkedClass("Ljava/lang/String;"));
+    case Binding::Literal: case Binding::Type: case Binding::NewInstance: case Binding::StaticField:
+    case Binding::FieldOwner:
+      return BindDexWasmMember(runtime, method, binding, pc);
+    default:
+      break;
+  }
+  const auto* insn = BindingInstruction(cache, pc);
+  if (!insn || cache.site_indices[pc] >= cache.invokes.size()) return 0;
+  const auto op = insn->Opcode();
+  if (!((op >= I::INVOKE_VIRTUAL && op <= I::INVOKE_INTERFACE) ||
+        (op >= I::INVOKE_VIRTUAL_RANGE && op <= I::INVOKE_INTERFACE_RANGE))) return 0;
+  const auto& site = cache.invokes[cache.site_indices[pc]];
+  const bool is_static = op == I::INVOKE_STATIC || op == I::INVOKE_STATIC_RANGE;
+  const auto& receiver = site.receivers.front();
+  const auto* target = is_static ? site.declaration : receiver.target;
+  switch (binding.kind) {
+    case Binding::InvokeDeclarationSlot:
+      return Address(&site.declaration);
+    case Binding::InvokeReceiverSlot:
+      return binding.argument < site.receivers.size() ? Address(&site.receivers[binding.argument].receiver) : 0;
+    case Binding::InvokeTargetSlot:
+      return binding.argument < site.receivers.size() ? Address(&site.receivers[binding.argument].target) : 0;
+    case Binding::StaticCallee:
+      if (!is_static || !target || MethodIdentity(*target) != binding.identity ||
+          ((binding.argument & kStaticInitialized) && target->owner->init_state != InitState::Initialized) ||
+          ((binding.argument & kStaticManaged) && target->jit_kind != kDexWasmManaged)) return 0;
+      return Address(target);
+    case Binding::VirtualOwner:
+      return site.owner && site.declaration && VirtualIdentity(site) == binding.identity ? Address(site.owner) : 0;
+    case Binding::Intrinsic:
+      if (const auto described = DescribeInvoke(method, runtime.linker.FindLinkedClass("Ljava/lang/String;"), pc, *insn))
+        return static_cast<uint32_t>(described->intrinsic) == binding.argument;
+      return 0;
+    case Binding::InlineReceiver:
+      return ClassIdentity(receiver.receiver) == binding.identity ? Address(receiver.receiver) : 0;
+    case Binding::InlineCallee:
+      if (!target || target->jit_kind != kDexWasmFast || !target->jit_entry->inline_eligible ||
+          (is_static && target->owner->init_state != InitState::Initialized) ||
+          MethodIdentity(*target) != binding.identity) return 0;
+      return Address(target->jit_entry);
+    case Binding::InlineLiteral: case Binding::InlineStaticField: case Binding::InlineInstanceField:
+      return target && target->code_cache ? BindDexWasmMember(runtime, *target, binding, binding.argument, receiver.receiver)
+                                          : 0;
+    default:
+      return 0;
+  }
+}
+
+std::optional<DexWasmCacheRecord> HydrateDexWasm(Runtime& runtime, Method& method, size_t& used) try {
+  const auto& dex = method.owner->dex->GetHeader();
+  auto& scratch = runtime.jit_cache_scratch;
+  const auto read = [&] {
+    const auto remaining = std::span(scratch).subspan(used);
+    return ReadDexWasmCache(&runtime, dex.signature_.data(), dex.checksum_, dex.file_size_, method.index,
+                            remaining.data(), remaining.size());
+  };
+  const auto size = read();
+  if (!size || size > scratch.max_size() - used) return {};
+  if (size > scratch.size() - used) {
+    const auto extra = std::min(scratch.size() / 2, scratch.max_size() - scratch.size());
+    scratch.resize(std::max(used + size, scratch.size() + extra));
+    if (read() != size) return {};
+  }
+  const auto& code = method.code_cache->code;
+  const auto bytes = std::span(scratch).subspan(used, size);
+  auto record = DecodeDexWasmCacheRecord(bytes, code.InsnsSizeInCodeUnits(), code.RegistersSize());
+  if (!record) return {};
+  const auto body = bytes.last(record->body.size());
+  if (!BindDexWasmRuntimeAddresses(body, record->runtime_bindings, Address(&runtime), sizeof(Runtime))) return {};
+  uint32_t next_offset = 1;
+  while (!record->bindings.empty()) {
+    const auto binding = ReadDexWasmBinding(record->bindings, record->body, next_offset);
+    if (!binding) return {};
+    const auto address = BindDexWasmAddress(runtime, method, *binding);
+    if (!address) return {};
+    if (binding->offset != kDexWasmNoPatch) WriteDexWasmAddress(body.data() + binding->offset, address);
+  }
+  used += size;
+  return record;
+} catch (const std::bad_alloc&) {
+  return {};
+}
+
 struct PendingFunction {
   Method* method;
-  std::vector<uint8_t> body;
+  DexWasmFunction code;
   std::unique_ptr<DexWasmEntry> entry;
-  uint8_t kind;
+  size_t restored_offset;
+  size_t restored_size;
+
+  bool Restored() const { return restored_size != 0; }
+  std::span<const uint8_t> Body(std::span<const uint8_t> scratch) const {
+    return Restored() ? scratch.subspan(restored_offset, restored_size) : std::span(code.body);
+  }
 };
 
-Bytes MakeModule(std::span<const PendingFunction> functions, bool shared_memory) {
+Bytes ModulePrefix(bool shared_memory) {
   Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
   Bytes types;
   types.U32(8);
@@ -3043,21 +3338,46 @@ Bytes MakeModule(std::span<const PendingFunction> functions, bool shared_memory)
   TableImport(imports);
   module.Section(2, imports);
 
-  Bytes declarations, exports, code;
+  return module;
+}
+
+uint32_t U32Length(uint32_t value) {
+  return (std::bit_width(value | 1) + 6) / 7;
+}
+
+void MakeModule(Bytes& module, std::span<const PendingFunction> functions, std::span<const uint8_t> scratch,
+                uint32_t first_slot, bool shared_memory) {
+  static const Bytes prefixes[]{ModulePrefix(false), ModulePrefix(true)};
+  const auto& prefix = prefixes[shared_memory];
+  Bytes declarations, elements;
   declarations.U32(functions.size());
-  exports.U32(functions.size());
-  code.U32(functions.size());
+  elements.U32(1);
+  elements.U32(0);  // Active funcref segment in the imported table.
+  elements.Byte(ConstI32);
+  elements.Signed(std::bit_cast<int32_t>(first_slot));
+  elements.Byte(End);
+  elements.U32(functions.size());
+  uint32_t code_size = U32Length(functions.size());
   for (uint32_t i = 0; i < functions.size(); ++i) {
     declarations.U32(EntryType);
-    ExportFunction(exports, "f" + std::to_string(i), kImportNames.size() + i);
-    const auto& body = functions[i].body;
-    code.U32(body.size());
-    code.data.insert(code.data.end(), body.begin(), body.end());
+    elements.U32(kImportNames.size() + i);
+    const uint32_t body_size = functions[i].Body(scratch).size();
+    code_size += U32Length(body_size) + body_size;
   }
+  module.data.clear();
+  module.data.reserve(prefix.data.size() + declarations.data.size() + elements.data.size() + code_size +
+                      3 + U32Length(declarations.data.size()) + U32Length(elements.data.size()) + U32Length(code_size));
+  module.Append(prefix);
   module.Section(3, declarations);
-  module.Section(7, exports);
-  module.Section(10, code);
-  return module;
+  module.Section(9, elements);
+  module.Byte(10);
+  module.U32(code_size);
+  module.U32(functions.size());
+  for (const auto& function : functions) {
+    const auto body = function.Body(scratch);
+    module.U32(body.size());
+    module.data.append_range(body);
+  }
 }
 
 void Compiler::EmitBlock(uint32_t block) {
@@ -3153,6 +3473,9 @@ std::optional<DexWasmFunction> Compiler::Compile() {
     locals.Byte(kI32);
   }
   body_.data.insert(body_.data.begin(), locals.data.begin(), locals.data.end());
+  for (auto& capture : captures_) {
+    if (capture.offset != kDexWasmNoPatch) capture.offset += locals.data.size();
+  }
 
   DexWasmRootMap roots;
   roots.points.reserve(std::ranges::count(emitted_spills_, true));
@@ -3166,7 +3489,7 @@ std::optional<DexWasmFunction> Compiler::Compile() {
     }
   }
   return DexWasmFunction{std::move(body_.data), std::move(handlers_), std::move(roots),
-                         fast_ ? kDexWasmFast : kDexWasmManaged, has_monitors_};
+                         fast_ ? kDexWasmFast : kDexWasmManaged, has_monitors_, std::move(captures_)};
 }
 
 void InitializeFastArguments(Value* slots, const Method& method, Object* receiver, std::span<const Value> args) {
@@ -3188,14 +3511,6 @@ void InitializeFastArguments(Value* slots, const Method& method, Object* receive
 
 std::optional<DexWasmFunction> CompileDexWasm(Runtime& runtime, Method& method) {
   return Compiler(runtime, method).Compile();
-}
-
-std::span<const uint32_t> DexWasmRootMap::At(uint32_t pc) const {
-  const auto point = std::ranges::lower_bound(points, pc, {}, &DexWasmSafepoint::pc);
-  assert(point != points.end() && point->pc == pc);
-  const auto next = point + 1;
-  const auto end = next == points.end() ? references.size() : next->first_reference;
-  return std::span(references).subspan(point->first_reference, end - point->first_reference);
 }
 
 void DexWasmFrame::ClearDeadReferences(std::span<Value> saved) const {
@@ -3293,6 +3608,9 @@ void Runtime::FlushDexWasm() {
       std::vector<PendingFunction> functions;
       const size_t batch = std::min(jit_pending.size(), kDexWasmBatchSize);
       functions.reserve(batch);
+      const auto persistence = static_cast<CacheMode>(DexWasmCacheMode());
+      const bool record = persistence != CacheMode::Disabled;
+      size_t scratch_used = 0;
       while (processed < batch) {
         if (DeferDexWasmFlush()) break;
         if (processed && std::isfinite(jit_compile_limit_ms) &&
@@ -3302,7 +3620,13 @@ void Runtime::FlushDexWasm() {
         ++tier1.attempts;
         auto& cache = *method->code_cache;
         if (!cache.sites_prepared) cache.PrepareSites();
-        if (auto code = CompileDexWasm(*this, *method)) {
+        auto restored = persistence == CacheMode::Restore ? HydrateDexWasm(*this, *method, scratch_used) : std::nullopt;
+        const auto restored_size = restored ? restored->body.size() : 0;
+        auto code = restored ? std::optional{DexWasmFunction{{}, std::move(restored->handlers),
+            std::move(restored->roots), restored->kind, restored->has_monitors, {}}}
+            : Compiler(*this, *method, record).Compile();
+        if (record && !restored) ++tier1.cache_misses;
+        if (code) {
           const auto registers = cache.code.RegistersSize();
           const size_t slots = registers + 2;
           if (code->kind == kDexWasmFast && jit_fast_slots.size() < slots) {
@@ -3318,7 +3642,7 @@ void Runtime::FlushDexWasm() {
               (method->IsStatic() || method->name != "execute" || method->signature != "(Ljava/lang/Runnable;)V");
           entry->handlers = std::move(code->handlers);
           entry->roots = std::move(code->roots);
-          functions.push_back({method, std::move(code->body), std::move(entry), code->kind});
+          functions.push_back({method, std::move(*code), std::move(entry), scratch_used - restored_size, restored_size});
         }
       }
       if (!functions.empty()) {
@@ -3326,22 +3650,55 @@ void Runtime::FlushDexWasm() {
           jit_frame_requested = 1;
           GrowDexWasmFrames();
         }
-        const auto module = MakeModule(functions, SharedDexMemory());
-        const uint32_t first_slot = tier1.compilations + 1;
-        if (InstallDexWasm(this, first_slot, functions.size(), module.data.data(), module.data.size())) {
+        const bool shared_memory = SharedDexMemory();
+        const auto scratch = std::span(jit_cache_scratch).first(scratch_used);
+        Bytes module{std::move(jit_install_bytes)};
+        const auto install = [&](std::span<PendingFunction> entries) {
+          MakeModule(module, entries, scratch, jit_next_slot, shared_memory);
+          if (!InstallDexWasm(this, jit_next_slot, entries.size(), module.data.data(), module.data.size())) return false;
           ++tier1.modules;
           tier1.compiled_bytes += module.data.size();
-          uint32_t slot = first_slot;
-          for (auto& function : functions) {
-            auto* method = function.method;
-            method->jit_entry = function.entry.get();
-            method->code_cache->jit_entry = std::move(function.entry);
-            method->jit_kind = function.kind;
-            method->stats.compiled_bytes = function.body.size();
-            method->jit_slot = slot++;
-            ++tier1.compilations;
+          for (auto& function : entries) {
+            auto& method = *function.method;
+            auto& code = function.code;
+            method.jit_entry = function.entry.get();
+            method.code_cache->jit_entry = std::move(function.entry);
+            method.jit_kind = code.kind;
+            method.stats.compiled_bytes = function.Body(scratch).size();
+            method.jit_slot = jit_next_slot++;
+            if (function.Restored()) ++tier1.cache_hits;
+            else ++tier1.compilations;
           }
+          if (record) {
+            for (auto& function : entries) {
+              if (function.Restored()) continue;
+              auto& code = function.code;
+              jit_cache_pending.push_back({function.method, code.has_monitors, std::move(code.body),
+                                          std::move(code.captures)});
+            }
+          }
+          return true;
+        };
+        if (!install(functions) && std::ranges::any_of(functions, &PendingFunction::Restored)) {
+          // A fresh method can invalidate a mixed module. Install the fresh
+          // and restored bodies separately before discarding a cache record.
+          const auto fresh = std::ranges::partition(functions, &PendingFunction::Restored);
+          const auto restored = std::span(functions.begin(), fresh.begin());
+          const auto discard_rejected = [&](auto&& self, std::span<PendingFunction> rejected) -> void {
+            if (rejected.size() == 1) {
+              auto& method = *rejected.front().method;
+              method.jit_attempted = false;
+              const auto& dex = method.owner->dex->GetHeader();
+              DiscardDexWasmCache(this, dex.signature_.data(), dex.checksum_, dex.file_size_, method.index);
+              return;
+            }
+            const auto halves = {rejected.first(rejected.size() / 2), rejected.subspan(rejected.size() / 2)};
+            for (const auto half : halves) if (!install(half)) self(self, half);
+          };
+          if (!fresh.empty()) install(fresh);
+          if (fresh.empty() || !install(restored)) discard_rejected(discard_rejected, restored);
         }
+        jit_install_bytes = std::move(module.data);
       }
     }
   } catch (const std::bad_alloc&) {
@@ -3350,6 +3707,31 @@ void Runtime::FlushDexWasm() {
   jit_pending.erase(jit_pending.begin(), jit_pending.begin() + processed);
   tier1.compile_ms += elapsed();
 }
+
+void Runtime::FlushDexWasmCache() {
+  size_t saved = 0;
+  try {
+    std::vector<DexWasmBinding> bindings;
+    for (const auto& [method, has_monitors, body, captures] : jit_cache_pending) {
+      bindings.clear();
+      bindings.reserve(captures.size());
+      for (const auto& capture : captures)
+        bindings.push_back({capture.offset, capture.kind, capture.pc, capture.argument, CaptureIdentity(capture)});
+      const auto& entry = *method->jit_entry;
+      const auto bytes = EncodeDexWasmCacheRecord(method->jit_kind, has_monitors, body, bindings,
+                                                 entry.handlers, entry.roots);
+      const auto& dex = method->owner->dex->GetHeader();
+      if (!SaveDexWasmCache(this, dex.signature_.data(), dex.checksum_, dex.file_size_, method->index,
+                           bytes.data(), bytes.size())) break;
+      ++saved;
+    }
+  } catch (const std::bad_alloc&) {
+    // Unwritten records can be retried at the next flush.
+  }
+  jit_cache_pending.erase(jit_cache_pending.begin(), jit_cache_pending.begin() + saved);
+}
+
+extern "C" const char* wa_art_jit_cache_abi() { return WA_DEX_WASM_CACHE_ABI; }
 
 Value Runtime::ResumeDexWasmFast(Method& method, uint32_t pc, bool checkpoint) {
   ShadowFrame frame(*this, method.jit_entry->registers, *method.owner);

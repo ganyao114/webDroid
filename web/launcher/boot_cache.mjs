@@ -2,6 +2,7 @@ import { AppDataCache } from './app_data.mjs';
 
 export const CACHE_SCHEMA_VERSION = 1;
 export const JIT_FORMAT_VERSION = 2;
+export const JAVA_JIT_FORMAT_VERSION = 2;
 
 const sampleBytes = 4096;
 const encoder = new TextEncoder();
@@ -20,6 +21,11 @@ const dexUseOffset = 80;
 const dexEntryBytes = 12;
 const dexWriteBytes = 2 * miB;
 const dexClassDirectory = 'wa-dex-classes-v1';
+
+async function sha256(bytes) {
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export async function deriveApkKey(packageName, source) {
   const inMemory = source instanceof Uint8Array;
@@ -41,8 +47,7 @@ export async function deriveApkKey(packageName, source) {
       read(sample.subarray(start, start + sampleBytes), offset);
     }
   }
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', sample);
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  return sha256(sample);
 }
 
 function jitKey(pc, hash) {
@@ -204,6 +209,140 @@ class JitCache {
     this.#closed = true;
     this.#pending.clear();
     this.#entries.clear();
+  }
+}
+
+async function javaApkKey(packageName, apkKey, source) {
+  const apk = await (typeof source === 'function' ? source() : source);
+  // Foreground launches stage a new OPFS file each time. Use the ZIP index
+  // (including the CRC and size of every DEX), which survives restaging.
+  const identity = typeof apk?.read === 'function' || Number.isSafeInteger(apk?.lastModified)
+    ? [await apkKey, await javaZipIndexDigest(apk)]
+    : [await sha256(apk instanceof Blob ? await apk.arrayBuffer() : apk)];
+  return JSON.stringify(['java-jit', JAVA_JIT_FORMAT_VERSION, packageName, ...identity]);
+}
+
+async function javaZipIndexDigest(apk) {
+  const read = async (start, end) => {
+    if (apk instanceof Blob) return apk.slice(start, end).arrayBuffer();
+    const bytes = new Uint8Array(end - start);
+    if (apk.read(bytes, start) !== bytes.length) throw new Error('Incomplete APK ZIP index');
+    return bytes.buffer;
+  };
+  const endBytes = 22;
+  const locatorBytes = 20;
+  const tailStart = Math.max(0, apk.size - endBytes - 0xffff - locatorBytes);
+  const tail = new DataView(await read(tailStart, apk.size));
+  for (let end = tail.byteLength - endBytes; end >= 0; --end) {
+    if (tail.getUint32(end, true) !== 0x06054b50 ||
+        tail.getUint16(end + 20, true) !== tail.byteLength - end - endBytes) continue;
+    let size = tail.getUint32(end + 12, true), start = tail.getUint32(end + 16, true);
+    if (size === 0xffffffff || start === 0xffffffff) {
+      const locator = end - locatorBytes;
+      if (locator < 0 || tail.getUint32(locator, true) !== 0x07064b50) break;
+      const zip64Offset = Number(tail.getBigUint64(locator + 8, true));
+      if (!Number.isSafeInteger(zip64Offset) || zip64Offset + 56 > tailStart + locator) break;
+      const zip64 = new DataView(await read(zip64Offset, zip64Offset + 56));
+      if (zip64.getUint32(0, true) !== 0x06064b50) break;
+      size = Number(zip64.getBigUint64(40, true));
+      start = Number(zip64.getBigUint64(48, true));
+    }
+    if (!Number.isSafeInteger(start + size) || start + size > tailStart + end) break;
+    return sha256(start >= tailStart ? new Uint8Array(tail.buffer, start - tailStart, size)
+      : await read(start, start + size));
+  }
+  // The method key still covers the DEX when a usable ZIP index is absent.
+  return sha256(tail.buffer);
+}
+
+function mergeJavaMethods(destination, source) {
+  for (const [dex, methods] of source) {
+    let target = destination.get(dex);
+    if (!(target instanceof Map)) destination.set(dex, target = new Map());
+    for (const [method, bytes] of methods) target.set(method, bytes);
+  }
+}
+
+class JavaJitCache {
+  #entries = new Map();
+  #pending = new Map();
+  #context;
+  #hasRecord = false;
+  #flush;
+  #closed = false;
+
+  constructor(database, key, { abi, classpath = [] }, stats) {
+    this.database = database;
+    this.key = key;
+    this.stats = stats;
+    this.context = () => this.#context ??= Promise.resolve().then(() => Promise.all([
+      typeof abi === 'function' ? abi() : abi, ...classpath.map(sha256),
+    ])).then(([runtime, ...dex]) => runtime && JSON.stringify([runtime, ...dex])).catch(() => null);
+    this.preloaded = accessJitRecord(database, key).catch(() => null);
+    this.ready = this.#load();
+  }
+
+  async #load() {
+    const record = await this.preloaded;
+    if (this.#closed || record?.version !== JAVA_JIT_FORMAT_VERSION || !(record.dexes instanceof Map)) return;
+    this.#hasRecord = true;
+    const context = await this.context();
+    if (this.#closed || !context || record.context !== context) return;
+    // IndexedDB restores the method maps. Inspect a method's binary record
+    // only when the compiler requests it.
+    this.#entries = record.dexes;
+    this.stats.javaTier1CacheLoaded = [...this.#entries.values()].reduce((count, methods) =>
+      count + (methods instanceof Map ? methods.size : 0), 0);
+  }
+
+  hydrate(module) {
+    module.waJavaJitCache = this;
+    if (this.#hasRecord) return this.ready;
+  }
+
+  get loaded() { return this.stats.javaTier1CacheLoaded !== 0; }
+  get(dex, method) { return this.#entries.get(dex)?.get(method); }
+  discard(dex, method) { this.#entries.get(dex)?.delete(method); }
+
+  put(dex, method, bytes) {
+    if (this.#closed) return;
+    let methods = this.#pending.get(dex);
+    if (!methods) this.#pending.set(dex, methods = new Map());
+    methods.set(method, bytes);
+  }
+
+  flush() {
+    if (this.#closed || !this.#pending.size) return this.#flush;
+    return this.#flush ??= this.#save().finally(() => { this.#flush = undefined; });
+  }
+
+  async #save() {
+    const context = await this.context();
+    if (!context) return;
+    while (!this.#closed && this.#pending.size) {
+      const pending = this.#pending;
+      this.#pending = new Map();
+      try {
+        await accessJitRecord(this.database, this.key, old => {
+          const dexes = old?.version === JAVA_JIT_FORMAT_VERSION && old.context === context && old.dexes instanceof Map
+            ? old.dexes : new Map();
+          mergeJavaMethods(dexes, pending);
+          return { version: JAVA_JIT_FORMAT_VERSION, context, dexes };
+        });
+      } catch {
+        if (!this.#closed) {
+          mergeJavaMethods(pending, this.#pending);
+          this.#pending = pending;
+        }
+        return;
+      }
+    }
+  }
+
+  close() {
+    this.#closed = true;
+    this.#entries.clear();
+    this.#pending.clear();
   }
 }
 
@@ -540,6 +679,12 @@ export function createBootCache(packageName, source, options = {}) {
     ? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
     : null;
   const jit = indexedDB ? new JitCache(indexedDB, key, stats) : undefined;
+  let javaJit;
+  if (indexedDB && options.javaJit) {
+    stats.javaTier1CacheLoaded = 0;
+    const scope = javaApkKey(packageName, key, options.javaJit.apk ?? source).catch(() => null);
+    javaJit = new JavaJitCache(indexedDB, scope, options.javaJit, stats);
+  }
   const dex = dexStorage ? new DexCache(dexStorage, locks, key, stats) : undefined;
   const dexClasses = dexStorage ? new DexClassCache(dexStorage, locks, key) : undefined;
   if (options.appData) Object.assign(stats, {
@@ -547,38 +692,54 @@ export function createBootCache(packageName, source, options = {}) {
   });
   const appData = options.appData && storage?.getDirectory ? new AppDataCache(storage, locks, packageName, stats) : undefined;
   const storageEstimate = appData && storage.estimate?.().catch(() => undefined);
-  const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready]).then(() => {
+  const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready, javaJit?.preloaded]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
-  const flushBoot = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush()]);
+  const flushJavaJit = module => {
+    if (!javaJit) return;
+    module._wa_system_app_flush_java_jit_cache?.();
+    return javaJit.flush();
+  };
+  const flushBoot = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush(),
+    flushJavaJit(module)]);
   const flush = (module, options) => Promise.all([flushBoot(module), appData?.flush(module, options)]);
-  let scheduled = false, stopped = false, timer, appDataTimer, savingAppData = false;
+  let scheduled = false, stopped = false, timer, javaFlushTimer, appDataTimer, savingAppData = false;
   let lastAppDataFlush = -Infinity, lastBulkFlush = -Infinity;
+  let lastJavaFlush = -Infinity;
   function stopScheduling() {
     stopped = true;
     clearTimeout(timer);
+    clearTimeout(javaFlushTimer);
     clearInterval(appDataTimer);
   }
   function closeBootArtifacts() {
     jit?.close();
+    javaJit?.close();
     dex?.close();
     dexClasses?.close();
   }
-  return { jit, dex, dexClasses, stats, ready, flush,
+  return { jit, javaJit, dex, dexClasses, stats, ready, flush, flushBoot, flushJavaJit,
     flushAppData: (module, options) => appData?.flush(module, options),
-    async hydrate(module) {
-      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate]);
+    async hydrate(module, preload) {
+      const javaReady = preload ? preload.then(() => javaJit?.hydrate(module)) : javaJit?.hydrate(module);
+      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate, javaReady]);
       module.waStorageEstimate = estimate;
     },
     scheduleFlush(module, isPlaying) {
       if (stopped) return;
-      if (!scheduled && (jit || dex || dexClasses)) {
+      if (!scheduled && (jit || javaJit || dex || dexClasses)) {
         scheduled = true;
+        lastJavaFlush = performance.now();
         timer = setTimeout(() => void flushBoot(module), 0);
       } else if (dex?.readyToFlush) {
         // Lazy DEX resolution can finish long after the first frame. Commit
         // the verified shards while the tab is open so reload can reuse them.
         void dex.flush(() => module.HEAPU8);
+      }
+      if (javaJit && !isPlaying?.() && performance.now() - lastJavaFlush >= 60_000) {
+        lastJavaFlush = performance.now();
+        clearTimeout(javaFlushTimer);
+        javaFlushTimer = setTimeout(() => void flushJavaJit(module), 0);
       }
       if (appData && appDataTimer === undefined) appDataTimer = setInterval(async () => {
         // Each commit replaces the archive. Batch ordinary app files across

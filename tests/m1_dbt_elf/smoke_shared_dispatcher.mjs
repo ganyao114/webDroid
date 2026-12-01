@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 import { launchChrome } from '../../tools/chrome_harness/cdp_client.mjs';
+import { calibrateHost, scaleTimeoutBudget, summarizeWorkerBalance } from '../../tools/chrome_harness/perf_standard.mjs';
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 
 const [runtime, arm32, arm64, mode] = process.argv.slice(2);
@@ -84,8 +85,9 @@ if (!mode) {
     });
     await cdp.send('Target.setAutoAttach', attach, sessionId);
     await cdp.send('Page.enable', {}, sessionId);
+    const hostContention = calibrateHost();
     await cdp.send('Page.navigate', { url: server.origin }, sessionId);
-    const report = await cdp.waitFor(sessionId, 'globalThis.result', 60_000);
+    const report = await cdp.waitFor(sessionId, 'globalThis.result', scaleTimeoutBudget(60_000, hostContention.hostScale));
     const pools = report.logs.filter(line => line.startsWith('pool ')).map(line => {
       const [, count, elapsed, telemetry] = line.match(/^pool (\d+) ([\d.]+) (.+)$/);
       return { count: Number(count), elapsedMs: Number(elapsed), ...JSON.parse(telemetry) };
@@ -97,6 +99,7 @@ if (!mode) {
     const residencyLog = report.logs.find(line => line.startsWith('residency '));
     const residency = residencyLog && JSON.parse(residencyLog.slice('residency '.length));
     const speedup = pools.length === 2 ? pools[0].elapsedMs / pools[1].elapsedMs : undefined;
+    const workerBalance = pools[1] ? summarizeWorkerBalance(pools[1].workers) : undefined;
     if (relay) {
       relay.foregroundHandoffs = Object.entries(relay.handoffs)
         .reduce((total, [symbol, count]) => total + count - (pools[1].handoffs[symbol] ?? 0), 0);
@@ -107,7 +110,9 @@ if (!mode) {
       if (nativePool) {
         assert.deepEqual(exceptions, []);
         assert.equal(pools[1].peakExecuting, 4);
-        assert.equal(pools[1].workers.filter(worker => worker.instructions > 0).length, 4);
+        assert.equal(workerBalance?.activeWorkers, 4);
+        assert(workerBalance.minToMaxBalance >= 0.5,
+          `Worker instruction balance was ${(workerBalance.minToMaxBalance * 100).toFixed(1)}%`);
         assert.deepEqual(relay.handoffs, pools[1].handoffs, 'The 12-thread relay should make zero foreground handoffs');
         const callback = 'callback:wa_test_pool_callback';
         assert.deepEqual(nested?.handoffs, { ...relay.handoffs, [callback]: relay.handoffs[callback] + 1 },
@@ -119,8 +124,8 @@ if (!mode) {
     } catch (error) {
       failure = error;
     }
-    console.log(JSON.stringify({ chrome: product, ...report, ok: !failure, error: failure?.message,
-      exceptions, pools, speedup, relay, nested, residency }, null, 2));
+    console.log(JSON.stringify({ chrome: product, hostContention, ...report, ok: !failure, error: failure?.message,
+      exceptions, pools, workerBalance, speedup, relay, nested, residency }, null, 2));
     if (failure) throw failure;
   } finally {
     try {

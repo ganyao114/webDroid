@@ -241,6 +241,7 @@ try {
     assert.equal(state.activity, activity);
     assert.equal(state.package, 'com.tencent.mm');
     assert(state.booted && state.presentedFrames >= 3);
+    assert.equal(state.compositorWorker, true);
     assert.equal(state.backend, 'webgpu');
     assert.equal(state.dexFiles, 18);
     assert.equal(state.dexClasses, 255_001);

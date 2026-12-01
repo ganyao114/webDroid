@@ -173,6 +173,10 @@ struct GcStats {
   size_t collections = 0;
   size_t live = 0;
   size_t reclaimed = 0;
+  size_t minor_count = 0;
+  size_t major_count = 0;
+  double pause_p95_ms = 0;
+  double pause_max_ms = 0;
 };
 
 struct MethodStats {
@@ -190,6 +194,10 @@ struct Tier1Stats {
   size_t modules = 0;
   size_t compiled_bytes = 0;
   double compile_ms = 0;
+#ifdef __EMSCRIPTEN__
+  uint64_t cache_hits = 0;
+  uint64_t cache_misses = 0;
+#endif
 };
 
 // A Java exception is pending in the VM when this is propagated to the host.
@@ -239,6 +247,7 @@ class Vm {
   Tier1Stats GetTier1Stats() const;
 #ifdef __EMSCRIPTEN__
   void SetDexWasmCompileBudget(std::optional<std::chrono::microseconds> budget);
+  void FlushDexWasmCache();
   void SetWaitingWorkerFramePump(std::function<bool()> pending, std::function<void()> draw);
 #endif
   std::string DexLocation(std::string_view descriptor) const;
@@ -303,6 +312,8 @@ class Vm {
   bool HasClass(std::string_view descriptor) const;
   // Defers allocation-triggered collections. Explicit Collect() remains available.
   void SetGcPaused(bool paused);
+  // Gives a large heap more allocation headroom during latency-sensitive work.
+  void SetGcLatencySensitive(bool active);
   // Switches resolution caches off or on for the same loaded methods.
   // Disabling caches also pauses the direct DEX Wasm JIT, which uses resolved sites.
   void SetInlineCachesEnabled(bool enabled);

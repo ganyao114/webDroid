@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 _Static_assert(sizeof(float) == 4, "ABI float");
 _Static_assert(sizeof(wa_sf_layer_desc_t) == 88, "layer descriptor ABI");
 _Static_assert(offsetof(wa_sf_layer_desc_t, flags) == 76, "layer flags ABI");
@@ -26,7 +30,9 @@ void wa_sf_destroy(wa_sf_t *sf) {
             free(sf->lists[i][1]);
         }
         for (uint32_t i = 0; i < WA_BITMAP_SLOTS; ++i)
-            free(sf->bitmaps.entries[i]);
+            free(sf->bitmaps.entries[i].view);
+        free(sf->bitmaps.retired);
+        free(sf->browser_frame);
         free(sf->codec_requests);
         wa_canvas_close_fonts(sf);
         free(sf);
@@ -183,6 +189,16 @@ void wa_sf_retain_identical_frames(wa_sf_t *sf) {
     if (sf) wa_atomic_store(&sf->retain_identical_frames, 1);
 }
 
+static wa_frame_storage_t *frame_storage(wa_sf_t *sf, uint32_t index) {
+    return index < 2 ? &sf->frames[index] : sf->browser_frame;
+}
+
+static int frame_write_lock(wa_sf_t *sf, uint32_t index) {
+    uint32_t unlocked = 0;
+    return __atomic_compare_exchange_n(&sf->frame_locks[index], &unlocked, WA_EXCLUSIVE, 0,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
 int32_t wa_sf_commit(wa_sf_t *sf) {
     if (!sf || !sf->in_transaction)
         return WA_SF_STATE;
@@ -202,17 +218,20 @@ int32_t wa_sf_commit(wa_sf_t *sf) {
     // A redraw can reproduce the same display list while an independent video
     // or bitmap resource advances. Keep the snapshot and its sequence in that case.
     if (published != UINT32_MAX && wa_atomic_load(&sf->retain_identical_frames) &&
-        scene_unchanged(sf, &sf->frames[published], order, (uint32_t)count)) {
+        scene_unchanged(sf, frame_storage(sf, published), order, (uint32_t)count)) {
         sf->in_transaction = 0;
         return WA_SF_OK;
     }
-    uint32_t index = published == UINT32_MAX ? 0 : published ^ 1u;
-    uint32_t unlocked = 0;
-    if (!__atomic_compare_exchange_n(&sf->frame_locks[index], &unlocked, WA_EXCLUSIVE, 0,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    // One slot is published and the browser may still be copying an older
+    // one. A third slot lets the producer publish without waiting for it.
+    const uint32_t slots = sf->browser_frame ? 3 : 2;
+    uint32_t index = 0;
+    while (index < slots && (index == published || !frame_write_lock(sf, index)))
+        ++index;
+    if (index == slots)
         return WA_SF_BUSY;
 
-    wa_frame_storage_t *storage = &sf->frames[index];
+    wa_frame_storage_t *storage = frame_storage(sf, index);
     uint32_t offset = offsetof(wa_frame_storage_t, data);
     uint32_t used = 0;
     for (int i = 0; i < count; ++i) {
@@ -257,18 +276,22 @@ const wa_sf_frame_packet_t *wa_sf_frame_acquire(wa_sf_t *sf) {
         if (!read_lock(&sf->frame_locks[index]))
             continue;
         if (index == wa_atomic_load(&sf->published))
-            return &sf->frames[index].header;
+            return &frame_storage(sf, index)->header;
         __atomic_fetch_sub(&sf->frame_locks[index], 1, __ATOMIC_RELEASE);
     }
     return NULL;
 }
 
 void wa_sf_frame_release(wa_sf_t *sf, const wa_sf_frame_packet_t *frame) {
-    if (!sf)
+    if (!sf || !frame)
         return;
-    for (uint32_t i = 0; i < 2; ++i)
-        if (frame == &sf->frames[i].header)
+    for (uint32_t i = 0; i < 3; ++i) {
+        const wa_frame_storage_t *storage = frame_storage(sf, i);
+        if (storage && frame == &storage->header) {
             __atomic_fetch_sub(&sf->frame_locks[i], 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 }
 
 const wa_sf_frame_layer_t *wa_sf_frame_layers(const wa_sf_frame_packet_t *frame) {
@@ -278,6 +301,34 @@ const wa_sf_frame_layer_t *wa_sf_frame_layers(const wa_sf_frame_packet_t *frame)
 const uint8_t *wa_sf_frame_list(const wa_sf_frame_packet_t *frame, const wa_sf_frame_layer_t *layer) {
     return frame && layer && layer->list_size ? (const uint8_t *)frame + layer->list_offset : NULL;
 }
+
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE
+#endif
+int32_t wa_sf_browser_scene(wa_sf_t *sf, wa_sf_browser_scene_t *out) {
+    if (!sf || !out)
+        return WA_SF_INVALID;
+    if (!sf->browser_frame) {
+        sf->browser_frame = malloc(sizeof(*sf->browser_frame));
+        if (!sf->browser_frame)
+            return WA_SF_NOMEM;
+    }
+    *out = (wa_sf_browser_scene_t){
+        &sf->published, sf->frame_locks,
+        {&sf->frames[0].header, &sf->frames[1].header, &sf->browser_frame->header},
+        &sf->bitmaps.browser_reader, &sf->bitmaps.generation, sf->bitmaps.entries, WA_BITMAP_SLOTS,
+        &sf->codec_requests, &sf->codec_events, &sf->codec_signal, &sf->input, &sf->vsync,
+        &sf->fonts, &sf->advances,
+    };
+    wa_atomic_store(&sf->browser_reader, 1);
+    wa_sf_retain_identical_frames(sf);
+    return WA_SF_OK;
+}
+
+#ifdef __EMSCRIPTEN__
+_Static_assert(sizeof(wa_sf_browser_scene_t) == 16 * sizeof(uint32_t), "browser scene layout");
+_Static_assert(sizeof(wa_bitmap_slot_t) == 8 && offsetof(wa_bitmap_slot_t, view) == 4, "browser bitmap layout");
+#endif
 
 wa_bitmap_store_t *wa_sf_bitmaps(wa_sf_t *sf) {
     return sf ? &sf->bitmaps : NULL;
@@ -289,7 +340,7 @@ uint32_t wa_bitmap_generation(const wa_bitmap_store_t *store) {
 
 static int bitmap_index(const wa_bitmap_store_t *store, uint32_t id) {
     for (uint32_t i = 0; i < WA_BITMAP_SLOTS; ++i)
-        if ((!store->entries[i] && !id) || (store->entries[i] && store->entries[i]->bitmap_id == id))
+        if (store->entries[i].id == id)
             return (int)i;
     return -1;
 }
@@ -298,6 +349,20 @@ static int bitmap_lock(wa_bitmap_store_t *store) {
     uint32_t unlocked = 0;
     return __atomic_compare_exchange_n(&store->lock, &unlocked, WA_EXCLUSIVE, 0,
                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void bitmap_retire(wa_bitmap_store_t *store, wa_bitmap_view_t *view) {
+    // The browser pins one immutable view, then checks that it is still in
+    // the slot before copying. Unlink first, then test the pin before freeing.
+    const wa_bitmap_view_t *reader = __atomic_load_n(&store->browser_reader, __ATOMIC_SEQ_CST);
+    if (store->retired && store->retired != reader) {
+        free(store->retired);
+        store->retired = NULL;
+    }
+    if (view && view == reader)
+        store->retired = view;
+    else
+        free(view);
 }
 
 static int bitmap_equal(const wa_bitmap_view_t *view, uint32_t width, uint32_t height,
@@ -326,7 +391,7 @@ int32_t wa_bitmap_put(wa_bitmap_store_t *store, uint32_t id, uint32_t width, uin
     if (slot < 0) {
         result = WA_SF_FULL;
     } else {
-        wa_bitmap_view_t *old = store->entries[slot];
+        wa_bitmap_view_t *old = store->entries[slot].view;
         uint32_t used = store->bytes - (old ? old->byte_size : 0);
         uint32_t size = width * height * 4;
         if (size > WA_BITMAP_BUDGET - used) {
@@ -342,10 +407,11 @@ int32_t wa_bitmap_put(wa_bitmap_store_t *store, uint32_t id, uint32_t width, uin
                 const uint8_t *src = rgba;
                 for (uint32_t y = 0; y < height; ++y)
                     memcpy(dst + (size_t)y * view->stride, src + (size_t)y * stride, view->stride);
-                store->entries[slot] = view;
+                __atomic_store_n(&store->entries[slot].view, view, __ATOMIC_SEQ_CST);
+                wa_atomic_store(&store->entries[slot].id, id);
                 store->bytes = used + size;
                 wa_atomic_store(&store->generation, generation);
-                free(old);
+                bitmap_retire(store, old);
             }
         }
     }
@@ -360,10 +426,12 @@ int32_t wa_bitmap_remove(wa_bitmap_store_t *store, uint32_t id) {
         return WA_SF_BUSY;
     int slot = bitmap_index(store, id);
     if (slot >= 0) {
-        store->bytes -= store->entries[slot]->byte_size;
-        free(store->entries[slot]);
-        store->entries[slot] = NULL;
+        wa_bitmap_view_t *old = store->entries[slot].view;
+        store->bytes -= old->byte_size;
+        wa_atomic_store(&store->entries[slot].id, 0);
+        __atomic_store_n(&store->entries[slot].view, NULL, __ATOMIC_SEQ_CST);
         wa_atomic_store(&store->generation, wa_next_generation(wa_bitmap_generation(store)));
+        bitmap_retire(store, old);
     }
     wa_atomic_store(&store->lock, 0);
     return WA_SF_OK;
@@ -374,7 +442,7 @@ const wa_bitmap_view_t *wa_bitmap_acquire(wa_bitmap_store_t *store, uint32_t id)
         return NULL;
     int slot = bitmap_index(store, id);
     if (slot >= 0)
-        return store->entries[slot];
+        return store->entries[slot].view;
     __atomic_fetch_sub(&store->lock, 1, __ATOMIC_RELEASE);
     return NULL;
 }

@@ -11,9 +11,12 @@ import { cubeName, fallbackDexName, frameworkDexName, launcherName, loadAndroidS
   systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
 import { LauncherHost } from '../../web/launcher/launcher_host.mjs';
 import { mountLauncherPlayground } from '../../web/shell/launcher_playground.mjs';
-import { Action, Input, INPUT_CAPACITY, INPUT_SIZE, Memory } from '../../web/surfaceflinger/abi.mjs';
+import { Action, encoder, Flag, HEADER_SIZE, Input, INPUT_CAPACITY, INPUT_SIZE, LAYER_SIZE, Memory, Op,
+  PAYLOAD_OFFSET, Surface } from '../../web/surfaceflinger/abi.mjs';
 import { canvasFont, loadAospRoboto } from '../../web/surfaceflinger/atlas_cache.mjs';
+import { DisplayListRenderer } from '../../web/surfaceflinger/display_list.mjs';
 import { AndroidInputWriter } from '../../web/surfaceflinger/input_ime.mjs';
+import { sharedSurfaceFlingerReader } from '../../web/surfaceflinger/shared_scene.mjs';
 import { createMilestones, runLauncher3E2E } from './launcher3_e2e.mjs';
 import { documentFrom, fire, installBrowser, pointer } from './mock_browser.mjs';
 import { launchers, mockLauncherWasm } from './mock_launcher_wasm.mjs';
@@ -142,7 +145,7 @@ test('stages actual browser module paths and resolves APK/DEX artifacts from the
   }
 });
 
-test('preserves launcher ABI timing, launch buffer ownership, and queued Back presses', () => {
+test('preserves launcher timing, shared scene snapshots and queued Back presses', () => {
   const fake = mockLauncherWasm();
   assert.throws(() => new LauncherAbi({ ...fake.module, _wa_system_launcher_create: undefined }),
     /missing _wa_system_launcher_create/);
@@ -154,6 +157,12 @@ test('preserves launcher ABI timing, launch buffer ownership, and queued Back pr
     assert.equal(abi.state().booted, false);
     assert.equal(abi.state().systemUiMounted, false);
     assert.equal(abi.consumeLaunch(), null);
+    const tick = fake.module._wa_system_launcher_tick;
+    fake.module._wa_system_launcher_tick = () => -16;
+    assert.equal(abi.tick(16), false, 'Retry a frame borrowed by the compositor');
+    fake.module._wa_system_launcher_tick = () => 0;
+    assert.equal(abi.tick(32), true);
+    fake.module._wa_system_launcher_tick = tick;
     assert.throws(() => abi.installApk('坏.apk', Uint8Array.of(99, 1)), /-22.*无效 APK/);
     assert.throws(() => abi.installApk('bad\0.apk', Uint8Array.of(5, 250)), /Invalid launcher C string/);
     assert.equal(fake.allocations.size, 1);
@@ -179,7 +188,70 @@ test('preserves launcher ABI timing, launch buffer ownership, and queued Back pr
     const entry = ring.offset(slot);
     assert.deepEqual([memory.u32(entry), memory.u32(entry + 4), memory.u32(entry + 12)], [Input.KEY, action, 4]);
   }
+
+  verifySharedPresentation();
 });
+
+function verifySharedPresentation() {
+  const memory = new SharedArrayBuffer(32768);
+  const scene = { memory, published: 0, frameLocks: 4, frame0: 1024, frame1: 16384, frame2: 24576,
+    bitmapReader: 16, bitmapGeneration: 20, bitmapEntries: 24, bitmapSlots: 1 };
+  const words = new Uint32Array(memory), bytes = new Uint8Array(memory), view = new DataView(memory);
+  const { module, readFrame } = sharedSurfaceFlingerReader(scene);
+  function publish(pointer, sequence, modal) {
+    let offset = PAYLOAD_OFFSET;
+    const labels = modal ? ['@author', '检测到更新', '以后再说'] : ['@author'];
+    for (const [i, text] of labels.entries()) {
+      const layer = pointer + HEADER_SIZE + i * LAYER_SIZE, record = pointer + offset;
+      const label = encoder.encode(text), size = (44 + label.length + 3) & ~3;
+      const layerWords = new Uint32Array(memory, layer, LAYER_SIZE / 4);
+      const geometry = new Float32Array(memory, layer, LAYER_SIZE / 4);
+      layerWords[0] = i + 1;
+      geometry[5] = geometry[6] = 100;
+      geometry[9] = geometry[10] = geometry[12] = 1;
+      layerWords.set([Flag.VISIBLE | (i ? Flag.INPUT_MODAL : 0), Surface.DISPLAY_LIST, 0, offset, size], 19);
+      view.setUint16(record, Op.TEXT, true);
+      view.setUint16(record + 2, size, true);
+      words.set([44, label.length], record / 4 + 1);
+      // The modal's right-aligned anchor lies outside the viewport, but its glyphs are visible.
+      view.setFloat32(record + 12, i ? 108 : 5, true);
+      view.setFloat32(record + 16, 25 + i * 20, true);
+      view.setFloat32(record + 24, 16, true);
+      words.set([400, i ? 2 : 0, 0xff000000], record / 4 + 7);
+      bytes.set(label, record + 44);
+      offset += size;
+    }
+    words.set([0x31464157, 1, offset, sequence, labels.length, HEADER_SIZE, PAYLOAD_OFFSET,
+      offset - PAYLOAD_OFFSET, 100, 100, 160, 0], pointer / 4);
+  }
+
+  publish(scene.frame0, 1, true);
+  const packet = readFrame();
+  assert.equal(words[1], 0, 'A frame passed to the renderer must already be released');
+  bytes.fill(0, scene.frame0, scene.frame1);
+  Atomics.store(words, 2, 0x80000000);
+  Atomics.store(words, 0, 1);
+  assert.equal(readFrame().sequence, 1, 'A racing publication must retain the local frame');
+
+  const browser = installBrowser(documentFrom(e2eHtml));
+  try {
+    const renderer = new DisplayListRenderer(new Memory(module), 0, {
+      maxTextureSize: 4096, texture: (width, height) => ({ width, height }), uploadSource() {}, destroyTexture() {},
+    }, { reportLabels: true });
+    renderer.buildFrame(packet, 1);
+    assert.equal(renderer.inputModal, true);
+    assert.deepEqual(renderer.labels.map(label => label.text), ['@author', '检测到更新', '以后再说']);
+    assert(renderer.labels.every(({ x, y }) => x > 0 && x < 100 && y > 0 && y < 100));
+    publish(scene.frame2, 2, false);
+    Atomics.store(words, 0, 2);
+    renderer.buildFrame(readFrame(), 1);
+    assert.equal(renderer.inputModal, false);
+    assert.deepEqual(renderer.labels.map(label => label.text), ['@author']);
+    renderer.dispose();
+  } finally {
+    browser.close();
+  }
+}
 
 test('only the matching CDP ID releases a screenshot milestone', async () => {
   const channel = createMilestones();

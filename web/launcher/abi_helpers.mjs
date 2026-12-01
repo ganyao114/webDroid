@@ -1,6 +1,7 @@
 import { encoder, Memory } from '../surfaceflinger/abi.mjs';
 
 const textCapacity = 64 * 1024;
+const busy = -16;
 const launcherExports = [
   'create', 'destroy', 'sf_ctx', 'load_framework_dex', 'load_framework_fallback_dex', 'set_framework_res_apk', 'install_apk',
   'load_systemui_apk', 'stage_apk', 'boot_staged_apk', 'tick', 'resize', 'pause', 'resume', 'send_home', 'send_back',
@@ -17,6 +18,11 @@ export const frameTimeNs = timestamp => BigInt(Math.max(0, Math.round(timestamp 
 
 export const largeApkThreshold = 64 * 1024 * 1024;
 export const apkReadChunkBytes = 256 * 1024;
+
+export function javaJitCacheAbi(module) {
+  const pointer = module._wa_art_jit_cache_abi?.() >>> 0;
+  if (pointer) return new Memory(module).utf8(pointer, 64);
+}
 
 let apkFileSequence = 0;
 
@@ -240,7 +246,12 @@ export class LauncherAbi {
     this.#apk('stage_apk', name, bytes);
     this.#check('boot_staged_apk', this.#call('boot_staged_apk'));
   }
-  tick(timestamp) { this.#check('tick', this.#call('tick', frameTimeNs(timestamp))); }
+  tick(timestamp) {
+    const status = this.#call('tick', frameTimeNs(timestamp));
+    if (status === busy) return false;
+    this.#check('tick', status);
+    return true;
+  }
   resize({ width, height, densityDpi }) {
     this.#check('resize', this.#call('resize', width, height, densityDpi));
   }

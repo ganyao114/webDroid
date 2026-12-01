@@ -157,4 +157,8 @@ if(EMSCRIPTEN AND TARGET aosp17_upstream_framework)
     add_test(NAME test_dex_wasm_jit COMMAND "${WA_NODE_EXECUTABLE}" "$<TARGET_FILE:test_dex_wasm_jit>"
         "${jit_framework}" "${jit_fallback}" "${jit_peer}" "${jit_probe}")
     set_tests_properties(test_dex_wasm_jit PROPERTIES TIMEOUT 60)
+elseif(NOT EMSCRIPTEN)
+    add_executable(test_dex_wasm_cache test_dex_wasm_cache.cpp)
+    target_link_libraries(test_dex_wasm_cache PRIVATE aosp17_art_interp)
+    add_test(NAME test_dex_wasm_cache COMMAND test_dex_wasm_cache)
 endif()

@@ -1,7 +1,10 @@
-import { Action, Input } from '../surfaceflinger/abi.mjs';
-import { loadAospRoboto } from '../surfaceflinger/atlas_cache.mjs';
+import { Action, Input, Memory } from '../surfaceflinger/abi.mjs';
+import { loadAospRoboto, shareSurfaceFonts } from '../surfaceflinger/atlas_cache.mjs';
 import { createSurfaceFlingerCompositor } from '../surfaceflinger/compositor.mjs';
-import { attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
+import { CompositorClient, CompositorOutput } from '../surfaceflinger/compositor_client.mjs';
+import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
+import { shareSurfaceFlingerScene } from '../surfaceflinger/shared_scene.mjs';
+import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { largeApkThreshold, LauncherAbi } from './abi_helpers.mjs';
 import { launcherName, loadAndroidSystem, loadLauncherAssets, systemUiName } from './assets.mjs';
 import { ForegroundApk, LauncherAudio } from './foreground_apk.mjs';
@@ -38,8 +41,6 @@ export class LauncherHost {
   #raf;
   #nextFrame;
   #lastFrame;
-  #tickTime;
-  #sample;
   #started;
   #history = new Array(historySize);
   #frames = 0;
@@ -123,19 +124,11 @@ export class LauncherHost {
       abi.bootApk(launcherName, this.#assets.launcher);
       if (this.gesturalNavigation) abi.setGestureNavigation(true);
       session.scene = abi.scene;
-      session.compositor = await createSurfaceFlingerCompositor({
-        module: this.#module, scene: session.scene, canvas: this.canvas, webviewHost: this.surfaceHost,
-        preferredBackend: this.backend, viewport: () => this.size(),
-        onVsync: () => this.#tick(session),
-        onError: error => this.#fail(error),
-        onCanvasChanged: canvas => {
-          this.canvas = canvas;
-          if (session.ready && !this.#abort.signal.aborted) this.#bindInput(session);
-        },
-      });
-      this.canvas = session.compositor.canvas;
+      if (this.#module._wa_sf_browser_scene && this.canvas.transferControlToOffscreen &&
+          this.#module.wasmMemory?.buffer instanceof SharedArrayBuffer) await this.#openCompositorWorker(session);
+      else await this.#openLocalCompositor(session);
       if (this.#abort.signal.aborted) {
-        this.#disposeSession();
+        await this.#disposeSession();
         return;
       }
       this.#bindInput(session);
@@ -143,16 +136,60 @@ export class LauncherHost {
       this.#setPhase('launcher');
       this.#startLoop();
     } catch (error) {
-      this.#disposeSession();
+      await this.#disposeSession();
       throw error;
     }
+  }
+
+  async #openCompositorWorker(session) {
+    const module = this.#module;
+    const scene = shareSurfaceFlingerScene(module, session.scene);
+    const memory = new Memory(module);
+    session.inputWriter = new AndroidInputWriter(memory, scene.input);
+    const host = this.surfaceHost ?? this.canvas.parentElement;
+    const webview = this.surfaceHost && new BrowserIframeWebViewProvider(memory,
+      module._wa_sf_webview_requests(session.scene), module._wa_sf_webview_events(session.scene), host);
+    session.output = new CompositorOutput(this.canvas, host, webview);
+    const { port1, port2 } = new MessageChannel();
+    session.releaseFonts = shareSurfaceFonts(port1);
+    session.compositor = session.compositorWorker = new CompositorClient(this.canvas, {
+      name: 'compositor-launcher3', onError: error => this.#fail(error),
+      onFrame: frame => this.#present(session, frame),
+    });
+    try {
+      await session.compositorWorker.prepare(this.backend, port2);
+      session.graphics = await session.compositorWorker.open({ scene, size: session.size, reportEveryFrame: true });
+    } finally {
+      port2.close();
+    }
+  }
+
+  async #openLocalCompositor(session) {
+    // Embedders can supply launcher modules with the original in-thread ABI.
+    const compositor = session.compositor = await createSurfaceFlingerCompositor({
+      module: this.#module, scene: session.scene, canvas: this.canvas, webviewHost: this.surfaceHost,
+      preferredBackend: this.backend, viewport: () => this.size(),
+      onVsync: () => {
+        const { width, height, dpi: densityDpi } = compositor;
+        this.#resizeGuest(session, { width, height, densityDpi });
+        session.committed = this.#tickGuest(session, session.tickTime);
+      },
+      onError: error => this.#fail(error),
+      onCanvasChanged: canvas => {
+        this.canvas = canvas;
+        if (session.ready && !this.#abort.signal.aborted) this.#bindInput(session);
+      },
+    });
+    this.canvas = compositor.canvas;
+    session.inputWriter = compositor.input;
+    session.graphics = compositor.stats(compositor.frame);
   }
 
   #bindInput(session) {
     session.input?.dispose();
     session.canvasEvents?.abort();
     session.canvasEvents = new AbortController();
-    const { input } = session.compositor;
+    const input = session.inputWriter;
     const active = () => this.#phase === 'launcher';
     const writer = {
       write: (kind, action, time, pointer, key, meta, x, y, ...rest) => {
@@ -208,12 +245,14 @@ export class LauncherHost {
     if (this.#phase !== 'launcher' || this.#raf !== undefined) return;
     this.#nextFrame = undefined;
     this.#lastFrame = undefined;
+    void this.#session.compositorWorker?.start().catch(error => this.#fail(error));
     this.#raf = requestAnimationFrame(this.#animate);
   }
 
   #stopLoop() {
     if (this.#raf !== undefined) cancelAnimationFrame(this.#raf);
     this.#raf = undefined;
+    if (this.#session?.ready) void this.#session.compositorWorker?.stop().catch(error => this.#fail(error));
   }
 
   #animate = timestamp => {
@@ -224,7 +263,7 @@ export class LauncherHost {
       if (timestamp + 1 >= this.#nextFrame) {
         this.#nextFrame += frameInterval;
         if (this.#nextFrame < timestamp - frameInterval) this.#nextFrame = timestamp + frameInterval;
-        this.#render(timestamp);
+        this.#tick(timestamp);
       }
       if (this.#phase === 'launcher') this.#raf = requestAnimationFrame(this.#animate);
     } catch (error) {
@@ -232,39 +271,62 @@ export class LauncherHost {
     }
   };
 
-  #tick(session) {
-    const { width, height, dpi: densityDpi } = session.compositor;
-    const previous = session.size;
-    if (width !== previous.width || height !== previous.height || densityDpi !== previous.densityDpi) {
-      session.size = { width, height, densityDpi };
-      session.abi.resize(session.size);
+  #tick(timestamp) {
+    const session = this.#session;
+    if (session.compositorWorker) {
+      this.#resizeGuest(session, this.size());
+      if (!this.#tickGuest(session, timestamp)) return;
+    } else {
+      const { compositor } = session;
+      session.tickTime = timestamp;
+      if (!compositor.render(timestamp)) return;
+      this.#recordFrame(session, timestamp, performance.now() - session.tickEnd, compositor.stats(compositor.frame));
+      if (!session.committed) return;
     }
-    const start = performance.now();
-    session.abi.tick(this.#tickTime);
-    const replayStart = performance.now();
-    this.#sample = { tickMs: replayStart - start, replayStart };
-  }
-
-  #render(timestamp) {
-    const { abi, compositor } = this.#session;
-    this.#tickTime = timestamp;
-    // render() writes the SurfaceFlinger vsync before invoking #tick and acquires
-    // the atomic frame that tick published before submitting replay to the GPU.
-    if (!compositor.render(timestamp)) return;
-    const { tickMs, replayStart } = this.#sample;
-    const now = performance.now();
-    const frameMs = this.#lastFrame === undefined ? 0 : timestamp - this.#lastFrame;
-    this.#lastFrame = timestamp;
-    this.#history[this.#frames++ % historySize] = { frameMs, tickMs, replayMs: now - replayStart };
-    this.bootMs ??= now - this.#started;
+    const { abi } = session;
     if (abi.consumeRecents()) this.navigate('recents');
     const launch = abi.consumeLaunch();
     if (launch?.pending) void this.#launch(launch);
   }
 
+  #resizeGuest(session, size) {
+    if (Object.keys(size).every(key => size[key] === session.size[key])) return;
+    session.size = size;
+    session.abi.resize(size);
+    void session.compositorWorker?.resize(size).catch(error => this.#fail(error));
+  }
+
+  #tickGuest(session, timestamp) {
+    const start = performance.now();
+    // A compositor may still have the scene slot borrowed. The transaction
+    // remains pending and is retried by the next tick in that case.
+    const committed = session.abi.tick(timestamp);
+    session.tickEnd = performance.now();
+    session.tickMs = session.tickEnd - start;
+    return committed;
+  }
+
+  #present(session, frame) {
+    if (frame.labels) session.labels = frame.labels;
+    if (this.#phase !== 'launcher' || session !== this.#session) {
+      for (const { image } of frame.overlays ?? []) image.close();
+      return;
+    }
+    session.output.present(frame);
+    this.#recordFrame(session, frame.presentedAt, frame.replayMs, frame.stats);
+  }
+
+  #recordFrame(session, timestamp, replayMs, stats) {
+    session.graphics = stats;
+    const frameMs = this.#lastFrame === undefined ? 0 : timestamp - this.#lastFrame;
+    this.#lastFrame = timestamp;
+    this.#history[this.#frames++ % historySize] = { frameMs, tickMs: session.tickMs ?? 0, replayMs };
+    this.bootMs ??= performance.now() - this.#started;
+  }
+
   stats(sinceFrame = this.#frames - 120) {
-    const compositor = this.#session?.compositor;
-    const gpu = compositor?.stats(compositor.frame);
+    const { compositor, compositorWorker, graphics } = this.#session ?? {};
+    const gpu = compositorWorker ? graphics : compositor?.stats(compositor.frame);
     const frameMs = [], tickMs = [], replayMs = [];
     for (let n = Math.max(0, sinceFrame, this.#frames - historySize); n < this.#frames; ++n) {
       const sample = this.#history[n % historySize];
@@ -281,7 +343,11 @@ export class LauncherHost {
 
   pixels() { return this.#session.compositor.pixels(); }
   state() { return this.#session?.ready ? this.#session.abi.state() : null; }
-  labels() { return this.#session?.ready ? sceneLabels(this.#module, this.#session.scene) : []; }
+  labels() {
+    const session = this.#session;
+    if (!session?.ready) return [];
+    return session.compositorWorker ? session.labels ?? [] : sceneLabels(this.#module, session.scene);
+  }
   appLabels() { return this.#active?.foreground.labels() ?? []; }
   appPixels() { return this.#active?.foreground.pixels() ?? null; }
 
@@ -442,7 +508,7 @@ export class LauncherHost {
     this.bootMs = undefined;
     this.#frames = 0;
     this.#setPhase('starting');
-    this.#disposeSession();
+    await this.#disposeSession();
     const nextCanvas = this.canvas.cloneNode(false);
     this.canvas.replaceWith(nextCanvas);
     this.canvas = nextCanvas;
@@ -470,15 +536,18 @@ export class LauncherHost {
     this.onError?.(error);
   }
 
-  #disposeSession() {
+  async #disposeSession() {
     this.#stopLoop();
     const session = this.#session;
     this.#session = undefined;
     if (!session) return;
     session.input?.dispose();
     session.canvasEvents?.abort();
+    session.releaseFonts?.();
+    session.output?.dispose();
     try {
-      session.compositor?.dispose();
+      if (session.compositorWorker) await session.compositorWorker.close();
+      else session.compositor?.dispose();
     } finally {
       session.abi.dispose();
     }
@@ -492,7 +561,7 @@ export class LauncherHost {
     this.#closeForeground();
     // A compositor initializing on WebGPU may still need the native scene.
     this.#shutdown = Promise.resolve(this.#initialization).catch(() => {}).then(async () => {
-      this.#disposeSession();
+      await this.#disposeSession();
       this.#apks.clear();
       this.#assets = this.#module = undefined;
       await Promise.all([...this.#retiring.values(), this.#audio.close()]);

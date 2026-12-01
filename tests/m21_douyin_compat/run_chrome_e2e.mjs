@@ -6,6 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
 import { launchChrome } from '../../tools/chrome_harness/cdp_client.mjs';
+import {
+  analyzeTraceThread, calibrateHost, quantile, scaleTimeoutBudget, summarizeJavaJitCache, summarizeWorkerBalance,
+} from '../../tools/chrome_harness/perf_standard.mjs';
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { defaultWasmBuild, douyinPage, stageM9Browser } from '../m9_launcher3_chrome_e2e/stage_browser.mjs';
 
@@ -76,7 +79,9 @@ async function run() {
   const wasmBuild = resolve(values['wasm-build'] ?? defaultWasmBuild);
   const stage = join(wasmBuild, 'launcher-browser');
   const screenshotDir = resolve(values['screenshot-dir'] ?? wasmBuild);
-  const timeout = Number(values.timeout ?? 240_000);
+  const hostContention = calibrateHost();
+  let hostScale = hostContention.hostScale;
+  const timeout = scaleTimeoutBudget(Number(values.timeout ?? 240_000), hostScale);
   assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
   const viewport = { width: Number(values.width ?? 480), height: Number(values.height ?? 800) };
   assert(Object.values(viewport).every(side => Number.isSafeInteger(side) && side > 0), 'Invalid viewport size');
@@ -87,7 +92,7 @@ async function run() {
     labels.some(({ text, y }) => text === '首页' && y > height * .9);
   const feedAuthor = labels => feedText(labels, width, height).find(text => text.startsWith('@'));
   const newNativePlayback = () => ({ tlsVerifierCalls: 0, tlsOpenFailures: 0, softwareDecoderCreations: 0 });
-  const report = { viewport, errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
+  const report = { viewport, hostContention, errors: [], guestWorkerExceptions: {}, screenshots: [], decoderTrace: newDecoderTrace(),
     nativePlayback: newNativePlayback(), tlsDiagnostics: [], warmNetworkErrors: [] };
   let warmBoot = false;
   let server, browser, cdp, send, last, stopDecoderTrace, pageReady = false;
@@ -186,6 +191,10 @@ async function run() {
     });
     await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace(), 'media');
     report.cold = await boot('cold');
+    report.hostContention = calibrateHost({ dexLoadMs: report.cold.dexLoadMs });
+    hostScale = Math.max(hostScale, report.hostContention.hostScale);
+    const effectiveRateBudget = scaleTimeoutBudget(rateSettingsBudget, hostScale);
+    report.cold.normalizedFirstFrameMs = report.cold.firstFrameMs / hostScale;
     const consent = await waitFor('the cold launch privacy consent', ({ labels }) =>
       hasPrivacyDialog(labels) && labels.findLast(({ text }) => text === '同意'));
     const inputBeforeTap = last.stats.inputEventsProcessed;
@@ -215,8 +224,11 @@ async function run() {
       if (!saved || saved.modified === candidate?.modified && saved.name === candidate.name &&
           saved.record === candidate.record) return;
       candidate = saved;
+      const savedMsAfterConsent = saved.modified - consentAt;
       report.rateSettings = { storage: saved.storage, file: saved.name, decoder: saved.decoder,
-        savedMsAfterConsent: saved.modified - consentAt,
+        savedMsAfterConsent,
+        normalizedSavedMsAfterConsent: savedMsAfterConsent / hostScale,
+        effectiveBudgetMs: effectiveRateBudget,
         observedMsAfterConsent: await evaluate('Date.now()') - consentAt };
     };
     await waitFor('a post-consent write of the hardware decoder settings', async ({ stats, time }) => {
@@ -227,9 +239,11 @@ async function run() {
         await observeRateSettings();
       }
       return candidate?.modified >= consentAt && hasHardwareFlags(candidate.decoder);
-    }, dismissConsent, { budget: Math.min(timeout, rateSettingsBudget), allowTimeout: true });
+    }, async snapshot => {
+      if (!await dismissConsent(snapshot)) await dismissBlockingDialog(snapshot);
+    }, { budget: Math.min(timeout, effectiveRateBudget), allowTimeout: true });
     report.coldAfterConsent = metrics(last.stats);
-    await evaluate('douyinTest.app.close()');
+    report.coldShutdownMode = await evaluate('douyinTest.app.close()');
     report.coldShutdownCompleted = true;
     await observeRateSettings();
     await stopDecoderTrace();
@@ -238,6 +252,8 @@ async function run() {
     const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
     await startDecoderTrace(report.decoderTrace, 'media,blink.user_timing');
     report.warm = await boot('warm');
+    report.warm.normalizedFirstFrameMs = report.warm.firstFrameMs / hostScale;
+    report.javaJitCache = summarizeJavaJitCache(report.cold, report.warm);
     const warmSettings = await evaluate('douyinTest.rateSettings()');
     report.warmRateSettings = warmSettings && { storage: warmSettings.storage, file: warmSettings.name,
       decoder: warmSettings.decoder };
@@ -294,7 +310,7 @@ async function run() {
     report.video1DecoderTrace = tracePlayback(first);
     report.video2DecoderTrace = tracePlayback(second);
     if (values.perf) await measureWarmPlayback();
-    await evaluate('douyinTest.app.close()');
+    report.warmShutdownMode = await evaluate('douyinTest.app.close()');
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
     assert.equal(candidate.storage, 'keva', 'Cold boot did not persist the decoder settings in Keva');
@@ -310,15 +326,21 @@ async function run() {
         `Chrome did not use VideoToolbox hardware decoding for video ${index + 1}`);
     }
     assert([first, second].every(({ metrics }) => metrics.decoded > 0 && metrics.videoUploads > 0));
-    assert(report.rateSettings.savedMsAfterConsent >= 0 && report.rateSettings.savedMsAfterConsent <= rateSettingsBudget,
-      'Douyin did not save its rate settings within 45 seconds of the consent tap');
+    assert(report.rateSettings.savedMsAfterConsent >= 0 &&
+      report.rateSettings.normalizedSavedMsAfterConsent <= rateSettingsBudget,
+      'Douyin did not save its rate settings within 45 normalized seconds of the consent tap');
+    assert(report.javaJitCache?.warmHitRate >= 0.85,
+      `Warm Java Wasm JIT cache hit rate was ${((report.javaJitCache?.warmHitRate ?? 0) * 100).toFixed(1)}%`);
     assert.deepEqual(report.errors, []);
     if (values.perf) {
       const perf = report.performance;
       assert(perf.decoderTrace.videoToolbox > 0 && perf.decoderTrace.ffmpeg === 0,
         'The 15-second interval did not use VideoToolbox exclusively');
-      assert(perf.foregroundCpuPercent < 55, `Foreground utilization was ${perf.foregroundCpuPercent}%`);
-      assert(perf.tickP95Ms < 10, `tickAsync p95 was ${perf.tickP95Ms} ms`);
+      assert(perf.foregroundCpuPercent < 55, `Foreground thread CPU utilization was ${perf.foregroundCpuPercent}%`);
+      assert(perf.foregroundTaskCpuP95Ms < 10, `Foreground task CPU p95 was ${perf.foregroundTaskCpuP95Ms} ms`);
+      assert(perf.normalizedTickP95Ms < 10, `Contention-normalized tickAsync p95 was ${perf.normalizedTickP95Ms} ms`);
+      assert.equal(perf.gcMajorCount, 0, 'Warm playback triggered a major GC');
+      assert(perf.gcPauseMaxMs < 15, `Warm GC pause reached ${perf.gcPauseMaxMs} ms`);
       assert(perf.workers.length === 4 && perf.workers.every(worker => worker.instructions > 0),
         'All four workers must execute native instructions during the interval');
       assert.equal(perf.peakExecuting, 4, 'The four native workers did not execute concurrently');
@@ -499,6 +521,7 @@ async function run() {
     height = stats.surfaceHeight;
     assert.equal(state.isolated, true);
     assert.equal(stats.backend, 'webgpu');
+    assert.equal(stats.compositorWorker, true);
     assert.equal(stats.package, 'com.ss.android.ugc.aweme');
     assert.equal(stats.versionName, '41.3.0');
     assert.equal(stats.versionCode, 410301);
@@ -510,6 +533,7 @@ async function run() {
       assert(stats.appDataRestoredFiles > 0 && stats.appDataRestoredBytes > 0, 'Warm boot missed private app data');
       assert(stats.dexClassCacheHits > 0, 'Warm boot missed the OPFS DEX class index');
       assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
+      assert(stats.javaTier1CacheLoaded > 0 && stats.javaTier1CacheHits > 0, 'Warm boot missed the Java Wasm JIT cache');
     } else assert.equal(stats.appDataRestoredFiles, 0, 'Cold boot restored private app data');
     return { firstFrameMs: state.ready, ...metrics(stats) };
   }
@@ -742,7 +766,8 @@ async function run() {
       for (let attempt = 1; ; ++attempt) {
         startMark = `WA playback start ${attempt}`;
         endMark = `WA playback end ${attempt}`;
-        await inForeground('globalThis.waDbtTiming = { ticks: [], pumps: [] };');
+        await inForeground(`globalThis.waDbtTiming = { ticks: [], pumps: [] };
+          globalThis.waGcTiming = [];`);
         before = await sample(startMark);
         tlsBefore = report.warmNativePlayback.tlsOpenFailures;
         const end = performance.now() + 15_000;
@@ -774,8 +799,8 @@ async function run() {
       }
       tlsAfter = report.warmNativePlayback.tlsOpenFailures;
       foregroundMeasures = await inForeground(`(() => {
-        const timing = globalThis.waDbtTiming;
-        globalThis.waDbtTiming = undefined;
+        const timing = { ...globalThis.waDbtTiming, gcPauses: globalThis.waGcTiming };
+        globalThis.waDbtTiming = globalThis.waGcTiming = undefined;
         return timing;
       })()`);
     } finally {
@@ -787,7 +812,7 @@ async function run() {
         }
       }
     }
-    const { ticks, pumps } = foregroundMeasures;
+    const { ticks, pumps, gcPauses } = foregroundMeasures;
     const performanceTrace = await readTrace().catch(error => {
       report.performanceTraceError = error.message;
       return [];
@@ -798,23 +823,7 @@ async function run() {
     const marker = name => performanceTrace.find(event => event.name === name);
     const start = marker(startMark)?.ts;
     const end = marker(endMark)?.ts;
-    const measureThread = worker => {
-      if (!worker || !(start < end)) return {};
-      const tasks = performanceTrace.filter(event => event.pid === worker.pid && event.tid === worker.tid &&
-        event.cat === 'toplevel' && event.ph === 'X' && event.name.endsWith('RunTask') &&
-        event.ts < end && event.ts + event.dur > start).sort((a, b) => a.ts - b.ts || b.dur - a.dur);
-      const cpuTime = tasks.every(task => typeof task.tdur === 'number');
-      let used = 0, cursor = start;
-      for (const task of tasks) {
-        const left = Math.max(cursor, task.ts), right = Math.min(end, task.ts + task.dur);
-        if (right <= left) continue;
-        used += (right - left) * (cpuTime ? task.tdur / task.dur : 1);
-        cursor = right;
-      }
-      return { processId: worker.pid, threadId: worker.tid, taskCount: tasks.length,
-        activeMsPerSecond: used * 1000 / (end - start),
-        measurement: cpuTime && tasks.length ? 'Chrome trace thread duration' : 'Chrome trace task wall duration' };
-    };
+    const measureThread = worker => analyzeTraceThread(performanceTrace, worker, start, end);
     const foregroundTrace = measureThread(marker('WA foreground sample'));
     const playbackDecoderTrace = newDecoderTrace();
     for (const event of performanceTrace) {
@@ -828,7 +837,8 @@ async function run() {
       report.performanceTraceError = 'Missing the 15-second foreground CPU trace';
     ticks.sort((a, b) => a - b);
     pumps.sort((a, b) => a - b);
-    const quantile = (samples, q) => samples[Math.max(0, Math.ceil(q * samples.length) - 1)];
+    const pauses = gcPauses.map(({ milliseconds }) => milliseconds).sort((a, b) => a - b);
+    const gcMajorCount = gcPauses.filter(({ major }) => major).length;
     const elapsed = (after.time - before.time) / 1000;
     const beginning = before.stats.nativePool;
     const finish = after.stats.nativePool;
@@ -843,18 +853,39 @@ async function run() {
     }) ?? [];
     const offloaded = workers.reduce((total, worker) => total + worker.instructions, 0);
     const foregroundInstructions = (finish?.foregroundInstructions ?? 0) - (beginning?.foregroundInstructions ?? 0);
+    const videoUploadsDelta = after.stats.videoUploads - before.stats.videoUploads;
+    const foregroundCpuMs = foregroundTrace.taskCount ? foregroundTrace.activeMsPerSecond * elapsed : undefined;
+    const traceContention = Math.max(1, foregroundTrace.contentionRatio ?? 1);
+    const tickP95Ms = quantile(ticks, .95);
     report.performance = {
       elapsed, foregroundCpuPercent: foregroundTrace.taskCount ? foregroundTrace.activeMsPerSecond / 10 : undefined,
+      foregroundWallPercent: foregroundTrace.taskCount ? foregroundTrace.wallMsPerSecond / 10 : undefined,
+      foregroundContentionRatio: foregroundTrace.contentionRatio,
+      foregroundTdurCoverage: foregroundTrace.tdurCoverage,
+      foregroundTaskCpuP50Ms: foregroundTrace.taskCpuP50Ms,
+      foregroundTaskCpuP95Ms: foregroundTrace.taskCpuP95Ms,
+      foregroundTaskCpuMaxMs: foregroundTrace.taskCpuMaxMs,
+      foregroundCpuMsPerVideoFrame: foregroundCpuMs !== undefined && videoUploadsDelta > 0
+        ? foregroundCpuMs / videoUploadsDelta : undefined,
       foregroundCpuMeasurement: foregroundTrace.measurement, foregroundTaskCount: foregroundTrace.taskCount,
       cpuProfile: profilePath, chromeTrace: tracePath,
-      tickSamples: ticks.length, tickP50Ms: quantile(ticks, .5), tickP95Ms: quantile(ticks, .95),
+      tickSamples: ticks.length, tickP50Ms: quantile(ticks, .5), tickP95Ms,
+      normalizedTickP95Ms: tickP95Ms !== undefined ? tickP95Ms / Math.max(hostScale, traceContention) : undefined,
       pumpSamples: pumps.length, pumpP95Ms: quantile(pumps, .95), pumpMaxMs: pumps.at(-1),
-      peakExecuting: finish?.peakExecuting, workers, backgroundPthreads, offloadedInstructions: offloaded,
+      gcLiveStart: before.stats.gcLive, gcLiveEnd: after.stats.gcLive,
+      freeHeadroomStartBytes: before.stats.freeHeadroomBytes, freeHeadroomEndBytes: after.stats.freeHeadroomBytes,
+      gcMinorCount: gcPauses.length - gcMajorCount, gcMajorCount,
+      gcImmediateCount: gcPauses.filter(({ immediate }) => immediate).length,
+      gcPauseP95Ms: quantile(pauses, .95) ?? 0, gcPauseMaxMs: pauses.at(-1) ?? 0,
+      compositorWorker: after.stats.compositorWorker, compositorFps: after.stats.avg_fps,
+      compositorP95FrameMs: after.stats.p95_frame_ms,
+      peakExecuting: finish?.peakExecuting, workers, workerBalance: summarizeWorkerBalance(workers),
+      backgroundPthreads, offloadedInstructions: offloaded,
       offloadedInstructionShare: offloaded / (offloaded + foregroundInstructions),
       handoffs: Object.entries(finish?.handoffs ?? {}).map(([symbol, count]) => ({
         symbol, count: count - (beginning?.handoffs?.[symbol] ?? 0),
       })).filter(entry => entry.count).sort((a, b) => b.count - a.count),
-      videoUploadsPerSecond: (after.stats.videoUploads - before.stats.videoUploads) / elapsed,
+      videoUploadsPerSecond: videoUploadsDelta / elapsed,
       bitmapUploadsPerSecond: (after.stats.bitmap_uploads - before.stats.bitmap_uploads) / elapsed,
       audioFramesPerSecond: (after.stats.audio_frames - before.stats.audio_frames) / elapsed,
       audioUnderrunFrames: after.stats.audio_underrun_frames - before.stats.audio_underrun_frames,
@@ -908,10 +939,11 @@ function metrics(stats) {
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
     'javaTier1Attempts', 'javaTier1Compiles', 'javaTier1Calls', 'javaTier1Bytes', 'javaTier1CompileMs',
-    'javaTier1ModuleCount',
+    'javaTier1ModuleCount', 'javaTier1CacheLoaded', 'javaTier1CacheHits', 'javaTier1CacheMisses',
+    'gcLive', 'gcCollections', 'gcMinorCount', 'gcMajorCount', 'gcPauseP95Ms', 'gcPauseMaxMs',
     'nativeJitTier0Exits', 'nativeTier0Dispatches', 'nativeTier0Instructions', 'nativeJitUnitsInstalled', 'nativePool',
     'surfaceWidth', 'surfaceHeight',
-    'backend', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
+    'backend', 'compositorWorker', 'avg_fps', 'p95_frame_ms', 'presentedFrames', 'configured', 'decoded', 'presented', 'videoUploads',
     'bitmap_uploads', 'errors', 'unsupported', 'input_dropped', 'audio_error',
     'audio_frames', 'audio_sample_rate', 'audio_underrun_frames', 'inputEventsProcessed'];
   return { ...Object.fromEntries(keys.map(key => [key, stats[key]])), jitEvictions: stats.bootProfile?.jitEvictions };

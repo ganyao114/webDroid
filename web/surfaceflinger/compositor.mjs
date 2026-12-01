@@ -19,12 +19,8 @@ function replacementCanvas(canvas) {
   return new OffscreenCanvas(canvas.width, canvas.height);
 }
 
-export async function createSurfaceFlingerCompositor({
-  module, scene, canvas, webviewHost, webviewMethods, readWebViewFile, onVsync, onError = console.error,
-  webviewLayout, createOverlayCanvas, onPresented, onCanvasChanged, onCodecProgress, viewport,
-  preferredBackend = 'auto', maxPixelRatio = 2,
-}) {
-  await loadAospRoboto(canvas.ownerDocument ?? globalThis.document);
+export async function prepareSurfaceFlingerGraphics(canvas, preferredBackend) {
+  const fonts = loadAospRoboto(canvas.ownerDocument ?? { fonts: globalThis.fonts, defaultView: globalThis });
   let backend, fallbackReason, canvasClaimed;
   const inputCanvas = canvas;
   if (preferredBackend !== 'webgl2') {
@@ -45,19 +41,30 @@ export async function createSurfaceFlingerCompositor({
       backend = createWebGL2Backend(canvas);
     }
   }
+  await fonts;
+  return { canvas, inputCanvas, backend, fallbackReason };
+}
+
+export async function createSurfaceFlingerCompositor({
+  module, scene, canvas, webviewHost, webviewMethods, readWebViewFile, onVsync, onError = console.error,
+  webviewLayout, createOverlayCanvas, onPresented, onCanvasChanged, onCodecProgress, viewport,
+  preferredBackend = 'auto', maxPixelRatio = 2, graphics, readFrame, reportLabels,
+}) {
+  const { canvas: target, inputCanvas, backend, fallbackReason } = graphics ??
+    await prepareSurfaceFlingerGraphics(canvas, preferredBackend);
   const compositor = new SurfaceFlingerCompositor({
-    module, scene, canvas, backend, webviewHost, webviewMethods, readWebViewFile, webviewLayout,
+    module, scene, canvas: target, backend, webviewHost, webviewMethods, readWebViewFile, webviewLayout,
     createOverlayCanvas, onPresented, onVsync, onCodecProgress, viewport,
-    onError, onCanvasChanged, maxPixelRatio, fallbackReason,
+    onError, onCanvasChanged, maxPixelRatio, fallbackReason, readFrame, reportLabels,
   });
-  if (canvas !== inputCanvas) onCanvasChanged?.(canvas);
+  if (target !== inputCanvas) onCanvasChanged?.(target);
   return compositor;
 }
 
 class SurfaceFlingerCompositor {
   constructor({ module, scene, canvas, backend, webviewHost, webviewMethods, readWebViewFile, onVsync, viewport,
                 webviewLayout, createOverlayCanvas, onPresented, onError, onCanvasChanged, onCodecProgress, maxPixelRatio,
-                fallbackReason }) {
+                fallbackReason, readFrame, reportLabels }) {
     this.module = module;
     this.scene = scene;
     this.canvas = canvas;
@@ -68,6 +75,8 @@ class SurfaceFlingerCompositor {
     this.onError = onError;
     this.onCanvasChanged = onCanvasChanged;
     this.viewport = viewport;
+    this.readFrame = readFrame;
+    this.reportLabels = reportLabels;
     this.maxPixelRatio = maxPixelRatio;
     this.fallbackReason = fallbackReason;
     this.vsyncFrame = this.frame = this.width = this.height = this.dpi = 0;
@@ -77,7 +86,7 @@ class SurfaceFlingerCompositor {
     this.closed = this.running = false;
     this.drawCalls = 0;
     this.output = [];
-    this.usedOutputs = new Uint8Array(65);
+    this.usedOutputs = [];
     this.webviewHost = webviewHost;
     this.createOverlayCanvas = createOverlayCanvas;
     this.frames = new Float64Array(historySize);
@@ -112,7 +121,7 @@ class SurfaceFlingerCompositor {
   bind(backend) {
     this.backend = backend;
     this.renderer = new DisplayListRenderer(this.memory, this.scene, backend,
-      { codec: this.codec, webview: this.webviewLayout });
+      { codec: this.codec, webview: this.webviewLayout, reportLabels: this.reportLabels });
     this.renderer.atlas.calibrateFonts(this.memory, this.scene);
     if (backend.lost) {
       backend.device.addEventListener('uncapturederror', event => {
@@ -167,20 +176,20 @@ class SurfaceFlingerCompositor {
     if (!this.resize()) return false;
     writeVsync(this.memory, this.vsync, ++this.vsyncFrame, time, this.width, this.height, this.dpi);
     this.webview?.pump();
-    this.codec.pump();
+    if (!this.readFrame) this.codec.pump();
     this.onVsync?.();
     this.codec.pump();
-    const p = this.module._wa_sf_frame_acquire(this.scene);
-    if (!p) return false;
+    const p = this.readFrame ? 0 : this.module._wa_sf_frame_acquire(this.scene);
     try {
       const data = this.renderer;
-      const packet = data.packet.read(p);
+      const packet = this.readFrame ? this.readFrame() : p && data.packet.read(p);
+      if (!packet) return false;
       const geometry = data.geometryChanged(packet, this.scale)
         ? TextureUpdate.GEOMETRY : data.textures.refresh();
       const rebuilt = geometry === TextureUpdate.GEOMETRY;
       const resized = this.outputWidth !== this.canvas.width || this.outputHeight !== this.canvas.height;
       const drawn = resized || geometry !== TextureUpdate.UNCHANGED;
-      if (rebuilt) data.build(p, this.scale);
+      if (rebuilt) data.buildFrame(packet, this.scale);
       if (drawn) {
         if (rebuilt || resized) this.syncOutputs(data);
         this.drawCalls = this.backend.render(data, packet.width, packet.height, this.output, rebuilt, resized);
@@ -190,9 +199,9 @@ class SurfaceFlingerCompositor {
       }
       // The host display continues presenting the retained canvas on its vsyncs.
       this.frames[this.frame++ % historySize] = time;
-      this.onPresented?.(packet, data.planeOrder, this.output, this.usedOutputs, drawn);
+      this.onPresented?.(packet, data, this.output, this.usedOutputs, drawn, time);
     } finally {
-      this.module._wa_sf_frame_release(this.scene, p);
+      if (p) this.module._wa_sf_frame_release(this.scene, p);
     }
     return true;
   }
@@ -200,13 +209,15 @@ class SurfaceFlingerCompositor {
   syncOutputs(data) {
     const host = this.webviewHost;
     if (!host && !this.createOverlayCanvas) return;
-    const active = this.usedOutputs.fill(0);
+    const active = this.usedOutputs;
+    active.length = Math.max(data.planeOrder.length, this.output.length);
+    active.fill(false);
     for (let i = 0; i < data.batchCount; ++i) active[data.batches[i].plane] = 1;
     for (let i = 1; i < active.length; ++i) {
       let canvas = this.output[i];
       if (!active[i]) {
         if (host && canvas && !canvas.hidden) canvas.hidden = true;
-        if (!host) this.output[i] = undefined;
+        if (!host && canvas) this.output[i] = undefined;
         continue;
       }
       if (!canvas) {
@@ -227,6 +238,7 @@ class SurfaceFlingerCompositor {
       if (canvas.width !== this.canvas.width) canvas.width = this.canvas.width;
       if (canvas.height !== this.canvas.height) canvas.height = this.canvas.height;
     }
+    if (!host) this.output.length = data.planeOrder.length;
   }
 
   removeOutputs() {

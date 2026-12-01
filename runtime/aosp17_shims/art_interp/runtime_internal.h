@@ -120,6 +120,13 @@ struct DexWasmEntry {
   std::vector<std::pair<uint32_t, uint32_t>> handlers;
   DexWasmRootMap roots;
 };
+
+struct DexWasmCacheCandidate {
+  Method* method;
+  bool has_monitors;
+  std::vector<uint8_t> body;
+  std::vector<DexWasmCapture> captures;
+};
 #endif
 
 struct MethodCodeCache {
@@ -255,8 +262,12 @@ struct Object {
   };
   Object* weak_referent = nullptr;
   Object* weak_queue = nullptr;
-  Object* next_free = nullptr;
-  bool marked = false;
+  union {
+    Object* next_free = nullptr;  // Free or retired slot.
+    size_t heap_index;           // Allocated slot.
+  };
+  enum class GcShape : uint8_t { NoReferenceFields, ReferenceFields, ReferenceArray, PrimitiveArray };
+  GcShape gc_shape = GcShape::NoReferenceFields;
   bool weak_enqueued = false;
   bool dex_literal = false;
   bool read_only = false;
@@ -347,6 +358,7 @@ struct Object {
     uint32_t dex_pc;
   };
   std::unique_ptr<std::vector<TraceFrame>> exception_stack;
+  const std::u16string* interned_key = nullptr;
 };
 
 class DirectBufferMemory {
@@ -486,20 +498,44 @@ class GcHeap {
   Object* Allocate(Runtime& runtime, Class& cls);
   Object* TryAllocate(Runtime& runtime, Class& cls) noexcept;
   bool ShouldCollect(size_t interval) const;
+  void CollectIfNeeded(Runtime& runtime);
+  void SetLatencySensitive(bool active);
   GcStats Collect(Runtime& runtime);
-  GcStats Stats() const { return stats_; }
+  bool IsLiveForCollection(const Object* object) const;
+  bool RecoverAllocation(Runtime& runtime);
+  GcStats Stats() const;
   size_t ObjectCapacity() const { return slabs_.size() * kSlabSize; }
 
  private:
   Object* AllocateFromFreeList(Class& cls);
+  void Collect(Runtime& runtime, bool major, bool reclaim_immediately);
+  void Retire(Runtime& runtime, Object* object);
+  void ReclaimRetired(std::optional<size_t> reuse_fields = std::nullopt);
+  void ReclaimPending();
+  void SweepMinor(Runtime& runtime);
+  void SweepMajor(Runtime& runtime);
+  void UpdateCollectionHeadroom();
+  bool IsMarked(size_t index) const;
   static constexpr size_t kSlabSize = 256;
   std::vector<std::unique_ptr<Object[]>> slabs_;
+  // Old objects, survivors of the previous minor, then new allocations.
   std::vector<Object*> allocated_;
+  size_t old_end_ = 0;
+  size_t survivor_end_ = 0;
+  size_t last_major_live_ = 0;
+  size_t collection_headroom_ = 0;
+  bool latency_sensitive_ = false;
+  size_t trace_begin_ = 0;
+  size_t old_literal_end_ = 0;
+  size_t survivor_literal_end_ = 0;
+  std::vector<uint64_t> marks_;
   std::vector<Object*> worklist_;
   std::vector<Object*> weak_references_;
+  mutable std::vector<double> pause_ms_;
+  mutable size_t summarized_pauses_ = 0;
+  mutable double pause_p95_ms_ = 0;
   Object* free_ = nullptr;
-  size_t since_collection_ = 0;
-  size_t next_collection_ = 0;
+  Object* retired_ = nullptr;
   GcStats stats_;
 };
 
@@ -782,7 +818,11 @@ struct Runtime {
   std::unordered_map<const Object*, std::shared_ptr<const void>> regex_programs;
   RootScope* roots = nullptr;
   Object* exception = nullptr;
-  std::unordered_map<std::u16string, Object*> interned;  // Weak entries, pruned during sweep.
+  struct InternedString {
+    Object* object;
+    const std::u16string* previous_key;
+  };
+  std::unordered_map<std::u16string, InternedString> interned;  // Weak entries.
   std::vector<Object*> dex_literals;
   Class* string_class = nullptr;
   std::array<Value, 2048> frame_registers;
@@ -853,6 +893,7 @@ struct Runtime {
     return foreground_jit_deadline != Clock::time_point::max() && Clock::now() >= foreground_jit_deadline;
   }
   void FlushDexWasm();
+  void FlushDexWasmCache();
   void GrowDexWasmFrames();
   Value InvokeDexWasm(Method& method, Object* receiver, std::span<const Value> args);
   Value ResumeDexWasmFast(Method& method, uint32_t pc, bool checkpoint);
@@ -871,6 +912,10 @@ struct Runtime {
   // copies this register file before running any managed code.
   std::vector<Value> jit_fast_slots;
   Value* jit_fast_slots_data = nullptr;
+  uint32_t jit_next_slot = 1;
+  std::vector<DexWasmCacheCandidate> jit_cache_pending;
+  std::vector<uint8_t> jit_cache_scratch;
+  std::vector<uint8_t> jit_install_bytes;
 #endif
   struct MonitorWait {
     Object& monitor;

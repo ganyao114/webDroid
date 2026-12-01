@@ -37,10 +37,22 @@ target_include_directories(aosp17_core_jni PRIVATE "${_interp}")
 
 _wa_art_static(aosp17_art_interp "${_interp}"
     class_linker.cpp gc_heap.cpp interpreter.cpp runtime.cpp boot.cpp boot_collections.cpp
-    boot_platform.cpp boot_files.cpp certificates.cpp deflater.cpp jni.cpp tier1.cpp vm_runtime.cpp)
+    boot_platform.cpp boot_files.cpp certificates.cpp deflater.cpp jni.cpp tier1.cpp vm_runtime.cpp dex_wasm_cache.cpp)
 if(EMSCRIPTEN)
     target_sources(aosp17_art_interp PRIVATE "${_interp}/dex_wasm_jit.cpp")
     target_link_options(aosp17_art_interp INTERFACE -sALLOW_TABLE_GROWTH=1)
+    # Generated method bodies contain native layout offsets and helper indices.
+    # Invalidate the persisted ABI when the interpreter or toolchain changes.
+    file(GLOB _java_jit_inputs CONFIGURE_DEPENDS "${_interp}/*.cpp" "${_interp}/*.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_java_jit_inputs})
+    set(_java_jit_abi "${CMAKE_CXX_COMPILER_VERSION};${CMAKE_BUILD_TYPE};${AOSP17_ART_INTERP_HGRAPH}")
+    foreach(_input IN LISTS _java_jit_inputs)
+        file(SHA256 "${_input}" _digest)
+        string(APPEND _java_jit_abi ";${_digest}")
+    endforeach()
+    string(SHA256 _java_jit_abi "${_java_jit_abi}")
+    set_source_files_properties("${_interp}/dex_wasm_jit.cpp" PROPERTIES
+        COMPILE_DEFINITIONS "WA_DEX_WASM_CACHE_ABI=\"${_java_jit_abi}\"")
 endif()
 target_include_directories(aosp17_art_interp PUBLIC "${_interp}"
     PRIVATE "${AOSP17_SOURCE_DIR}/art/runtime" "${CMAKE_CURRENT_LIST_DIR}/../include")

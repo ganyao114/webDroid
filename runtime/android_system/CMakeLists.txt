@@ -121,6 +121,7 @@ if(EMSCRIPTEN)
             _wa_system_app_sync_data _wa_system_app_sync_preferences
             _wa_system_app_send_back _wa_system_app_frame_info _wa_system_app_state_json _wa_system_app_last_error
             _wa_system_app_read_webview_file
+            _wa_art_jit_cache_abi _wa_system_app_flush_java_jit_cache
             _wa_system_sf_init _wa_system_sf_ctx _wa_system_sf_destroy
             _wa_sf_create _wa_sf_destroy _wa_sf_begin _wa_sf_set_layer _wa_sf_remove_layer
             _wa_sf_commit _wa_sf_abort _wa_sf_frame_acquire _wa_sf_frame_release _wa_sf_retain_identical_frames

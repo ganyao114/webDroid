@@ -164,6 +164,16 @@ static wa_codec_request_t *codec_slot(wa_sf_t *sf) {
     return slot;
 }
 
+static void codec_publish(wa_sf_t *sf) {
+    ring_publish(&sf->codec_requests->header);
+#ifdef __EMSCRIPTEN__
+    if (wa_atomic_load(&sf->browser_reader)) {
+        __atomic_fetch_add(&sf->codec_signal, 1, __ATOMIC_RELEASE);
+        __builtin_wasm_memory_atomic_notify((int *)&sf->codec_signal, 1);
+    }
+#endif
+}
+
 int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc,
                            const void *description, uint32_t size) {
     if (!sf || !id || !desc || desc->codec < WA_CODEC_H264 || desc->codec > WA_CODEC_HEVC ||
@@ -191,7 +201,7 @@ int32_t wa_codec_configure(wa_sf_t *sf, uint32_t id, const wa_codec_desc_t *desc
     memcpy(slot->codec_string, desc->codec_string, sizeof(slot->codec_string));
     if (size)
         memcpy(slot->data, description, size);
-    ring_publish(&sf->codec_requests->header);
+    codec_publish(sf);
     return WA_SF_OK;
 }
 
@@ -211,7 +221,7 @@ int32_t wa_codec_submit(wa_sf_t *sf, uint32_t id, const void *au, uint32_t size,
     slot->timestamp_us = timestamp_us;
     if (size)
         memcpy(slot->data, au, size);
-    ring_publish(&sf->codec_requests->header);
+    codec_publish(sf);
     return WA_SF_OK;
 }
 
@@ -223,7 +233,7 @@ int32_t wa_codec_control(wa_sf_t *sf, uint32_t id, uint32_t action) {
         return wa_sf_active_codec_requests(sf) ? WA_SF_FULL : WA_SF_NOMEM;
     slot->action = action;
     slot->decoder_id = id;
-    ring_publish(&sf->codec_requests->header);
+    codec_publish(sf);
     return WA_SF_OK;
 }
 
@@ -246,7 +256,7 @@ int32_t wa_codec_release_output(wa_sf_t *sf, uint32_t id, uint32_t token,
     slot->duration_us = token;
     slot->timestamp_us = delay_us;
     slot->flags = render ? WA_CODEC_RENDER : 0;
-    ring_publish(&sf->codec_requests->header);
+    codec_publish(sf);
     return WA_SF_OK;
 }
 

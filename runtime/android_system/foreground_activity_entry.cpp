@@ -637,6 +637,11 @@ struct Session {
 
     int32_t Draw(uint64_t nanos, bool browser_frame = false) {
         const bool playback = browser_frame && media.HasVideoStreams();
+#ifdef __EMSCRIPTEN__
+        // A suspended JNI call can keep the worker pump on the stack while
+        // its frame callback starts playback.
+        if (browser_frame) vm.SetGcLatencySensitive(playback);
+#endif
         if (!playback) vm.CollectIfNeeded();
         struct ForegroundWork {
             Vm& vm;
@@ -743,7 +748,11 @@ struct Session {
             ",\"iconName\":" + Quote(icon_name) + ",\"iconLoaded\":" + (icon_loaded ? "true" : "false") +
             ",\"orientation\":" + Quote(orientation == Orientation::Portrait ? "portrait" :
                                            orientation == Orientation::Landscape ? "landscape" : "flexible") +
-            numbers;
+            numbers +
+            ",\"gcMinorCount\":" + std::to_string(gc.minor_count) +
+            ",\"gcMajorCount\":" + std::to_string(gc.major_count) +
+            ",\"gcPauseP95Ms\":" + std::to_string(gc.pause_p95_ms) +
+            ",\"gcPauseMaxMs\":" + std::to_string(gc.pause_max_ms);
         if (const auto active = catalog.find(package_name); active != catalog.end()) {
             const auto& manifest = active->second.manifest;
             state += ",\"versionName\":" + Quote(manifest.version_name) +
@@ -769,6 +778,10 @@ struct Session {
             ",\"javaTier1Bytes\":" + std::to_string(tier1.compiled_bytes) +
             ",\"javaTier1ModuleCount\":" + std::to_string(tier1.modules) +
             ",\"javaTier1CompileMs\":" + std::to_string(tier1.compile_ms);
+#ifdef __EMSCRIPTEN__
+        state += ",\"javaTier1CacheHits\":" + std::to_string(tier1.cache_hits) +
+            ",\"javaTier1CacheMisses\":" + std::to_string(tier1.cache_misses);
+#endif
         if (!native.native_pool.empty()) state += ",\"nativePool\":" + native.native_pool;
         if (boot_attempted) {
             if (boot_profile_json.empty()) boot_profile_json = DescribeBootProfile(boot_profile);
@@ -1034,6 +1047,10 @@ void wa_system_app_destroy() {
 }
 
 #ifdef __EMSCRIPTEN__
+extern "C" void wa_system_app_flush_java_jit_cache() {
+    if (session) session->vm.FlushDexWasmCache();
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void wa_system_app_destroy_async() {
     const wa::dbt::BrowserEventLoopTurn turn;
     wa_system_app_destroy();
@@ -1342,6 +1359,7 @@ int32_t wa_system_app_pump_workers(void) {
         s.media.Pump();
         const bool playing = s.media.HasVideoStreams();
 #ifdef __EMSCRIPTEN__
+        s.vm.SetGcLatencySensitive(playing);
         // Keep the deadline turn off the drawing stack and give managed
         // producers a turn even when native work uses its full budget.
         if (s.vm.PumpNativeDeadlineWorkers(milliseconds(8))) {

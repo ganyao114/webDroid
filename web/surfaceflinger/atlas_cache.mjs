@@ -16,6 +16,7 @@ const advanceWords = 1 + ascii.length + 5;
 const argbCSS = value => '#' + ((value << 8 | value >>> 24) >>> 0).toString(16).padStart(8, '0');
 
 const embeddedFonts = new Map();
+const fontPorts = new Set();
 export let fontRevision = 0;
 let nextFontFace = families.length;
 let fontMeasure;
@@ -60,6 +61,38 @@ function openTypeFace(bytes, index) {
   return face;
 }
 
+function installFont(id, data, weight, italic) {
+  const name = `Android Font ${id}`;
+  const style = italic ? 'italic' : 'normal';
+  const font = new FontFace(name, data, { weight: String(weight), style });
+  void font.loaded.then(() => { ++fontRevision; }, () => {});
+  if (font.status === 'error') return false;
+  globalThis.fonts.add(font);
+  embeddedFonts.set(id, { font, name, style, data, weight, italic });
+  return true;
+}
+
+function sendFont(port, id, { data, weight, italic }) {
+  const bytes = data.slice();
+  port.postMessage({ id, bytes, weight, italic }, [bytes.buffer]);
+}
+
+export function shareSurfaceFonts(port) {
+  for (const [id, entry] of embeddedFonts) sendFont(port, id, entry);
+  fontPorts.add(port);
+  return () => {
+    fontPorts.delete(port);
+    port.close();
+  };
+}
+
+export function receiveSurfaceFonts(port) {
+  port.onmessage = ({ data: { id, bytes, weight, italic } }) => {
+    if (bytes) installFont(id, bytes, weight, italic);
+    else globalThis.waSurfaceFonts.remove(id);
+  };
+}
+
 globalThis.waSurfaceFonts = {
   add(bytes, index, weight, italic) {
     if (!globalThis.fonts || typeof FontFace !== 'function') return 0;
@@ -67,13 +100,8 @@ globalThis.waSurfaceFonts = {
       const data = openTypeFace(bytes, index);
       if (!data) return 0;
       const id = nextFontFace++;
-      const name = `Android Font ${id}`;
-      const style = italic ? 'italic' : 'normal';
-      const font = new FontFace(name, data, { weight: String(weight), style });
-      void font.loaded.then(() => { ++fontRevision; }, () => {});
-      if (font.status === 'error') return 0;
-      globalThis.fonts.add(font);
-      embeddedFonts.set(id, { font, name, style });
+      if (!installFont(id, data, weight, italic)) return 0;
+      for (const port of fontPorts) sendFont(port, id, embeddedFonts.get(id));
       return id;
     } catch {
       return 0;
@@ -85,6 +113,7 @@ globalThis.waSurfaceFonts = {
       globalThis.fonts.delete(entry.font);
       embeddedFonts.delete(id);
       ++fontRevision;
+      for (const port of fontPorts) port.postMessage({ id });
     }
   },
   measure(id, text, size, weight) {
@@ -354,7 +383,6 @@ export class AtlasCache {
     if (!len) return null;
     if (face >= families.length && embeddedFonts.get(face)?.font.status !== 'loaded') face = 0;
     const end = p + len;
-    this.calibrate(m, face, weight);
     const hit = this.lookup(m, p, end, 1, color, weight, face, size, scale);
     if (hit) return hit;
     const str = m.utf8(p, len);
@@ -377,7 +405,9 @@ export class AtlasCache {
     ctx.fillStyle = argbCSS(color);
     ctx.fillText(str, 0, 0);
     ctx.restore();
-    return this.store(m, p, end, 1, color, weight, face, size, scale, slot, left, top, metrics.width, scale);
+    const entry = this.store(m, p, end, 1, color, weight, face, size, scale, slot, left, top, metrics.width, scale);
+    entry.text = str;
+    return entry;
   }
 
   path(m, start, end, color, style, strokeWidth, fillRule, scale) {

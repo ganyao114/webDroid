@@ -41,10 +41,10 @@ try {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params = {}) => cdp.send(method, params, sessionId);
-  const evaluate = async expression => {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+  const evaluate = async (expression, target = sessionId) => {
+    const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
       expression, returnByValue: true, awaitPromise: true,
-    });
+    }, target);
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
@@ -53,7 +53,7 @@ try {
     while (performance.now() < deadline) {
       const report = await evaluate(`({
         stats: globalThis.mediaTest?.stats(), errors: globalThis.mediaTestErrors ?? [],
-        labels: globalThis.mediaTest?.labels(), time: performance.now(),
+        labels: globalThis.mediaTest?.labels(),
       })`);
       assert.deepEqual(report.errors, [], description);
       if (test(report)) return report;
@@ -67,7 +67,27 @@ try {
     for (const type of ['mousePressed', 'mouseReleased'])
       await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, x, y });
   }
+  const appWorkers = new Set();
+  let compositorSession, compositorTiming;
+  cdp.on('Target.attachedToTarget', ({ sessionId: child, targetInfo }, parent) => {
+    if (parent === sessionId && targetInfo.type === 'worker' &&
+        /\/web\/(?:launcher\/foreground_worker|surfaceflinger\/compositor_worker)\.mjs$/.test(targetInfo.url)) {
+      appWorkers.add(child);
+      if (targetInfo.url.endsWith('/compositor_worker.mjs')) {
+        compositorSession = child;
+        compositorTiming = cdp.send('Runtime.enable', {}, child).then(() =>
+          evaluate('void (globalThis.waCompositorVideoTiming = [])', child));
+        void compositorTiming.catch(() => {});
+      }
+    }
+  });
+  cdp.on('Target.detachedFromTarget', ({ sessionId: child }) => {
+    appWorkers.delete(child);
+    if (child === compositorSession) compositorSession = undefined;
+  });
   await send('Page.enable');
+  await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
+    filter: [{ type: 'worker' }] });
   await send('Emulation.setDeviceMetricsOverride', { width: 480, height: 480, deviceScaleFactor: 1, mobile: false });
 
   for (const suffix of values.case === undefined ? cases : [values.case]) {
@@ -81,18 +101,24 @@ try {
       }
     };
     cdp.on('Tracing.dataCollected', collect);
-    await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' });
+    await cdp.send('Tracing.start', { categories: 'media', transferMode: 'ReportEvents' }, undefined, 45_000);
     await send('Page.navigate', { url: `${server.origin}/?case=${encodeURIComponent(suffix)}` });
     await waitFor('foreground worker WebGPU', ({ stats }) => stats?.backend === 'webgpu');
+    assert(compositorSession, 'Expected a compositor worker session');
+    await compositorTiming;
     await click(12, 16);
-    const a = await waitFor('30 uploaded VideoFrames', ({ stats }) => stats?.videoUploads >= 30);
-    const b = await waitFor('108 further uploaded VideoFrames', ({ stats }) => stats?.videoUploads >= a.stats.videoUploads + 108);
-    const videoFps = (b.stats.videoUploads - a.stats.videoUploads) * 1000 / (b.time - a.time);
-    assert(videoFps >= 54 && videoFps <= 66, `${name} video presentation ${videoFps.toFixed(2)} FPS`);
     const done = await waitFor('codec EOS and 48 kHz audio', ({ labels, stats }) =>
       labels?.some(({ text }) => text === 'Playback complete') &&
       stats.audio_frames >= 48000 && stats.audio_state === 'running');
+    // Measure from presentation timestamps so CDP polling and message coalescing cannot skew the window.
+    const samples = await evaluate('globalThis.waCompositorVideoTiming', compositorSession);
+    const start = samples.find(([, uploads]) => uploads >= 30);
+    const end = start && samples.find(([, uploads]) => uploads >= start[1] + 108);
+    assert(end, 'Expected 108 more video uploads after the first 30');
+    const videoFps = (end[1] - start[1]) * 1000 / (end[0] - start[0]);
+    assert(videoFps >= 54 && videoFps <= 66, `${name} video presentation ${videoFps.toFixed(2)} FPS`);
     assert.equal(done.stats.backend, 'webgpu');
+    assert.equal(done.stats.compositorWorker, true);
     assert.equal(done.stats.configured, 2);
     assert.equal(done.stats.errors, 0);
     assert.equal(done.stats.unsupported, 0);
@@ -127,9 +153,14 @@ try {
     assert(stop, JSON.stringify(done.labels));
     await click(stop.x, stop.y);
     await waitFor('stop and release', ({ labels }) => labels?.some(({ text }) => text === 'Playback stopped'));
+    assert.equal(appWorkers.size, 2, 'Expected separate foreground and compositor workers');
     await evaluate('globalThis.mediaTest.close()');
+    const shutdownDeadline = performance.now() + 5_000;
+    while (appWorkers.size && performance.now() < shutdownDeadline) await delay(25);
+    assert.equal(appWorkers.size, 0, 'Closing the app must release its Chrome workers');
     await writeFile(join(output, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
-    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, decoderTrace: Object.fromEntries(trace),
+    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, workersAfterClose: appWorkers.size,
+      decoderTrace: Object.fromEntries(trace),
       ...done.stats }));
   }
 } finally {
