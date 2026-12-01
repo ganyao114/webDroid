@@ -26,3 +26,27 @@
                                                                 X(EDQUOT, 122) X(ECANCELED, 125)   \
                                                                     X(EOWNERDEAD, 130)             \
                                                                         X(ENOTRECOVERABLE, 131)
+
+namespace wa {
+
+inline int linux_errno(int error) {
+    if (error == 0) return 0;
+#define MAP(host, guest) if (error == host) return guest;
+    WA_ERRNO_MAP(MAP)
+#undef MAP
+    return error == ENOTSUP ? 95 : 5;
+}
+
+inline int host_errno(int error) {
+    switch (error) {
+    case 0: return 0;
+#define MAP(host, guest) case guest: return host;
+    WA_ERRNO_MAP(MAP)
+#undef MAP
+    default: return EINVAL;
+    }
+}
+
+}  // namespace wa
+
+#undef WA_ERRNO_MAP

@@ -49,8 +49,12 @@ bool TestFirstReactorWait() {
     auto& playback = state.threads.at(ids[1]);
     auto& relay = state.threads.at(ids[2]);
     auto& producer = state.threads.at(ids[3]);
-    reactor.epoll_wait_set = state.next_event++;
-    reactor.wait = {WaitKind::Epoll, reactor.epoll_wait_set};
+    const auto epoll = wa_kern_fd_table_epoll_create(state.fds.get(), 0);
+    if (epoll < 0) return false;
+    reactor.fd_wait = wa::fd::get(state.fds.get(), epoll);
+    reactor.epoll_wait_set = reactor.fd_wait;
+    reactor.fd_epoch = reactor.fd_wait->epoch.load();
+    reactor.wait = {WaitKind::Epoll, reinterpret_cast<uintptr_t>(reactor.fd_wait.get())};
     playback.audio_queue_worker = true;
     dbt->running = &reactor;
     NoteWorkerWake(*dbt, playback);
@@ -84,7 +88,7 @@ bool TestFirstReactorWait() {
         if (!worker.exited) ReleaseThread(*dbt, worker);
         state.threads.erase(id);
     }
-    return serviced;
+    return wa_kern_fd_table_close(state.fds.get(), epoll) == WA_OK && serviced;
 }
 
 } // namespace

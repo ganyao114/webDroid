@@ -109,26 +109,22 @@ int OpenMountedFile(const GuestMountedFile& file, int flags) {
 namespace {
 
 constexpr int kAtCwd = -100;
-constexpr size_t kIoLimit = 16 << 20;
+constexpr size_t kMaxTransfer = INT32_MAX & ~(WA_PAGE_SIZE - 1u);
 constexpr size_t kIovLimit = 1024;
 
-int AtFd(const wa_host_call_ctx_t& ctx, uint64_t fd) {
-    return static_cast<int32_t>(fd) == kAtCwd ? AT_FDCWD : HostFd(*ctx.dbt, fd);
+HostFdRef AtFd(const wa_host_call_ctx_t& ctx, uint64_t fd) {
+    return static_cast<int32_t>(fd) == kAtCwd ? HostFdRef{{}, AT_FDCWD} : HostFd(*ctx.dbt, fd);
 }
 
 std::string MapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std::string path) {
-#ifndef __EMSCRIPTEN__
     const auto& map = ctx.dbt->bionic->map_app_data_path;
     if (map) return map(path);
-#endif
     return path;
 }
 
 std::string UnmapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std::string_view path) {
-#ifndef __EMSCRIPTEN__
     const auto& unmap = ctx.dbt->bionic->unmap_app_data_path;
     if (unmap) return unmap(path);
-#endif
     return std::string(path);
 }
 
@@ -152,37 +148,12 @@ bool StatMountedFile(const wa_host_call_ctx_t& ctx, std::string_view path, struc
     return true;
 }
 
-struct Flag {
-    int guest, host;
-};
-constexpr Flag kOpenFlags[] = {
-    {00000100, O_CREAT},    {00000200, O_EXCL},     {00000400, O_NOCTTY}, {00001000, O_TRUNC},
-    {00002000, O_APPEND},   {00004000, O_NONBLOCK}, {00010000, O_DSYNC},  {00040000, O_DIRECTORY},
-    {00100000, O_NOFOLLOW}, {02000000, O_CLOEXEC},  {04000000, O_SYNC},
-};
-
-int OpenFlags(int guest) {
-    int result = guest & O_ACCMODE;
-    for (const auto flag : kOpenFlags)
-        if (guest & flag.guest)
-            result |= flag.host;
-    return result;
-}
-
-int GuestOpenFlags(int host) {
-    int result = host & O_ACCMODE;
-    for (const auto flag : kOpenFlags)
-        if (flag.host && (host & flag.host) == flag.host)
-            result |= flag.guest;
-    return result;
-}
-
 enum class Open { Plain, Checked, At, AtChecked, Create };
 template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
     constexpr bool at = op == Open::At || op == Open::AtChecked;
     constexpr bool checked = op == Open::Checked || op == Open::AtChecked;
     constexpr bool create = op == Open::Create;
-    const auto fd = at ? AtFd(ctx, ctx.args[0]) : AT_FDCWD;
+    const auto fd = at ? AtFd(ctx, ctx.args[0]) : HostFdRef{{}, AT_FDCWD};
     const auto flags = create ? 0 : static_cast<int>(ctx.args[at ? 2 : 1]);
     if (checked && (flags & (00000100 | 020000000)))
         throw GuestFault{WA_ERR_FAULT};
@@ -190,184 +161,133 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
         return Fail(ctx, ENOTSUP);
     const auto path = Path(ctx, ctx.args[at ? 1 : 0], fd);
     const auto mode = checked ? 0 : static_cast<mode_t>(ctx.args[create ? 1 : at ? 3 : 2]);
-    const auto host_flags = create ? O_WRONLY | O_CREAT | O_TRUNC : OpenFlags(flags);
+    const auto host_flags = create ? O_WRONLY | O_CREAT | O_TRUNC : fd::native_open_flags(flags);
     const auto mounted = FindMountedFile(*ctx.dbt, path);
     const auto result = mounted ? OpenMountedFile(*mounted, host_flags) :
         openat(fd, path.c_str(), host_flags, mode);
-    PosixResult(ctx, AdoptFd(*ctx.dbt, result));
+    PosixResult(ctx, AdoptFd(*ctx.dbt, result, true, -1, flags));
 }
 
-bool TransferEvent(wa_host_call_ctx_t& ctx, int descriptor, uint64_t address, uint64_t count,
-                   bool read) {
-    auto& dbt = *ctx.dbt;
-    auto event = EventFor(dbt, descriptor);
-    if (!event)
-        return false;
-    const GuestMemory mem(ctx);
-    const bool timer = event->timer_clock >= 0;
-    if (count < sizeof(uint64_t) || (timer && !read)) {
-        Fail(ctx, EINVAL);
-        return true;
-    }
-    const auto wait = [&](WaitKind kind) {
-        if (event->nonblocking) {
-            Fail(ctx, EAGAIN);
-            return false;
-        }
-        const auto deadline = timer ? Clock::now() + std::chrono::milliseconds(2) : kNoDeadline;
-        if (const auto error = Park(dbt, kind, event->id, deadline);
-                error && !(timer && error == GuestErrno(ETIMEDOUT))) {
-            SetErrno(dbt, error);
-            ctx.ret0 = UINT64_MAX;
-            return false;
-        }
-        return true;
-    };
-    if (read) {
-        for (;;) {
-            if (timer) RefreshTimers(dbt);
-            if (event->count) break;
-            if (!wait(WaitKind::EventRead))
-                return true;
-        }
-        const auto value = event->semaphore ? 1 : event->count;
-        mem.Write<uint64_t>(address, value);
-        event->count -= value;
-        if (!event->count) {
-            char token;
-            ::read(HostFd(dbt, descriptor), &token, 1);
-        }
-        Wake(dbt, WaitKind::EventWrite, event->id);
-    } else {
-        const auto value = mem.Read<uint64_t>(address);
-        if (value == UINT64_MAX) {
-            Fail(ctx, EINVAL);
-            return true;
-        }
-        while (value >= UINT64_MAX - event->count)
-            if (!wait(WaitKind::EventWrite))
-                return true;
-        bool notify_epoll = !event->count;
+int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
+                   size_t count, bool write, int64_t offset) {
+    if (!descriptor) return WA_ERR_BADF;
+    auto& thread = *dbt.running;
+    if (offset >= 0) return fd::transfer(descriptor, data, count, write, offset, true);
+    const auto host = fd::posix_fd(descriptor);
+    for (;;) {
+        const auto observed = descriptor->epoch.load();
+        int64_t next = -1;
+        const auto done = fd::transfer(descriptor, data, count, write, -1, true, &next);
 #ifdef __EMSCRIPTEN__
-        // A different producer can queue work while the notification is readable.
-        // Keep its dependency on the reactor in that case as well.
-        notify_epoll |= dbt.bionic->browser_network;
+        if (done > 0 && write) RefreshEpollNotifications(dbt);
 #endif
-        if (value) {
-            if (!event->count) {
-                const char token = 1;
-                if (::write(event->notification, &token, 1) != 1) {
-                    PosixResult(ctx, -1);
-                    return true;
-                }
-                Wake(dbt, WaitKind::Io, 0);
-            }
-            if (notify_epoll) {
-                for (const auto& [fd, entry] : dbt.bionic->descriptors) {
-                    if (!entry.epoll) continue;
-                    constexpr uint32_t input = 0x001; // EPOLLIN.
-                    for (auto& [watched_fd, interest] : entry.epoll->interests) {
-                        if (!interest.enabled || !(interest.events & input)) continue;
-                        const auto watched = dbt.bionic->descriptors.find(watched_fd);
-                        if (watched != dbt.bionic->descriptors.end() && watched->second.event == event) {
-#ifdef __EMSCRIPTEN__
-                            interest.local_notification = true;
-#endif
-                            Wake(dbt, WaitKind::Epoll, entry.epoll->id);
-                            break;
-                        }
-                    }
-                }
-            }
+        if (host && (host->socket || host->detach)) {
+            if (RetrySocketIo(dbt, {descriptor, host->fd}, NativeFdResult(done), write)) continue;
+            return done;
         }
-        event->count += value;
-        if (event->count)
-            Wake(dbt, WaitKind::EventRead, event->id);
+        if (done != WA_ERR_AGAIN || (descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK)) {
+            FinishFdWait(thread);
+            return done;
+        }
+        const auto kind = write ? WaitKind::EventWrite : WaitKind::EventRead;
+        if (const auto error = ParkFd(dbt, kind, descriptor, observed, kNoDeadline, next)) {
+            FinishFdWait(thread);
+            return -error;
+        }
     }
-    dbt.running->wait = {};
-    ctx.ret0 = sizeof(uint64_t);
-    return true;
+}
+
+fd::DescriptorPtr TransferDescriptor(wa_dbt& dbt, int32_t number) {
+    const auto& thread = *dbt.running;
+    if (thread.fd_wait && (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::EventRead ||
+                           thread.wait.kind == WaitKind::EventWrite)) return thread.fd_wait;
+    return fd::get(dbt.bionic->fds.get(), number);
 }
 
 enum class Io { Read, Write, Pread, Pwrite, Pread64, Pwrite64 };
-template <Io op, bool Checked = false> void Transfer(wa_host_call_ctx_t& ctx) {
+template <Io op, bool Checked = false, bool FromSyscall = false> void Transfer(wa_host_call_ctx_t& ctx) try {
     constexpr bool read = op == Io::Read || op == Io::Pread || op == Io::Pread64;
     constexpr bool positioned = op != Io::Read && op != Io::Write;
     constexpr bool wide = op == Io::Pread64 || op == Io::Pwrite64;
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto descriptor = static_cast<int>(args.Next());
-    const auto fd = HostFd(*ctx.dbt, descriptor);
-    if (fd < 0)
-        return PosixResult(ctx, -1);
+    const auto descriptor = TransferDescriptor(*ctx.dbt, args.Next());
+    if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
     const auto address = args.Next(), count = args.Next();
-    const auto offset = positioned ? (wide ? static_cast<int64_t>(args.Next(ArgKind::Long))
-                                           : SignedWord(mem, args.Next())) : 0;
+    int64_t offset = -1;
+    if constexpr (positioned) {
+        if constexpr (FromSyscall) {
+            offset = std::bit_cast<int64_t>(mem.width() == 4
+                ? (ctx.args[5] << 32) | uint32_t(ctx.args[4]) : ctx.args[3]);
+        } else {
+            offset = wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
+        }
+    }
+    if (positioned && offset < 0) return KernelResult(ctx, WA_ERR_INVALID);
     if constexpr (Checked)
         if (count > args.Next() || count > (mem.width() == 8 ? INT64_MAX : INT32_MAX))
             throw GuestFault{WA_ERR_FAULT};
-    if constexpr (!positioned)
-        if (TransferEvent(ctx, descriptor, address, count, read))
-            return;
-    const auto size = std::min<uint64_t>(count, kIoLimit);
-    std::vector<uint8_t> bytes(size);
-    if constexpr (!read)
-        mem.Read(address, bytes.data(), size);
-    ssize_t result;
-    if constexpr (positioned) {
-        if constexpr (read)
-            result = pread(fd, bytes.data(), size, offset);
-        else
-            result = pwrite(fd, bytes.data(), size, offset);
-    } else {
-        do {
-            result = read ? ::read(fd, bytes.data(), size) : ::write(fd, bytes.data(), size);
-        } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !read));
-        if constexpr (!read)
-            if (result > 0) WakeLocalReaders(*ctx.dbt, descriptor);
-    }
-    PosixResult(ctx, result);
+    auto size = std::min<uint64_t>(count, kMaxTransfer);
+    if (descriptor->kind == fd::Kind::Event || descriptor->kind == fd::Kind::Timer)
+        size = std::min<uint64_t>(size, sizeof(uint64_t));
+    std::unique_ptr<uint8_t[]> bytes(size ? new uint8_t[size] : nullptr);
+    if constexpr (!read) mem.Read(address, bytes.get(), size);
+    else if (size) CheckGuest(CheckMappedAccess(ctx.dbt, address, size, WA_PROT_WRITE));
+    const auto result = TransferFd(*ctx.dbt, descriptor, bytes.get(), size, !read, offset);
+    KernelResult(ctx, result);
     if constexpr (read)
-        if (result > 0)
-            mem.Write(address, bytes.data(), result);
+        if (result > 0) mem.Write(address, bytes.get(), result);
+} catch (const std::bad_alloc&) {
+    KernelResult(ctx, WA_ERR_NOMEM);
 }
 
-template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) {
+template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) try {
     const GuestMemory mem(ctx);
     const auto count = static_cast<int32_t>(ctx.args[2]);
-    if (count < 0 || count > int(kIovLimit))
-        return Fail(ctx, EINVAL);
-    std::vector<iovec> vectors(count);
-    std::vector<uint64_t> addresses(count);
-    std::vector<std::vector<uint8_t>> buffers(count);
-    size_t available = kIoLimit;
+    if (count < 0 || count > int(kIovLimit)) return KernelResult(ctx, WA_ERR_INVALID);
+    const auto descriptor = TransferDescriptor(*ctx.dbt, ctx.args[0]);
+    if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
+    struct Slice { uint64_t address; size_t size; };
+    std::vector<Slice> vectors;
+    vectors.reserve(count);
+    size_t size = 0;
+    uint64_t total = 0;
+    const uint64_t ssize_max = mem.width() == 4 ? INT32_MAX : INT64_MAX;
     for (int i = 0; i < count; ++i) {
         const auto address = ctx.args[1] + i * 2 * mem.width();
-        addresses[i] = mem.ReadWord(address);
-        const auto size =
-            static_cast<size_t>(std::min<uint64_t>(mem.ReadWord(address + mem.width()), available));
-        available -= size;
-        buffers[i].resize(size);
-        vectors[i] = {buffers[i].data(), size};
-        if constexpr (!Read)
-            mem.Read(addresses[i], vectors[i].iov_base, size);
+        const auto data = mem.ReadWord(address);
+        const auto length = mem.ReadWord(address + mem.width());
+        if (length > ssize_max - total) return KernelResult(ctx, WA_ERR_INVALID);
+        total += length;
+        const auto available = std::min<uint64_t>(length, kMaxTransfer - size);
+        if (available)
+            CheckGuest(CheckMappedAccess(ctx.dbt, data, available, Read ? WA_PROT_WRITE : WA_PROT_READ));
+        vectors.push_back({data, static_cast<size_t>(available)});
+        size += available;
     }
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
-    ssize_t result;
-    do {
-        result = Read ? readv(fd, vectors.data(), count) : writev(fd, vectors.data(), count);
-    } while (RetryBrowserSocketIo(*ctx.dbt, fd, result, !Read));
-    if constexpr (!Read)
-        if (result > 0) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
-    PosixResult(ctx, result);
-    if constexpr (Read) {
-        auto remaining = std::max<ssize_t>(0, result);
-        for (int i = 0; i < count && remaining; ++i) {
-            const auto size = std::min<size_t>(remaining, vectors[i].iov_len);
-            mem.Write(addresses[i], vectors[i].iov_base, size);
-            remaining -= size;
+    if (!size) return;
+    // Gathering first keeps writes to a pipe and eventfd a single transaction.
+    auto bytes = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
+    if constexpr (!Read) {
+        size_t position = 0;
+        for (const auto& vector : vectors) {
+            mem.Read(vector.address, bytes.get() + position, vector.size);
+            position += vector.size;
         }
     }
+    const auto result = TransferFd(*ctx.dbt, descriptor, bytes.get(), size, !Read, -1);
+    KernelResult(ctx, result);
+    if constexpr (Read) {
+        size_t position = 0;
+        for (const auto& vector : vectors) {
+            if (result <= static_cast<int64_t>(position)) break;
+            const auto length = std::min<size_t>(vector.size, result - position);
+            mem.Write(vector.address, bytes.get() + position, length);
+            position += length;
+        }
+    }
+} catch (const std::bad_alloc&) {
+    KernelResult(ctx, WA_ERR_NOMEM);
 }
 
 template <auto Function> void FdCall(wa_host_call_ctx_t& ctx) {
@@ -380,16 +300,17 @@ template <auto Function> void FdCall(wa_host_call_ctx_t& ctx) {
 template <bool Wide, bool Truncate> void OffsetCall(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto fd = HostFd(*ctx.dbt, args.Next());
+    const auto fd = args.Next();
+    const auto table = ctx.dbt->bionic->fds.get();
     const auto offset =
         Wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
     if constexpr (Truncate) {
-        PosixResult(ctx, ftruncate(fd, offset));
+        KernelResult(ctx, wa_kern_fd_table_truncate(table, fd, offset));
     } else {
-        const auto result = lseek(fd, offset, args.Next());
+        const auto result = wa_kern_fd_table_seek(table, fd, offset, args.Next());
         if (!Wide && mem.width() == 4 && result > INT32_MAX)
             return Fail(ctx, EOVERFLOW);
-        PosixResult(ctx, result);
+        KernelResult(ctx, result);
         if constexpr (Wide)
             SetScalarResult(ctx, ArgKind::Long, ctx.ret0);
     }
@@ -544,7 +465,7 @@ template<Walk operation> void FileTree(wa_host_call_ctx_t& ctx) {
 #endif
 
 void FilenameMatch(wa_host_call_ctx_t& ctx) {
-    constexpr Flag flags[] = {
+    constexpr struct { int guest, host; } flags[] = {
         {0x01, FNM_NOESCAPE}, {0x02, FNM_PATHNAME}, {0x04, FNM_PERIOD},
         {0x08, FNM_LEADING_DIR}, {0x10, FNM_CASEFOLD},
     };
@@ -630,7 +551,20 @@ template <Stat op> void StatCall(wa_host_call_ctx_t& ctx) {
     struct stat result{};
     int status;
     if constexpr (op == Stat::Descriptor) {
-        status = fstat(HostFd(*ctx.dbt, ctx.args[0]), &result);
+        const auto host = HostFd(*ctx.dbt, ctx.args[0]);
+        if (host >= 0) {
+            status = fstat(host, &result);
+        } else {
+            wa_stat_t info{};
+            const auto entry = fd::get(ctx.dbt->bionic->fds.get(), ctx.args[0]);
+            const auto value = wa_kern_fd_table_stat(ctx.dbt->bionic->fds.get(), ctx.args[0], &info);
+            if (value < 0) return KernelResult(ctx, value);
+            result.st_mode = info.mode;
+            result.st_nlink = 1;
+            result.st_blksize = WA_PAGE_SIZE;
+            result.st_ino = reinterpret_cast<uintptr_t>(entry.get());
+            status = 0;
+        }
     } else if constexpr (op == Stat::At) {
         const auto fd = AtFd(ctx, ctx.args[0]);
         const auto path = Path(ctx, ctx.args[1], fd);
@@ -731,7 +665,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
     constexpr bool at = op == FilePath::AccessAt || op == FilePath::MkdirAt || op == FilePath::RenameAt ||
         op == FilePath::ReadlinkAt || op == FilePath::UnlinkAt || op == FilePath::ChmodAt || op == FilePath::UtimensAt;
     const GuestMemory mem(ctx);
-    const auto fd = at ? AtFd(ctx, ctx.args[0]) : AT_FDCWD;
+    const auto fd = at ? AtFd(ctx, ctx.args[0]) : HostFdRef{{}, AT_FDCWD};
     const auto path = Path(ctx, ctx.args[at ? 1 : 0], fd);
     const auto p = path.c_str();
     int64_t result = 0;
@@ -812,7 +746,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         const auto count = ctx.args[at ? 3 : 2];
         if constexpr (Checked)
             if (count > ctx.args[at ? 4 : 3]) throw GuestFault{WA_ERR_FAULT};
-        std::vector<char> bytes(std::min<uint64_t>(count, kIoLimit));
+        std::vector<char> bytes(std::min<uint64_t>(count, kMaxTransfer));
 #ifndef __EMSCRIPTEN__
         if (count && ctx.dbt->bionic->unmap_app_data_path && bytes.size() < PATH_MAX) bytes.resize(PATH_MAX);
 #endif
@@ -1011,8 +945,16 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
         DIR* dir;
         if constexpr (op == Directory::Open)
             dir = opendir(Path(ctx, ctx.args[0]).c_str());
-        else
-            dir = fdopendir(HostFd(dbt, ctx.args[0]));
+        else {
+            const auto host = HostFd(dbt, ctx.args[0]);
+            const int copy = host >= 0 ? dup(host) : -1;
+            dir = copy >= 0 ? fdopendir(copy) : nullptr;
+            if (!dir && copy >= 0) {
+                const auto error = errno;
+                close(copy);
+                errno = error;
+            }
+        }
         if (!dir) {
             SetErrno(dbt, GuestErrno(errno));
             return;
@@ -1020,7 +962,7 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
         int descriptor = -1;
         try {
             if constexpr (op == Directory::Open) {
-                descriptor = AdoptFd(dbt, dirfd(dir), false);
+                descriptor = AdoptFd(dbt, dup(dirfd(dir)), true, -1, WA_O_CLOEXEC);
                 if (descriptor < 0) {
                     const auto error = errno;
                     closedir(dir);
@@ -1029,14 +971,15 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
                 }
             } else {
                 descriptor = ctx.args[0];
-                dbt.bionic->descriptors.at(descriptor).owned = false;
             }
             GuestBuffer storage(dbt, 280);
             dirs.emplace(storage.address, GuestDirectory{dir, descriptor, storage.address});
             ctx.ret0 = std::exchange(storage.address, 0);
         } catch (...) {
             closedir(dir);
-            dbt.bionic->descriptors.erase(descriptor);
+            if constexpr (op == Directory::Open) {
+                if (descriptor >= 0) CloseFd(dbt, descriptor);
+            }
             throw;
         }
     } else {
@@ -1053,7 +996,7 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
         auto& [dir, descriptor, entry] = it->second;
         if constexpr (op == Directory::Close) {
             PosixResult(ctx, closedir(dir));
-            dbt.bionic->descriptors.erase(descriptor);
+            if (CloseFd(dbt, descriptor) < 0 && !ctx.ret0) PosixResult(ctx, -1);
             FreeGuest(dbt, entry);
             dirs.erase(it);
         } else if constexpr (op == Directory::Rewind) {
@@ -1138,60 +1081,17 @@ void Close(wa_host_call_ctx_t& ctx) {
     PosixResult(ctx, CloseFd(*ctx.dbt, static_cast<int32_t>(ctx.args[0])));
 }
 
-void CopyDescriptorState(wa_dbt& dbt, int source, int target) {
-    auto& destination = dbt.bionic->descriptors.at(target);
-    auto copy = dbt.bionic->descriptors.at(source);
-    copy.host = destination.host;
-    copy.owned = destination.owned;
-    destination = std::move(copy);
-}
-
-template <bool Exact, bool Flags = false> void DuplicateFd(wa_host_call_ctx_t& ctx) {
+template <int Arguments> void Dup(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
-    const auto source = static_cast<int32_t>(ctx.args[0]);
-    const auto fd = HostFd(dbt, source);
-    if (fd < 0)
-        return PosixResult(ctx, -1);
-    if constexpr (Exact) {
-        const auto target = static_cast<int32_t>(ctx.args[1]);
-        const auto flags = Flags ? ctx.args[2] : 0;
-        if constexpr (Flags)
-            if (source == target || (flags & ~uint64_t{02000000})) return Fail(ctx, EINVAL);
-        if (target < 0)
-            return Fail(ctx, EBADF);
-        if (target != source) {
-            auto& descriptors = dbt.bionic->descriptors;
-            auto entry = descriptors.find(target);
-            // Never overwrite an original host standard descriptor.
-            if (entry != descriptors.end() && entry->second.host >= 3 && !entry->second.event) {
-                if (dup2(fd, entry->second.host) < 0)
-                    return PosixResult(ctx, -1);
-            } else {
-                const auto copy = dup(fd);
-                if (copy < 0)
-                    return PosixResult(ctx, -1);
-                try {
-                    if (entry != descriptors.end() && entry->second.owned)
-                        close(entry->second.host);
-                    descriptors.insert_or_assign(target, GuestDescriptor{copy, true, {}});
-                } catch (...) {
-                    close(copy);
-                    throw;
-                }
-            }
-            CopyDescriptorState(dbt, source, target);
-            RemoveEpollInterests(dbt, target);
-            if constexpr (Flags) {
-                if (flags && fcntl(HostFd(dbt, target), F_SETFD, FD_CLOEXEC) < 0)
-                    return PosixResult(ctx, -1);
-            }
-        }
-        ctx.ret0 = target;
-    } else {
-        const auto copy = AdoptFd(dbt, dup(fd));
-        if (copy >= 0) CopyDescriptorState(dbt, source, copy);
-        PosixResult(ctx, copy);
+    const auto table = dbt.bionic->fds.get();
+    const int32_t source = ctx.args[0], target = ctx.args[1];
+    const auto result = Arguments == 1 ? wa_kern_fd_table_dup(table, source) :
+        Arguments == 2 ? wa_kern_fd_table_dup2(table, source, target) :
+                         wa_kern_fd_table_dup3(table, source, target, ctx.args[2]);
+    if constexpr (Arguments != 1) {
+        if (result >= 0 && source != target) DropDescriptorFromLoopers(dbt, target);
     }
+    KernelResult(ctx, result);
 }
 
 void FcntlLock(wa_host_call_ctx_t& ctx, int fd, int operation, bool wide) {
@@ -1235,76 +1135,64 @@ void FcntlLock(wa_host_call_ctx_t& ctx, int fd, int operation, bool wide) {
 
 void Fcntl(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    const auto command = static_cast<int32_t>(ctx.args[1]);
+    switch (command) {
+    case WA_F_DUPFD:
+    case WA_F_DUPFD_CLOEXEC:
+    case WA_F_GETFD:
+    case WA_F_SETFD:
+    case WA_F_GETFL:
+    case WA_F_SETFL:
+        return KernelResult(ctx, wa_kern_fd_table_fcntl(dbt.bionic->fds.get(), ctx.args[0], command,
+                                                       ctx.args[2]));
+    default:
+        break;
+    }
     const auto fd = HostFd(dbt, ctx.args[0]);
-    if (fd < 0)
-        return PosixResult(ctx, -1);
-    const auto value = static_cast<int>(ctx.args[2]);
-    switch (ctx.args[1]) {
-    case 0:
-    case 1030: {
-        if (value < 0)
-            return Fail(ctx, EINVAL);
-        const auto copy =
-            AdoptFd(dbt, fcntl(fd, ctx.args[1] ? F_DUPFD_CLOEXEC : F_DUPFD, 0), true, value);
-        if (copy >= 0) CopyDescriptorState(dbt, ctx.args[0], copy);
-        PosixResult(ctx, copy);
-        break;
-    }
-    case 1:
-        PosixResult(ctx, fcntl(fd, F_GETFD));
-        break;
-    case 2:
-        PosixResult(ctx, fcntl(fd, F_SETFD, value & 1));
-        break;
-    case 3: {
-        const auto flags = fcntl(fd, F_GETFL);
-        auto guest = flags < 0 ? flags : GuestOpenFlags(flags);
-        if (auto event = EventFor(dbt, ctx.args[0]); event && flags >= 0)
-            guest = (guest & ~00004003) | O_RDWR | (event->nonblocking ? 00004000 : 0);
-        PosixResult(ctx, guest);
-        break;
-    }
-    case 4:
-        if (auto event = EventFor(dbt, ctx.args[0]))
-            event->nonblocking = (value & 00004000) != 0;
-        else
-            PosixResult(ctx, fcntl(fd, F_SETFL, OpenFlags(value)));
-        break;
+    if (fd < 0) return PosixResult(ctx, -1);
+    switch (command) {
     case 5:
     case 12:
-        return FcntlLock(ctx, fd, F_GETLK, ctx.args[1] == 12);
+        return FcntlLock(ctx, fd, F_GETLK, command == 12);
     case 6:
     case 13:
-        return FcntlLock(ctx, fd, F_SETLK, ctx.args[1] == 13);
+        return FcntlLock(ctx, fd, F_SETLK, command == 13);
     case 7:
     case 14:
-        return FcntlLock(ctx, fd, F_SETLKW, ctx.args[1] == 14);
+        return FcntlLock(ctx, fd, F_SETLKW, command == 14);
     default:
-        Fail(ctx, EINVAL);
-        break;
+        return Fail(ctx, EINVAL);
     }
 }
 
 void Ioctl(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto table = ctx.dbt->bionic->fds.get();
     switch (ctx.args[1]) {
     case 0x541b: { // FIONREAD
         int value = 0;
-        if (ioctl(fd, FIONREAD, &value))
-            return PosixResult(ctx, -1);
+        const auto host = HostFd(*ctx.dbt, ctx.args[0]);
+        if (host >= 0) {
+            if (ioctl(host, FIONREAD, &value)) return PosixResult(ctx, -1);
+        } else {
+            const auto result = wa_kern_fd_table_ioctl(table, ctx.args[0], 0x541b,
+                                                      reinterpret_cast<uintptr_t>(&value));
+            if (result < 0) return KernelResult(ctx, result);
+        }
         mem.Write<int32_t>(ctx.args[2], value);
         break;
     }
     case 0x5421: { // FIONBIO
-        int value = mem.Read<int32_t>(ctx.args[2]);
-        PosixResult(ctx, ioctl(fd, FIONBIO, &value));
-        break;
+        const auto value = mem.Read<int32_t>(ctx.args[2]);
+        const auto flags = wa_kern_fd_table_fcntl(table, ctx.args[0], WA_F_GETFL, 0);
+        if (flags < 0) return KernelResult(ctx, flags);
+        return KernelResult(ctx, wa_kern_fd_table_fcntl(table, ctx.args[0], WA_F_SETFL,
+                                  (flags & ~WA_O_NONBLOCK) | (value ? WA_O_NONBLOCK : 0)));
     }
     case 0x5413: { // TIOCGWINSZ
+        const auto host = HostFd(*ctx.dbt, ctx.args[0]);
         winsize size{};
-        if (ioctl(fd, TIOCGWINSZ, &size))
-            return PosixResult(ctx, -1);
+        if (ioctl(host, TIOCGWINSZ, &size)) return PosixResult(ctx, -1);
         const uint16_t layout[]{size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel};
         mem.Write(ctx.args[2], layout, sizeof(layout));
         break;
@@ -1316,263 +1204,176 @@ void Ioctl(wa_host_call_ctx_t& ctx) {
 }
 
 template <bool Flags> void Pipe(wa_host_call_ctx_t& ctx) {
-    constexpr uint64_t kCloseOnExec = 02000000, kNonblocking = 00004000;
-    const auto guest_flags = Flags ? ctx.args[1] : 0;
-    if (guest_flags & ~(kCloseOnExec | kNonblocking))
-        return Fail(ctx, EINVAL);
-    int fds[2];
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
-    const auto host_flags = ((guest_flags & kCloseOnExec) ? O_CLOEXEC : 0) |
-                            ((guest_flags & kNonblocking) ? O_NONBLOCK : 0);
-    if (pipe2(fds, host_flags))
-        return PosixResult(ctx, -1);
-#else
-    if (pipe(fds))
-        return PosixResult(ctx, -1);
-    for (int fd : fds) {
-        if (((guest_flags & kCloseOnExec) && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) ||
-            ((guest_flags & kNonblocking) && fcntl(fd, F_SETFL, O_NONBLOCK) < 0)) {
-            const auto error = errno;
-            close(fds[0]);
-            close(fds[1]);
-            return Fail(ctx, error);
-        }
-    }
-#endif
-    StorePipe(ctx, fds[0], fds[1], ctx.args[0]);
-}
-
-constexpr Flag kPollFlags[] = {
-    {0x001, POLLIN},     {0x002, POLLPRI},    {0x004, POLLOUT},    {0x008, POLLERR},
-    {0x010, POLLHUP},    {0x020, POLLNVAL},   {0x040, POLLRDNORM}, {0x080, POLLRDBAND},
-    {0x100, POLLWRNORM}, {0x200, POLLWRBAND},
-};
-
-int PollEvents(int flags, bool to_host) {
-    int result = 0;
-    for (auto entry : kPollFlags) {
-        if (flags & (to_host ? entry.guest : entry.host))
-            result |= to_host ? entry.host : entry.guest;
-    }
-    return result;
-}
-
-constexpr int kPollSetChanged = -2;
-
-int PollWait(wa_host_call_ctx_t& ctx, std::vector<pollfd>& descriptors, int millis,
-             const GuestEpoll* epoll = nullptr) {
-    using namespace std::chrono;
-    auto& dbt = *ctx.dbt;
-    auto& thread = *dbt.running;
-    const auto revision = epoll ? epoll->revision : 0;
-#ifdef __EMSCRIPTEN__
-    if (epoll && dbt.bionic->browser_network) thread.epoll_wait_set = epoll->id;
-#endif
-    if (thread.io_deadline == Deadline{}) {
-        thread.io_deadline = millis < 0 ? kNoDeadline : Clock::now() + milliseconds(millis);
-    }
-    while (true) {
-        // A synchronous call keeps these descriptors on its stack while other
-        // guest threads can register, rearm, or close descriptors.
-        if (epoll && epoll->revision != revision) return kPollSetChanged;
-        RefreshTimers(dbt);
-        const auto result = poll(descriptors.data(), descriptors.size(), 0);
-        const auto now = Clock::now();
-#ifdef __EMSCRIPTEN__
-        if (epoll && dbt.bionic->browser_network) {
-            thread.epoll_notified = false;
-            if (result > 0) thread.last_epoll_activity = now;
-        }
-#endif
-        if (result != 0 || now >= thread.io_deadline) {
-            thread.io_deadline = {};
-            thread.poll_wait.clear();
-            thread.wait = {};
-            return result;
-        }
-        auto wake = std::min(thread.io_deadline, now + milliseconds(2));
-#ifdef __EMSCRIPTEN__
-        if (dbt.bionic->browser_network) {
-            thread.poll_wait = descriptors;
-            wake = thread.io_deadline;
-        }
-#else
-        thread.poll_wait = descriptors;
-        wake = thread.io_deadline;
-#endif
-        Park(dbt, epoll ? WaitKind::Epoll : WaitKind::Io, epoll ? epoll->id : 0, wake);
+    const auto table = ctx.dbt->bionic->fds.get();
+    int32_t ends[2];
+    const auto result = wa_kern_fd_table_pipe2(table, ends, Flags ? ctx.args[1] : 0);
+    if (result < 0) return KernelResult(ctx, result);
+    try {
+        GuestMemory(ctx).Write(ctx.args[0], ends, sizeof(ends));
+    } catch (...) {
+        for (const auto fd : ends) wa_kern_fd_table_close(table, fd);
+        throw;
     }
 }
-
-// ARM's epoll_event has four bytes of padding before the 64-bit user data.
-struct EpollEvent {
-    uint32_t events, padding;
-    uint64_t data;
-};
-static_assert(sizeof(EpollEvent) == 16 && offsetof(EpollEvent, data) == 8);
-constexpr uint32_t kEpollOneShot = uint32_t{1} << 30;
-constexpr uint32_t kEpollAlways = 0x018; // EPOLLERR and EPOLLHUP.
-constexpr uint32_t kEpollPollFlags = 0x3df; // Linux poll flags except POLLNVAL.
 
 template<bool Flags> void EpollCreate(wa_host_call_ctx_t& ctx) {
-    const auto arg = static_cast<int32_t>(ctx.args[0]);
-    if (Flags ? (arg & ~02000000) != 0 : arg <= 0) return Fail(ctx, EINVAL);
-    auto epoll = std::make_shared<GuestEpoll>();
-    epoll->id = ctx.dbt->bionic->next_event++;
-    const auto host = open("/dev/null", O_RDONLY | (Flags && (arg & 02000000) ? O_CLOEXEC : 0));
-    const auto id = AdoptFd(*ctx.dbt, host);
-    if (id >= 0) ctx.dbt->bionic->descriptors.at(id).epoll = std::move(epoll);
-    PosixResult(ctx, id);
+    if (!Flags && static_cast<int32_t>(ctx.args[0]) <= 0) return KernelResult(ctx, WA_ERR_INVALID);
+    KernelResult(ctx, wa_kern_fd_table_epoll_create(ctx.dbt->bionic->fds.get(), Flags ? ctx.args[0] : 0));
 }
 
 void EpollControl(wa_host_call_ctx_t& ctx) {
-    auto& dbt = *ctx.dbt;
-    const int epfd = ctx.args[0], op = ctx.args[1], fd = ctx.args[2];
-    const int host = HostFd(dbt, fd);
-    if (HostFd(dbt, epfd) < 0 || host < 0) return Fail(ctx, EBADF);
-    const auto epoll = EpollFor(dbt, epfd);
-    if (!epoll || op < 1 || op > 3) return Fail(ctx, EINVAL);
-    if (EpollFor(dbt, fd)) return Fail(ctx, epfd == fd ? EINVAL : ENOTSUP);
-    struct stat metadata{};
-    if (fstat(host, &metadata) < 0) return PosixResult(ctx, -1);
-    if (S_ISREG(metadata.st_mode) || S_ISDIR(metadata.st_mode)) return Fail(ctx, EPERM);
-    const auto found = epoll->interests.find(fd);
-    if (op == 1 && found != epoll->interests.end()) return Fail(ctx, EEXIST);
-    if (op != 1 && found == epoll->interests.end()) return Fail(ctx, ENOENT);
-    if (op == 2) {
-        epoll->interests.erase(found);
-        ++epoll->revision;
-        Wake(dbt, WaitKind::Epoll, epoll->id);
-        return;
+    const auto op = static_cast<int32_t>(ctx.args[1]);
+    wa_epoll_event_t event{};
+    const auto input = ctx.args[3];
+    if (op != WA_EPOLL_CTL_DEL && input) event = GuestMemory(ctx).Read<wa_epoll_event_t>(input);
+    KernelResult(ctx, wa_kern_fd_table_epoll_ctl(ctx.dbt->bionic->fds.get(), ctx.args[0], op,
+                                               ctx.args[2], input ? &event : nullptr));
+}
+
+Deadline IoDeadline(int64_t ns, GuestThread& thread) {
+    if (thread.io_deadline == Deadline{}) thread.io_deadline = FdDeadline(wa::deadline_ns(ns));
+    return thread.io_deadline;
+}
+
+std::optional<int64_t> ReadDuration(const GuestMemory& mem, uint64_t address, bool microseconds,
+                                    bool time64 = false) {
+    const auto sec = time64 ? mem.Read<int64_t>(address) : SignedWord(mem, mem.ReadWord(address));
+    const auto next = address + (time64 ? sizeof(int64_t) : mem.width());
+    const auto fraction = time64 ? mem.Read<int64_t>(next) : SignedWord(mem, mem.ReadWord(next));
+    const int64_t units = microseconds ? 1'000'000 : wa::kNsPerSecond;
+    if (sec < 0 || fraction < 0 || fraction >= units) return std::nullopt;
+    const int64_t nanos = fraction * (wa::kNsPerSecond / units);
+    return std::min(sec, (INT64_MAX - nanos) / wa::kNsPerSecond) * wa::kNsPerSecond + nanos;
+}
+
+struct SignalMask {
+    GuestThread& thread;
+    uint64_t previous;
+    SignalMask(wa_host_call_ctx_t& ctx, uint64_t address, bool full = false)
+        : thread(*ctx.dbt->running), previous(thread.signal_mask) {
+        constexpr uint64_t unblocked = (uint64_t{1} << 8) | (uint64_t{1} << 18); // SIGKILL, SIGSTOP.
+        if (address) {
+            const GuestMemory mem(ctx);
+            thread.signal_mask = (full ? mem.Read<uint64_t>(address) : mem.ReadWord(address)) & ~unblocked;
+        }
     }
-    if (!ctx.args[3]) return Fail(ctx, EFAULT);
-    const auto event = GuestMemory(ctx).Read<EpollEvent>(ctx.args[3]);
-    if (event.events & ~(kEpollPollFlags | kEpollOneShot)) return Fail(ctx, ENOTSUP);
-    epoll->interests.insert_or_assign(fd, GuestEpoll::Interest{event.events, event.data, ++epoll->revision});
-    Wake(dbt, WaitKind::Epoll, epoll->id);
+    ~SignalMask() { thread.signal_mask = previous; }
+};
+
+void EpollWaitNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
+    auto& dbt = *ctx.dbt;
+    auto& thread = *dbt.running;
+    const auto maximum = static_cast<int32_t>(ctx.args[2]);
+    if (maximum <= 0 || maximum > INT32_MAX / int32_t(sizeof(wa_epoll_event_t)))
+        return KernelResult(ctx, WA_ERR_INVALID);
+    if (!ctx.args[1]) return KernelResult(ctx, WA_ERR_FAULT);
+    const auto poller = thread.wait.kind == WaitKind::Epoll ? thread.fd_wait :
+        fd::get(dbt.bionic->fds.get(), ctx.args[0]);
+    if (!poller || !poller->epoll) return KernelResult(ctx, poller ? WA_ERR_INVALID : WA_ERR_BADF);
+    size_t capacity;
+    {
+        std::lock_guard lock(poller->mutex);
+        capacity = std::max<size_t>(1, std::min<size_t>(maximum, poller->epoll->watches.size()));
+    }
+#ifdef __EMSCRIPTEN__
+    // Leave room for a guest scheduling turn between socket callback batches.
+    // Libkern retains the remaining ready watches for the next epoll_wait.
+    constexpr size_t kBrowserCallbackBatch = 4;
+    if (dbt.bionic->browser_network) capacity = std::min(capacity, kBrowserCallbackBatch);
+#endif
+    std::vector<wa_epoll_event_t> output(capacity);
+    const auto deadline = IoDeadline(timeout, thread);
+    bool prefer_local = false;
+#ifdef __EMSCRIPTEN__
+    if (dbt.bionic->browser_network) {
+        if (thread.epoll_wait_set.lock() != poller) {
+            thread.epoll_wait_set = poller;
+            thread.epoll_local_epoch = poller->local_epoch.load(std::memory_order_acquire);
+        }
+        prefer_local = true;
+    }
+#endif
+    for (;;) {
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
+#endif
+        const auto epoch = poller->epoch.load();
+        int64_t next = -1;
+#ifdef __EMSCRIPTEN__
+        const bool local_handoff = prefer_local && thread.notification_deadline != kNoDeadline &&
+                                   thread.notification_deadline > Clock::now();
+#else
+        constexpr bool local_handoff = false;
+#endif
+        const auto result = fd::epoll_scan(poller, output, next, prefer_local, local_handoff);
+        if ((result != 0 && result != WA_ERR_AGAIN) || Clock::now() >= deadline) {
+#ifdef __EMSCRIPTEN__
+            thread.epoll_notified = false;
+            if (result > 0 && dbt.bionic->browser_network) thread.last_epoll_activity = Clock::now();
+#endif
+            FinishFdWait(thread);
+            if (result > 0) GuestMemory(ctx).Write(ctx.args[1], output.data(), result * sizeof(output[0]));
+            return KernelResult(ctx, result == WA_ERR_AGAIN ? 0 : result);
+        }
+        if (const auto error = ParkFd(dbt, WaitKind::Epoll, poller, epoch, deadline, next);
+            error && error != GuestErrno(ETIMEDOUT)) {
+            FinishFdWait(thread);
+            return KernelResult(ctx, -error);
+        }
+    }
+} catch (const std::bad_alloc&) {
+    FinishFdWait(*ctx.dbt->running);
+    KernelResult(ctx, WA_ERR_NOMEM);
 }
 
 void EpollWait(wa_host_call_ctx_t& ctx) {
-    auto& dbt = *ctx.dbt;
-    if (HostFd(dbt, ctx.args[0]) < 0) return Fail(ctx, EBADF);
-    const auto epoll = EpollFor(dbt, ctx.args[0]);
-    const int maximum = ctx.args[2];
-    if (!epoll || maximum <= 0) return Fail(ctx, EINVAL);
-    if (!ctx.args[1]) return Fail(ctx, EFAULT);
-    std::vector<pollfd> descriptors;
-    std::vector<std::pair<int, uint64_t>> guest_fds;
-    const auto& interests = epoll->interests;
-    int result;
-    do {
-        descriptors.clear();
-        guest_fds.clear();
-        auto it = interests.upper_bound(epoll->last_ready);
-        for (size_t visited = 0; visited < interests.size(); ++visited) {
-            if (it == interests.end()) it = interests.begin();
-            const auto& [fd, interest] = *it++;
-            if (!interest.enabled) continue;
-            const auto host = HostFd(dbt, fd);
-            if (host < 0) continue;
-            guest_fds.emplace_back(fd, interest.revision);
-            descriptors.push_back({host, static_cast<short>(PollEvents(interest.events, true)), 0});
-        }
-        result = PollWait(ctx, descriptors, static_cast<int32_t>(ctx.args[3]), epoll.get());
-    } while (result == kPollSetChanged);
-    if (result < 0) return PosixResult(ctx, result);
-#ifdef __EMSCRIPTEN__
-    // A large ready batch can keep a cooperative reactor inside socket
-    // callbacks after a local wake arrives. Return a few at a time and let
-    // last_ready rotate through the remaining descriptors on the next call.
-    const int batch = dbt.bionic->browser_network ? std::min(maximum, 4) : maximum;
-#else
-    const int batch = maximum;
-#endif
-    const GuestMemory memory(ctx);
-    int written = 0;
-    const auto deliver = [&](size_t i, [[maybe_unused]] bool local_only = false) {
-        const auto [fd, revision] = guest_fds[i];
-        const auto found = epoll->interests.find(fd);
-        if (found == epoll->interests.end() || found->second.revision != revision) return;
-        auto& interest = found->second;
-#ifdef __EMSCRIPTEN__
-        if (local_only && !std::exchange(interest.local_notification, false)) return;
-#endif
-        const auto ready = uint32_t(PollEvents(descriptors[i].revents, false)) &
-                           (interest.events | kEpollAlways);
-        if (!ready) return;
-        memory.Write(ctx.args[1] + written * sizeof(EpollEvent), EpollEvent{ready, 0, interest.data});
-        descriptors[i].revents = 0;
-        ++written;
-        epoll->last_ready = fd;
-        if (interest.events & kEpollOneShot) {
-            interest.enabled = false;
-            ++epoll->revision;
-        }
-    };
-#ifdef __EMSCRIPTEN__
-    if (dbt.bionic->browser_network) {
-        const auto deadline = dbt.running->notification_deadline;
-        for (size_t i = 0; i < descriptors.size() && written < batch; ++i) deliver(i, true);
-        // Local wakes can carry a timed handoff. Let the reactor dispatch them
-        // before processing a socket batch, and drain normal readiness in batches.
-        if (written && deadline != kNoDeadline && deadline > Clock::now()) {
-            ctx.ret0 = written;
-            return;
-        }
-    }
-#endif
-    for (size_t i = 0; i < descriptors.size() && written < batch; ++i)
-        if (descriptors[i].revents) deliver(i);
-    ctx.ret0 = written;
+    EpollWaitNs(ctx, static_cast<int32_t>(ctx.args[3]) * 1'000'000LL);
 }
 
-void EpollPwait(wa_host_call_ctx_t& ctx) {
-    auto& thread = *ctx.dbt->running;
-    struct RestoreMask {
-        GuestThread& thread;
-        uint64_t previous;
-        ~RestoreMask() { thread.signal_mask = previous; }
-    } restore{thread, thread.signal_mask};
-    if (ctx.args[4]) {
-        // SIGKILL and SIGSTOP cannot be blocked.
-        constexpr uint64_t unblocked = (uint64_t{1} << 8) | (uint64_t{1} << 18);
-        thread.signal_mask = GuestMemory(ctx).ReadWord(ctx.args[4]) & ~unblocked;
+template <bool Pwait2 = false, bool FromSyscall = false> void EpollPwait(wa_host_call_ctx_t& ctx) {
+    if constexpr (FromSyscall) {
+        if (ctx.args[4] && ctx.args[5] != sizeof(uint64_t)) return KernelResult(ctx, WA_ERR_INVALID);
     }
-    EpollWait(ctx);
+    SignalMask mask(ctx, ctx.args[4], FromSyscall);
+    if constexpr (!Pwait2) return EpollWait(ctx);
+    const auto time = ctx.args[3] ? ReadDuration(GuestMemory(ctx), ctx.args[3], false, true)
+                                  : std::optional<int64_t>{-1};
+    if (!time) return KernelResult(ctx, WA_ERR_INVALID);
+    EpollWaitNs(ctx, *time);
+}
+
+void PollNs(wa_host_call_ctx_t& ctx, int64_t timeout) try {
+    const GuestMemory mem(ctx);
+    if (ctx.args[1] > INT32_MAX) return KernelResult(ctx, WA_ERR_INVALID);
+    std::vector<wa_kern_pollfd_t> fds(ctx.args[1]);
+    for (size_t i = 0; i < fds.size(); ++i) {
+        const auto address = ctx.args[0] + i * 8;
+        fds[i] = {mem.Read<int32_t>(address), mem.Read<uint16_t>(address + 4), 0};
+    }
+    auto& dbt = *ctx.dbt;
+    const auto result = PollFds(dbt, fds, IoDeadline(timeout, *dbt.running));
+    if (result >= 0) {
+        for (size_t i = 0; i < fds.size(); ++i) mem.Write<uint16_t>(ctx.args[0] + i * 8 + 6, fds[i].revents);
+    }
+    KernelResult(ctx, result);
+} catch (const std::bad_alloc&) {
+    FinishFdWait(*ctx.dbt->running);
+    KernelResult(ctx, WA_ERR_NOMEM);
 }
 
 void Poll(wa_host_call_ctx_t& ctx) {
-    const GuestMemory mem(ctx);
-    const auto count = ctx.args[1];
-    if (count > kIovLimit)
-        return Fail(ctx, EINVAL);
-    std::vector<pollfd> fds;
-    std::vector<size_t> indices;
-    std::vector<bool> invalid(count);
-    int missing = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const auto address = ctx.args[0] + i * 8;
-        const auto guest_fd = mem.Read<int32_t>(address);
-        if (guest_fd < 0) continue;
-        const auto host = HostFd(*ctx.dbt, guest_fd);
-        if (host < 0) {
-            invalid[i] = true;
-            ++missing;
-            continue;
-        }
-        const auto events = static_cast<short>(PollEvents(mem.Read<int16_t>(address + 4), true));
-        fds.push_back({host, events, 0});
-        indices.push_back(i);
+    PollNs(ctx, static_cast<int32_t>(ctx.args[2]) * 1'000'000LL);
+}
+
+template <bool Time64 = false, bool FromSyscall = false> void Ppoll(wa_host_call_ctx_t& ctx) {
+    if constexpr (FromSyscall) {
+        if (ctx.args[3] && ctx.args[4] != sizeof(uint64_t)) return KernelResult(ctx, WA_ERR_INVALID);
     }
-    const auto result = PollWait(ctx, fds, missing ? 0 : static_cast<int32_t>(ctx.args[2]));
-    PosixResult(ctx, result < 0 ? result : result + missing);
-    if (result < 0) return;
-    size_t ready = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const auto events = ready < indices.size() && indices[ready] == i
-            ? PollEvents(fds[ready++].revents, false) : invalid[i] ? 0x20 : 0;
-        mem.Write<int16_t>(ctx.args[0] + i * 8 + 6, events);
-    }
+    SignalMask mask(ctx, ctx.args[3], FromSyscall);
+    const auto time = ctx.args[2] ? ReadDuration(GuestMemory(ctx), ctx.args[2], false, Time64)
+                                  : std::optional<int64_t>{-1};
+    if (!time) return KernelResult(ctx, WA_ERR_INVALID);
+    PollNs(ctx, *time);
 }
 
 template <int Operation> void FdSet(wa_host_call_ctx_t& ctx) {
@@ -1589,65 +1390,70 @@ template <int Operation> void FdSet(wa_host_call_ctx_t& ctx) {
         mem.Write<uint32_t>(address, Operation == 1 ? value | bit : value & ~bit);
 }
 
-void Select(wa_host_call_ctx_t& ctx) {
+template <bool Pselect = false, bool Syscall = false, bool Time64 = false>
+void Select(wa_host_call_ctx_t& ctx) try {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto nfds = args.Next();
-    const uint64_t output[3]{args.Next(), args.Next(), args.Next()};
-    const auto timeout = args.Next();
-    if (nfds > 1024)
-        return Fail(ctx, EINVAL);
-    std::array<std::array<uint32_t, 32>, 3> bits{};
-    for (size_t i = 0; i < 3; ++i)
-        if (output[i])
-            mem.Read(output[i], bits[i].data(), 128);
-    std::vector<pollfd> descriptors;
-    std::vector<uint32_t> guest_descriptors;
-    constexpr short events[] = {POLLIN, POLLOUT, POLLPRI};
-    for (uint32_t fd = 0; fd < nfds; ++fd) {
-        short mask = 0;
-        for (size_t i = 0; i < 3; ++i)
-            if (bits[i][fd / 32] & (1U << (fd % 32)))
-                mask |= events[i];
-        if (mask) {
-            const auto host = HostFd(*ctx.dbt, fd);
-            if (host < 0)
-                return PosixResult(ctx, -1);
-            descriptors.push_back({host, mask, 0});
-            guest_descriptors.push_back(fd);
+    const auto read = [&](size_t i) { return Syscall ? ctx.args[i] : args.Next(); };
+    const auto nfds = static_cast<int32_t>(read(0));
+    const uint64_t output[3]{read(1), read(2), read(3)};
+    const auto timeout = read(4);
+    auto signal = Pselect ? read(5) : 0;
+    if constexpr (Pselect && Syscall) {
+        if (signal) {
+            const auto size = mem.ReadWord(signal + mem.width());
+            signal = mem.ReadWord(signal);
+            if (signal && size != sizeof(uint64_t)) return KernelResult(ctx, WA_ERR_INVALID);
         }
     }
-    int millis = -1;
-    if (timeout) {
-        const auto sec = SignedWord(mem, mem.ReadWord(timeout));
-        const auto usec = SignedWord(mem, mem.ReadWord(timeout + mem.width()));
-        if (sec < 0 || usec < 0 || usec >= 1000000)
-            return Fail(ctx, EINVAL);
-        millis = sec >= INT_MAX / 1000 ? INT_MAX : sec * 1000 + (usec + 999) / 1000;
+    SignalMask mask(ctx, signal, Syscall);
+    if (nfds < 0) return KernelResult(ctx, WA_ERR_INVALID);
+    const auto size = AlignUp(static_cast<uint32_t>(nfds), 8 * mem.width()) / 8;
+    std::array<std::vector<uint32_t>, 3> bits;
+    for (size_t i = 0; i < 3; ++i) {
+        if (!output[i]) continue;
+        bits[i].resize(size / sizeof(uint32_t));
+        mem.Read(output[i], bits[i].data(), size);
     }
-    if (PollWait(ctx, descriptors, millis) < 0)
-        return PosixResult(ctx, -1);
-    bits = {};
-    for (size_t index = 0; index < descriptors.size(); ++index) {
-        const auto& fd = descriptors[index];
-        const auto guest = guest_descriptors[index];
-        if (fd.revents & POLLNVAL)
-            return Fail(ctx, EBADF);
+    std::vector<wa_kern_pollfd_t> descriptors;
+    constexpr uint32_t events[]{WA_EPOLLIN | 0x040, WA_EPOLLOUT | 0x100, WA_EPOLLPRI};
+    constexpr uint32_t reported[]{events[0] | WA_EPOLLHUP | WA_EPOLLERR, events[1] | WA_EPOLLERR, events[2]};
+    for (int32_t fd = 0; fd < nfds; ++fd) {
+        uint32_t interest = 0;
         for (size_t i = 0; i < 3; ++i) {
-            if (output[i] && ((fd.revents & events[i]) || (i < 2 && (fd.events & events[i]) &&
-                                                           (fd.revents & (POLLERR | POLLHUP))))) {
-                bits[i][guest / 32] |= 1U << (guest % 32);
+            if (output[i] && (bits[i][fd / 32] & (1u << (fd % 32)))) interest |= events[i];
+        }
+        if (interest) descriptors.push_back({fd, interest, 0});
+    }
+    const auto time = timeout ? ReadDuration(mem, timeout, !Pselect, Time64) : std::optional<int64_t>{-1};
+    if (!time) return KernelResult(ctx, WA_ERR_INVALID);
+    auto& dbt = *ctx.dbt;
+    const auto deadline = IoDeadline(*time, *dbt.running);
+    const auto result = PollFds(dbt, descriptors, deadline);
+    if (result < 0) return KernelResult(ctx, result);
+    for (auto& set : bits) std::ranges::fill(set, 0);
+    for (const auto& fd : descriptors) {
+        if (fd.revents & WA_POLLNVAL) return KernelResult(ctx, WA_ERR_BADF);
+        for (size_t i = 0; i < 3; ++i) {
+            if (output[i] && (fd.events & events[i]) && (fd.revents & reported[i])) {
+                bits[i][fd.fd / 32] |= 1u << (fd.fd % 32);
                 ++ctx.ret0;
             }
         }
     }
     for (size_t i = 0; i < 3; ++i)
-        if (output[i])
-            mem.Write(output[i], bits[i].data(), 128);
-    if (timeout && !ctx.ret0) {
-        mem.WriteWord(timeout, 0);
-        mem.WriteWord(timeout + mem.width(), 0);
+        if (output[i]) mem.Write(output[i], bits[i].data(), size);
+    if constexpr (!Pselect) {
+        if (timeout) {
+            using namespace std::chrono;
+            const auto left = duration_cast<microseconds>(std::max(Clock::duration::zero(), deadline - Clock::now()));
+            mem.WriteWord(timeout, left.count() / 1'000'000);
+            mem.WriteWord(timeout + mem.width(), left.count() % 1'000'000);
+        }
     }
+} catch (const std::bad_alloc&) {
+    FinishFdWait(*ctx.dbt->running);
+    KernelResult(ctx, WA_ERR_NOMEM);
 }
 
 void Fchmod(wa_host_call_ctx_t& ctx) {
@@ -1670,7 +1476,7 @@ template<bool Follow> void ChangeOwner(wa_host_call_ctx_t& ctx) {
 }
 
 void Futimens(wa_host_call_ctx_t& ctx) {
-    const int fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
     const auto source = ctx.args[1];
     const GuestMemory mem(ctx);
     struct timespec times[2]{};
@@ -1690,7 +1496,7 @@ void Futimens(wa_host_call_ctx_t& ctx) {
 }
 
 void TtyName(wa_host_call_ctx_t& ctx) {
-    const int fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
     if (fd < 0) {
         ctx.ret0 = GuestErrno(EBADF);
         return;
@@ -1778,7 +1584,7 @@ template <bool Wide> void Sendfile(wa_host_call_ctx_t& ctx) {
     if (out < 0 || in < 0)
         return PosixResult(ctx, -1);
     const auto offset_address = ctx.args[2];
-    const auto limit = std::min<uint64_t>(ctx.args[3], kIoLimit);
+    const auto limit = std::min<uint64_t>(ctx.args[3], kMaxTransfer);
     std::vector<char> bytes(limit);
     const auto offset = !offset_address ? 0 : Wide ? mem.Read<int64_t>(offset_address)
                                                   : SignedWord(mem, mem.ReadWord(offset_address));
@@ -1849,122 +1655,48 @@ void CloseMount(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = 1;
 }
 
-template <bool Timer> void Eventfd(wa_host_call_ctx_t& ctx) {
-    auto& dbt = *ctx.dbt;
-    const auto flags = ctx.args[1];
-    if (flags & ~(Timer ? UINT64_C(0x80800) : UINT64_C(0x80801)))
-        return Fail(ctx, EINVAL);
-    auto event = std::make_shared<GuestEvent>();
-    if constexpr (Timer) {
-        if (ctx.args[0] != 0 && ctx.args[0] != 1 && ctx.args[0] != 7) return Fail(ctx, EINVAL);
-        event->timer_clock = ctx.args[0];
-    } else {
-        event->count = static_cast<uint32_t>(ctx.args[0]);
-        event->semaphore = (flags & 1) != 0;
-    }
-    int pipe_fds[2];
-    if (pipe(pipe_fds))
-        return PosixResult(ctx, -1);
-    event->notification = pipe_fds[1];
-    event->id = dbt.bionic->next_event++;
-    event->nonblocking = (flags & 0x800) != 0;
-    for (const auto fd : pipe_fds) {
-        fcntl(fd, F_SETFL, O_NONBLOCK);
-        if (flags & 0x80000)
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
-    if (event->count) {
-        const char token = 1;
-        if (write(event->notification, &token, 1) != 1) {
-            const auto error = errno;
-            close(pipe_fds[0]);
-            return Fail(ctx, error);
-        }
-    }
-    const auto guest = AdoptFd(dbt, pipe_fds[0]);
-    if (guest >= 0)
-        dbt.bionic->descriptors.at(guest).event = std::move(event);
-    PosixResult(ctx, guest);
+template <bool Timer, bool Flags = true> void Eventfd(wa_host_call_ctx_t& ctx) {
+    const auto table = ctx.dbt->bionic->fds.get();
+    KernelResult(ctx, Timer ? wa_kern_fd_table_timerfd_create(table, ctx.args[0], ctx.args[1]) :
+        wa_kern_fd_table_eventfd(table, static_cast<uint32_t>(ctx.args[0]), Flags ? ctx.args[1] : 0));
 }
 
-std::chrono::nanoseconds TimerNow(const GuestEvent& event) {
-    using namespace std::chrono;
-    return event.timer_clock == 0 ? duration_cast<nanoseconds>(system_clock::now().time_since_epoch())
-                                  : duration_cast<nanoseconds>(Clock::now().time_since_epoch());
-}
-
-void RefreshTimer(GuestEvent& event) {
-    using namespace std::chrono;
-    if (event.timer_clock < 0 || event.timer_due == nanoseconds{}) return;
-    const auto now = TimerNow(event);
-    if (now < event.timer_due) return;
-    const auto overdue = now - event.timer_due;
-    const uint64_t elapsed = event.timer_interval.count() ? uint64_t(overdue / event.timer_interval) + 1 : 1;
-    if (!event.count) {
-        const char token = 1;
-        if (write(event.notification, &token, 1) != 1) return;
-    }
-    event.count += std::min(elapsed, UINT64_MAX - event.count);
-    if (event.timer_interval.count()) {
-        const auto next = event.timer_interval - overdue % event.timer_interval;
-        event.timer_due = now + std::min(next, nanoseconds::max() - now);
-    } else {
-        event.timer_due = {};
-    }
-}
-
-std::optional<std::chrono::nanoseconds> ReadTimerDuration(const GuestMemory& memory, uint64_t address) {
-    using namespace std::chrono;
-    const auto sec = SignedWord(memory, memory.ReadWord(address));
-    const auto nanos = SignedWord(memory, memory.ReadWord(address + memory.width()));
-    if (sec < 0 || nanos < 0 || nanos >= 1'000'000'000 ||
-        sec > (nanoseconds::max().count() - nanos) / 1'000'000'000) return std::nullopt;
-    return seconds(sec) + nanoseconds(nanos);
-}
-
-void WriteTimerDuration(const GuestMemory& memory, uint64_t address, std::chrono::nanoseconds duration) {
-    using namespace std::chrono;
-    const auto whole = duration_cast<seconds>(duration);
-    memory.WriteWord(address, whole.count());
-    memory.WriteWord(address + memory.width(), (duration - whole).count());
-}
-
-template <bool Set> void TimerTime(wa_host_call_ctx_t& ctx) {
-    using namespace std::chrono;
-    auto& dbt = *ctx.dbt;
-    const auto event = EventFor(dbt, ctx.args[0]);
-    if (!event || event->timer_clock < 0) return Fail(ctx, HostFd(dbt, ctx.args[0]) < 0 ? EBADF : EINVAL);
-    const GuestMemory memory(ctx);
-    const auto timespec_size = 2 * memory.width();
-    const auto write_state = [&](uint64_t output) {
-        RefreshTimer(*event);
-        WriteTimerDuration(memory, output, event->timer_interval);
-        WriteTimerDuration(memory, output + timespec_size,
-                           std::max(nanoseconds{}, event->timer_due - TimerNow(*event)));
-    };
+template <bool Set, bool Time64 = false> void TimerTime(wa_host_call_ctx_t& ctx) {
+    const GuestMemory mem(ctx);
+    const auto table = ctx.dbt->bionic->fds.get();
+    const auto width = Time64 ? sizeof(int64_t) : mem.width();
+    const auto output = ctx.args[Set ? 3 : 1];
+    wa_timerfd_time_t time{}, previous{};
+    int32_t result;
     if constexpr (Set) {
-        const auto flags = ctx.args[1];
-        if (flags & ~3u) return Fail(ctx, EINVAL);
-        if (flags & 2) return Fail(ctx, ENOTSUP);
-        if (!ctx.args[2]) return Fail(ctx, EFAULT);
-        const auto interval = ReadTimerDuration(memory, ctx.args[2]);
-        const auto value = ReadTimerDuration(memory, ctx.args[2] + timespec_size);
-        if (!interval || !value) return Fail(ctx, EINVAL);
-        const auto now = TimerNow(*event);
-        if (!(flags & 1) && *value > nanoseconds::max() - now) return Fail(ctx, EOVERFLOW);
-        if (ctx.args[3]) write_state(ctx.args[3]);
-        if (event->count) {
-            char marker;
-            ::read(HostFd(dbt, ctx.args[0]), &marker, 1);
-        }
-        event->count = 0;
-        event->timer_interval = *interval;
-        event->timer_due = !value->count() || flags & 1 ? *value : now + *value;
-        RefreshTimer(*event);
+        if (ctx.args[1] & 2u) return Fail(ctx, ENOTSUP); // TFD_TIMER_CANCEL_ON_SET.
+        if (!ctx.args[2]) return KernelResult(ctx, WA_ERR_FAULT);
+        const auto interval = ReadDuration(mem, ctx.args[2], false, Time64);
+        const auto value = ReadDuration(mem, ctx.args[2] + 2 * width, false, Time64);
+        if (!interval || !value) return KernelResult(ctx, WA_ERR_INVALID);
+        time = {*interval, *value};
+        result = wa_kern_fd_table_timerfd_settime(table, ctx.args[0], ctx.args[1], &time,
+                                                 output ? &previous : nullptr);
     } else {
-        if (!ctx.args[1]) return Fail(ctx, EFAULT);
-        write_state(ctx.args[1]);
+        if (!output) return KernelResult(ctx, WA_ERR_FAULT);
+        result = wa_kern_fd_table_timerfd_gettime(table, ctx.args[0], &previous);
     }
+    if (result >= 0 && output) {
+        const auto write = [&](uint64_t address, int64_t duration) {
+            const auto sec = duration / wa::kNsPerSecond;
+            const auto ns = duration % wa::kNsPerSecond;
+            if constexpr (Time64) {
+                mem.Write<int64_t>(address, sec);
+                mem.Write<int64_t>(address + width, ns);
+            } else {
+                mem.WriteWord(address, sec);
+                mem.WriteWord(address + width, ns);
+            }
+        };
+        write(output, previous.interval_ns);
+        write(output + 2 * width, previous.value_ns);
+    }
+    KernelResult(ctx, result);
 }
 
 void Isatty(wa_host_call_ctx_t& ctx) {
@@ -1987,7 +1719,7 @@ template <NotifyWatch operation> void Inotify(wa_host_call_ctx_t& ctx) {
         if (ctx.args[0] & ~0x80800u) return Fail(ctx, EINVAL);
         const auto flags = (ctx.args[0] & 0x80000 ? IN_CLOEXEC : 0) |
                            (ctx.args[0] & 0x800 ? IN_NONBLOCK : 0);
-        return PosixResult(ctx, AdoptFd(dbt, inotify_init1(flags)));
+        return PosixResult(ctx, AdoptFd(dbt, inotify_init1(flags), true, -1, ctx.args[0]));
     } else if constexpr (operation == NotifyWatch::Add) {
         const auto fd = HostFd(dbt, ctx.args[0]);
         return PosixResult(ctx, inotify_add_watch(fd, Path(ctx, ctx.args[1]).c_str(), ctx.args[2]));
@@ -2002,26 +1734,60 @@ template <NotifyWatch operation> void Inotify(wa_host_call_ctx_t& ctx) {
 
 } // namespace
 
-void RefreshTimers(wa_dbt& dbt) {
-    for (const auto& [fd, entry] : dbt.bionic->descriptors)
-        if (entry.event) RefreshTimer(*entry.event);
-}
-
-bool HandleTimerFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
+bool HandleFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
+    if (number >= UINT32_MAX) return false;
     constexpr struct {
         uint32_t arm64, arm32;
         size_t argc;
         void (*operation)(wa_host_call_ctx_t&);
     } calls[] = {
+        {63, 3, 3, Transfer<Io::Read>},
+        {64, 4, 3, Transfer<Io::Write>},
+        {65, 145, 3, VectorTransfer<true>},
+        {66, 146, 3, VectorTransfer<false>},
+        {67, 180, 4, Transfer<Io::Pread64, false, true>},
+        {68, 181, 4, Transfer<Io::Pwrite64, false, true>},
+        {56, 322, 4, OpenFile<Open::At>},
+        {57, 6, 1, Close},
+        {59, 359, 2, Pipe<true>},
+        {UINT32_MAX, 42, 1, Pipe<false>},
+        {19, 356, 2, Eventfd<false>},
+        {UINT32_MAX, 351, 1, Eventfd<false, false>},
         {85, 350, 2, Eventfd<true>},
         {86, 353, 4, TimerTime<true>},
         {87, 354, 2, TimerTime<false>},
+        {UINT32_MAX, 411, 4, TimerTime<true, true>},
+        {UINT32_MAX, 410, 2, TimerTime<false, true>},
+        {20, 357, 1, EpollCreate<true>},
+        {UINT32_MAX, 250, 1, EpollCreate<false>},
+        {21, 251, 4, EpollControl},
+        {22, 346, 6, EpollPwait<false, true>},
+        {441, 441, 6, EpollPwait<true, true>},
+        {UINT32_MAX, 252, 4, EpollWait},
+        {23, 41, 1, Dup<1>},
+        {UINT32_MAX, 63, 2, Dup<2>},
+        {24, 358, 3, Dup<3>},
+        {25, 55, 3, Fcntl},
+        {UINT32_MAX, 221, 3, Fcntl},
+        {29, 54, 3, Ioctl},
+        {UINT32_MAX, 168, 3, Poll},
+        {73, 336, 5, Ppoll<false, true>},
+        {UINT32_MAX, 414, 5, Ppoll<true, true>},
+        {72, 335, 6, Select<true, true>},
+        {UINT32_MAX, 413, 6, Select<true, true, true>},
+        {UINT32_MAX, 142, 5, Select<false, true>},
     };
     for (const auto& call : calls) {
         if (number != (ctx.arch == WA_ARCH_ARM32 ? call.arm32 : call.arm64)) continue;
         CallReader arguments(ctx);
         arguments.Next(); // syscall number
-        for (size_t i = 0; i < call.argc; ++i) ctx.args[i] = arguments.Next();
+        // syscall() takes machine words. Keep the ARM EABI offset alignment
+        // used by the direct prctl/syscall trap ABI.
+        if (ctx.arch == WA_ARCH_ARM32 && (number == 180 || number == 181)) {
+            for (size_t i = 0; i < 6; ++i) ctx.args[i] = arguments.Next();
+        } else {
+            for (size_t i = 0; i < call.argc; ++i) ctx.args[i] = arguments.Next();
+        }
         call.operation(ctx);
         return true;
     }
@@ -2049,9 +1815,9 @@ void RegisterFiles(wa_dbt& dbt) {
         {"openat64", Dispatch<OpenFile<Open::At>>},
         {"__openat_2", Dispatch<OpenFile<Open::AtChecked>>},
         {"close", Dispatch<Close>},
-        {"dup", Dispatch<DuplicateFd<false>>},
-        {"dup2", Dispatch<DuplicateFd<true>>},
-        {"dup3", Dispatch<DuplicateFd<true, true>>},
+        {"dup", Dispatch<Dup<1>>},
+        {"dup2", Dispatch<Dup<2>>},
+        {"dup3", Dispatch<Dup<3>>},
         {"fsync", Dispatch<SyncFile<false>>},
         FD(flock),
         {"isatty", Dispatch<Isatty>},
@@ -2148,12 +1914,15 @@ void RegisterFiles(wa_dbt& dbt) {
         {"pipe", Dispatch<Pipe<false>>},
         {"pipe2", Dispatch<Pipe<true>>},
         {"poll", Dispatch<Poll>},
+        {"ppoll", Dispatch<Ppoll<>>},
         {"epoll_create", Dispatch<EpollCreate<false>>},
         {"epoll_create1", Dispatch<EpollCreate<true>>},
         {"epoll_ctl", Dispatch<EpollControl>},
         {"epoll_wait", Dispatch<EpollWait>},
-        {"epoll_pwait", Dispatch<EpollPwait>},
-        {"select", Dispatch<Select>},
+        {"epoll_pwait", Dispatch<EpollPwait<>>},
+        {"epoll_pwait2", Dispatch<EpollPwait<true>>},
+        {"select", Dispatch<Select<>>},
+        {"pselect", Dispatch<Select<true>>},
         {"__FD_ISSET_chk", Dispatch<FdSet<0>>},
         {"__FD_SET_chk", Dispatch<FdSet<1>>},
         {"__FD_CLR_chk", Dispatch<FdSet<2>>},
@@ -2176,6 +1945,7 @@ void RegisterFiles(wa_dbt& dbt) {
         {"getmntent_r", Dispatch<ReadMount>},
         {"endmntent", Dispatch<CloseMount>},
         {"eventfd", Dispatch<Eventfd<false>>},
+        {"eventfd2", Dispatch<Eventfd<false>>},
         {"timerfd_create", Dispatch<Eventfd<true>>},
         {"timerfd_gettime", Dispatch<TimerTime<false>>},
         {"timerfd_settime", Dispatch<TimerTime<true>>},

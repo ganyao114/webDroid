@@ -1,9 +1,9 @@
-import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxConnections, maxDataBytes,
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxDataBytes,
   netFrame, readEndpoints, readFrame, readTarget, readUint, targetBody, uintBody, wake,
   windowBytes } from './net_bridge_protocol.mjs';
 
 const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, LISTENING: 4 });
-const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010;
+const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010, pollReadHangup = 0x2000;
 const dnsTimeout = 30_000;
 
 function loopbackAddress(host) {
@@ -32,6 +32,8 @@ class StreamSocket {
   #options = new Map([['1:7', windowBytes], ['1:8', windowBytes], ['1:18', 1], ['6:2', 1460]]);
   #timeouts = [[0, 0], [0, 0]];
   #linger = [0, 0];
+  #kernelNotifiers;
+  #kernelMask = 0;
 
   constructor(bridge, id, family) {
     this.bridge = bridge;
@@ -45,6 +47,7 @@ class StreamSocket {
     this.#pair = other;
     this.peer = other.local;
     this.#state = State.CONNECTED;
+    this.publishReadiness(0, true);
   }
 
   bind(family, host, port) {
@@ -60,8 +63,9 @@ class StreamSocket {
       const status = this.bind(this.family, this.local.host, 0);
       if (status < 0) return status;
     }
-    this.#backlog = Math.max(1, Math.min(backlog, maxConnections));
+    this.#backlog = Math.max(1, backlog);
     this.#state = State.LISTENING;
+    this.publishReadiness();
     return 0;
   }
 
@@ -76,12 +80,15 @@ class StreamSocket {
   enqueue(peer) {
     if (this.#pending.length >= this.#backlog) return false;
     this.#pending.push(peer);
+    this.publishReadiness(pollIn, true);
     return true;
   }
 
   accept() {
     if (this.#state !== State.LISTENING) return -Errno.EINVAL;
-    return this.#pending.shift() ?? -Errno.EAGAIN;
+    const accepted = this.#pending.shift() ?? -Errno.EAGAIN;
+    this.publishReadiness();
+    return accepted;
   }
 
   get remote() { return this.#remote; }
@@ -106,12 +113,15 @@ class StreamSocket {
     if (!this.bridge.command(Net.TCP_CONNECT, this.id, target)) return -Errno.ENOBUFS;
     this.#state = State.CONNECTING;
     this.#remote = true;
+    this.bridge.trackSocketWrites(this);
+    this.publishReadiness();
     if (this.#options.get('6:1')) this.#setRemoteOption(1, 1);
     if (this.#options.get('1:9')) this.#setRemoteOption(2, 1);
     return -Errno.EINPROGRESS;
   }
 
-  event(type, body) {
+  event(type, body, local = false) {
+    let pulses = 0;
     if (type === Net.CONNECTED && this.#state === State.CONNECTING) {
       const endpoints = readEndpoints(body);
       if (!endpoints) return this.fail(Errno.EIO);
@@ -123,19 +133,23 @@ class StreamSocket {
       this.#chunks.push(body);
       this.#received += body.byteLength;
       this.#receiveCost += body.byteLength + frameOverhead;
+      pulses = pollIn;
     } else if (type === Net.WRITTEN && body.byteLength === 4) {
       this.#sendCredit = Math.min(windowBytes, this.#sendCredit + readUint(body));
+      pulses = pollOut;
     } else if (type === Net.EOF) {
       this.#eof = true;
     } else if (type === Net.ERROR && body.byteLength === 4) {
       this.fail(readUint(body) || Errno.EIO);
     }
+    this.publishReadiness(pulses, local);
   }
 
   fail(error) {
     if (this.#state === State.FAILED) return;
     this.#error = this.#failure = error;
     this.#state = State.FAILED;
+    this.publishReadiness();
   }
 
   #writeSize() {
@@ -147,7 +161,7 @@ class StreamSocket {
     if (flags & 1) return -Errno.EOPNOTSUPP; // TCP urgent data.
     if (!source.length) return 0;
     const timeout = cooperative || nonblocking || (flags & 0x40) ? 0 : this.#timeout(1) || Infinity;
-    return this.bridge.wait(() => {
+    const result = this.bridge.wait(() => {
       if (this.#state === State.CONNECTING) return undefined;
       if (this.#state === State.FAILED) return -this.#takeError(Errno.EPIPE);
       if (this.#state !== State.CONNECTED) return -Errno.ENOTCONN;
@@ -155,11 +169,13 @@ class StreamSocket {
       const count = Math.min(source.byteLength, this.#writeSize());
       if (count <= 0) return undefined;
       const bytes = source.subarray(0, count);
-      if (this.#pair) this.#pair.event(Net.DATA, bytes.slice());
+      if (this.#pair) this.#pair.event(Net.DATA, bytes.slice(), true);
       else if (!this.bridge.writeData(this.id, bytes)) return undefined;
       this.#sendCredit -= count + frameOverhead;
       return count;
     }, timeout);
+    this.publishReadiness();
+    return result;
   }
 
   receive(target, flags, nonblocking, cooperative = false) {
@@ -185,6 +201,7 @@ class StreamSocket {
       if (ended) return done;
       return undefined;
     }, immediate || cooperative ? 0 : this.#timeout(0) || Infinity);
+    this.publishReadiness();
     return done || result;
   }
 
@@ -207,23 +224,51 @@ class StreamSocket {
       this.#head = head;
       this.#received -= copied;
       this.#receiveCost -= credit;
-      if (credit && this.#pair) this.#pair.#sendCredit += credit;
-      else if (credit && !this.#eof && this.#state === State.CONNECTED &&
+      if (credit && this.#pair) {
+        this.#pair.#sendCredit += credit;
+        this.#pair.publishReadiness(pollOut, true);
+      } else if (credit && !this.#eof && this.#state === State.CONNECTED &&
                !this.bridge.command(Net.TCP_CREDIT, this.id, uintBody(credit))) this.bridge.close();
     }
     return copied;
   }
 
+  setKernelNotifier(key, notify) {
+    if (!notify) {
+      this.#kernelNotifiers?.delete(key);
+      return;
+    }
+    this.#kernelNotifiers ??= new Map();
+    this.#kernelNotifiers.set(key, notify);
+    if (this.#remote) this.bridge.trackSocketWrites(this);
+    this.#kernelMask = this.#readiness();
+    notify(this.#kernelMask, 0, false);
+  }
+
+  publishReadiness(pulses = 0, local = false) {
+    if (!this.#kernelNotifiers?.size) return;
+    const mask = this.#readiness();
+    pulses &= mask;
+    if (mask === this.#kernelMask && !pulses) return;
+    this.#kernelMask = mask;
+    for (const notify of this.#kernelNotifiers.values()) notify(mask, pulses, local);
+  }
+
   poll() {
     this.bridge.pump();
+    return this.#readiness();
+  }
+
+  #readiness() {
     if (this.#state === State.LISTENING) return this.#pending.length ? pollIn : 0;
-    if (this.#state === State.FAILED) return pollIn | pollOut | pollHangup | (this.#error ? pollError : 0);
+    if (this.#state === State.FAILED)
+      return pollIn | pollOut | pollHangup | pollReadHangup | (this.#error ? pollError : 0);
     if (this.#state !== State.CONNECTED) return 0;
     const end = this.#eof || this.#readClosed;
     return (this.#received >= this.#options.get('1:18') || end ||
       this.#receiveCost + frameOverhead >= windowBytes ? pollIn : 0) |
-      (this.#writeClosed || this.#writeSize() > 0 ? pollOut : 0) |
-      (end && this.#writeClosed ? pollHangup : 0);
+      (this.#writeClosed || this.#pair?.#readClosed || this.#writeSize() > 0 ? pollOut : 0) |
+      (end ? pollReadHangup : 0) | (end && this.#writeClosed ? pollHangup : 0);
   }
 
   bytesAvailable() {
@@ -245,12 +290,15 @@ class StreamSocket {
       this.#writeClosed = true;
       if (this.#pair) this.#pair.#eof = true;
     }
+    this.#pair?.publishReadiness(0, true);
+    this.publishReadiness();
     return 0;
   }
 
   #takeError(fallback) {
     const error = this.#error;
     this.#error = 0;
+    this.publishReadiness();
     return error || fallback;
   }
 
@@ -293,6 +341,7 @@ class StreamSocket {
     if (remote && this.#remote && !this.#setRemoteOption(remote, value)) return -Errno.ENOBUFS;
     const bounded = level === 1 && [7, 8, 18].includes(option);
     this.#options.set(key, bounded ? Math.max(1, Math.min(value, windowBytes - 4 * frameOverhead)) : value);
+    this.publishReadiness();
     return 0;
   }
 
@@ -304,6 +353,7 @@ class StreamSocket {
       this.#readClosed = this.#writeClosed = true;
       this.#chunks = [];
       this.#pair.#eof = true;
+      this.#pair.publishReadiness(0, true);
     } else if (this.#remote && !this.bridge.closed && !this.bridge.command(Net.TCP_CLOSE, this.id)) {
       this.bridge.close();
     }
@@ -321,6 +371,17 @@ class NetBridge {
   #nativeClientSignal;
   #bindings = new Map();
   #ephemeral = 49152;
+  #writers = new Set();
+  #writeSpace = true;
+
+  trackSocketWrites(socket) { this.#writers.add(socket); }
+
+  #publishWriteSpace() {
+    const writable = this.sendSpace() > 0;
+    if (this.#writeSpace === writable) return;
+    this.#writeSpace = writable;
+    for (const socket of this.#writers) socket.publishReadiness();
+  }
 
   constructor(url, worker) {
     this.worker = worker;
@@ -392,6 +453,7 @@ class NetBridge {
     }
     if (moved) wake(this.signals, Signal.WORKER);
     this.#publishControls();
+    this.#publishWriteSpace();
     if (this.closed) {
       for (const socket of this.sockets.values()) if (socket.remote) socket.fail(Errno.ENETDOWN);
     }
@@ -419,7 +481,6 @@ class NetBridge {
     const listener = this.#bindings.get(port);
     if (!listener) return undefined;
     if (!listener.accepts(address, port)) return -Errno.ECONNREFUSED;
-    if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
     const peer = new StreamSocket(this, this.#id(), listener.family);
     const endpoint = (family, address, port) => ({
       host: family === 10 && !address.includes(':') ? `::ffff:${address}` : address, port,
@@ -443,6 +504,7 @@ class NetBridge {
 
   release(socket) {
     if (this.#bindings.get(socket.local.port) === socket) this.#bindings.delete(socket.local.port);
+    this.#writers.delete(socket);
     this.sockets.delete(socket.id);
   }
 
@@ -473,10 +535,10 @@ class NetBridge {
     const frame = netFrame(type, id, body);
     if (!this.#controls.length && this.outgoing.write(frame)) wake(this.signals, Signal.WORKER);
     else {
-      if (this.#controls.length >= maxConnections * 4) return false;
       this.#controls.push(frame);
       if (!this.#flushing) void this.#flushControls();
     }
+    this.#publishWriteSpace();
     return true;
   }
 
@@ -487,6 +549,7 @@ class NetBridge {
   writeData(id, bytes) {
     if (this.closed || this.#controls.length || !this.outgoing.write(netFrame(Net.TCP_SEND, id, bytes))) return false;
     wake(this.signals, Signal.WORKER);
+    this.#publishWriteSpace();
     return true;
   }
 
@@ -552,7 +615,6 @@ class NetBridge {
       socket = listener.accept();
       if (typeof socket === 'number') return socket;
     } else {
-      if (this.sockets.size >= maxConnections) return -Errno.EMFILE;
       socket = new StreamSocket(this, this.#id(), family);
       this.sockets.set(socket.id, socket);
     }
@@ -562,8 +624,8 @@ class NetBridge {
       if (result < 0) throw abi.error(-result);
       return result;
     };
-    // The normal Emscripten fd table owns this stream. Its poll hook also supplies
-    // Bionic select and epoll, and its read/write hooks cover POSIX file I/O on a socket.
+    // POSIX syscalls use the Emscripten stream, and libkern subscribes directly
+    // to readiness changes. The poll hook is also used by standalone clients.
     stream.stream_ops = {
       ...stream.stream_ops,
       poll: () => socket.poll(),

@@ -1,8 +1,7 @@
-import { BridgeState, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxConnections, readFrame, wake,
-  wakeClient, windowBytes } from './net_bridge_protocol.mjs';
+import { BridgeState, FrameRing, Net, Signal, closeNetworkTransport, readFrame, wake,
+  wakeClient } from './net_bridge_protocol.mjs';
 
 const webSocketHighWater = 512 * 1024;
-const pendingLimit = maxConnections * windowBytes * 2;
 const advancesDns = frame => frame[0] === Net.DNS_RESULT || frame[0] === Net.ERROR;
 
 export async function runNetworkWorker({ url, control, commands, events }, port = globalThis.self) {
@@ -10,7 +9,6 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
   const outgoing = new FrameRing(commands);
   const incoming = new FrameRing(events);
   const pending = [];
-  let queuedBytes = 0;
   let socket, nativeSignal;
   const work = () => wake(signals, Signal.WORKER);
   const publish = dns => wakeClient(signals, dns ? nativeSignal : undefined);
@@ -36,14 +34,13 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
     socket.onerror = socket.onclose = stop;
     socket.onmessage = ({ data }) => {
       const frame = new Uint8Array(data);
-      if (!readFrame(frame) || queuedBytes + frame.byteLength + frameOverhead > pendingLimit) {
+      if (!readFrame(frame)) {
         stop();
         return;
       }
       if (!pending.length && incoming.write(frame)) publish(advancesDns(frame));
       else {
         pending.push(frame);
-        queuedBytes += frame.byteLength + frameOverhead;
         work();
       }
     };
@@ -56,7 +53,6 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
       while (received < pending.length && incoming.write(pending[received])) {
         const frame = pending[received++];
         dns ||= advancesDns(frame);
-        queuedBytes -= frame.byteLength + frameOverhead;
         moved = true;
       }
       if (received) pending.splice(0, received);

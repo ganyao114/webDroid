@@ -9,6 +9,7 @@
 #include "runtime/backend/wasm/abi.h"
 #include "runtime/exit.h"
 #include "wasmandroid/hal_gfx.h"
+#include "platform.h"
 #include "wasmandroid/libkern.h"
 
 #include <algorithm>
@@ -109,7 +110,7 @@ template <typename T> void WriteMmu(wa_system_jit_context_t* context, uint32_t a
 int64_t ReadBackingFile(void*, uint32_t file_id, void* out, size_t bytes, uint64_t offset) {
     if (file_id > INT32_MAX || offset > INT64_MAX)
         return WA_ERR_INVALID;
-    return wa_vfs_pread(static_cast<int32_t>(file_id), out, bytes, static_cast<int64_t>(offset));
+    return wa::vfs_pread_backing(static_cast<int32_t>(file_id), out, bytes, static_cast<int64_t>(offset));
 }
 
 int32_t Call(wa_system_guest_t& guest, const char* symbol, std::span<const uint64_t> ints,

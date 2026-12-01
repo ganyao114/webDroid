@@ -1,4 +1,5 @@
 #include "boot.h"
+#include "posix_fd.h"
 #include "jni_bridge.h"
 
 #include <algorithm>
@@ -86,7 +87,8 @@ std::string EncodeUtf8(std::u16string_view text, bool modified) {
 
 Runtime::Runtime(Options opts)
     : system_properties(std::move(opts.system_properties)), environment(std::move(opts.environment)),
-      options(std::move(opts)), linker(*this), jni(std::make_unique<JniBridge>(*this)) {
+      options(std::move(opts)), linker(*this), jni(std::make_unique<JniBridge>(*this)),
+      fds(fd::create_posix_table()) {
   InstallBootClasses();
 }
 

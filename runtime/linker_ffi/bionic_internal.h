@@ -2,13 +2,13 @@
 
 #include "dbt_internal.h"
 #include "guest_abi.h"
+#include "posix_fd.h"
 
 #include <chrono>
 #include <cstdio>
 #include <dirent.h>
 #include <functional>
 #include <optional>
-#include <poll.h>
 #include <set>
 #include <tuple>
 
@@ -25,6 +25,7 @@ namespace wa::dbt {
 bool HostedNetworkAvailable();
 int OpenHostedStreamSocket(const sockaddr* address, size_t size);
 int FinishHostedStreamSocket(int fd);
+int AdoptHostedFd(wa_kern_fd_table_t* table, int fd);
 int SetHostedStreamSocketOption(int fd, int level, int option, int value);
 int ShutdownHostedStreamSocket(int fd, int how);
 int ResolveHostedAddress(const char* name, const char* service, const addrinfo* hints, addrinfo** result);
@@ -50,10 +51,11 @@ class BrowserEventLoopTurn {
 };
 bool BrowserDnsReady(uint32_t request);
 void CancelBrowserDns(uint32_t request);
-bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags = 0);
 void NoteBrowserSocketRead(wa_dbt& dbt);
-#else
-inline bool RetryBrowserSocketIo(wa_dbt&, int, int64_t, bool, unsigned = 0) { return false; }
+void RefreshEpollNotifications(wa_dbt& dbt);
+bool IsBrowserHostFd(int fd);
+void BindBrowserFd(const fd::DescriptorPtr& descriptor);
+void PumpBrowserSocketReadiness();
 #endif
 
 inline constexpr int32_t kThreadParked = 1, kThreadYielded = 2, kThreadExited = 3,
@@ -132,13 +134,17 @@ struct GuestThread {
     unsigned io_burst_slices = 0;
     bool io_burst = false;
     Deadline io_deadline{};
-    std::vector<pollfd> poll_wait;
+    std::vector<wa_kern_pollfd_t> poll_wait;
+    fd::DescriptorPtr fd_wait;
+    uint32_t fd_epoch = 0;
+    Deadline fd_probe = kNoDeadline;
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
     Deadline last_epoll_activity{};
     Deadline last_socket_read{};
     bool socket_read_since_condition = false;
-    uint64_t epoll_wait_set = 0;
+    std::weak_ptr<fd::Descriptor> epoll_wait_set;
+    uint32_t epoll_local_epoch = 0;
     bool epoll_notified = false;
     struct Notification {
         uint64_t worker = 0;
@@ -164,39 +170,6 @@ struct GuestThread {
     std::shared_ptr<GuestCpu> cpu;
 };
 
-struct GuestEvent {
-    int notification = -1;
-    uint64_t id = 0, count = 0;
-    bool semaphore = false, nonblocking = false;
-    int timer_clock = -1;
-    std::chrono::nanoseconds timer_due{}, timer_interval{};
-    ~GuestEvent();
-};
-struct GuestEpoll {
-    struct Interest {
-        uint32_t events;
-        uint64_t data;
-        uint64_t revision;
-        bool enabled = true;
-#ifdef __EMSCRIPTEN__
-        bool local_notification = false;
-#endif
-    };
-    std::map<int, Interest> interests;
-    uint64_t id = 0;
-    uint64_t revision = 0;
-    int last_ready = -1;
-};
-struct GuestDescriptor {
-    int host;
-    bool owned;
-    std::shared_ptr<GuestEvent> event;
-    std::shared_ptr<GuestEpoll> epoll{};
-#ifdef __EMSCRIPTEN__
-    uint64_t pipe_id = 0;
-    bool second_endpoint = false;
-#endif
-};
 struct GuestFile {
     FILE* host;
     bool owned;
@@ -247,6 +220,7 @@ struct BionicState {
     bool browser_network = false;
     Deadline next_poll_probe{};
     int32_t poll_signal = 0;
+    uint32_t local_poll_signal = 0;
     uint64_t condition_wakes = 0;
     std::function<void()> pump_wait_media;
     uint64_t last_playback_worker = 1;
@@ -257,16 +231,15 @@ struct BionicState {
 #else
     Deadline next_poll_probe{};
 #endif
+    std::shared_ptr<wa_kern_fd_table_t> fds;
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;
-    uint64_t next_thread = 2, last_scheduled = 1, next_event = 1;
+    uint64_t next_thread = 2, last_scheduled = 1;
     uint64_t last_signaled = 1;
     unsigned expedited_slices = 0;
     bool signaled_pending = false;
     std::map<uint32_t, uint64_t> keys;
     std::map<uint64_t, uint64_t> once_owners;
-    std::map<int, GuestDescriptor> descriptors{
-        {0, {0, false, {}}}, {1, {1, false, {}}}, {2, {2, false, {}}}};
     std::map<uint64_t, GuestFile> files;
     std::map<uint64_t, uint64_t> map_allocations;
     std::map<uint64_t, GuestMappingPage> map_pages;
@@ -278,10 +251,8 @@ struct BionicState {
     std::map<std::string, uint64_t, std::less<>> strings;
     std::map<std::string, uint64_t, std::less<>> environment;
     std::function<std::optional<GuestMountedFile>(std::string_view)> find_guest_file;
-#ifndef __EMSCRIPTEN__
     std::function<std::string(std::string_view)> map_app_data_path;
     std::function<std::string(std::string_view)> unmap_app_data_path;
-#endif
     std::function<std::optional<std::string_view>(std::string_view)> read_system_property;
     std::function<std::vector<std::string>()> list_system_properties;
     std::map<uint64_t, GuestProperty> property_handles;
@@ -297,6 +268,7 @@ struct BionicState {
     bool finalizing_process = false;
     int log_mask = 0xff;
     uint32_t random = 1;
+    BionicState();
     ~BionicState();
     void FlushSharedMappings(bool preferences_only = false) noexcept;
     int FlushSharedFile(int fd) noexcept;
@@ -373,8 +345,7 @@ void RegisterGraphics(wa_dbt& dbt);
 void RegisterNativeLooper(wa_dbt& dbt);
 void DropThreadLooper(wa_dbt& dbt);
 void DropDescriptorFromLoopers(wa_dbt& dbt, int descriptor);
-void RefreshTimers(wa_dbt& dbt);
-bool HandleTimerFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number);
+bool HandleFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number);
 void RegisterGuestJumps(wa_dbt& dbt);
 
 int GuestErrno(int host_error);
@@ -382,20 +353,26 @@ int HostErrno(int guest_error);
 uint64_t ErrnoAddress(wa_dbt& dbt);
 void SetErrno(wa_dbt& dbt, int guest_error);
 void PosixResult(wa_host_call_ctx_t& ctx, int64_t result);
-int HostFd(const wa_dbt& dbt, uint64_t descriptor);
+struct HostFdRef {
+    fd::DescriptorPtr descriptor;
+    int raw = -1;
+    operator int() const { return raw; }
+};
+HostFdRef HostFd(const wa_dbt& dbt, uint64_t descriptor);
+int64_t NativeFdResult(int64_t result);
+void KernelResult(wa_host_call_ctx_t& ctx, int64_t result);
+Deadline FdDeadline(int64_t ns);
+int ParkFd(wa_dbt& dbt, WaitKind kind, const fd::DescriptorPtr& descriptor, uint32_t epoch,
+           Deadline deadline, int64_t next_probe);
+int32_t PollFds(wa_dbt& dbt, std::span<wa_kern_pollfd_t> poll, Deadline deadline, uint64_t key = 0);
+void FinishFdWait(GuestThread& thread);
+bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags = 0);
 std::optional<GuestMountedFile> FindMountedFile(const wa_dbt& dbt, std::string_view path);
 int OpenMountedFile(const GuestMountedFile& file, int flags);
-int AdoptFd(wa_dbt& dbt, int host, bool owned = true, int minimum = 0);
+int AdoptFd(wa_dbt& dbt, int host, bool owned = true, int replace = -1, uint32_t open_flags = 0);
 int CloseFd(wa_dbt& dbt, int descriptor);
-void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t destination);
-#ifdef __EMSCRIPTEN__
-void WakeLocalReaders(wa_dbt& dbt, int descriptor);
-#else
-inline void WakeLocalReaders(wa_dbt&, int) {}
-#endif
-std::shared_ptr<GuestEvent> EventFor(const wa_dbt& dbt, int descriptor);
-std::shared_ptr<GuestEpoll> EpollFor(const wa_dbt& dbt, int descriptor);
-void RemoveEpollInterests(wa_dbt& dbt, int descriptor);
+void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t destination,
+               uint32_t flags = 0);
 void Fail(wa_host_call_ctx_t& ctx, int host_error);
 std::string GuestPath(const wa_host_call_ctx_t& ctx, uint64_t address);
 uint64_t CopyString(wa_dbt& dbt, std::string_view text);

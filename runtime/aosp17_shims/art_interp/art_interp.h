@@ -17,6 +17,7 @@
 
 struct addrinfo;
 struct sockaddr;
+struct wa_kern_fd_table;
 
 namespace wa::interp {
 
@@ -31,6 +32,7 @@ struct HostStreamSockets {
   int (*finish)(int);
   int (*set_option)(int, int, int, int);
   int (*shutdown)(int, int);
+  int (*adopt)(wa_kern_fd_table*, int) = nullptr;
 };
 
 // References occupy their own slot, so primitive data is never traced as a pointer.

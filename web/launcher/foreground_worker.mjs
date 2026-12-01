@@ -134,8 +134,10 @@ async function watchNetwork(bridge) {
   while (netBridge === bridge && Atomics.load(signals, Signal.STATE) !== BridgeState.CLOSED) {
     await Atomics.waitAsync(signals, Signal.CLIENT, observed).value;
     observed = Atomics.load(signals, Signal.CLIENT);
-    // Network completions can arrive between timer checks and display frames.
-    if (netBridge === bridge) scheduleWorkerPump();
+    if (netBridge === bridge) {
+      bridge.pump();
+      scheduleWorkerPump();
+    }
   }
 }
 

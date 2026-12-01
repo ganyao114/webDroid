@@ -3,6 +3,7 @@
 #include "art_interp.h"
 #include "dex_wasm_jit.h"
 #include "native_thunk.h"
+#include "fd_table.h"
 #include "../../softmmu_opfs/boot_profile.h"
 
 #include <array>
@@ -362,7 +363,6 @@ class DirectBufferMemory {
 using DirectArrays = std::unordered_map<const Object*, std::unique_ptr<DirectBufferMemory>>;
 struct ZlibStream;
 struct TlsClient;
-struct StreamSocket;
 
 struct DirectBufferView {
   std::unique_ptr<DirectBufferMemory>* backing;
@@ -726,42 +726,59 @@ struct Runtime {
     uint64_t backing_size = 0;
     Vm::FileSnapshot snapshot;
 
-    uint64_t Size() const { return reader ? backing_size : bytes.size(); }
-  };
-  struct FileHandle {
-    struct HostFile {
-      explicit HostFile(int descriptor) : fd(descriptor) {}
-      ~HostFile();
-      int fd;
-    };
-    std::shared_ptr<GuestFile> file;
-    uint64_t position = 0;
-    bool readable;
-    bool writable;
-    bool append;
-    std::shared_ptr<HostFile> backing;
+    mutable wa::FutexMutex mutex;
 
-    uint64_t Size() const;
+    uint64_t Size() const {
+      std::lock_guard lock(mutex);
+      return reader ? backing_size : bytes.size();
+    }
+    int64_t ReadAt(void* output, size_t count, uint64_t offset) const;
   };
+
+  struct FileHandle {
+    explicit FileHandle(std::shared_ptr<wa_kern_fd_table_t> table) : table(std::move(table)) {}
+    ~FileHandle();
+    void Bind(int32_t number);
+    fd::DescriptorPtr Pin() const;
+    uint64_t Size() const;
+    int64_t Position() const;
+    int64_t Seek(int64_t position) const;
+
+    const std::shared_ptr<wa_kern_fd_table_t> table;
+    int32_t number = -1;
+    std::weak_ptr<fd::Descriptor> entry;
+  };
+  using FileHandlePtr = std::shared_ptr<FileHandle>;
+  const std::shared_ptr<wa_kern_fd_table_t> fds;
+  mutable std::recursive_mutex guest_files_mutex;
+  mutable wa::FutexMutex file_handles_mutex;
   std::string app_data_directory;
   std::string app_data_backing;
   bool IsAppDataPath(std::string_view path) const {
+    std::lock_guard lock(guest_files_mutex);
     return !app_data_directory.empty() && path.starts_with(app_data_directory) &&
         (path.size() == app_data_directory.size() || path[app_data_directory.size()] == '/') &&
         !read_only_paths.contains(path);
   }
   std::string AppDataBackingPath(std::string_view path) const;
   std::string AppDataGuestPath(std::string_view path) const;
-  // An empty pointer denotes a directory. Open descriptors keep unlinked files alive.
+  // An empty pointer denotes a directory. Open descriptions keep unlinked files alive.
   std::map<std::string, std::shared_ptr<GuestFile>, std::less<>> guest_files{{"/", {}}};
   std::set<std::string, std::less<>> read_only_paths;
+  struct MountedFile {
+    uint64_t size = 0;
+    bool directory = false;
+    Vm::FileReader read;
+  };
+  std::optional<MountedFile> FindGuestFile(std::string_view path) const;
   std::optional<std::span<const uint8_t>> ReadGuestFile(std::string_view path) const;
-  std::unordered_map<const Object*, FileHandle> file_handles;
+  FileHandlePtr FindFileHandle(const Object* object);
+  bool CloseFileHandle(const Object* object);
+  std::unordered_map<const Object*, FileHandlePtr> file_handles;
   std::unordered_map<const Object*, std::shared_ptr<ZlibStream>> zlib_streams;
   std::unordered_map<const Object*, std::shared_ptr<TlsClient>> tls_clients;
-  std::unordered_map<const Object*, std::shared_ptr<StreamSocket>> stream_sockets;
+  std::unordered_map<const Object*, FileHandlePtr> stream_sockets;
   std::unordered_map<const Object*, std::shared_ptr<const void>> regex_programs;
-  int32_t next_file_descriptor = 3;
   RootScope* roots = nullptr;
   Object* exception = nullptr;
   std::unordered_map<std::u16string, Object*> interned;  // Weak entries, pruned during sweep.

@@ -6,6 +6,7 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -293,6 +294,29 @@ static jboolean poll_timer(JNIEnv* env, jclass unused) {
     return ok && run_looper_lock_probe();
 }
 
+static jboolean exchange_file(JNIEnv* env, jclass unused, jstring path, jobject descriptor) {
+    jclass type = ENV(env, GetObjectClass, descriptor);
+    jfieldID field = type ? ENV(env, GetFieldID, type, "descriptor", "I") : NULL;
+    if (!field) return JNI_FALSE;
+    const int shared = ENV(env, GetIntField, descriptor, field);
+    const char* name = ENV(env, GetStringUTFChars, path, NULL);
+    if (!name) return JNI_FALSE;
+    const int native = open(name, O_RDONLY);
+    ENV(env, ReleaseStringUTFChars, path, name);
+    if (native < 0) return JNI_FALSE;
+    struct stat st;
+    const char* mapping = mmap(NULL, 4, PROT_READ, MAP_PRIVATE, native, 0);
+    const jboolean visible = fstat(native, &st) == 0 && st.st_size == 4 &&
+        mapping != MAP_FAILED && memcmp(mapping, "java", 4) == 0;
+    if (mapping != MAP_FAILED) munmap((void*)mapping, 4);
+    close(native);
+    const int alias = dup(shared);
+    if (alias < 0) return JNI_FALSE;
+    const jboolean written = write(alias, "n", 1) == 1;
+    close(alias);
+    return visible && written;
+}
+
 static jboolean protect_image_data(JNIEnv* env, jclass unused) {
     static volatile int value = 7;
     const long size = sysconf(_SC_PAGESIZE);
@@ -552,6 +576,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* unused) {
         {"readAsset", "(Landroid/content/res/AssetManager;)Z", read_asset},
         {"postSurface", "(Landroid/view/Surface;Z)Z", post_surface},
         {"pollTimer", "()Z", poll_timer},
+        {"exchangeFile", "(Ljava/lang/String;Ljava/io/FileDescriptor;)Z", exchange_file},
         {"protectImageData", "()Z", protect_image_data},
         {"wide", "(IIIIIIIIIJDDDDDDDDDDF)D", wide},
     };

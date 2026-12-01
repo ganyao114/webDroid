@@ -1,4 +1,6 @@
 #include "boot.h"
+#include "posix_fd.h"
+#include "linux_errno.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -55,10 +57,7 @@ std::atomic<int32_t> browser_dns_signal{0};
 int32_t BrowserDnsSignal() { return browser_dns_signal.load(std::memory_order_relaxed); }
 #endif
 
-struct StreamSocket {
-  int fd = -1;
-  ~StreamSocket() { if (fd >= 0) close(fd); }
-};
+
 
 PlatformMemoryStats GetPlatformMemoryStats() {
 #if defined(__EMSCRIPTEN__)
@@ -364,10 +363,21 @@ SocketAddress ReadSocketAddress(Runtime& vm, Object* address, int port) {
   return MakeSocketAddress(vm, bytes, port, scope);
 }
 
-int StreamFd(Runtime& vm, Object* self) {
-  const auto it = vm.stream_sockets.find(self);
-  if (it == vm.stream_sockets.end()) vm.Fail("Ljava/net/SocketException;", "Socket is not connected");
-  return it->second->fd;
+struct SocketPin {
+  fd::DescriptorPtr descriptor;
+  operator int() const { return fd::posix_fd(descriptor)->fd; }
+};
+
+SocketPin StreamFd(Runtime& vm, Object* self) {
+  Runtime::FileHandlePtr socket;
+  {
+    std::lock_guard lock(vm.file_handles_mutex);
+    const auto it = vm.stream_sockets.find(self);
+    if (it != vm.stream_sockets.end()) socket = it->second;
+  }
+  auto pin = socket ? socket->Pin() : nullptr;
+  if (!fd::posix_fd(pin)) vm.Fail("Ljava/net/SocketException;", "Socket is not connected");
+  return {std::move(pin)};
 }
 
 [[noreturn]] void SocketFailure(Runtime& vm, int error, bool connecting = false) {
@@ -384,9 +394,15 @@ void InstallStreamSockets(Runtime& vm) {
   linker.AddBootNative(owner, "open", "(Ljava/net/InetAddress;I)V", [](Runtime& vm, Object* self, Values args) {
     if (!vm.host_stream_sockets.open) vm.Fail("Ljava/net/SocketException;", "No hosted TCP transport is available");
     const auto address = ReadSocketAddress(vm, &vm.NonNull(args[0].ref()), args[1].i());
-    auto socket = std::make_shared<StreamSocket>();
-    socket->fd = vm.host_stream_sockets.open(address.Address(), address.length);
-    if (socket->fd < 0) SocketFailure(vm, errno, true);
+    auto socket = std::make_shared<Runtime::FileHandle>(vm.fds);
+    const int raw = vm.host_stream_sockets.open(address.Address(), address.length);
+    if (raw < 0) SocketFailure(vm, errno, true);
+    const auto adopt = vm.host_stream_sockets.adopt;
+    const auto number = adopt ? adopt(vm.fds.get(), raw) :
+        fd::adopt_posix(vm.fds.get(), raw, WA_O_RDWR | WA_O_NONBLOCK | WA_O_CLOEXEC);
+    if (number < 0) SocketFailure(vm, adopt ? errno : wa::host_errno(-number), true);
+    socket->Bind(number);
+    std::lock_guard lock(vm.file_handles_mutex);
     vm.stream_sockets.insert_or_assign(self, std::move(socket));
     return Value{};
   });
@@ -407,15 +423,9 @@ void InstallStreamSockets(Runtime& vm) {
       std::array<uint8_t, 16 * 1024> buffer;
       const auto count = std::min<int>(length, buffer.size());
       if (write) vm.ReadPrimitiveArray(array, offset, std::span(buffer).first(count));
-      const auto processed = write
-#if defined(MSG_NOSIGNAL) && !defined(__EMSCRIPTEN__)
-          ? ::send(fd, buffer.data(), count, MSG_NOSIGNAL)
-#else
-          ? ::write(fd, buffer.data(), count)
-#endif
-          : ::read(fd, buffer.data(), count);
+      const auto processed = fd::transfer(fd.descriptor, buffer.data(), count, write, -1, true);
       if (processed < 0) {
-        const auto error = errno;
+        const auto error = wa::host_errno(-processed);
         if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) return Value::Int(-2);
         SocketFailure(vm, error);
       }
@@ -446,7 +456,11 @@ void InstallStreamSockets(Runtime& vm) {
     return Value{};
   });
   linker.AddBootNative(owner, "dispose", "()V", [](Runtime& vm, Object* self, Values) {
-    vm.stream_sockets.erase(self);
+    decltype(vm.stream_sockets)::node_type closed;
+    {
+      std::lock_guard lock(vm.file_handles_mutex);
+      closed = vm.stream_sockets.extract(self);
+    }
     return Value{};
   });
 }
@@ -832,7 +846,7 @@ void InstallInetAddresses(ClassLinker& cl) {
     ifreq request{};
     if (name.size() >= sizeof(request.ifr_name)) SocketFailure(vm, ENODEV);
     std::memcpy(request.ifr_name, name.c_str(), name.size() + 1);
-    StreamSocket socket{::socket(AF_INET, SOCK_DGRAM, 0)};
+    fd::PosixFd socket{::socket(AF_INET, SOCK_DGRAM, 0), true, true, false, {}};
     if (socket.fd < 0 || ioctl(socket.fd, SIOCGIFMTU, &request) < 0) SocketFailure(vm, errno);
     return Value::Int(request.ifr_mtu);
 #endif
@@ -2281,6 +2295,7 @@ void InstallManagedUnsafe(ClassLinker& cl) {
       if (!scope->declaring_class) continue;
       const auto location = vm.linker.DexLocation(scope->declaring_class->descriptor);
       const auto source = std::string_view(location).substr(0, location.rfind('!'));
+      std::lock_guard lock(vm.guest_files_mutex);
       if (vm.read_only_paths.contains(source)) {
         vm.Fail("Ljava/lang/SecurityException;", "Unsafe access denied");
       }

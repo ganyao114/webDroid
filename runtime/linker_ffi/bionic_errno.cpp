@@ -1,33 +1,20 @@
-#include "bionic_errno.h"
+#include "linux_errno.h"
 #include "bionic_internal.h"
 
 namespace wa::dbt {
 
-int GuestErrno(int error) {
-    if (error == 0)
-        return 0;
-#define MAP(host, guest)                                                                           \
-    if (error == host)                                                                             \
-        return guest;
-    WA_ERRNO_MAP(MAP)
-#undef MAP
-    if (error == ENOTSUP)
-        return 95;
-    return 5;
+int GuestErrno(int error) { return wa::linux_errno(error); }
+int HostErrno(int error) { return wa::host_errno(error); }
+
+int64_t NativeFdResult(int64_t result) {
+    if (result >= 0) return result;
+    errno = HostErrno(-result);
+    return -1;
 }
 
-int HostErrno(int error) {
-    switch (error) {
-    case 0:
-        return 0;
-#define MAP(host, guest)                                                                           \
-    case guest:                                                                                    \
-        return host;
-        WA_ERRNO_MAP(MAP)
-#undef MAP
-    default:
-        return EINVAL;
-    }
+void KernelResult(wa_host_call_ctx_t& ctx, int64_t result) {
+    if (result < 0) SetErrno(*ctx.dbt, -result);
+    ctx.ret0 = result < 0 ? UINT64_MAX : result;
 }
 
 uint64_t ErrnoAddress(wa_dbt& dbt) {

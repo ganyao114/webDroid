@@ -1,194 +1,218 @@
 #include "fd_table.h"
 
 #include <algorithm>
+#include <bit>
 
+namespace wa::fd {
 namespace {
 
-void prune_watches(wa::fd::Epoll& epoll) {
-    std::erase_if(epoll.watches, [](const auto& watch) {
-        const auto descriptor = watch.descriptor.lock();
-        return !descriptor || descriptor->closed.load(std::memory_order_acquire);
-    });
-    if (epoll.cursor >= epoll.watches.size()) {
-        epoll.cursor = 0;
+uint32_t ready_events(const Watch& watch, const Descriptor& target) {
+    const uint32_t events = target.mask & (watch.event.events | kAlways);
+    if (!(watch.event.events & WA_EPOLLET) || watch.initial) return events;
+    for (auto bits = events; bits; bits &= bits - 1) {
+        if (target.edges[std::countr_zero(bits)] > watch.seen) return events;
     }
+    return 0;
 }
 
-int64_t shorter_delay(int64_t a, int64_t b) {
-    if (a < 0) {
-        return b;
-    }
-    return b < 0 ? a : std::min(a, b);
+void unsubscribe(Descriptor& target, const Watch* watch) {
+    std::erase_if(target.pollers, [&](const auto& weak) {
+        const auto candidate = weak.lock();
+        return !candidate || candidate.get() == watch;
+    });
+}
+
+void erase_watch(Epoll& epoll, std::vector<std::shared_ptr<Watch>>::iterator watch) {
+    const size_t index = watch - epoll.watches.begin();
+    epoll.watches.erase(watch);
+    if (index < epoll.cursor) --epoll.cursor;
+    if (epoll.cursor >= epoll.watches.size()) epoll.cursor = 0;
+}
+
+void arm(Watch& watch, const wa_epoll_event_t& event, const Descriptor& target) {
+    watch.event = event;
+    watch.initial = true;
+    watch.armed = true;
+    watch.local_seen = target.local_sequence;
+    watch.interest.store((event.events & kEvents) | kAlways, std::memory_order_relaxed);
 }
 
 }  // namespace
 
-extern "C" int32_t wa_epoll_create(uint32_t flags) try {
-    if (flags & ~WA_O_CLOEXEC) {
-        return WA_ERR_INVALID;
+void remove_watch(Descriptor& poller, const std::shared_ptr<Watch>& watch) {
+    std::lock_guard lock(poller.mutex);
+    auto& epoll = *poller.epoll;
+    const auto it = std::find(epoll.watches.begin(), epoll.watches.end(), watch);
+    if (it != epoll.watches.end()) erase_watch(epoll, it);
+}
+
+void detach_watches(Descriptor& descriptor) {
+    std::vector<std::weak_ptr<Watch>> subscribers;
+    {
+        std::lock_guard lock(descriptor.ready_mutex);
+        subscribers.swap(descriptor.pollers);
     }
-    const auto descriptor = std::make_shared<wa::fd::Descriptor>(wa::fd::Kind::Epoll, flags);
-    descriptor->epoll = std::make_unique<wa::fd::Epoll>();
-    return wa::fd::insert(descriptor);
+    for (const auto& weak : subscribers) {
+        if (const auto watch = weak.lock()) {
+            if (const auto poller = watch->poller.lock()) remove_watch(*poller, watch);
+        }
+    }
+    if (!descriptor.epoll) return;
+    std::vector<std::shared_ptr<Watch>> watches;
+    {
+        std::lock_guard lock(descriptor.mutex);
+        watches.swap(descriptor.epoll->watches);
+        descriptor.epoll->cursor = 0;
+    }
+    for (const auto& watch : watches) {
+        if (const auto target = watch->target.lock()) {
+            std::lock_guard lock(target->ready_mutex);
+            unsubscribe(*target, watch.get());
+        }
+    }
+}
+
+int32_t epoll_scan(const DescriptorPtr& poller, std::span<wa_epoll_event_t> output,
+                   int64_t& next_deadline, bool prefer_local, bool finish_local_handoff) {
+    if (!poller) return WA_ERR_BADF;
+    if (!poller->epoll) return WA_ERR_INVALID;
+    std::unique_lock lock(poller->mutex, std::defer_lock);
+    if (!lock_for_role(lock)) {
+        next_deadline = shorter(next_deadline, deadline_ns(kSampleIntervalNs));
+        return WA_ERR_AGAIN;
+    }
+    if (poller->closed.load(std::memory_order_acquire)) return WA_ERR_BADF;
+    auto& epoll = *poller->epoll;
+
+    const uint64_t delivery = output.empty() ? 0 : ++epoll.delivery;
+    int32_t count = 0;
+    const auto scan = [&](bool local_only) {
+        size_t index = epoll.cursor;
+        for (size_t i = 0; i < epoll.watches.size(); ++i) {
+            auto& watch = *epoll.watches[index];
+            index = (index + 1) % epoll.watches.size();
+            if (!watch.armed || (delivery && watch.delivered == delivery)) continue;
+            const auto target = watch.target.lock();
+            if (!target || target->closed.load(std::memory_order_acquire)) continue;
+            refresh(*target, next_deadline);
+            std::lock_guard ready(target->ready_mutex);
+            const auto events = ready_events(watch, *target);
+            if (!events || (local_only && watch.local_seen == target->local_sequence)) continue;
+            if (output.empty()) {
+                count = 1;
+                continue;
+            }
+            output[count++] = {events, 0, watch.event.data};
+            watch.delivered = delivery;
+            epoll.cursor = index;
+            watch.initial = false;
+            watch.seen = target->sequence;
+            watch.local_seen = target->local_sequence;
+            if (watch.event.events & WA_EPOLLONESHOT) {
+                watch.armed = false;
+                watch.interest.store(0, std::memory_order_relaxed);
+            }
+            if (static_cast<size_t>(count) == output.size()) break;
+        }
+    };
+    if (prefer_local && !output.empty()) {
+        scan(true);
+        if (count && (finish_local_handoff || static_cast<size_t>(count) == output.size())) return count;
+    }
+    scan(false);
+    return count;
+}
+
+}  // namespace wa::fd
+
+using namespace wa::fd;
+
+extern "C" int32_t wa_kern_fd_table_epoll_create(wa_kern_fd_table_t* table, uint32_t flags) try {
+    if (flags & ~WA_O_CLOEXEC) return WA_ERR_INVALID;
+    const auto descriptor = make(table, Kind::Epoll, WA_O_RDWR);
+    descriptor->epoll = std::make_unique<Epoll>();
+    return insert(table, descriptor, flags);
 } catch (const std::bad_alloc&) {
     return WA_ERR_NOMEM;
 }
 
-int32_t wa::epoll_control(int32_t epfd, int32_t op, int32_t fd, int32_t backing_fd,
-                          const wa_epoll_event_t* event) try {
-    if (op != WA_EPOLL_CTL_ADD && op != WA_EPOLL_CTL_DEL && op != WA_EPOLL_CTL_MOD) {
+extern "C" int32_t wa_kern_fd_table_epoll_ctl(wa_kern_fd_table_t* table, int32_t epfd, int32_t op,
+                                               int32_t fd, const wa_epoll_event_t* event) try {
+    const auto poller = get(table, epfd);
+    const auto target = get(table, fd);
+    if (!poller || !target) return WA_ERR_BADF;
+    if (!poller->epoll || poller == target) return WA_ERR_INVALID;
+    if (target->epoll) return WA_ERR_NOTSUP;
+    if (target->external && target->external->backend.regular_file) return WA_ERR_PERM;
+    if (op != WA_EPOLL_CTL_ADD && op != WA_EPOLL_CTL_MOD && op != WA_EPOLL_CTL_DEL)
         return WA_ERR_INVALID;
-    }
     if (op != WA_EPOLL_CTL_DEL) {
-        if (!event) {
-            return WA_ERR_FAULT;
-        }
-        if (event->events & ~wa::fd::kEvents) {
+        if (!event) return WA_ERR_FAULT;
+        if (event->events & ~(kEvents | WA_EPOLLET | WA_EPOLLONESHOT | (1u << 29))) // EPOLLWAKEUP.
             return WA_ERR_INVALID;
-        }
-    }
-    wa::fd::DescriptorPtr poller, target;
-    if (const auto status = wa::fd::get(epfd, poller); status != WA_OK) {
-        return status;
-    }
-    if (const auto status = wa::fd::get(backing_fd, target); status != WA_OK) {
-        return status;
-    }
-    if (poller->kind != wa::fd::Kind::Epoll || epfd == backing_fd) {
-        return WA_ERR_INVALID;
-    }
-    if (target->kind == wa::fd::Kind::Epoll) {
-        return WA_ERR_NOTSUP;
     }
 
-    // Control and scanning take the epoll lock before a target lock. Readiness
-    // producers only touch the epoll's atomic epoch while holding a target.
-    std::unique_lock lock(poller->mutex, std::defer_lock);
-    std::unique_lock target_lock(target->mutex, std::defer_lock);
-    if (!wa::lock_for_role(lock) || !wa::lock_for_role(target_lock)) {
-        return WA_ERR_AGAIN;
-    }
-    if (poller->closed.load(std::memory_order_acquire) ||
-        target->closed.load(std::memory_order_acquire)) {
-        return WA_ERR_BADF;
-    }
-    auto& epoll = *poller->epoll;
-    prune_watches(epoll);
-    const auto watches_target = [&](const auto& item) { return item.descriptor.lock() == target; };
-    const auto watch = std::find_if(epoll.watches.begin(), epoll.watches.end(),
-                                    [&](const auto& item) {
-        return item.fd == fd && watches_target(item);
-    });
-    if (watch == epoll.watches.end()) {
-        if (op != WA_EPOLL_CTL_ADD) {
-            return WA_ERR_NOENT;
-        }
-        const bool subscribed = std::any_of(epoll.watches.begin(), epoll.watches.end(), watches_target);
-        epoll.watches.push_back({fd, *event, target});
-        if (!subscribed) {
+    {
+        std::lock_guard lock(poller->mutex);
+        std::lock_guard ready(target->ready_mutex);
+        if (poller->closed.load(std::memory_order_acquire) ||
+            target->closed.load(std::memory_order_acquire)) return WA_ERR_BADF;
+        auto& epoll = *poller->epoll;
+        const auto watch = std::find_if(epoll.watches.begin(), epoll.watches.end(), [&](const auto& item) {
+            return item->fd == fd && item->target.lock() == target;
+        });
+        if (op == WA_EPOLL_CTL_ADD) {
+            if (watch != epoll.watches.end()) return WA_ERR_EXIST;
+            auto added = std::make_shared<Watch>();
+            added->fd = fd;
+            added->target = target;
+            added->poller = poller;
+            arm(*added, *event, *target);
+            target->pollers.emplace_back(added);
             try {
-                std::erase_if(target->pollers, [](const auto& candidate) { return candidate.expired(); });
-                target->pollers.emplace_back(poller);
-            } catch (const std::bad_alloc&) {
-                epoll.watches.pop_back();
-                return WA_ERR_NOMEM;
+                epoll.watches.push_back(std::move(added));
+            } catch (...) {
+                target->pollers.pop_back();
+                throw;
+            }
+        } else {
+            if (watch == epoll.watches.end()) return WA_ERR_NOENT;
+            if (op == WA_EPOLL_CTL_MOD) {
+                arm(**watch, *event, *target);
+            } else {
+                unsubscribe(*target, watch->get());
+                erase_watch(epoll, watch);
             }
         }
-    } else if (op == WA_EPOLL_CTL_ADD) {
-        return WA_ERR_EXIST;
-    } else if (op == WA_EPOLL_CTL_MOD) {
-        watch->event = *event;
-    } else {
-        epoll.watches.erase(watch);
-        if (epoll.cursor >= epoll.watches.size()) {
-            epoll.cursor = 0;
-        }
-        if (std::none_of(epoll.watches.begin(), epoll.watches.end(), watches_target)) {
-            std::erase_if(target->pollers, [&](const auto& weak) {
-                const auto ep = weak.lock();
-                return !ep || ep == poller;
-            });
-        }
     }
-    wa::fd::signal(poller->epoch);
+    poller->epoch.signal();
+    poller->activity->signal();
     return WA_OK;
 } catch (const std::bad_alloc&) {
     return WA_ERR_NOMEM;
 }
 
-extern "C" int32_t wa_epoll_ctl(int32_t epfd, int32_t op, int32_t fd,
-                                 const wa_epoll_event_t* event) {
-    return wa::epoll_control(epfd, op, fd, fd, event);
-}
-
-extern "C" int32_t wa_epoll_wait(int32_t epfd, wa_epoll_event_t* events, int32_t maxevents,
-                                  int32_t timeout_ms) {
-    if (!events) {
-        return WA_ERR_FAULT;
-    }
-    if (maxevents <= 0) {
-        return WA_ERR_INVALID;
-    }
-    const wa::Deadline deadline(timeout_ms);
-    wa::fd::DescriptorPtr poller;
-    if (const auto status = wa::fd::get(epfd, poller); status != WA_OK) {
-        return status;
-    }
-    if (poller->kind != wa::fd::Kind::Epoll) {
-        return WA_ERR_INVALID;
-    }
+extern "C" int32_t wa_kern_fd_table_epoll_wait(wa_kern_fd_table_t* table, int32_t epfd,
+                    wa_epoll_event_t* events, int32_t maxevents, int64_t timeout_ns) {
+    if (!events) return WA_ERR_FAULT;
+    if (maxevents <= 0) return WA_ERR_INVALID;
+    const auto end = wa::deadline_ns(timeout_ns);
+    const auto poller = get(table, epfd);
+    if (!poller) return WA_ERR_BADF;
 
     for (;;) {
-        int64_t timer_delay = -1;
-        const uint32_t observed = wa::atomic(poller->epoch).load(std::memory_order_acquire);
-        {
-            std::unique_lock lock(poller->mutex, std::defer_lock);
-            if (!wa::lock_for_role(lock)) {
-                return WA_ERR_AGAIN;
-            }
-            if (poller->closed.load(std::memory_order_acquire)) {
-                return WA_ERR_BADF;
-            }
-            auto& epoll = *poller->epoll;
-            prune_watches(epoll);
-            int32_t count = 0;
-            size_t index = epoll.cursor;
-            for (size_t i = 0; i < epoll.watches.size() && count < maxevents; ++i) {
-                const auto& watch = epoll.watches[index];
-                index = (index + 1) % epoll.watches.size();
-                const auto target = watch.descriptor.lock();
-                if (!target || target->closed.load(std::memory_order_acquire)) {
-                    continue;
-                }
-                if (target->kind == wa::fd::Kind::Timer && (watch.event.events & WA_EPOLLIN)) {
-                    std::unique_lock target_lock(target->mutex, std::defer_lock);
-                    if (!wa::lock_for_role(target_lock)) {
-                        return count ? count : WA_ERR_AGAIN;
-                    }
-                    const int64_t delay = wa::fd::refresh_timer(*target);
-                    // Deadline is relative to the scan, so time spent scanning
-                    // later watches is charged before entering the futex.
-                    timer_delay = shorter_delay(timer_delay, wa::deadline_ns(delay));
-                }
-                const uint32_t mask = target->mask.load(std::memory_order_acquire) &
-                                      (watch.event.events | WA_EPOLLERR | WA_EPOLLHUP);
-                if (mask) {
-                    events[count++] = {mask, 0, watch.event.data};
-                    epoll.cursor = index;
-                }
-            }
-            if (count) {
-                return count;
-            }
-        }
-        const auto remaining = deadline.remaining();
-        if (!remaining) {
-            return 0;
-        }
-        if (wa_kern_is_ui_thread()) {
-            return WA_ERR_AGAIN;
-        }
-        wa_futex_wait(&poller->epoch, observed,
-                       shorter_delay(remaining, wa::remaining_ns(timer_delay)));
+        const auto observed = poller->epoch.load();
+        int64_t next = -1;
+        const auto count = epoll_scan(poller, {events, static_cast<size_t>(maxevents)}, next);
+        if (count != 0) return count;
+        if (wa::remaining_ns(end) == 0) return 0;
+        if (wa_kern_is_ui_thread()) return WA_ERR_AGAIN;
+        wa_futex_wait(&poller->epoch.word, observed, wa::remaining_ns(shorter(end, next)));
     }
+}
+
+extern "C" int64_t wa_kern_epoll_next_deadline_ns(wa_kern_fd_table_t* table, int32_t epfd) {
+    int64_t next = -1;
+    epoll_scan(get(table, epfd), {}, next);
+    return next;
 }

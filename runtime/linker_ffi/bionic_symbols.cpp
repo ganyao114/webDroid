@@ -181,9 +181,7 @@ BionicState::~BionicState() {
             std::fclose(stream.host);
     for (const auto& [address, dir] : directories)
         closedir(dir.host);
-    for (const auto& [guest, descriptor] : descriptors)
-        if (descriptor.owned)
-            close(descriptor.host);
+
 }
 
 uint64_t CopyString(wa_dbt& dbt, std::string_view text) {

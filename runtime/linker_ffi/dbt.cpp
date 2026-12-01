@@ -1538,7 +1538,11 @@ bool ExpireWaits(wa_dbt& dbt) {
     const bool probe = now >= state.next_poll_probe;
     if (probe) state.next_poll_probe = now + kIoPollInterval;
 #endif
-    bool timers_refreshed = false;
+#ifdef __EMSCRIPTEN__
+    if (probe) PumpBrowserSocketReadiness();
+    RefreshEpollNotifications(dbt);
+#endif
+    const auto fd_epoch = wa::fd::table_epoch(state.fds.get());
     const auto saved_errno = errno;
     const auto expire = [&](GuestThread& thread) {
         auto& wait = thread.wait;
@@ -1565,15 +1569,34 @@ bool ExpireWaits(wa_dbt& dbt) {
             return;
         }
 #endif
-        if (probe && !thread.poll_wait.empty() && IsPollWait(wait.kind)) {
-            if (!timers_refreshed) {
-                RefreshTimers(dbt);
-                timers_refreshed = true;
+        const bool local_io = wait.kind == WaitKind::EventRead || wait.kind == WaitKind::EventWrite;
+        if (IsPollWait(wait.kind) || local_io) {
+            bool fd_ready = false;
+            if (thread.fd_wait) {
+                const auto observed = thread.fd_wait->epoch.load();
+                if (thread.fd_epoch != observed || thread.fd_probe <= now) {
+                    if (wait.kind == WaitKind::Epoll) {
+                        int64_t next = -1;
+                        const auto ready = wa::fd::epoll_scan(thread.fd_wait, {}, next);
+                        fd_ready = ready != 0 && ready != WA_ERR_AGAIN;
+                        thread.fd_epoch = observed;
+                        thread.fd_probe = FdDeadline(next);
+                    } else {
+                        fd_ready = true;
+                    }
+                }
+            } else if (!thread.poll_wait.empty() && (thread.fd_epoch != fd_epoch || thread.fd_probe <= now)) {
+                int64_t next = -1;
+                fd_ready = wa::fd::poll(state.fds.get(), thread.poll_wait, next) != 0;
+                thread.fd_epoch = fd_epoch;
+                thread.fd_probe = FdDeadline(next);
             }
-            if (poll(thread.poll_wait.data(), thread.poll_wait.size(), 0) > 0) {
+            if (fd_ready) {
                 wait.ready = true;
-                wait.error = 0;
                 state.signaled_pending = true;
+#ifdef __EMSCRIPTEN__
+                if (wait.kind == WaitKind::EventRead) NoteWorkerWake(dbt, thread);
+#endif
                 return;
             }
         }
@@ -1595,10 +1618,12 @@ bool ExpireWaits(wa_dbt& dbt) {
     return timed_condition;
 }
 
-Deadline NextWaitCheck(const GuestWait& wait, Deadline now) {
+Deadline NextWaitCheck(const GuestThread& thread, Deadline now) {
+    const auto& wait = thread.wait;
     if (wait.reacquire_mutex) return kNoDeadline;
+    const auto deadline = std::min(wait.deadline, thread.fd_probe);
     return IsPollWait(wait.kind) || wait.kind == WaitKind::Dns
-        ? std::min(wait.deadline, now + kIoPollInterval) : wait.deadline;
+        ? std::min(deadline, now + kIoPollInterval) : deadline;
 }
 
 bool IsIoWait(WaitKind kind) {
@@ -1609,7 +1634,8 @@ bool IsIoWait(WaitKind kind) {
 #ifdef __EMSCRIPTEN__
 bool ReadyPoll(const GuestThread& thread) {
     const auto& wait = thread.wait;
-    return wait.ready && !wait.error && !thread.poll_wait.empty() && IsPollWait(wait.kind);
+    return wait.ready && !wait.error && IsPollWait(wait.kind) &&
+           (thread.fd_wait || (!wait.address && !thread.poll_wait.empty()));
 }
 
 bool RecentlyPolledEpoll(const GuestThread& thread, Deadline now) {
@@ -1645,7 +1671,7 @@ bool SleepUntilProgress(wa_dbt& dbt) {
     auto deadline = kNoDeadline;
     const auto check = [&](const GuestThread& thread) {
         if (Runnable(thread) && (!dbt.defer_callbacks || !thread.callback_deferred)) deadline = now;
-        else if (!thread.wait.ready) deadline = std::min(deadline, NextWaitCheck(thread.wait, now));
+        else if (!thread.wait.ready) deadline = std::min(deadline, NextWaitCheck(thread, now));
     };
     check(state.main);
     for (const auto& [id, thread] : state.threads) check(thread);
@@ -2002,7 +2028,7 @@ Deadline wa::dbt::NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks) {
         if (!thread.cpu || thread.running || thread.exited ||
             (thread.callback_deferred && (!allow_callbacks || dbt.defer_callbacks))) continue;
         if (Runnable(thread)) return now;
-        wakeup = std::min(wakeup, NextWaitCheck(thread.wait, now));
+        wakeup = std::min(wakeup, NextWaitCheck(thread, now));
     }
     return wakeup;
 }
@@ -2146,7 +2172,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         auto earliest = kNoDeadline;
         bool waiter_ready = false;
         const auto ready_reactor = [](const GuestThread& thread) {
-            return thread.epoll_wait_set && (ReadyPoll(thread) || thread.epoll_notified);
+            return !thread.epoll_wait_set.expired() && (ReadyPoll(thread) || thread.epoll_notified);
         };
         const auto notified_by_deadline = [now](const GuestThread& thread, Deadline limit) {
             // A relay can inherit an earlier deadline while both waits are active.
@@ -2202,11 +2228,11 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             earliest = reactor_deadline;
             next = select(state.last_signaled, [&](const GuestThread& thread) {
                 return notified_by_deadline(thread, earliest) ||
-                    (thread.epoll_wait_set && thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now));
+                    (!thread.epoll_wait_set.expired() && thread.wait.kind == WaitKind::None && RecentlyPolledEpoll(thread, now));
             });
             if (next == state.threads.end()) {
                 next = select(state.last_signaled, [](const GuestThread& thread) {
-                    return thread.epoll_wait_set && thread.wait.kind == WaitKind::None;
+                    return !thread.epoll_wait_set.expired() && thread.wait.kind == WaitKind::None;
                 });
             }
         }
@@ -2252,7 +2278,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
             next = select(state.last_signaled, [cold_io, now](const GuestThread& thread) {
                 if (thread.wait.kind != WaitKind::None) return ReadyPoll(thread);
                 return thread.epoll_notified || (thread.io_burst && thread.io_burst_slices) ||
-                       (cold_io && thread.epoll_wait_set && RecentlyPolledEpoll(thread, now));
+                       (cold_io && !thread.epoll_wait_set.expired() && RecentlyPolledEpoll(thread, now));
             });
             if (next == state.threads.end() && io_only) {
                 next = select(state.last_signaled, [](const GuestThread& thread) {
@@ -2379,7 +2405,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
     // the next round-robin turn. The boost limit still gives ordinary work a turn.
     auto quantum = expedited && thread.io_burst_slices ? kWakeTimeSlice : kTimeSlice;
 #ifdef __EMSCRIPTEN__
-    const bool active_reactor = deadline_dependency || (expedited && cold_io && thread.epoll_wait_set);
+    const bool active_reactor = deadline_dependency || (expedited && cold_io && !thread.epoll_wait_set.expired());
     if (state.browser_network) {
         if (active_reactor) quantum = kBrowserReactorTimeSlice;
         else quantum = playback || (expedited && thread.io_burst) ? kTimedWakeTimeSlice : kBrowserTimeSlice;
@@ -2456,6 +2482,25 @@ bool wa::dbt::PumpBrowserCriticalWorkers(wa_dbt& dbt, bool allow_callbacks, Dead
     return deadline || io;
 }
 
+void wa::dbt::RefreshEpollNotifications(wa_dbt& dbt) {
+    auto& state = *dbt.bionic;
+    if (!state.browser_network) return;
+    const auto epoch = fd::table_local_epoch(state.fds.get());
+    if (std::exchange(state.local_poll_signal, epoch) == epoch) return;
+    const auto notify = [&](GuestThread& thread) {
+        if (thread.exited) return;
+        if (const auto poller = thread.epoll_wait_set.lock()) {
+            const auto local = poller->local_epoch.load(std::memory_order_acquire);
+            if (std::exchange(thread.epoll_local_epoch, local) == local) return;
+            thread.epoll_notified = true;
+            state.signaled_pending = true;
+            NoteWorkerWake(dbt, thread);
+        }
+    };
+    notify(state.main);
+    for (auto& [id, thread] : state.threads) notify(thread);
+}
+
 void wa::dbt::NoteBrowserSocketRead(wa_dbt& dbt) {
     auto& thread = *dbt.running;
     thread.last_socket_read = Clock::now();
@@ -2474,6 +2519,12 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
     auto& thread = *dbt.running;
     auto& wait = thread.wait;
     if (wait.kind == WaitKind::None) {
+#ifdef __EMSCRIPTEN__
+        // Attribute a readiness notification to the producer before it parks
+        // on a condition that may depend on the notified reactor.
+        if (dbt.bionic->browser_network && kind == WaitKind::Cond && deadline != kNoDeadline)
+            RefreshEpollNotifications(dbt);
+#endif
         wait = {kind, address, deadline};
 #ifdef __EMSCRIPTEN__
         if (dbt.bionic->browser_network && kind == WaitKind::Cond && deadline != kNoDeadline) {
@@ -2489,7 +2540,7 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
                 [&](const GuestThread::Notification& notice) {
                     if (!short_wait || !notice.worker || now - notice.time >= kRecentWorkerWake) return false;
                     const auto* worker = FindThread(dbt, notice.worker);
-                    return worker && !worker->exited && worker->epoll_wait_set;
+                    return worker && !worker->exited && !worker->epoll_wait_set.expired();
                 });
             const bool has_notified_reactor = notified_reactor != thread.worker_notifications.end();
             wait.short_condition = short_wait &&
@@ -2518,7 +2569,7 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
                 // Before a waiter learns its producer, a reactor may already
                 // have dispatched the job and parked waiting for its relays.
                 const auto promote_reactor = [&](GuestThread& reactor) {
-                    if (&reactor == &thread || !reactor.epoll_wait_set || reactor.exited ||
+                    if (&reactor == &thread || reactor.epoll_wait_set.expired() || reactor.exited ||
                         IsReactorBackgroundWorker(reactor)) return;
                     inherit_deadline(reactor);
                     promote(promote, reactor, now - kRecentWorkerWake, 2);

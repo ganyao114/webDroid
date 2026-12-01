@@ -3,9 +3,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <deque>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
 #include <utility>
 
 namespace wa::dbt {
@@ -20,16 +17,16 @@ struct NativeLooper {
         Watch watch;
     };
 
-    explicit NativeLooper(wa_dbt& dbt) : handle(dbt, 1) {}
+    explicit NativeLooper(wa_dbt& dbt) : handle(dbt, 1), table(dbt.bionic->fds.get()) {}
     ~NativeLooper() {
-        for (int fd : wake_pipe)
-            if (fd >= 0) close(fd);
+        if (wake_fd >= 0) wa_kern_fd_table_close(table, wake_fd);
     }
 
     GuestBuffer handle;
-    int wake_pipe[2]{-1, -1};
+    wa_kern_fd_table_t* const table;
+    int wake_fd = -1;
     uint64_t owner = 0, serial = 0;
-    uint32_t wake_pending = 0;
+    std::atomic<bool> wake_pending{false};
     size_t retained = 0;
     bool allow_identifiers = false;
     bool callback_turn_deferred = false;
@@ -43,21 +40,15 @@ constexpr int kWake = -1, kCallback = -2, kTimeout = -3, kError = -4;
 constexpr int kInput = 1, kOutput = 2, kPollError = 4, kHangup = 8, kInvalid = 16;
 
 void Notify(NativeLooper& looper) {
-    const uint8_t signal = 1;
-    ssize_t written;
-    do {
-        written = write(looper.wake_pipe[1], &signal, 1);
-    } while (written < 0 && errno == EINTR);
-    if (written == 1 && looper.wake_pending != UINT32_MAX) ++looper.wake_pending;
+    looper.wake_pending.store(true, std::memory_order_release);
+    const uint64_t signal = 1;
+    wa_kern_fd_table_write(looper.table, looper.wake_fd, &signal, sizeof(signal));
 }
 
 void DrainWake(NativeLooper& looper) {
-    std::array<uint8_t, 64> bytes;
-    for (;;) {
-        const auto result = read(looper.wake_pipe[0], bytes.data(), bytes.size());
-        if (result == 0 || (result < 0 && errno != EINTR)) break;
-    }
-    looper.wake_pending = 0;
+    uint64_t signals;
+    looper.wake_pending.store(false, std::memory_order_release);
+    wa_kern_fd_table_read(looper.table, looper.wake_fd, &signals, sizeof(signals));
 }
 
 template <bool Prepare> void ForThread(wa_host_call_ctx_t& ctx) {
@@ -66,9 +57,8 @@ template <bool Prepare> void ForThread(wa_host_call_ctx_t& ctx) {
     if constexpr (Prepare) {
         if (!active) {
             auto looper = std::make_shared<NativeLooper>(dbt);
-            if (pipe(looper->wake_pipe) < 0) return;
-            for (const int fd : looper->wake_pipe)
-                if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return;
+            looper->wake_fd = wa_kern_fd_table_eventfd(looper->table, 0, WA_O_NONBLOCK | WA_O_CLOEXEC);
+            if (looper->wake_fd < 0) return;
             looper->allow_identifiers = (ctx.args[0] & 1) != 0;
             looper->owner = dbt.running->id;
             const auto id = looper->handle.address;
@@ -104,7 +94,7 @@ template <Operation op> void Operate(wa_host_call_ctx_t& ctx) {
             const int ident = args.Next();
             const int events = args.Next();
             const auto callback = args.Next(), data = args.Next();
-            if (HostFd(dbt, fd) < 0 || (!callback && (ident < 0 || !looper.allow_identifiers))) {
+            if (!fd::get(looper.table, fd) || (!callback && (ident < 0 || !looper.allow_identifiers))) {
                 ctx.ret0 = UINT32_MAX;
                 return;
             }
@@ -118,9 +108,9 @@ template <Operation op> void Operate(wa_host_call_ctx_t& ctx) {
 }
 
 int FromPoll(int events) {
-    return (events & POLLIN ? kInput : 0) | (events & POLLOUT ? kOutput : 0) |
-           (events & POLLERR ? kPollError : 0) | (events & POLLHUP ? kHangup : 0) |
-           (events & POLLNVAL ? kInvalid : 0);
+    return (events & WA_EPOLLIN ? kInput : 0) | (events & WA_EPOLLOUT ? kOutput : 0) |
+           (events & WA_EPOLLERR ? kPollError : 0) | (events & WA_EPOLLHUP ? kHangup : 0) |
+           (events & WA_POLLNVAL ? kInvalid : 0);
 }
 
 int PopResponse(NativeLooper& looper, wa_host_call_ctx_t& ctx, int fallback) {
@@ -154,42 +144,30 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
         thread.io_deadline = millis < 0 ? kNoDeadline : Clock::now() + milliseconds(millis);
     }
     std::array<NativeLooper::Response, 8> inline_watches;
-    std::array<pollfd, inline_watches.size() + 1> inline_fds;
+    std::array<wa_kern_pollfd_t, inline_watches.size() + 1> inline_fds;
     std::vector<NativeLooper::Response> extra_watches;
-    std::vector<pollfd> extra_fds;
+    std::vector<wa_kern_pollfd_t> extra_fds;
     std::span<NativeLooper::Response> watches;
-    std::span<pollfd> fds;
-    int result;
-    for (;;) {
-        const auto count = looper.watches.size();
-        if (count <= inline_watches.size()) {
-            watches = std::span(inline_watches).first(count);
-            fds = std::span(inline_fds).first(count + 1);
-        } else {
-            extra_watches.resize(count);
-            extra_fds.resize(count + 1);
-            watches = extra_watches;
-            fds = extra_fds;
-        }
-        fds[0] = {looper.wake_pipe[0], POLLIN, 0};
-        bool invalid = false;
-        size_t index = 0;
-        for (const auto& [fd, watch] : looper.watches) {
-            const auto host = HostFd(dbt, fd);
-            invalid |= host < 0;
-            const short events = (watch.events & kInput ? POLLIN : 0) | (watch.events & kOutput ? POLLOUT : 0);
-            fds[index + 1] = {host, events, 0};
-            watches[index++] = {fd, host < 0 ? kInvalid : 0, watch};
-        }
-        RefreshTimers(dbt);
-        result = poll(fds.data(), fds.size(), 0);
-        if (result || invalid || !millis) break;
-        const auto now = Clock::now();
-        if (now >= thread.io_deadline) break;
-        const auto deadline = std::min(thread.io_deadline, now + milliseconds(2));
-        const auto error = Park(dbt, WaitKind::Io, looper.handle.address, deadline);
-        if (error && error != GuestErrno(ETIMEDOUT)) { result = -1; break; }
+    std::span<wa_kern_pollfd_t> fds;
+    const auto count = looper.watches.size();
+    if (count <= inline_watches.size()) {
+        watches = std::span(inline_watches).first(count);
+        fds = std::span(inline_fds).first(count + 1);
+    } else {
+        extra_watches.resize(count);
+        extra_fds.resize(count + 1);
+        watches = extra_watches;
+        fds = extra_fds;
     }
+    fds[0] = {looper.wake_fd, WA_EPOLLIN, 0};
+    size_t index = 0;
+    for (const auto& [fd, watch] : looper.watches) {
+        const uint32_t events = (watch.events & kInput ? WA_EPOLLIN : 0) |
+                                (watch.events & kOutput ? WA_EPOLLOUT : 0);
+        fds[index + 1] = {fd, events, 0};
+        watches[index++] = {fd, 0, watch};
+    }
+    const auto result = PollFds(dbt, fds, millis ? thread.io_deadline : Clock::now(), looper.handle.address);
     if (result >= 0) {
         for (size_t i = 0; i < watches.size(); ++i)
             watches[i].events |= FromPoll(fds[i + 1].revents);
@@ -213,7 +191,7 @@ int PollOnce(NativeLooper& looper, wa_host_call_ctx_t& ctx) {
     thread.io_deadline = {};
     thread.wait = {};
     if (result < 0) return PopResponse(looper, ctx, kError);
-    const bool woke = fds.front().revents & POLLIN;
+    const bool woke = fds.front().revents & WA_EPOLLIN;
     if (woke) DrainWake(looper);
     bool ran_callback = false;
     for (const auto& response : watches) {
@@ -255,7 +233,7 @@ bool FastPollLooper(FastHostCall& call) {
     const auto& thread = *call.dbt.running;
     const auto* looper = thread.native_looper;
     if (looper && (static_cast<int32_t>(call.args[0]) || !looper->watches.empty() ||
-                   !looper->responses.empty() || looper->wake_pending || looper->callback_turn_deferred ||
+                   !looper->responses.empty() || looper->wake_pending.load(std::memory_order_acquire) || looper->callback_turn_deferred ||
                    thread.wait.kind != WaitKind::None || thread.io_deadline != Deadline{}))
         return false;
     std::array<uint8_t*, 3> outputs{};

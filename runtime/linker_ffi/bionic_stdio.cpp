@@ -82,7 +82,7 @@ void InstallStream(wa_host_call_ctx_t& ctx, FILE* file, unsigned flags, int desc
     const bool bind_descriptor = descriptor < 0;
     try {
         if (bind_descriptor)
-            descriptor = AdoptFd(dbt, fileno(file), false);
+            descriptor = AdoptFd(dbt, dup(fileno(file)));
         if (descriptor < 0) {
             const auto error = errno;
             std::fclose(file);
@@ -96,10 +96,56 @@ void InstallStream(wa_host_call_ctx_t& ctx, FILE* file, unsigned flags, int desc
         std::fclose(file);
         FreeGuest(dbt, address);
         if (bind_descriptor && descriptor >= 0)
-            dbt.bionic->descriptors.erase(descriptor);
+            CloseFd(dbt, descriptor);
         throw;
     }
     ctx.ret0 = address;
+}
+
+int64_t StreamIo(void* cookie, void* buffer, size_t count, bool write) {
+    auto& descriptor = *static_cast<fd::DescriptorPtr*>(cookie);
+    return NativeFdResult(fd::transfer(descriptor, buffer, count, write, -1, false));
+}
+
+FILE* KernelStream(fd::DescriptorPtr descriptor, const std::string& mode) {
+    if (!descriptor) {
+        errno = EBADF;
+        return nullptr;
+    }
+    const auto flags = descriptor->flags.load(std::memory_order_acquire);
+    const bool read = mode.starts_with('r') || mode.find('+') != mode.npos;
+    const bool write = !mode.starts_with('r') || mode.find('+') != mode.npos;
+    if ((read && (flags & 3) == WA_O_WRONLY) || (write && (flags & 3) == WA_O_RDONLY)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    auto cookie = std::make_unique<fd::DescriptorPtr>(std::move(descriptor));
+    const auto close = +[](void* cookie) -> int {
+        delete static_cast<fd::DescriptorPtr*>(cookie);
+        return 0;
+    };
+#ifdef __APPLE__
+    const auto read_fn = +[](void* cookie, char* data, int size) -> int {
+        return StreamIo(cookie, data, size, false);
+    };
+    const auto write_fn = +[](void* cookie, const char* data, int size) -> int {
+        return StreamIo(cookie, const_cast<char*>(data), size, true);
+    };
+    auto* stream = funopen(cookie.get(), read ? read_fn : nullptr, write ? write_fn : nullptr, nullptr, close);
+#else
+    cookie_io_functions_t ops{
+        .read = [](void* cookie, char* data, size_t size) -> ssize_t { return StreamIo(cookie, data, size, false); },
+        .write = [](void* cookie, const char* data, size_t size) -> ssize_t {
+            return StreamIo(cookie, const_cast<char*>(data), size, true);
+        },
+        .close = close,
+    };
+    if (!read) ops.read = nullptr;
+    if (!write) ops.write = nullptr;
+    auto* stream = fopencookie(cookie.get(), mode.c_str(), ops);
+#endif
+    if (stream) cookie.release();
+    return stream;
 }
 
 enum class Open { Path, Descriptor, Temporary, Reopen };
@@ -112,10 +158,9 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
         if constexpr (op == Open::Descriptor) {
             const auto descriptor = static_cast<int32_t>(ctx.args[0]);
             const auto fd = HostFd(*ctx.dbt, descriptor);
-            if (fd < 0 || EventFor(*ctx.dbt, descriptor)) {
-                SetErrno(*ctx.dbt, GuestErrno(fd < 0 ? EBADF : EINVAL));
-                return;
-            }
+            if (fd < 0)
+                return InstallStream(ctx, KernelStream(fd::get(ctx.dbt->bionic->fds.get(), descriptor), mode),
+                                     ModeFlags(mode), descriptor);
             const auto copy = dup(fd);
             auto* file = copy >= 0 ? fdopen(copy, mode.c_str()) : nullptr;
             if (!file && copy >= 0) {
@@ -166,8 +211,16 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
                     }
                     file->host = result;
                 }
-                CloseFd(*ctx.dbt, file->descriptor);
-                ctx.dbt->bionic->descriptors[file->descriptor] = {fileno(file->host), false, {}};
+                if (AdoptFd(*ctx.dbt, dup(fileno(file->host)), true, file->descriptor) < 0) {
+                    const auto error = errno;
+                    std::fclose(file->host);
+                    CloseFd(*ctx.dbt, file->descriptor);
+                    ctx.dbt->bionic->files.erase(ctx.args[2]);
+                    Wake(*ctx.dbt, WaitKind::File, ctx.args[2]);
+                    SetErrno(*ctx.dbt, GuestErrno(error));
+                    return;
+                }
+                DropDescriptorFromLoopers(*ctx.dbt, file->descriptor);
                 WriteFileHeader(mem, ctx.args[2], file->descriptor, ModeFlags(mode));
                 ctx.ret0 = ctx.args[2];
             }

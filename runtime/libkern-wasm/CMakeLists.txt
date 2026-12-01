@@ -2,14 +2,17 @@ cmake_minimum_required(VERSION 3.18)
 project(wa_libkern LANGUAGES CXX)
 
 add_library(wa_libkern STATIC
+    clock.cpp
     futex.cpp
     sync.cpp
     fd_table.cpp
     epoll.cpp
     binder_ring.cpp
+    vfs_backing.cpp
     vfs_opfs.cpp
     syscall.cpp
     posix_compat.cpp
+    posix_fd.cpp
     jit_registry.cpp
 )
 target_compile_features(wa_libkern PUBLIC cxx_std_20)

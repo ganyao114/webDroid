@@ -159,12 +159,9 @@ class HybridNativeRuntime {
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlerror", DlDispatch<&HybridNativeRuntime::DlError>, this));
         if (jni) {
             managed_ = &jni->Vm();
-#ifndef __EMSCRIPTEN__
-            if (!managed_->app_data_backing.empty()) {
-                dbt_->bionic->map_app_data_path = [vm = managed_](auto path) { return vm->AppDataBackingPath(path); };
-                dbt_->bionic->unmap_app_data_path = [vm = managed_](auto path) { return vm->AppDataGuestPath(path); };
-            }
-#endif
+            dbt_->bionic->fds = managed_->fds;
+            dbt_->bionic->map_app_data_path = [vm = managed_](auto path) { return vm->AppDataBackingPath(path); };
+            dbt_->bionic->unmap_app_data_path = [vm = managed_](auto path) { return vm->AppDataGuestPath(path); };
 #ifdef __EMSCRIPTEN__
             if (dbt_->bionic->browser_network) {
                 dbt_->bionic->pump_wait_media = [env = jni->Env(), dbt = dbt_.get()] {
@@ -182,19 +179,10 @@ class HybridNativeRuntime {
             }
             dbt_->bionic->find_guest_file = [&vm = jni->Vm()](std::string_view path)
                 -> std::optional<dbt::GuestMountedFile> {
-                if (vm.IsAppDataPath(path)) return std::nullopt;
-                const auto entry = vm.guest_files.find(path);
-                if (entry == vm.guest_files.end()) return std::nullopt;
-                const auto& file = entry->second;
-                if (!file) return dbt::GuestMountedFile{.directory = true};
-                if (file->reader) return dbt::GuestMountedFile{.size = file->Size(), .read = file->reader};
-                const auto bytes = vm.ReadGuestFile(path).value();
-                return dbt::GuestMountedFile{.size = bytes.size(), .read = [file](void* output, size_t count, uint64_t offset) {
-                    if (offset >= file->bytes.size()) return int64_t{0};
-                    const auto copied = std::min<uint64_t>(count, file->bytes.size() - offset);
-                    std::memcpy(output, file->bytes.data() + offset, copied);
-                    return static_cast<int64_t>(copied);
-                }};
+                auto entry = vm.FindGuestFile(path);
+                if (!entry) return std::nullopt;
+                return dbt::GuestMountedFile{.size = entry->size, .directory = entry->directory,
+                                             .read = std::move(entry->read)};
             };
             dbt_->bionic->read_system_property = [&vm = jni->Vm()](std::string_view key)
                 -> std::optional<std::string_view> {
@@ -964,7 +952,7 @@ std::string MountGuestApkLibraries(interp::Vm& vm, const std::string& apk_path,
         vm.SetSystemProperty("org.wasmandroid.hostNetwork", "true");
         vm.SetHostAddressLookup(dbt::ResolveHostedAddress);
         vm.SetHostStreamSockets({dbt::OpenHostedStreamSocket, dbt::FinishHostedStreamSocket,
-                                 dbt::SetHostedStreamSocketOption, dbt::ShutdownHostedStreamSocket});
+                                 dbt::SetHostedStreamSocketOption, dbt::ShutdownHostedStreamSocket, dbt::AdoptHostedFd});
     }
     auto archive = std::make_shared<ApkArchive>(apk_path);
     vm.SetSystemProperty("java.class.path", apk_path);

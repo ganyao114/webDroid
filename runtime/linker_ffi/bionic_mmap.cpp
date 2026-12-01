@@ -179,7 +179,7 @@ template <bool Wide> void Map(wa_host_call_ctx_t& ctx) {
     }
     if (length > kMaxMapping) return Fail(ctx, EINVAL);
     const bool shared = (flags & 3) == 1 && !(flags & kAnonymous);
-    const auto fd = flags & kAnonymous ? -1 : HostFd(dbt, descriptor);
+    const auto fd = flags & kAnonymous ? HostFdRef{} : HostFd(dbt, descriptor);
     if (!(flags & kAnonymous) && fd < 0)
         return PosixResult(ctx, -1);
     const auto size = AlignUp(length, WA_PAGE_SIZE);

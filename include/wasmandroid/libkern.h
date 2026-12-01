@@ -12,9 +12,13 @@ int32_t wa_futex_wake(volatile uint32_t* addr, uint32_t max_wake);
 
 // ---- Eventing: eventfd, pipe, epoll ----
 #define WA_EPOLLIN 0x001u
+#define WA_EPOLLPRI 0x002u
 #define WA_EPOLLOUT 0x004u
 #define WA_EPOLLERR 0x008u
 #define WA_EPOLLHUP 0x010u
+#define WA_EPOLLRDHUP 0x2000u
+#define WA_EPOLLONESHOT (1u << 30)
+#define WA_EPOLLET (1u << 31)
 
 #define WA_EPOLL_CTL_ADD 1
 #define WA_EPOLL_CTL_DEL 2

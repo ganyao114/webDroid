@@ -11,6 +11,9 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 
 public final class HybridActivity extends Activity {
@@ -39,6 +42,7 @@ public final class HybridActivity extends Activity {
         System.load(directPath);
         Runtime.getRuntime().load(directPath);
         check(HybridBridge.loadCount() == 1, "Repeated library loading");
+        checkFileVisibility();
         try {
             System.loadLibrary("hybrid_absent");
             throw new AssertionError("Missing library unexpectedly loaded");
@@ -141,6 +145,25 @@ public final class HybridActivity extends Activity {
         label.setPadding(0, 5, 0, 5);
         column.addView(label, new LinearLayout.LayoutParams(-1, -2));
         return label;
+    }
+
+    private void checkFileVisibility() {
+        File file = new File(getFilesDir(), "hybrid-visibility");
+        try {
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(new byte[]{'j', 'a', 'v', 'a'});
+                check(HybridBridge.exchangeFile(file.getAbsolutePath(), out.getFD()),
+                        "Java file visible through native open, stat, mmap, and fd");
+            }
+            try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
+                check(in.length() == 5 && in.readInt() == 0x6a617661 && in.read() == 'n',
+                        "Native fd write visible to Java");
+            }
+        } catch (IOException error) {
+            throw new AssertionError("Java/native file visibility", error);
+        } finally {
+            file.delete();
+        }
     }
 
     private void compute(int input) {

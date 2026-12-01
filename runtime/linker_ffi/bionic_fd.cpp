@@ -5,135 +5,123 @@
 #include <unistd.h>
 
 namespace wa::dbt {
+namespace {
 
-GuestEvent::~GuestEvent() {
-    if (notification >= 0)
-        close(notification);
+int AdoptHost(wa_kern_fd_table_t* table, int host, bool owned, int replace, uint32_t open_flags) {
+    if (host < 0) return -1;
+    const auto status = fcntl(host, F_GETFL);
+    const auto fd_flags = fcntl(host, F_GETFD);
+    const auto flags = (status < 0 ? 0u : fd::linux_open_flags(status)) |
+                       (fd_flags >= 0 && (fd_flags & FD_CLOEXEC) ? WA_O_CLOEXEC : 0) |
+                       (open_flags & (WA_O_CLOEXEC | WA_O_NONBLOCK));
+#ifdef __EMSCRIPTEN__
+    if (IsBrowserHostFd(host)) {
+        fd::DescriptorPtr descriptor;
+        const auto guest = fd::adopt_posix(table, host, flags, owned, replace, true, &descriptor);
+        if (guest >= 0) BindBrowserFd(descriptor);
+        return NativeFdResult(guest);
+    }
+#endif
+    return NativeFdResult(fd::adopt_posix(table, host, flags, owned, replace));
 }
 
-int HostFd(const wa_dbt& dbt, uint64_t descriptor) {
-    const auto found = dbt.bionic->descriptors.find(static_cast<int32_t>(descriptor));
-    if (found != dbt.bionic->descriptors.end())
-        return found->second.host;
+} // namespace
+
+BionicState::BionicState() : fds(fd::create_posix_table()) {}
+
+int AdoptHostedFd(wa_kern_fd_table_t* table, int fd) {
+    return AdoptHost(table, fd, true, -1, WA_O_CLOEXEC | WA_O_NONBLOCK);
+}
+
+HostFdRef HostFd(const wa_dbt& dbt, uint64_t descriptor) {
+    auto entry = fd::get(dbt.bionic->fds.get(), static_cast<int32_t>(descriptor));
+    if (const auto* host = fd::posix_fd(entry)) return {std::move(entry), host->fd};
     errno = EBADF;
-    return -1;
+    return {};
 }
 
-int AdoptFd(wa_dbt& dbt, int host, bool owned, int minimum) {
-    if (host < 0)
-        return -1;
-    auto& descriptors = dbt.bionic->descriptors;
-    auto candidate = descriptors.lower_bound(minimum);
-    while (candidate != descriptors.end() && candidate->first == minimum) {
-        if (minimum == INT32_MAX) {
-            if (owned)
-                close(host);
-            errno = EMFILE;
-            return -1;
-        }
-        ++minimum;
-        ++candidate;
-    }
-    try {
-        descriptors.emplace_hint(candidate, minimum, GuestDescriptor{host, owned, {}});
-    } catch (...) {
-        if (owned)
-            close(host);
-        throw;
-    }
-    return minimum;
+int AdoptFd(wa_dbt& dbt, int host, bool owned, int replace, uint32_t open_flags) {
+    return AdoptHost(dbt.bionic->fds.get(), host, owned, replace, open_flags);
 }
 
 int CloseFd(wa_dbt& dbt, int descriptor) {
-    auto& descriptors = dbt.bionic->descriptors;
-    auto found = descriptors.find(descriptor);
-    if (found == descriptors.end()) {
-        errno = EBADF;
-        return -1;
-    }
-    const auto result = found->second.owned ? close(found->second.host) : 0;
-    descriptors.erase(found);
-    RemoveEpollInterests(dbt, descriptor);
-    DropDescriptorFromLoopers(dbt, descriptor);
-    return result;
+    const auto result = wa_kern_fd_table_close(dbt.bionic->fds.get(), descriptor);
+    if (result == WA_OK) DropDescriptorFromLoopers(dbt, descriptor);
+    return NativeFdResult(result);
 }
 
-void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t destination) {
+Deadline FdDeadline(int64_t ns) {
+    if (ns < 0) return kNoDeadline;
+    // Clock::now() and libkern's platform clock need only agree on elapsed time.
+    return Clock::now() + std::chrono::nanoseconds(wa::remaining_ns(ns));
+}
+
+int ParkFd(wa_dbt& dbt, WaitKind kind, const fd::DescriptorPtr& descriptor, uint32_t epoch,
+           Deadline deadline, int64_t next_probe) {
+    auto& thread = *dbt.running;
+    thread.fd_wait = descriptor;
+    thread.fd_epoch = epoch;
+    thread.fd_probe = FdDeadline(next_probe);
+    return Park(dbt, kind, reinterpret_cast<uintptr_t>(descriptor.get()), deadline);
+}
+
+void FinishFdWait(GuestThread& thread) {
+    if (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::Epoll ||
+        thread.wait.kind == WaitKind::Connect || thread.wait.kind == WaitKind::EventRead ||
+        thread.wait.kind == WaitKind::EventWrite) thread.wait = {};
+    thread.fd_wait.reset();
+    thread.poll_wait.clear();
+    thread.fd_probe = kNoDeadline;
+    thread.io_deadline = {};
+}
+
+int32_t PollFds(wa_dbt& dbt, std::span<wa_kern_pollfd_t> fds, Deadline deadline, uint64_t key) {
+    auto& thread = *dbt.running;
+    const auto table = dbt.bionic->fds.get();
+    for (;;) {
+#ifdef __EMSCRIPTEN__
+        if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
+#endif
+        const auto observed = fd::table_epoch(table);
+        int64_t next = -1;
+        const auto ready = fd::poll(table, fds, next);
+        if (ready || Clock::now() >= deadline) {
+            FinishFdWait(thread);
+            return ready;
+        }
+        thread.fd_wait.reset();
+        thread.poll_wait.assign(fds.begin(), fds.end());
+        thread.fd_epoch = observed;
+        thread.fd_probe = FdDeadline(next);
+        const auto error = Park(dbt, WaitKind::Io, key, deadline);
+        if (error && error != GuestErrno(ETIMEDOUT)) {
+            FinishFdWait(thread);
+            return -error;
+        }
+    }
+}
+
+void StorePipe(wa_host_call_ctx_t& ctx, int read_end, int write_end, uint64_t destination, uint32_t flags) {
     auto& dbt = *ctx.dbt;
-    int first = -1, second = -1;
-    try {
-        first = AdoptFd(dbt, read_end);
-        if (first >= 0)
-            second = AdoptFd(dbt, write_end);
-        else
-            close(write_end);
-        if (first >= 0 && second >= 0) {
-#ifdef __EMSCRIPTEN__
-            if (dbt.bionic->browser_network) {
-                const auto id = dbt.bionic->next_event++;
-                dbt.bionic->descriptors.at(first).pipe_id = id;
-                auto& peer = dbt.bionic->descriptors.at(second);
-                peer.pipe_id = id;
-                peer.second_endpoint = true;
-            }
-#endif
-            const int32_t result[] = {first, second};
-            GuestMemory(ctx).Write(destination, result, sizeof(result));
-            return;
-        }
-    } catch (...) {
-        if (first < 0)
-            close(write_end);
-        if (first >= 0)
-            CloseFd(dbt, first);
-        if (second >= 0)
-            CloseFd(dbt, second);
-        throw;
+    const int first = AdoptFd(dbt, read_end, true, -1, flags);
+    if (first < 0) {
+        const int error = errno;
+        close(write_end);
+        return Fail(ctx, error);
     }
-    const int error = errno;
-    if (first >= 0)
+    const int second = AdoptFd(dbt, write_end, true, -1, flags);
+    if (second < 0) {
+        const int error = errno;
         CloseFd(dbt, first);
-    Fail(ctx, error);
-}
-
-#ifdef __EMSCRIPTEN__
-void WakeLocalReaders(wa_dbt& dbt, int descriptor) {
-    const auto& descriptors = dbt.bionic->descriptors;
-    const auto source = descriptors.find(descriptor);
-    if (source == descriptors.end() || !source->second.pipe_id) return;
-    constexpr uint32_t input = 0x001; // EPOLLIN.
-    for (const auto& [fd, entry] : descriptors) {
-        if (!entry.epoll) continue;
-        for (auto& [watched, interest] : entry.epoll->interests) {
-            if (!interest.enabled || !(interest.events & input)) continue;
-            const auto peer = descriptors.find(watched);
-            if (peer != descriptors.end() && peer->second.pipe_id == source->second.pipe_id &&
-                peer->second.second_endpoint != source->second.second_endpoint) {
-                interest.local_notification = true;
-                Wake(dbt, WaitKind::Epoll, entry.epoll->id);
-                break;
-            }
-        }
+        return Fail(ctx, error);
     }
-}
-#endif
-
-std::shared_ptr<GuestEvent> EventFor(const wa_dbt& dbt, int descriptor) {
-    const auto found = dbt.bionic->descriptors.find(descriptor);
-    return found == dbt.bionic->descriptors.end() ? nullptr : found->second.event;
-}
-
-std::shared_ptr<GuestEpoll> EpollFor(const wa_dbt& dbt, int descriptor) {
-    const auto found = dbt.bionic->descriptors.find(descriptor);
-    return found == dbt.bionic->descriptors.end() ? nullptr : found->second.epoll;
-}
-
-void RemoveEpollInterests(wa_dbt& dbt, int descriptor) {
-    for (const auto& [id, entry] : dbt.bionic->descriptors) {
-        if (entry.epoll && entry.epoll->interests.erase(descriptor)) {
-            ++entry.epoll->revision;
-            Wake(dbt, WaitKind::Epoll, entry.epoll->id);
-        }
+    try {
+        const int32_t result[] = {first, second};
+        GuestMemory(ctx).Write(destination, result, sizeof(result));
+    } catch (...) {
+        CloseFd(dbt, first);
+        CloseFd(dbt, second);
+        throw;
     }
 }
 

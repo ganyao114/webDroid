@@ -1112,7 +1112,7 @@ void Syscall(wa_host_call_ctx_t& ctx) {
         return Tid(ctx);
     if (number == (arm ? 20 : 172))
         return Pid(ctx);
-    if (HandleTimerFdSyscall(ctx, number)) return;
+    if (HandleFdSyscall(ctx, number)) return;
     if (number == (arm ? 240 : 98) || (arm && number == 422))
         return FutexSyscall(ctx, arm && number == 422);
     Fail(ctx, ENOSYS);

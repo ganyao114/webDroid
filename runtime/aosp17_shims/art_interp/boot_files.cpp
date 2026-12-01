@@ -1,4 +1,6 @@
 #include "boot.h"
+#include "linux_errno.h"
+#include "posix_fd.h"
 #include "wasmandroid/abi.h"
 
 #include <algorithm>
@@ -15,6 +17,13 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+
+// The standalone ART module uses its POSIX clock as the libkern time source.
+extern "C" __attribute__((weak)) int64_t host_clock_ns(int32_t realtime) {
+  timespec now{};
+  clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+  return int64_t{now.tv_sec} * 1'000'000'000 + now.tv_nsec;
+}
 #endif
 
 namespace wa::interp {
@@ -117,6 +126,7 @@ int32_t StatGuestSpace(Runtime& vm, std::u16string_view name, struct statvfs& in
 }
 
 Value StatGuestPath(Runtime& vm, Object* name, std::string_view operation) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   if (!name) ThrowErrno(vm, operation, kBadAddress);
   if (name->text.contains(u'\0')) ThrowErrno(vm, operation, kInvalidArgument);
   const auto path = GuestPath(name->text);
@@ -146,7 +156,10 @@ Value StatGuestPath(Runtime& vm, Object* name, std::string_view operation) {
       : file ? (0100000 | (read_only ? 0444 : 0644)) : (0040000 | 0755);
   const int32_t owner = read_only ? 0 : 10000;  // Process.FIRST_APPLICATION_UID
   const uint64_t size = host ? host_stat.st_size : file ? file->Size() : 0;
-  const int64_t modified = host ? ModifiedMillis(host_stat) : file ? file->last_modified : 0;
+  const int64_t modified = host ? ModifiedMillis(host_stat) : file ? [&] {
+    std::lock_guard lock(file->mutex);
+    return file->last_modified;
+  }() : 0;
   const int64_t seconds = modified / 1000;
   const int64_t remainder = modified % 1000;
   auto& time_type = vm.linker.Resolve("Landroid/system/StructTimespec;");
@@ -181,6 +194,7 @@ Value DescribeGuestErrno(Runtime& vm, int32_t error) {
 }
 
 bool IsReadOnlyPath(const Runtime& vm, std::string_view path) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   for (; !path.empty(); path = Parent(path)) {
     if (vm.read_only_paths.contains(path)) return true;
     if (path == "/") break;
@@ -189,6 +203,7 @@ bool IsReadOnlyPath(const Runtime& vm, std::string_view path) {
 }
 
 bool CreateGuestFile(Runtime& vm, std::string_view path) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   if (vm.IsAppDataPath(path)) {
     const int fd = open(vm.AppDataBackingPath(path).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     return fd >= 0 && close(fd) == 0;
@@ -204,6 +219,7 @@ bool CreateGuestFile(Runtime& vm, std::string_view path) {
 }
 
 bool MakeGuestDirectory(Runtime& vm, std::string_view path, bool parents) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   if (path.empty() || vm.guest_files.contains(path) || IsReadOnlyPath(vm, path)) return false;
   std::vector<std::string_view> missing{path};
   for (auto parent = Parent(path);; parent = Parent(parent)) {
@@ -228,6 +244,7 @@ bool MakeDirectory(Runtime& vm, std::string_view path, bool parents) {
 }
 
 std::filesystem::file_type FileType(Runtime& vm, Object* self) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   using Type = std::filesystem::file_type;
   const auto path = GuestPath(self->text);
   if (path.empty()) return Type::not_found;
@@ -251,77 +268,190 @@ Object& Descriptor(Runtime& vm, Object* stream) {
   return vm.NonNull(stream->fields[field.slot].ref());
 }
 
-Object* NewGuestDescriptor(Runtime& vm, std::string_view exhaustion = "Ljava/io/IOException;") {
-  if (vm.next_file_descriptor == INT32_MAX)
-    vm.Fail(exhaustion, "File descriptors exhausted");
+Object* NewGuestDescriptor(Runtime& vm, const Runtime::FileHandlePtr& handle) {
   auto& type = vm.linker.Resolve("Ljava/io/FileDescriptor;");
   auto& ctor = vm.linker.FindMethod(type, "<init>", "(I)V", false);
-  const Value number = Value::Int(vm.next_file_descriptor++);
-  return vm.NewObject(type, ctor, {&number, 1});
+  const Value number = Value::Int(handle->number);
+  auto* descriptor = vm.NewObject(type, ctor, {&number, 1});
+  std::lock_guard lock(vm.file_handles_mutex);
+  vm.file_handles.emplace(descriptor, handle);
+  return descriptor;
+}
+
+struct OpenMemoryFile {
+  std::shared_ptr<Runtime::GuestFile> file;
+  uint32_t flags;
+  bool readonly;
+  int64_t position = 0;
+  wa::FutexMutex cursor;
+
+  int64_t Read(void* output, size_t size, int64_t offset) const {
+    return (flags & 3) == WA_O_WRONLY ? WA_ERR_BADF : file->ReadAt(output, size, offset);
+  }
+
+  int64_t Write(const void* input, size_t count, int64_t offset, bool append) try {
+    if (readonly || (flags & 3) == WA_O_RDONLY) return WA_ERR_BADF;
+    if (!count) return 0;
+    std::lock_guard lock(file->mutex);
+    if (append) offset = file->bytes.size();
+    if (static_cast<uint64_t>(offset) > file->bytes.max_size() ||
+        count > file->bytes.max_size() - offset) return WA_ERR_OVERFLOW;
+    const auto end = offset + count;
+    if (end > file->bytes.size()) file->bytes.resize(end);
+    std::memcpy(file->bytes.data() + offset, input, count);
+    file->last_modified = NowMillis();
+    if (append) position = end;
+    return count;
+  } catch (const std::bad_alloc&) {
+    return WA_ERR_NOMEM;
+  }
+};
+
+OpenMemoryFile& MemoryFile(void* context) { return *static_cast<OpenMemoryFile*>(context); }
+
+const wa_kern_fd_backend_t memory_file_ops{
+    .ops = {
+        .read = [](void* context, void* output, size_t count) -> int64_t {
+          auto& handle = MemoryFile(context);
+          std::lock_guard lock(handle.cursor);
+          const auto result = handle.Read(output, count, handle.position);
+          if (result > 0) handle.position += result;
+          return result;
+        },
+        .write = [](void* context, const void* input, size_t count) -> int64_t {
+          auto& handle = MemoryFile(context);
+          std::lock_guard lock(handle.cursor);
+          const bool append = handle.flags & WA_O_APPEND;
+          const auto result = handle.Write(input, count, handle.position, append);
+          if (!append && result > 0) handle.position += result;
+          return result;
+        },
+        .pread = [](void* context, void* output, size_t count, int64_t offset) -> int64_t {
+          auto& handle = MemoryFile(context);
+          std::lock_guard lock(handle.cursor);
+          return handle.Read(output, count, offset);
+        },
+        .pwrite = [](void* context, const void* input, size_t count, int64_t offset) -> int64_t {
+          auto& handle = MemoryFile(context);
+          std::lock_guard lock(handle.cursor);
+          return handle.Write(input, count, offset, false);
+        },
+        .poll_mask = [](void*) -> uint32_t { return WA_EPOLLIN | WA_EPOLLOUT | 0x140; },
+        .close = [](void* context) { delete &MemoryFile(context); },
+    },
+    .set_status_flags = [](void* context, uint32_t flags) -> int32_t {
+      auto& handle = MemoryFile(context);
+      std::lock_guard lock(handle.cursor);
+      handle.flags = flags;
+      return WA_OK;
+    },
+    .seek = [](void* context, int64_t offset, int32_t whence) -> int64_t {
+      auto& handle = MemoryFile(context);
+      std::lock_guard lock(handle.cursor);
+      if (whence < SEEK_SET || whence > SEEK_END) return WA_ERR_INVALID;
+      const int64_t base = whence == SEEK_CUR ? handle.position :
+                           whence == SEEK_END ? handle.file->Size() : 0;
+      if (offset < -base) return WA_ERR_INVALID;
+      if (offset > INT64_MAX - base) return WA_ERR_OVERFLOW;
+      return handle.position = base + offset;
+    },
+    .stat = [](void* context, wa_stat_t* out) -> int32_t {
+      const auto& handle = MemoryFile(context);
+      const auto& file = *handle.file;
+      std::lock_guard lock(file.mutex);
+      *out = {file.reader ? file.backing_size : file.bytes.size(),
+              0100000u | (handle.readonly ? 0444u : 0644u), 0, file.last_modified * 1'000'000};
+      return WA_OK;
+    },
+    .truncate = [](void* context, int64_t length) -> int32_t {
+      auto& handle = MemoryFile(context);
+      std::lock_guard cursor(handle.cursor);
+      if (handle.readonly || (handle.flags & 3) == WA_O_RDONLY) return WA_ERR_BADF;
+      std::lock_guard lock(handle.file->mutex);
+      if (static_cast<uint64_t>(length) > handle.file->bytes.max_size()) return WA_ERR_INVALID;
+      try {
+        handle.file->bytes.resize(length);
+      } catch (const std::bad_alloc&) {
+        return WA_ERR_NOMEM;
+      }
+      handle.file->last_modified = NowMillis();
+      return WA_OK;
+    },
+    .sync = [](void*) -> int32_t { return WA_OK; },
+    .regular_file = 1,
+};
+
+int OpenMemory(Runtime& vm, std::string_view path, uint32_t flags, bool writable, bool truncate) {
+  std::shared_ptr<Runtime::GuestFile> file;
+  bool readonly;
+  {
+    std::lock_guard lock(vm.guest_files_mutex);
+    auto entry = vm.guest_files.find(path);
+    readonly = IsReadOnlyPath(vm, path);
+    if (path.empty() || (entry != vm.guest_files.end() && !entry->second) || (writable && readonly)) return -1;
+    if (entry == vm.guest_files.end()) {
+      const auto parent = vm.guest_files.find(Parent(path));
+      if (!writable || parent == vm.guest_files.end() || parent->second) return -1;
+      entry = vm.guest_files.emplace(path, std::make_shared<Runtime::GuestFile>(
+          Runtime::GuestFile{{}, NowMillis()})).first;
+    }
+    file = entry->second;
+  }
+  if (file->snapshot) {
+    auto contents = file->snapshot();
+    file = std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{
+        std::vector<uint8_t>(contents.begin(), contents.end()), file->last_modified});
+  }
+  if (truncate) {
+    std::lock_guard lock(file->mutex);
+    file->bytes.clear();
+    file->last_modified = NowMillis();
+  }
+  auto backing = std::unique_ptr<OpenMemoryFile>(new OpenMemoryFile{std::move(file), flags, readonly});
+  const auto result = wa_kern_fd_table_register_external(vm.fds.get(), &memory_file_ops, backing.get(), flags);
+  if (result >= 0) backing.release();
+  return result;
 }
 
 Value Open(Runtime& vm, Object* name_object, bool readable, bool writable, bool append, bool truncate) {
   constexpr auto kMissing = "Ljava/io/FileNotFoundException;";
   const auto& name = vm.NonNull(name_object).text;
   const auto path = GuestPath(name);
+  const auto flags = (writable ? (readable ? WA_O_RDWR : WA_O_WRONLY) : WA_O_RDONLY) |
+                     (append ? WA_O_APPEND : 0) | WA_O_CLOEXEC;
+  auto handle = std::make_shared<Runtime::FileHandle>(vm.fds);
+  int number;
   if (vm.IsAppDataPath(path)) {
-    auto backing = std::make_shared<Runtime::FileHandle::HostFile>(-1);
-    int flags = writable ? (readable ? O_RDWR : O_WRONLY) | O_CREAT : O_RDONLY;
-    if (truncate) flags |= O_TRUNC;
-    // Preserve the trailing slash check done by the OS for regular files.
     auto filename = vm.AppDataBackingPath(path);
     if (name.ends_with(u'/')) filename += '/';
-    backing->fd = open(filename.c_str(), flags, 0600);
+    const auto host_flags = fd::native_open_flags(flags | (writable ? WA_O_CREAT : 0) |
+                                                   (truncate ? WA_O_TRUNC : 0));
+    const int raw = open(filename.c_str(), host_flags, 0600);
     struct stat status{};
-    if (backing->fd < 0 || fstat(backing->fd, &status) || !S_ISREG(status.st_mode)) {
+    if (raw < 0 || fstat(raw, &status) || !S_ISREG(status.st_mode)) {
+      if (raw >= 0) close(raw);
       vm.Fail(kMissing, EncodeUtf8(name, false));
     }
-    auto* descriptor = NewGuestDescriptor(vm, kMissing);
-    vm.file_handles.emplace(descriptor, Runtime::FileHandle{
-        {}, 0, readable, writable, append, std::move(backing)});
-    return Value::Ref(descriptor);
+    number = fd::adopt_posix(vm.fds.get(), raw, flags);
+  } else {
+    number = OpenMemory(vm, path, flags, writable, truncate);
   }
-  auto entry = vm.guest_files.find(path);
-  if (path.empty() || (entry != vm.guest_files.end() && !entry->second) ||
-      (writable && IsReadOnlyPath(vm, path))) {
-    vm.Fail(kMissing, EncodeUtf8(name, false));
-  }
-  if (entry == vm.guest_files.end()) {
-    const auto parent = vm.guest_files.find(Parent(path));
-    if (!writable || parent == vm.guest_files.end() || parent->second) {
-      vm.Fail(kMissing, EncodeUtf8(name, false));
-    }
-  }
-  auto* descriptor = NewGuestDescriptor(vm, kMissing);
-  if (entry == vm.guest_files.end()) {
-    entry = vm.guest_files.emplace(path,
-        std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{{}, NowMillis()})).first;
-  }
-  auto file = entry->second;
-  if (file->snapshot) {
-    const auto contents = file->snapshot();
-    file = std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{
-        std::vector<uint8_t>(contents.begin(), contents.end()), file->last_modified});
-  }
-  vm.file_handles.emplace(descriptor, Runtime::FileHandle{std::move(file), 0, readable, writable, append});
-  if (truncate) {
-    entry->second->bytes.clear();
-    entry->second->last_modified = NowMillis();
-  }
-  return Value::Ref(descriptor);
+  if (number < 0) vm.Fail(kMissing, EncodeUtf8(name, false));
+  handle->Bind(number);
+  return Value::Ref(NewGuestDescriptor(vm, handle));
 }
 
-Runtime::FileHandle& Handle(Runtime& vm, Object& descriptor) {
-  const auto entry = vm.file_handles.find(&descriptor);
-  if (entry == vm.file_handles.end()) {
+Runtime::FileHandlePtr Handle(Runtime& vm, Object& descriptor) {
+  auto handle = vm.FindFileHandle(&descriptor);
+  if (!handle || !handle->Pin()) vm.Fail("Ljava/io/IOException;", "Bad file descriptor");
+  return handle;
+}
+
+Runtime::FileHandlePtr Handle(Runtime& vm, Object& descriptor, bool writable) {
+  auto handle = Handle(vm, descriptor);
+  const auto pin = handle->Pin();
+  if (!pin || (pin->flags.load(std::memory_order_acquire) & 3) == (writable ? WA_O_RDONLY : WA_O_WRONLY))
     vm.Fail("Ljava/io/IOException;", "Bad file descriptor");
-  }
-  return entry->second;
-}
-
-Runtime::FileHandle& Handle(Runtime& vm, Object& descriptor, bool writable) {
-  auto& handle = Handle(vm, descriptor);
-  if (!(writable ? handle.writable : handle.readable)) vm.Fail("Ljava/io/IOException;", "Bad file descriptor");
   return handle;
 }
 
@@ -356,81 +486,56 @@ ByteArrayRange Buffer(Runtime& vm, Values args) {
   return {array.PrimitiveArrayBytes(), memory, static_cast<size_t>(offset), static_cast<size_t>(length)};
 }
 
-int32_t ReadBackingFile(Runtime::FileHandle& handle, const ByteArrayRange& buffer, size_t length,
-                        std::span<uint8_t> bytes) {
+int32_t ReadFile(const Runtime::FileHandle& handle, const ByteArrayRange& buffer, int64_t offset = -1) {
+  const auto pin = handle.Pin();
+  if (!pin) return WA_ERR_BADF;
+  const auto read = [&](void* data, size_t count, int64_t position) {
+    int64_t result;
+    do {
+      result = fd::transfer(pin, data, count, false, position, true);
+    } while (result == -4); // EINTR.
+    return result;
+  };
+  if (!buffer.memory) return read(buffer.bytes.subspan(buffer.offset).data(), buffer.size, offset);
+
+  std::vector<uint8_t> bytes(std::min<size_t>(buffer.size, 256 * 1024));
   size_t total = 0;
-  while (total < length) {
-    const auto size = std::min(bytes.size(), length - total);
-    const auto count = handle.backing ? pread(handle.backing->fd, bytes.data(), size, handle.position)
-                                     : handle.file->reader(bytes.data(), size, handle.position);
-    if (handle.backing && count < 0 && errno == EINTR) continue;
-    if (count < 0 || static_cast<uint64_t>(count) > size) return -1;
-    if (count == 0) break;
-    if (!buffer.CopyFrom(total, bytes.first(count))) return -1;
-    handle.position += count;
+  while (total < buffer.size) {
+    const auto chunk = std::min(bytes.size(), buffer.size - total);
+    const auto count = read(bytes.data(), chunk, offset < 0 ? -1 : offset + static_cast<int64_t>(total));
+    if (count < 0) return total ? static_cast<int32_t>(total) : count;
+    if (!buffer.CopyFrom(total, std::span(bytes).first(count))) return WA_ERR_FAULT;
     total += count;
+    if (static_cast<size_t>(count) < chunk) break;
   }
   return total;
 }
 
-int32_t ReadFile(Runtime::FileHandle& handle, const ByteArrayRange& buffer) {
-  const auto size = handle.Size();
-  if (handle.position >= size) return 0;
-  const auto count = std::min<uint64_t>(buffer.size, size - handle.position);
-  if (handle.backing || handle.file->reader) {
-    if (buffer.memory && count > 4096) {
-      // Bulk reads into mapped buffers avoid one host file read per page.
-      std::vector<uint8_t> bytes(std::min<uint64_t>(count, 256 * 1024));
-      return ReadBackingFile(handle, buffer, count, bytes);
-    }
-    std::array<uint8_t, 4096> bytes;
-    return ReadBackingFile(handle, buffer, count, bytes);
-  }
-  if (!buffer.CopyFrom(0, std::span(handle.file->bytes).subspan(handle.position, count))) return -1;
-  handle.position += count;
-  return count;
-}
-
-void WriteFile(Runtime& vm, Runtime::FileHandle& handle, const ByteArrayRange& buffer) {
-  const auto position = handle.append ? handle.Size() : handle.position;
-  if (handle.backing) {
-    if (position > INT64_MAX || buffer.size > INT64_MAX - position)
-      vm.Fail("Ljava/io/IOException;", "File is too large");
-    std::array<uint8_t, 4096> bytes;
-    for (size_t written = 0; written < buffer.size;) {
-      auto chunk = std::span(bytes).first(std::min(bytes.size(), buffer.size - written));
+void WriteFile(Runtime& vm, const Runtime::FileHandle& handle, const ByteArrayRange& buffer, int64_t offset = -1) {
+  const auto pin = handle.Pin();
+  if (!pin) vm.Fail("Ljava/io/IOException;", "Bad file descriptor");
+  std::array<uint8_t, 4096> bytes;
+  for (size_t written = 0; written < buffer.size;) {
+    std::span<uint8_t> chunk;
+    if (buffer.memory) {
+      chunk = std::span(bytes).first(std::min(bytes.size(), buffer.size - written));
       if (!buffer.CopyTo(written, chunk)) vm.Fail("Ljava/io/IOException;", "Cannot read array backing memory");
-      const auto count = pwrite(handle.backing->fd, chunk.data(), chunk.size(), position + written);
-      if (count < 0 && errno == EINTR) continue;
-      if (count <= 0) vm.Fail("Ljava/io/IOException;", "Cannot write app data file");
-      written += count;
+    } else {
+      chunk = buffer.bytes.subspan(buffer.offset + written, buffer.size - written);
     }
-    handle.position = position + buffer.size;
-    return;
+    if (offset >= 0 && written > static_cast<uint64_t>(INT64_MAX - offset))
+      vm.Fail("Ljava/io/IOException;", "File is too large");
+    const auto count = fd::transfer(pin, chunk.data(), chunk.size(), true,
+                                    offset < 0 ? -1 : offset + static_cast<int64_t>(written), true);
+    if (count == -4) continue; // EINTR.
+    if (count <= 0) vm.Fail("Ljava/io/IOException;", "Cannot write file");
+    written += count;
   }
-  auto& bytes = handle.file->bytes;
-  if (position > bytes.max_size() || buffer.size > bytes.max_size() - position) {
-    vm.Fail("Ljava/io/IOException;", "File is too large");
-  }
-  const auto end = position + buffer.size;
-  if (end > bytes.size()) bytes.resize(end);
-  if (!buffer.CopyTo(0, std::span(bytes).subspan(position, buffer.size))) {
-    vm.Fail("Ljava/io/IOException;", "Cannot read array backing memory");
-  }
-  handle.position = end;
-  handle.file->last_modified = NowMillis();
 }
 
-void ResizeFile(Runtime& vm, Runtime::FileHandle& handle, uint64_t size) {
-  if (handle.backing) {
-    if (size > INT64_MAX || ftruncate(handle.backing->fd, size))
-      vm.Fail("Ljava/io/IOException;", "Cannot resize app data file");
-  } else {
-    if (size > handle.file->bytes.max_size()) vm.Fail("Ljava/io/IOException;", "Invalid file length");
-    handle.file->bytes.resize(size);
-    handle.file->last_modified = NowMillis();
-  }
-  handle.position = std::min(size, handle.position);
+void ResizeFile(Runtime& vm, const Runtime::FileHandle& handle, int64_t size) {
+  if (fd::truncate(handle.Pin(), size) < 0) vm.Fail("Ljava/io/IOException;", "Cannot resize file");
+  if (handle.Position() > size && handle.Seek(size) < 0) vm.Fail("Ljava/io/IOException;", "Cannot seek file");
 }
 
 void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host_fd) {
@@ -440,7 +545,7 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
   constexpr auto kChannel = "Lsun/nio/ch/FileChannelImpl;";
   const Builtin close_stream = [&android_fd, &host_fd](Runtime& vm, Object* self, Values) {
     auto& descriptor = Descriptor(vm, self);
-    vm.file_handles.erase(&descriptor);
+    vm.CloseFileHandle(&descriptor);
     descriptor.fields[android_fd.slot] = descriptor.fields[host_fd.slot] = Value::Int(-1);
     return Value{};
   };
@@ -460,40 +565,35 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
   cl.AddBootNative(kRandom, "close0", "()V", close_stream);
   cl.AddBootNative(kChannel, "close0", "()V", close_stream);
   cl.AddBootNative(kChannel, "size0", "()J", [](Runtime& vm, Object* self, Values) {
-    return Value::Long(Handle(vm, Descriptor(vm, self)).Size());
+    return Value::Long(Handle(vm, Descriptor(vm, self))->Size());
   });
   cl.AddBootNative(kChannel, "position0", "(J)J", [](Runtime& vm, Object* self, Values args) {
-    auto& handle = Handle(vm, Descriptor(vm, self));
-    if (args[0].j() >= 0) handle.position = args[0].j();
-    return Value::Long(handle.append && args[0].j() < 0 ? handle.Size() : handle.position);
+    const auto handle = Handle(vm, Descriptor(vm, self));
+    const auto offset = args[0].j();
+    const auto pin = handle->Pin();
+    if (!pin) vm.Fail("Ljava/io/IOException;", "Bad file descriptor");
+    const auto value = offset >= 0 ? handle->Seek(offset) :
+        pin->flags.load(std::memory_order_acquire) & WA_O_APPEND ? handle->Size() : handle->Position();
+    if (static_cast<int64_t>(value) < 0) vm.Fail("Ljava/io/IOException;", "Cannot seek file");
+    return Value::Long(value);
   });
   cl.AddBootNative(kChannel, "truncate0", "(J)V", [](Runtime& vm, Object* self, Values args) {
-    auto& handle = Handle(vm, Descriptor(vm, self), true);
-    const auto size = static_cast<uint64_t>(args[0].j());
-    if (size < handle.Size()) ResizeFile(vm, handle, size);
-    else handle.position = std::min(handle.position, size);
+    const auto handle = Handle(vm, Descriptor(vm, self), true);
+    const auto size = args[0].j();
+    if (size >= 0 && static_cast<uint64_t>(size) < handle->Size()) ResizeFile(vm, *handle, size);
     return Value{};
   });
   cl.AddBootNative(kChannel, "read0", "([BIIJ)I", [](Runtime& vm, Object* self, Values args) {
     const auto buffer = Buffer(vm, args.first(3));
-    auto& handle = Handle(vm, Descriptor(vm, self), false);
-    auto positioned = handle;
-    const auto offset = args[3].j();
-    if (offset >= 0) positioned.position = offset;
-    const auto count = ReadFile(offset < 0 ? handle : positioned, buffer);
+    const auto handle = Handle(vm, Descriptor(vm, self), false);
+    const auto count = ReadFile(*handle, buffer, args[3].j());
     if (count < 0) vm.Fail("Ljava/io/IOException;", "Cannot read mounted file");
     return Value::Int(count == 0 && buffer.size ? -1 : count);
   });
   cl.AddBootNative(kChannel, "write0", "([BIIJ)V", [](Runtime& vm, Object* self, Values args) {
     const auto buffer = Buffer(vm, args.first(3));
-    auto& handle = Handle(vm, Descriptor(vm, self), true);
-    auto positioned = handle;
-    const auto offset = args[3].j();
-    if (offset >= 0) {
-      positioned.position = offset;
-      positioned.append = false;
-    }
-    if (buffer.size) WriteFile(vm, offset < 0 ? handle : positioned, buffer);
+    const auto handle = Handle(vm, Descriptor(vm, self), true);
+    if (buffer.size) WriteFile(vm, *handle, buffer, args[3].j());
     return Value{};
   });
   const Builtin read = [&android_fd](Runtime& vm, Object* self, Values args) {
@@ -501,7 +601,7 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
     if (buffer.size == 0) return Value::Int(0);
     auto& descriptor = Descriptor(vm, self);
     if (descriptor.fields[android_fd.slot].i() == 0) return Value::Int(-1);
-    const auto count = ReadFile(Handle(vm, descriptor, false), buffer);
+    const auto count = ReadFile(*Handle(vm, descriptor, false), buffer);
     if (count < 0) vm.Fail("Ljava/io/IOException;", "Cannot read mounted file");
     return Value::Int(count == 0 ? -1 : count);
   };
@@ -510,56 +610,53 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
   cl.AddBootNative("Landroid/system/Os;", "pread", "(Ljava/io/FileDescriptor;[BIIJ)I",
       [](Runtime& vm, Object*, Values args) {
         const auto buffer = Buffer(vm, args.subspan(1, 3));
-        const auto entry = vm.file_handles.find(args[0].ref());
-        if (entry == vm.file_handles.end() || !entry->second.readable) {
-          ThrowErrno(vm, "pread", kBadDescriptor);
-        }
+        const auto handle = vm.FindFileHandle(args[0].ref());
+        if (!handle) ThrowErrno(vm, "pread", kBadDescriptor);
         const auto offset = args[4].j();
         if (offset < 0) ThrowErrno(vm, "pread", kInvalidArgument);
-        auto handle = entry->second;
-        handle.position = offset;
-        const auto count = ReadFile(handle, buffer);
-        if (count < 0) ThrowErrno(vm, "pread", kIoError);
+        const auto count = ReadFile(*handle, buffer, offset);
+        if (count < 0) ThrowErrno(vm, "pread", -count);
         return Value::Int(count);
       });
   const Builtin length = [&android_fd](Runtime& vm, Object* self, Values) {
     auto& descriptor = Descriptor(vm, self);
-    return Value::Long(descriptor.fields[android_fd.slot].i() == 0 ? 0 : Handle(vm, descriptor, false).Size());
+    return Value::Long(descriptor.fields[android_fd.slot].i() == 0 ? 0 : Handle(vm, descriptor, false)->Size());
   };
   cl.AddBootNative(kIn, "length0", "()J", length);
   cl.AddBootNative(kRandom, "length", "()J", length);
   const Builtin position = [&android_fd](Runtime& vm, Object* self, Values) {
     auto& descriptor = Descriptor(vm, self);
-    return Value::Long(descriptor.fields[android_fd.slot].i() == 0 ? 0 : Handle(vm, descriptor, false).position);
+    return Value::Long(descriptor.fields[android_fd.slot].i() == 0 ? 0 : Handle(vm, descriptor, false)->Position());
   };
   cl.AddBootNative(kIn, "position0", "()J", position);
   cl.AddBootNative(kRandom, "getFilePointer", "()J", position);
   cl.AddBootNative(kRandom, "seek0", "(J)V", [](Runtime& vm, Object* self, Values args) {
     if (args[0].j() < 0) vm.Fail("Ljava/io/IOException;", "Negative seek offset");
-    Handle(vm, Descriptor(vm, self), false).position = args[0].j();
+    if (Handle(vm, Descriptor(vm, self), false)->Seek(args[0].j()) < 0)
+      vm.Fail("Ljava/io/IOException;", "Cannot seek file");
     return Value{};
   });
   cl.AddBootNative(kRandom, "setLength0", "(J)V", [](Runtime& vm, Object* self, Values args) {
-    ResizeFile(vm, Handle(vm, Descriptor(vm, self), true), args[0].j());
+    ResizeFile(vm, *Handle(vm, Descriptor(vm, self), true), args[0].j());
     return Value{};
   });
   cl.AddBootNative(kIn, "available0", "()I", [&android_fd](Runtime& vm, Object* self, Values) {
     auto& descriptor = Descriptor(vm, self);
     if (descriptor.fields[android_fd.slot].i() == 0) return Value::Int(0);
-    const auto& handle = Handle(vm, descriptor, false);
-    const auto size = handle.Size();
-    const auto remaining = size - std::min<uint64_t>(size, handle.position);
+    const auto handle = Handle(vm, descriptor, false);
+    const auto size = handle->Size();
+    const auto position = handle->Position();
+    if (position < 0) vm.Fail("Ljava/io/IOException;", "Cannot seek file");
+    const auto remaining = size - std::min<uint64_t>(size, position);
     return Value::Int(std::min<uint64_t>(INT32_MAX, remaining));
   });
   cl.AddBootNative(kIn, "skip0", "(J)J", [&android_fd](Runtime& vm, Object* self, Values args) {
     auto& descriptor = Descriptor(vm, self);
     if (descriptor.fields[android_fd.slot].i() == 0) return Value::Long(0);
-    auto& handle = Handle(vm, descriptor, false);
-    const auto position = static_cast<int64_t>(handle.position), amount = args[0].j();
-    if (amount < -position || amount > INT64_MAX - position) {
+    const auto handle = Handle(vm, descriptor, false);
+    if (fd::seek(handle->Pin(), args[0].j(), SEEK_CUR) < 0)
       vm.Fail("Ljava/io/IOException;", "Invalid file position");
-    }
-    handle.position = position + amount;
+    const auto amount = args[0].j();
     return Value::Long(amount);
   });
   const Builtin write = [&android_fd](Runtime& vm, Object* self, Values args) {
@@ -581,7 +678,7 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
       if (std::fflush(stream) != 0) vm.Fail("Ljava/io/IOException;", "Console flush failed");
       return Value{};
     }
-    WriteFile(vm, Handle(vm, descriptor, true), buffer);
+    WriteFile(vm, *Handle(vm, descriptor, true), buffer);
     return Value{};
   };
   cl.AddBootNative(kOut, "writeBytes", "([BII)V", write);
@@ -589,6 +686,7 @@ void BindFileStreams(ClassLinker& cl, const Field& android_fd, const Field& host
 }
 
 void MountReadOnly(Runtime& vm, std::string_view name, std::shared_ptr<Runtime::GuestFile> file) {
+  std::lock_guard namespace_lock(vm.guest_files_mutex);
   const auto path = GuestPath(DecodeUtf8(name));
   if (path.empty() || vm.guest_files.contains(path)) throw std::invalid_argument("Invalid guest file mount");
   const auto parent = Parent(path);
@@ -651,17 +749,55 @@ std::optional<ZipDirectoryHeader> ReadZipDirectoryHeader(Runtime& vm, Object* bu
 
 }  // namespace
 
-Runtime::FileHandle::HostFile::~HostFile() {
-  if (fd >= 0) close(fd);
+int64_t Runtime::GuestFile::ReadAt(void* output, size_t count, uint64_t offset) const {
+  std::lock_guard lock(mutex);
+  const uint64_t size = reader ? backing_size : bytes.size();
+  if (offset >= size || !count) return 0;
+  const auto length = std::min<uint64_t>(count, size - offset);
+  if (reader) return reader(output, length, offset);
+  std::memcpy(output, bytes.data() + offset, length);
+  return length;
+}
+
+Runtime::FileHandle::~FileHandle() {
+  if (const auto pin = entry.lock()) fd::close(table.get(), number, pin);
+}
+
+void Runtime::FileHandle::Bind(int32_t fd) {
+  number = fd;
+  entry = fd::get(table.get(), fd);
+}
+
+fd::DescriptorPtr Runtime::FileHandle::Pin() const {
+  auto pin = fd::get(table.get(), number);
+  return pin == entry.lock() ? std::move(pin) : nullptr;
 }
 
 uint64_t Runtime::FileHandle::Size() const {
-  if (!backing) return file->Size();
-  struct stat status{};
-  return fstat(backing->fd, &status) ? 0 : status.st_size;
+  wa_stat_t status{};
+  return fd::stat(Pin(), &status) < 0 ? 0 : status.size;
+}
+
+int64_t Runtime::FileHandle::Position() const { return fd::seek(Pin(), 0, SEEK_CUR); }
+int64_t Runtime::FileHandle::Seek(int64_t position) const { return fd::seek(Pin(), position, SEEK_SET); }
+
+Runtime::FileHandlePtr Runtime::FindFileHandle(const Object* object) {
+  std::lock_guard lock(file_handles_mutex);
+  const auto found = file_handles.find(object);
+  return found == file_handles.end() ? nullptr : found->second;
+}
+
+bool Runtime::CloseFileHandle(const Object* object) {
+  decltype(file_handles)::node_type closed;
+  {
+    std::lock_guard lock(file_handles_mutex);
+    closed = file_handles.extract(object);
+  }
+  return !closed.empty();
 }
 
 std::string Runtime::AppDataBackingPath(std::string_view path) const {
+  std::lock_guard namespace_lock(guest_files_mutex);
   if (app_data_backing.empty() || !IsAppDataPath(path)) return std::string(path);
   const auto normalized = std::filesystem::path(path).lexically_normal().string();
   if (!IsAppDataPath(normalized)) return normalized;
@@ -669,6 +805,7 @@ std::string Runtime::AppDataBackingPath(std::string_view path) const {
 }
 
 std::string Runtime::AppDataGuestPath(std::string_view path) const {
+  std::lock_guard namespace_lock(guest_files_mutex);
   if (!app_data_backing.empty() && path.starts_with(app_data_backing) &&
       (path.size() == app_data_backing.size() || path[app_data_backing.size()] == '/')) {
     return app_data_directory + std::string(path.substr(app_data_backing.size()));
@@ -678,6 +815,7 @@ std::string Runtime::AppDataGuestPath(std::string_view path) const {
 
 void Vm::SetAppDataDirectory(std::string path, std::string backing) {
   std::filesystem::create_directories(backing.empty() ? path : backing);
+  std::lock_guard namespace_lock(runtime_->guest_files_mutex);
   MakeGuestDirectory(*runtime_, path, true);
   runtime_->app_data_directory = std::move(path);
   runtime_->app_data_backing = std::move(backing);
@@ -730,10 +868,36 @@ std::optional<std::span<const uint8_t>> Vm::ReadGuestFile(std::string_view path)
   return runtime_->ReadGuestFile(path);
 }
 
+std::optional<Runtime::MountedFile> Runtime::FindGuestFile(std::string_view name) const {
+  const auto path = GuestPath(DecodeUtf8(name));
+  std::shared_ptr<GuestFile> file;
+  {
+    std::lock_guard lock(guest_files_mutex);
+    if (IsAppDataPath(path)) return std::nullopt;
+    const auto entry = guest_files.find(path);
+    if (entry == guest_files.end()) return std::nullopt;
+    if (!entry->second) return MountedFile{.directory = true};
+    file = entry->second;
+  }
+  if (file->snapshot) {
+    auto bytes = std::make_shared<const std::string>(file->snapshot());
+    return MountedFile{.size = bytes->size(), .read = [bytes](void* output, size_t size, uint64_t offset) {
+      const auto count = std::min<uint64_t>(size, bytes->size() - std::min<uint64_t>(offset, bytes->size()));
+      if (count) std::memcpy(output, bytes->data() + offset, count);
+      return count;
+    }};
+  }
+  return MountedFile{.size = file->Size(), .read = [file](void* output, size_t size, uint64_t offset) {
+    return file->ReadAt(output, size, offset);
+  }};
+}
+
 std::optional<std::span<const uint8_t>> Runtime::ReadGuestFile(std::string_view path) const {
+  std::lock_guard namespace_lock(guest_files_mutex);
   const auto entry = guest_files.find(path);
   if (entry == guest_files.end() || !entry->second || entry->second->reader) return std::nullopt;
   auto& file = *entry->second;
+  std::lock_guard lock(file.mutex);
   if (file.snapshot) {
     const auto contents = file.snapshot();
     file.bytes.assign(contents.begin(), contents.end());
@@ -751,10 +915,9 @@ void InstallFiles(Runtime& vm) {
         const auto buffer = vm.DirectBuffer(args[2].ref());
         const auto offset = args[1].j();
         if (!buffer || offset < 0) vm.Fail("Ljava/io/IOException;", "Invalid ZIP directory range");
-        auto handle = Handle(vm, Descriptor(vm, &vm.NonNull(args[0].ref())), false);
-        handle.position = offset;
-        const auto count = ReadFile(handle, {{}, buffer->backing->get(), buffer->offset,
-                                             static_cast<size_t>(buffer->capacity)});
+        const auto handle = Handle(vm, Descriptor(vm, &vm.NonNull(args[0].ref())), false);
+        const auto count = ReadFile(*handle, {{}, buffer->backing->get(), buffer->offset,
+                                              static_cast<size_t>(buffer->capacity)}, offset);
         if (count < 0) vm.Fail("Ljava/io/IOException;", "Cannot read ZIP directory");
         if (count != buffer->capacity) vm.Fail("Ljava/io/EOFException;", "Truncated ZIP directory");
         return Value{};
@@ -835,7 +998,15 @@ void InstallFiles(Runtime& vm) {
         return Value{};
       });
   cl.AddBootNative("Landroid/net/LocalSocketImpl;", "newSocketDescriptor", "()Ljava/io/FileDescriptor;",
-      [](Runtime& vm, Object*, Values) { return Value::Ref(NewGuestDescriptor(vm)); });
+      [](Runtime& vm, Object*, Values) {
+        auto handle = std::make_shared<Runtime::FileHandle>(vm.fds);
+        const wa_kern_fd_backend_t local_socket{};
+        const auto number = wa_kern_fd_table_register_external(vm.fds.get(), &local_socket, nullptr,
+                                                              WA_O_RDWR | WA_O_CLOEXEC);
+        if (number < 0) vm.Fail("Ljava/io/IOException;", "Cannot allocate local socket descriptor");
+        handle->Bind(number);
+        return Value::Ref(NewGuestDescriptor(vm, handle));
+      });
   auto& file = cl.Define("Ljava/io/File;", kObject, 0, {"Ljava/io/Serializable;"});
   auto& separator = cl.AddField(file, "separator", kString, true);
   auto& path_separator = cl.AddField(file, "pathSeparator", kString, true);
@@ -881,6 +1052,7 @@ void InstallFiles(Runtime& vm) {
         return Value::Ref(result);
       });
   cl.AddMethod(file, "getCanonicalPath", "()Ljava/lang/String;", 0, [](Runtime& vm, Object* self, Values) {
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto guest_path = self->text.empty() ? std::string("/") : GuestPath(self->text);
     if (guest_path.empty()) vm.Fail("Ljava/io/IOException;", "Invalid file path");
     if (vm.options.sandboxed_files || vm.guest_files.contains(guest_path) ||
@@ -941,6 +1113,7 @@ void InstallFiles(Runtime& vm) {
   });
   for (const bool write : {false, true}) {
     cl.AddMethod(file, write ? "canWrite" : "canRead", "()Z", 0, [write](Runtime& vm, Object* self, Values) {
+      std::lock_guard namespace_lock(vm.guest_files_mutex);
       const auto path = GuestPath(self->text);
       if (vm.IsAppDataPath(path))
         return Value::Int(access(vm.AppDataBackingPath(path).c_str(), write ? W_OK : R_OK) == 0);
@@ -970,6 +1143,7 @@ void InstallFiles(Runtime& vm) {
     const auto property = vm.system_properties.find("java.io.tmpdir");
     const auto directory = a.size() == 3 && a[2].ref() ? GuestPath(a[2].ref()->text)
         : property == vm.system_properties.end() ? "/tmp" : GuestPath(DecodeUtf8(property->second));
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto parent = vm.guest_files.find(directory);
     std::error_code error;
     if (vm.IsAppDataPath(directory) ? !std::filesystem::is_directory(vm.AppDataBackingPath(directory), error)
@@ -1001,6 +1175,7 @@ void InstallFiles(Runtime& vm) {
     return Value::Int(MakeDirectory(vm, GuestPath(self->text), true));
   });
   cl.AddMethod(file, "length", "()J", 0, [](Runtime& vm, Object* self, Values) {
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) {
       struct stat status{};
@@ -1011,17 +1186,21 @@ void InstallFiles(Runtime& vm) {
         ? entry->second->Size() : 0);
   });
   cl.AddMethod(file, "lastModified", "()J", 0, [](Runtime& vm, Object* self, Values) {
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) {
       struct stat status{};
       return Value::Long(stat(vm.AppDataBackingPath(path).c_str(), &status) ? 0 : ModifiedMillis(status));
     }
     const auto entry = vm.guest_files.find(path);
-    return Value::Long(entry != vm.guest_files.end() && entry->second ? entry->second->last_modified : 0);
+    if (entry == vm.guest_files.end() || !entry->second) return Value::Long(0);
+    std::lock_guard lock(entry->second->mutex);
+    return Value::Long(entry->second->last_modified);
   });
   cl.AddMethod(file, "setLastModified", "(J)Z", 0, [](Runtime& vm, Object* self, Values args) {
     const auto time = args[0].j();
     if (time < 0) vm.Fail("Ljava/lang/IllegalArgumentException;", "Negative modification time");
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) {
       const timespec times[]{{0, UTIME_OMIT}, {static_cast<time_t>(time / 1000),
@@ -1032,10 +1211,12 @@ void InstallFiles(Runtime& vm) {
     if (entry == vm.guest_files.end() || !entry->second || vm.read_only_paths.contains(path)) {
       return Value::Int(0);
     }
+    std::lock_guard lock(entry->second->mutex);
     entry->second->last_modified = time;
     return Value::Int(1);
   });
   cl.AddMethod(file, "delete", "()Z", 0, [](Runtime& vm, Object* self, Values) {
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto path = GuestPath(self->text);
     if (vm.IsAppDataPath(path)) return Value::Int(std::remove(vm.AppDataBackingPath(path).c_str()) == 0);
     const auto entry = vm.guest_files.find(path);
@@ -1049,6 +1230,7 @@ void InstallFiles(Runtime& vm) {
     return Value::Int(1);
   });
   cl.AddMethod(file, "renameTo", "(Ljava/io/File;)Z", 0, [](Runtime& vm, Object* self, Values args) {
+    std::lock_guard namespace_lock(vm.guest_files_mutex);
     const auto path = GuestPath(self->text);
     const auto target = GuestPath(vm.NonNull(args[0].ref()).text);
     if (vm.IsAppDataPath(path) || vm.IsAppDataPath(target)) {
@@ -1071,26 +1253,29 @@ void InstallFiles(Runtime& vm) {
                              bool filter_files = false) {
     std::vector<std::string> paths;
     const auto path = GuestPath(self->text);
-    const auto entry = vm.guest_files.find(path);
-    const bool host = vm.IsAppDataPath(path);
-    if (!host && entry != vm.guest_files.end() && (vm.options.sandboxed_files || path != "/")) {
-      if (entry->second) return Value{};
-      const auto prefix = path == "/" ? path : path + '/';
-      for (auto it = vm.guest_files.lower_bound(prefix);
-           it != vm.guest_files.end() && it->first.starts_with(prefix); ++it) {
-        const auto child = std::string_view(it->first).substr(prefix.size());
-        if (!child.empty() && !child.contains('/')) paths.push_back(it->first);
+    {
+      std::lock_guard namespace_lock(vm.guest_files_mutex);
+      const auto entry = vm.guest_files.find(path);
+      const bool host = vm.IsAppDataPath(path);
+      if (!host && entry != vm.guest_files.end() && (vm.options.sandboxed_files || path != "/")) {
+        if (entry->second) return Value{};
+        const auto prefix = path == "/" ? path : path + '/';
+        for (auto it = vm.guest_files.lower_bound(prefix);
+             it != vm.guest_files.end() && it->first.starts_with(prefix); ++it) {
+          const auto child = std::string_view(it->first).substr(prefix.size());
+          if (!child.empty() && !child.contains('/')) paths.push_back(it->first);
+        }
+      } else {
+        if (!host && vm.options.sandboxed_files) return Value{};
+        std::error_code error;
+        const std::filesystem::directory_iterator end;
+        const auto directory = host ? vm.AppDataBackingPath(path) : EncodeUtf8(self->text, false);
+        for (auto it = std::filesystem::directory_iterator(directory, error);
+             !error && it != end; it.increment(error)) {
+          paths.push_back(host ? path + '/' + it->path().filename().string() : it->path().string());
+        }
+        if (error) return Value{};
       }
-    } else {
-      if (!host && vm.options.sandboxed_files) return Value{};
-      std::error_code error;
-      const std::filesystem::directory_iterator end;
-      const auto directory = host ? vm.AppDataBackingPath(path) : EncodeUtf8(self->text, false);
-      for (auto it = std::filesystem::directory_iterator(directory, error);
-           !error && it != end; it.increment(error)) {
-        paths.push_back(host ? path + '/' + it->path().filename().string() : it->path().string());
-      }
-      if (error) return Value{};
     }
     RootScope roots(vm);
     roots.Hold(filter);
@@ -1155,9 +1340,8 @@ void InstallFiles(Runtime& vm) {
     return Value::Int(self->fields[android_fd.slot].i() >= 0);
   });
   cl.AddMethod(fd, "sync", "()V", 0, [&android_fd](Runtime& vm, Object* self, Values) {
-    const auto handle = vm.file_handles.find(self);
-    if (handle != vm.file_handles.end()) {
-      if (handle->second.backing && fsync(handle->second.backing->fd)) vm.Fail("Ljava/io/SyncFailedException;");
+    if (const auto handle = vm.FindFileHandle(self)) {
+      if (fd::sync(handle->Pin()) < 0) vm.Fail("Ljava/io/SyncFailedException;");
     } else {
       const auto number = self->fields[android_fd.slot].i();
       if ((number != 1 && number != 2) || std::fflush(number == 1 ? stdout : stderr))
@@ -1187,7 +1371,7 @@ void InstallFiles(Runtime& vm) {
       });
   const Builtin detach = [&wrapped, &android_fd, &host_fd](Runtime& vm, Object* self, Values) {
     Object& fd = vm.NonNull(self->fields[wrapped.slot].ref());
-    if (vm.file_handles.contains(&fd)) {
+    if (vm.FindFileHandle(&fd)) {
       vm.Fail("Ljava/lang/UnsupportedOperationException;", "Guest files have no operating-system descriptor");
     }
     Value current = fd.fields[android_fd.slot];
@@ -1197,12 +1381,12 @@ void InstallFiles(Runtime& vm) {
   cl.AddMethod(parcel_fd, "detachFd", "()I", 0, detach);
   cl.AddMethod(parcel_fd, "close", "()V", 0, [detach, &wrapped, &android_fd, &host_fd](Runtime& vm, Object* self, Values a) {
     auto& descriptor = vm.NonNull(self->fields[wrapped.slot].ref());
-    if (vm.file_handles.erase(&descriptor)) {
+    if (vm.CloseFileHandle(&descriptor)) {
       descriptor.fields[android_fd.slot] = descriptor.fields[host_fd.slot] = Value::Int(-1);
       return Value{};
     }
     const jint fd = detach(vm, self, a).i();
-    if (fd >= 0 && close(fd) != 0) vm.Fail("Ljava/io/IOException;", "Could not close file descriptor");
+    if (fd >= 0 && wa_kern_fd_table_close(vm.fds.get(), fd) != 0) vm.Fail("Ljava/io/IOException;", "Could not close file descriptor");
     return Value{};
   });
 }

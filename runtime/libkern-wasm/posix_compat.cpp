@@ -1,4 +1,4 @@
-#include "kernel_internal.h"
+#include "fd_table.h"
 
 #include <algorithm>
 #include <array>
@@ -39,11 +39,8 @@ constexpr int32_t kAtCwd = -100;
 constexpr int32_t kAtSymlinkNoFollow = 0x100;
 constexpr int32_t kAtNoAutomount = 0x800;
 constexpr int32_t kAtEmptyPath = 0x1000;
-constexpr int32_t kEsPipe = -29;
-constexpr int32_t kEmFile = -24;
 constexpr int32_t kMaxIov = 1024;
 constexpr size_t kMaxTransfer = INT32_MAX & ~(WA_PAGE_SIZE - 1u);
-constexpr uint32_t kStatusFlags = kNonblock | WA_O_APPEND;
 
 #if !defined(__EMSCRIPTEN__)
 int32_t linuxError(int error) {
@@ -74,237 +71,11 @@ template <typename T> T nativeResult(T result) {
 }
 #endif
 
-enum class Kind { File, Pipe, Event, Epoll, Virtual };
-
-struct OpenFile;
-int32_t closeBacking(const OpenFile& file);
-
-// The syscall table gives dup'd descriptors independent FD_CLOEXEC bits while
-// retaining a single open file description. Native filesystem descriptors are
-// already managed by the host kernel. OPFS uses positional I/O to share a cursor.
-struct OpenFile {
-    OpenFile(int32_t raw_fd, Kind type, uint32_t status_flags)
-        : raw(raw_fd), kind(type), flags(status_flags) {}
-    ~OpenFile() {
-        if (close_on_release) {
-            closeBacking(*this);
-        }
-    }
-
-    const int32_t raw;
-    const Kind kind;
-    std::atomic<uint32_t> flags;
-    size_t descriptors = 1; // Protected by descriptor_mutex.
-    bool close_on_release = false;
-#if defined(__EMSCRIPTEN__)
-    FutexMutex cursor_mutex;
-    int64_t position = 0;
-#endif
-};
-
-struct Descriptor {
-    std::shared_ptr<OpenFile> file;
-    int32_t flags;
-};
-
-constinit FutexMutex descriptor_mutex;
-constinit std::optional<std::map<int32_t, Descriptor>> descriptor_table;
-
 using ThreadName = std::array<char, 16>;
 #if defined(__EMSCRIPTEN__)
 constinit FutexMutex thread_names_mutex;
 constinit std::optional<std::map<uint64_t, ThreadName>> thread_names;
 #endif
-
-auto& descriptors() {
-    if (!descriptor_table) {
-        descriptor_table.emplace();
-    }
-    return *descriptor_table;
-}
-
-int32_t closeBacking(const OpenFile& file) {
-    const int32_t status = file.kind == Kind::File ? wa_vfs_close(file.raw) : event_close(file.raw);
-    if (file.kind != Kind::File) {
-        std::lock_guard lock(descriptor_mutex);
-        const auto it = descriptors().find(file.raw);
-        if (it != descriptors().end() && !it->second.file) {
-            descriptors().erase(it);
-        }
-    }
-    return status;
-}
-
-#if defined(__EMSCRIPTEN__)
-int32_t freeDescriptorLocked(int32_t minimum) {
-    int32_t fd = std::max(3, minimum);
-    while (!is_event_fd(fd)) {
-        if (!descriptors().contains(fd)) {
-            return fd;
-        }
-        ++fd;
-    }
-    return kEmFile;
-}
-#endif
-
-std::shared_ptr<OpenFile> lookupFile(int32_t& fd) {
-    std::lock_guard lock(descriptor_mutex);
-    const auto it = descriptors().find(fd);
-    if (it != descriptors().end()) {
-        if (!it->second.file) {
-            fd = -1;
-        }
-        return it->second.file;
-    }
-#if defined(__EMSCRIPTEN__)
-    if (fd > 2 && !is_event_fd(fd)) {
-        fd = -1;
-    }
-#endif
-    return nullptr;
-}
-
-int32_t remember(int32_t raw, Kind type, uint32_t flags) {
-    if (raw < 0) {
-        return raw;
-    }
-    int32_t fd = raw;
-    try {
-        auto file = std::make_shared<OpenFile>(raw, type, flags & (3 | kStatusFlags));
-        std::lock_guard lock(descriptor_mutex);
-#if defined(__EMSCRIPTEN__)
-        if (type == Kind::File) {
-            fd = freeDescriptorLocked(3);
-        }
-#endif
-        if (fd >= 0) {
-            descriptors().insert_or_assign(fd,
-                                           Descriptor{std::move(file), (flags & kCloexec) ? 1 : 0});
-            return fd;
-        }
-    } catch (const std::bad_alloc&) {
-        fd = WA_ERR_NOMEM;
-    }
-    wa_vfs_close(raw);
-    return fd;
-}
-
-int64_t transfer(int32_t fd, const std::shared_ptr<OpenFile>& file, void* buffer, size_t count,
-                 bool write) {
-    const int32_t raw = file ? file->raw : fd;
-    if ((!buffer && count) || count > static_cast<size_t>(INT64_MAX)) {
-        return WA_ERR_FAULT;
-    }
-    auto io = [&](void* data, size_t length) {
-        return write ? wa_vfs_write(raw, data, length) : wa_vfs_read(raw, data, length);
-    };
-#if defined(__EMSCRIPTEN__)
-    if (file && file->kind == Kind::File) {
-        std::lock_guard lock(file->cursor_mutex);
-        int64_t position = file->position;
-        if (write && (file->flags.load(std::memory_order_relaxed) & WA_O_APPEND)) {
-            wa_stat_t st;
-            const int32_t status = wa_vfs_fstat(raw, &st);
-            if (status != WA_OK) {
-                return status;
-            }
-            if (st.size > INT64_MAX) {
-                return WA_ERR_OVERFLOW;
-            }
-            position = static_cast<int64_t>(st.size);
-        }
-        if (count > static_cast<uint64_t>(INT64_MAX - position)) {
-            return WA_ERR_OVERFLOW;
-        }
-        const int64_t done = write ? wa_vfs_pwrite(raw, buffer, count, position)
-                                   : wa_vfs_pread(raw, buffer, count, position);
-        if (done > 0) {
-            file->position = position + done;
-        }
-        return done;
-    }
-#endif
-    return io(buffer, count);
-}
-
-#if !defined(__EMSCRIPTEN__)
-int64_t nativeFcntl(int32_t fd, int32_t command, int32_t argument) {
-    switch (command) {
-    case 0:
-        return nativeResult(::fcntl(fd, F_DUPFD, argument));
-    case 1:
-        return nativeResult(::fcntl(fd, F_GETFD));
-    case 2:
-        return nativeResult(::fcntl(fd, F_SETFD, argument & 1 ? FD_CLOEXEC : 0));
-    case 3: {
-        const int32_t flags = nativeResult(::fcntl(fd, F_GETFL));
-        if (flags < 0) {
-            return flags;
-        }
-        return (flags & O_ACCMODE) | (flags & O_APPEND ? WA_O_APPEND : 0) |
-               (flags & O_NONBLOCK ? kNonblock : 0);
-    }
-    case 4: {
-        const int32_t flags = nativeResult(::fcntl(fd, F_GETFL));
-        return flags < 0 ? flags
-                         : nativeResult(::fcntl(fd, F_SETFL,
-                                                (flags & ~(O_APPEND | O_NONBLOCK)) |
-                                                    (argument & WA_O_APPEND ? O_APPEND : 0) |
-                                                    (argument & kNonblock ? O_NONBLOCK : 0)));
-    }
-    case 1030:
-        return nativeResult(::fcntl(fd, F_DUPFD_CLOEXEC, argument));
-    default:
-        return WA_ERR_INVALID;
-    }
-}
-#endif
-
-int32_t duplicateLocked(const Descriptor& original, int32_t minimum, bool cloexec) {
-    if (minimum < 0) {
-        return WA_ERR_INVALID;
-    }
-#if defined(__EMSCRIPTEN__)
-    const int32_t fd = freeDescriptorLocked(minimum);
-#else
-    // Reserve a real fd so future native opens cannot alias a virtual dup.
-    int32_t fd = nativeResult(::open("/dev/null", O_RDONLY | O_CLOEXEC));
-    if (fd >= 0 && fd < minimum) {
-        const int32_t placeholder = fd;
-        fd = nativeResult(::fcntl(placeholder, F_DUPFD_CLOEXEC, minimum));
-        ::close(placeholder);
-    }
-#endif
-    if (fd < 0) {
-        return fd;
-    }
-    try {
-        descriptors().emplace(fd, Descriptor{original.file, cloexec ? 1 : 0});
-    } catch (const std::bad_alloc&) {
-#if !defined(__EMSCRIPTEN__)
-        ::close(fd);
-#endif
-        return WA_ERR_NOMEM;
-    }
-    ++original.file->descriptors;
-    return fd;
-}
-
-int32_t adoptVirtualLocked(int32_t fd) try {
-    if (descriptors().contains(fd) || !is_event_fd(fd)) {
-        return WA_OK;
-    }
-    uint32_t flags;
-    if (const auto status = event_get_flags(fd, flags); status != WA_OK) {
-        return status;
-    }
-    auto file = std::make_shared<OpenFile>(fd, Kind::Virtual, flags & (3 | kStatusFlags));
-    descriptors().emplace(fd, Descriptor{std::move(file), (flags & kCloexec) ? 1 : 0});
-    return WA_OK;
-} catch (const std::bad_alloc&) {
-    return WA_ERR_NOMEM;
-}
 
 struct Time {
     int64_t seconds = 0;
@@ -473,296 +244,69 @@ FileStat fromNative(const struct stat& info) {
 }
 #endif
 
-int32_t descriptorStat(int32_t fd, const std::shared_ptr<OpenFile>& file, FileStat& out) {
-    if (file && file->kind != Kind::File) {
-        out.mode = (file->kind == Kind::Pipe ? 0010000 : 0) | 0600;
-        out.inode = static_cast<uint32_t>(file->raw);
-        return WA_OK;
-    }
-#if defined(__EMSCRIPTEN__)
-    wa_stat_t st;
-    const int32_t status = wa_vfs_fstat(file ? file->raw : fd, &st);
-    if (status != WA_OK) {
+int32_t descriptorStat(int32_t fd, FileStat& out) {
+    const auto descriptor = fd::get(fd::default_table(), fd);
+#if !defined(__EMSCRIPTEN__)
+    const int32_t raw = descriptor ? vfs_native_fd(descriptor) : fd;
+    if (raw >= 0) {
+        struct stat info{};
+        const int32_t status = nativeResult(::fstat(raw, &info));
+        if (status == WA_OK) out = fromNative(info);
         return status;
     }
-    if (st.size > INT64_MAX) {
-        return WA_ERR_OVERFLOW;
-    }
+#endif
+    wa_stat_t st;
+    const auto status = wa_vfs_fstat(fd, &st);
+    if (status != WA_OK) return status;
+    if (st.size > INT64_MAX) return WA_ERR_OVERFLOW;
     out.mode = st.mode;
     out.size = st.size;
     out.blocks = (st.size + 511) / 512;
     out.access = out.modification = out.change = {
         st.mtime_ns / kNsPerSecond, static_cast<uint32_t>(st.mtime_ns % kNsPerSecond)};
-#else
-    struct stat info{};
-    const int32_t status = nativeResult(::fstat(fd, &info));
-    if (status != WA_OK) {
-        return status;
-    }
-    out = fromNative(info);
-#endif
     return WA_OK;
 }
 
 } // namespace
 
-int32_t openat(int32_t dirfd, const char* path, uint32_t flags, uint32_t mode) {
-    const int32_t fd = vfs_openat(dirfd, path, flags, mode);
-#if defined(__EMSCRIPTEN__)
-    return remember(fd, Kind::File, flags);
-#else
-    return fd;
-#endif
-}
-
-int32_t close(int32_t fd) {
-    std::shared_ptr<OpenFile> file;
-    bool last = false;
-    {
-        std::lock_guard lock(descriptor_mutex);
-        const auto it = descriptors().find(fd);
-        if (it != descriptors().end()) {
-            if (!it->second.file) {
-                return WA_ERR_BADF;
-            }
-            file = std::move(it->second.file);
-            // Keep the raw number closed to syscalls until the final alias
-            // releases it. The underlying event descriptor still serves dups.
-            if (file->kind == Kind::File || fd != file->raw) {
-                descriptors().erase(it);
-            }
-#if !defined(__EMSCRIPTEN__)
-            if (fd != file->raw) {
-                ::close(fd);
-            }
-#endif
-            last = --file->descriptors == 0;
-            file->close_on_release = last;
-        }
-    }
-    if (!file) {
-        if (is_event_fd(fd)) {
-            return event_close(fd);
-        }
-#if defined(__EMSCRIPTEN__)
-        if (fd > 2) {
-            return WA_ERR_BADF;
-        }
-#endif
-        return wa_vfs_close(fd);
-    }
-    int32_t status = WA_OK;
-    if (last && file.use_count() == 1) {
-        file->close_on_release = false;
-        status = closeBacking(*file);
-    }
-    return status;
-}
-
-int32_t pipe(int32_t* output, uint32_t flags) {
-    if (!output) {
-        return WA_ERR_FAULT;
-    }
-    int32_t ends[2];
-    const int32_t status = pipe2(ends, flags);
-    if (status != WA_OK) {
-        return status;
-    }
-    const int32_t reader = remember(ends[0], Kind::Pipe, flags | WA_O_RDONLY);
-    if (reader < 0) {
-        wa_vfs_close(ends[1]);
-        return reader;
-    }
-    const int32_t writer = remember(ends[1], Kind::Pipe, flags | WA_O_WRONLY);
-    if (writer < 0) {
-        close(reader);
-        return writer;
-    }
-    output[0] = reader;
-    output[1] = writer;
-    return WA_OK;
-}
-
-int32_t eventfd(uint32_t value, uint32_t flags) {
-    return remember(wa_eventfd(value, flags), Kind::Event, (flags & ~1u) | WA_O_RDWR);
-}
-
-int32_t epoll_create(uint32_t flags) {
-    return remember(wa_epoll_create(flags), Kind::Epoll, flags);
-}
-
-int32_t underlying_fd(int32_t fd) {
-    const auto file = lookupFile(fd);
-    return file ? file->raw : fd;
-}
-
-int64_t io(int32_t fd, void* buffer, size_t count, bool write) {
-    const auto file = lookupFile(fd);
-    return transfer(fd, file, buffer, count, write);
-}
-
-int64_t positioned_io(int32_t fd, void* buffer, size_t count, int64_t offset, bool write) {
-    const auto file = lookupFile(fd);
-    const int32_t raw = file ? file->raw : fd;
-    return write ? wa_vfs_pwrite(raw, buffer, count, offset)
-                 : wa_vfs_pread(raw, buffer, count, offset);
-}
-
 int64_t fcntl(int32_t fd, int32_t command, int32_t argument) {
-    std::lock_guard lock(descriptor_mutex);
-    if (const auto status = adoptVirtualLocked(fd); status != WA_OK) {
-        return status;
-    }
-    const auto it = descriptors().find(fd);
-    if (it == descriptors().end()) {
-#if defined(__EMSCRIPTEN__)
-        return WA_ERR_BADF;
-#else
-        return nativeFcntl(fd, command, argument);
-#endif
-    }
-    auto& descriptor = it->second;
-    if (!descriptor.file) {
-        return WA_ERR_BADF;
-    }
-    switch (command) {
-    case 0:
-    case 1030:
-        return duplicateLocked(descriptor, argument, command == 1030);
-    case 1:
-        return descriptor.flags;
-    case 2:
-        descriptor.flags = argument & 1;
-        return WA_OK;
-    case 3:
-        return descriptor.file->flags.load(std::memory_order_relaxed);
-    case 4: {
-        if (descriptor.file->kind != Kind::File) {
-            const auto status = event_set_nonblock(descriptor.file->raw, argument & kNonblock);
-            if (status != WA_OK) {
-                return status;
-            }
-        }
-        auto& flags = descriptor.file->flags;
-        flags.store((flags.load(std::memory_order_relaxed) & ~kStatusFlags) |
-                        (argument & kStatusFlags),
-                    std::memory_order_relaxed);
-        return WA_OK;
-    }
-    default:
-        return WA_ERR_INVALID;
-    }
-}
-
-int32_t dup_to(int32_t fd, int32_t target, uint32_t flags, bool allow_equal) try {
-    if (flags & ~kCloexec || (fd == target && !allow_equal)) {
-        return WA_ERR_INVALID;
-    }
-    if (target < 0 || (fd != target && is_event_fd(target))) {
-        return WA_ERR_BADF;
-    }
-
-    // Release a replaced backing file after leaving the descriptor table lock.
-    std::shared_ptr<OpenFile> replaced;
-    std::lock_guard lock(descriptor_mutex);
-    if (const auto status = adoptVirtualLocked(fd); status != WA_OK) {
-        return status;
-    }
-    const auto source = descriptors().find(fd);
-    if (source != descriptors().end() && !source->second.file) {
-        return WA_ERR_BADF;
-    }
-    auto file = source != descriptors().end() ? source->second.file : nullptr;
-    if (!file) {
-#if defined(__EMSCRIPTEN__)
-        return WA_ERR_BADF;
-#else
-        const auto result = nativeResult(::dup2(fd, target));
-        if (result < 0 || fd == target) {
-            return result;
-        }
-        if (flags & kCloexec) {
-            ::fcntl(target, F_SETFD, FD_CLOEXEC);
-        }
-        const auto previous = descriptors().find(target);
-        if (previous != descriptors().end()) {
-            replaced = std::move(previous->second.file);
-            descriptors().erase(previous);
-        }
-#endif
-    } else if (fd == target) {
-        return target;
-    } else {
-        const auto [previous, inserted] = descriptors().try_emplace(target);
+    const auto table = fd::default_table();
 #if !defined(__EMSCRIPTEN__)
-        const int32_t placeholder = fd == file->raw
-                                        ? nativeResult(::open("/dev/null", O_RDONLY | O_CLOEXEC))
-                                        : fd;
-        const int32_t status = placeholder < 0 ? placeholder : nativeResult(::dup2(placeholder, target));
-        if (placeholder >= 0 && fd == file->raw && placeholder != target) {
-            ::close(placeholder);
+    // The original host syscall ABI also accepts POSIX descriptors.
+    if (!fd::get(table, fd)) {
+        switch (command) {
+        case WA_F_DUPFD: return nativeResult(::fcntl(fd, F_DUPFD, argument));
+        case WA_F_DUPFD_CLOEXEC: return nativeResult(::fcntl(fd, F_DUPFD_CLOEXEC, argument));
+        case WA_F_GETFD: return nativeResult(::fcntl(fd, F_GETFD));
+        case WA_F_SETFD: return nativeResult(::fcntl(fd, F_SETFD, argument & FD_CLOEXEC));
+        case WA_F_GETFL: {
+            const auto flags = nativeResult(::fcntl(fd, F_GETFL));
+            if (flags < 0) return flags;
+            return (flags & O_ACCMODE) | (flags & O_APPEND ? WA_O_APPEND : 0) |
+                   (flags & O_NONBLOCK ? WA_O_NONBLOCK : 0);
         }
-        if (status < 0) {
-            if (inserted) {
-                descriptors().erase(previous);
-            }
-            return status;
+        case WA_F_SETFL:
+            return nativeResult(::fcntl(fd, F_SETFL, (argument & WA_O_APPEND ? O_APPEND : 0) |
+                                                   (argument & WA_O_NONBLOCK ? O_NONBLOCK : 0)));
+        default: return WA_ERR_INVALID;
         }
-        ::fcntl(target, F_SETFD, FD_CLOEXEC);
+    }
 #endif
-        replaced = std::move(previous->second.file);
-        previous->second = {file, (flags & kCloexec) ? 1 : 0};
-        ++file->descriptors;
-    }
-    if (replaced) {
-        replaced->close_on_release = --replaced->descriptors == 0;
-    }
-    return target;
-} catch (const std::bad_alloc&) {
-    return WA_ERR_NOMEM;
+    return wa_kern_fd_table_fcntl(table, fd, command, argument);
 }
 
-int64_t lseek(int32_t fd, int64_t offset, int32_t whence) {
-    const auto file = lookupFile(fd);
-    if (file && file->kind != Kind::File) {
-        return kEsPipe;
-    }
-    if (whence < 0 || whence > 2) {
-        return WA_ERR_INVALID;
-    }
-#if defined(__EMSCRIPTEN__)
-    if (!file) {
-        return fd >= 0 && fd <= 2 ? kEsPipe : WA_ERR_BADF;
-    }
-    std::lock_guard lock(file->cursor_mutex);
-    int64_t base = whence == 1 ? file->position : 0;
-    if (whence == 2) {
-        FileStat stat;
-        const int32_t status = descriptorStat(fd, file, stat);
-        if (status != WA_OK) {
-            return status;
-        }
-        base = stat.size;
-    }
-    if (offset > INT64_MAX - base) {
-        return WA_ERR_OVERFLOW;
-    }
-    if (offset < -base) {
-        return WA_ERR_INVALID;
-    }
-    return file->position = base + offset;
-#else
-    return nativeResult(::lseek(fd, offset, whence));
+int64_t seek(int32_t fd, int64_t offset, int32_t whence) {
+    const auto table = fd::default_table();
+#if !defined(__EMSCRIPTEN__)
+    if (!fd::get(table, fd)) return nativeResult(::lseek(fd, offset, whence));
 #endif
+    return wa_kern_fd_table_seek(table, fd, offset, whence);
 }
 
 int32_t fstat(int32_t fd, void* out, bool arm32, bool wide) {
-    if (!out) {
-        return WA_ERR_FAULT;
-    }
+    if (!out) return WA_ERR_FAULT;
     FileStat info;
-    const auto file = lookupFile(fd);
-    const int32_t status = descriptorStat(fd, file, info);
+    const auto status = descriptorStat(fd, info);
     return status == WA_OK ? storeStat(info, out, arm32, wide) : status;
 }
 
@@ -788,12 +332,14 @@ int32_t fstatat(int32_t dirfd, const char* path, void* out, int32_t flags, bool 
     if (fd < 0) {
         return fd;
     }
-    const int32_t status = descriptorStat(fd, nullptr, info);
+    const int32_t status = descriptorStat(fd, info);
     wa_vfs_close(fd);
 #else
+    const auto directory = fd::get(fd::default_table(), dirfd);
+    const int32_t raw = dirfd == kAtCwd ? AT_FDCWD : directory ? vfs_native_fd(directory) : dirfd;
     struct stat native{};
     const int32_t status =
-        nativeResult(::fstatat(dirfd == kAtCwd ? AT_FDCWD : dirfd, path, &native,
+        nativeResult(::fstatat(raw, path, &native,
                                flags & kAtSymlinkNoFollow ? AT_SYMLINK_NOFOLLOW : 0));
     if (status == WA_OK) {
         info = fromNative(native);
@@ -809,7 +355,7 @@ int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bo
     if (!vectors && count) {
         return WA_ERR_FAULT;
     }
-    const auto file = lookupFile(fd);
+    const auto file = fd::get(fd::default_table(), fd);
 #if defined(__EMSCRIPTEN__)
     struct Slice {
         void* iov_base;
@@ -843,13 +389,13 @@ int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bo
             transfer_size += size;
         }
 #if !defined(__EMSCRIPTEN__)
-        if (!file && !is_event_fd(fd)) {
+        if (!file) {
             return nativeResult(write ? ::writev(fd, slices.data(), count)
                                       : ::readv(fd, slices.data(), count));
         }
 #endif
         if (!transfer_size) {
-            return file ? 0 : transfer(fd, file, nullptr, 0, write);
+            return file ? 0 : WA_ERR_BADF;
         }
         // One transfer preserves pipe atomicity and stops a short read or write
         // at the exact byte where it occurred in the vector.
@@ -863,7 +409,7 @@ int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bo
                 }
             }
         }
-        const int64_t done = transfer(fd, file, buffer.get(), transfer_size, write);
+        const int64_t done = fd::transfer(file, buffer.get(), transfer_size, write, -1, false);
         if (!write && done > 0) {
             size_t position = 0;
             for (const auto& [base, size] : slices) {

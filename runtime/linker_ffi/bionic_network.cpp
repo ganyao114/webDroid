@@ -22,7 +22,7 @@
 namespace wa::dbt {
 namespace {
 
-constexpr size_t kPacketLimit = 16 << 20;
+constexpr size_t kPacketLimit = INT32_MAX & ~(WA_PAGE_SIZE - 1u);
 
 #ifdef __EMSCRIPTEN__
 EM_JS_DEPS(wa_bionic_net_bridge, "$FS,$UTF8ToString");
@@ -36,10 +36,8 @@ EM_JS(void, WaitOnClientSignal, (int32_t observed, double milliseconds), {
     Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
 });
 
-// Replaced with a JSPI import only for the foreground worker's async turns.
-EM_JS(void, WaitOnClientSignalAsync, (int32_t observed, double milliseconds), {
-    Module['waNetBridge'].waitForClientSignal(observed, milliseconds);
-});
+// The foreground loader supplies a suspending import when JSPI is available.
+EM_JS(void, WaitOnClientSignalAsync, (int32_t observed, double milliseconds), {});
 
 // The foreground worker replaces just this import with a suspending function.
 EM_JS(void, YieldForegroundToBrowser, (), {});
@@ -56,6 +54,14 @@ EM_JS(int, AttachBrowserSocket, (int fd, int family, const int* errors, int nonb
 });
 
 EM_JS(int, IsBrowserSocket, (int fd), { return FS.getStream(fd)?.waNetSocket ? 1 : 0; });
+
+EM_JS(void, SetBrowserFdNotifier, (int fd, void* context, int enable), {
+    FS.getStream(fd)?.waNetSocket?.setKernelNotifier(context, enable
+        ? (events, pulses, local) => Module['_wa_bionic_browser_socket_ready'](context, events, pulses, local)
+        : undefined);
+});
+
+EM_JS(void, PumpBrowserReadiness, (), { Module['waNetBridge']?.pump(); });
 
 EM_JS(void, PairBrowserSockets, (int first, int second), {
     const a = FS.getStream(first).waNetSocket, b = FS.getStream(second).waNetSocket;
@@ -83,7 +89,7 @@ EM_JS(int, BrowserReceive, (int fd, void* data, size_t size, unsigned flags, int
     const start = data >>> 0;
     const socket = file.waNetSocket;
     return socket.receive(HEAPU8.subarray(start, start + (size >>> 0)), flags,
-                          Boolean(file.flags & nonblock), !(flags & 0x100) || !socket.remote);
+                          Boolean(file.flags & nonblock), true);
 });
 
 EM_JS(int, BrowserEndpoint, (int fd, int peer, char* host, size_t capacity, int* family), {
@@ -385,42 +391,92 @@ int SetBrowserAddress(int fd, const Address& address, bool bind = false) {
     return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), host.data(), port, bind));
 }
 
-int ConnectBrowserSocket(wa_dbt& dbt, int fd, const Address& address) {
+
+#endif
+
+double SocketTimeout(const HostFdRef& fd, bool sending) {
+#ifdef __EMSCRIPTEN__
+    if (IsBrowserSocket(fd)) {
+        double fields[2]{};
+        BrowserTimeout(fd, 0, sending, fields);
+        return fields[0] + fields[1] / 1e6;
+    }
+#endif
+    timeval timeout{};
+    socklen_t size = sizeof(timeout);
+    if (getsockopt(fd, SOL_SOCKET, sending ? SO_SNDTIMEO : SO_RCVTIMEO, &timeout, &size) < 0)
+        return 0;
+    return timeout.tv_sec + timeout.tv_usec / 1e6;
+}
+
+Deadline SocketDeadline(const HostFdRef& fd, bool sending) {
+    using namespace std::chrono;
+    const auto now = Clock::now();
+    const auto timeout = duration<double>(SocketTimeout(fd, sending));
+    return timeout.count() > 0 && timeout < kNoDeadline - now
+        ? now + duration_cast<Clock::duration>(timeout) : kNoDeadline;
+}
+
+HostFdRef SocketFd(wa_dbt& dbt, uint64_t number) {
+    const auto& thread = *dbt.running;
+    if (thread.fd_wait && (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::Connect)) {
+        const auto* host = fd::posix_fd(thread.fd_wait);
+        if (host && !thread.fd_wait->closed.load(std::memory_order_acquire))
+            return {thread.fd_wait, host->fd};
+        FinishFdWait(*dbt.running);
+        errno = EBADF;
+        return {};
+    }
+    return HostFd(dbt, number);
+}
+
+int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
     using namespace std::chrono;
     auto& thread = *dbt.running;
-    const bool resuming = thread.wait.kind == WaitKind::Connect && thread.wait.address == uint64_t(fd);
-    double timeout[2]{};
-    BrowserTimeout(fd, 0, 1, timeout);
-    const auto send_timeout = duration<double>(timeout[0] + timeout[1] / 1e6);
-    const bool has_timeout = send_timeout.count() > 0;
-    if (!resuming) {
-        const auto result = SetBrowserAddress(fd, address);
-        if (result == 0 || errno != EINPROGRESS || (fcntl(fd, F_GETFL, 0) & O_NONBLOCK))
-            return result;
-        const auto now = Clock::now();
-        const auto pending = has_timeout ? send_timeout : duration<double>(seconds(35));
-        thread.io_deadline = now + duration_cast<Clock::duration>(
-            std::min(pending, duration<double>(kNoDeadline - now)));
-    }
-    int result;
-    while ((result = FinishHostedStreamSocket(fd)) == 0) {
-        if (Clock::now() >= thread.io_deadline) {
-            errno = has_timeout ? EINPROGRESS : ETIMEDOUT;
-            break;
-        }
-        thread.poll_wait.assign(1, pollfd{fd, POLLOUT, 0});
-        const auto error = Park(dbt, WaitKind::Connect, fd, thread.io_deadline);
-        if (error && error != GuestErrno(ETIMEDOUT)) {
-            errno = HostErrno(error);
-            break;
-        }
-    }
-    thread.wait = {};
-    thread.poll_wait.clear();
-    thread.io_deadline = {};
-    return result > 0 ? 0 : -1;
-}
+#ifdef __EMSCRIPTEN__
+    const bool browser = IsBrowserSocket(fd);
+#else
+    constexpr bool browser = false;
 #endif
+    const bool resuming = thread.wait.kind == WaitKind::Connect;
+    bool timeout_as_pending = true;
+    if (!resuming) {
+        int result;
+#ifdef __EMSCRIPTEN__
+        if (browser) result = SetBrowserAddress(fd, address);
+        else
+#endif
+        result = connect(fd, address.data(), address.size);
+        if (result == 0 || errno != EINPROGRESS ||
+            (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK)) return result;
+        thread.io_deadline = SocketDeadline(fd, true);
+    }
+    if (browser && thread.io_deadline == kNoDeadline) {
+        timeout_as_pending = false;
+        thread.io_deadline = Clock::now() + seconds(35);
+    }
+
+    for (;;) {
+        const auto observed = fd.descriptor->epoch.load();
+        const auto connected = FinishHostedStreamSocket(fd);
+        if (connected != 0) {
+            FinishFdWait(thread);
+            return connected > 0 ? 0 : -1;
+        }
+        if (Clock::now() >= thread.io_deadline) {
+            FinishFdWait(thread);
+            errno = timeout_as_pending ? EINPROGRESS : ETIMEDOUT;
+            return -1;
+        }
+        const auto next = browser ? -1 : wa::deadline_ns(fd::kSampleIntervalNs);
+        if (const auto error = ParkFd(dbt, WaitKind::Connect, fd.descriptor, observed, thread.io_deadline, next);
+            error && error != GuestErrno(ETIMEDOUT)) {
+            FinishFdWait(thread);
+            errno = HostErrno(error);
+            return -1;
+        }
+    }
+}
 
 void GetInterfaces(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
@@ -502,7 +558,7 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
                 return Fail(ctx, error);
             }
             PairBrowserSockets(first, second);
-            return StorePipe(ctx, first, second, ctx.args[3]);
+            return StorePipe(ctx, first, second, ctx.args[3], ctx.args[1]);
         }
 #endif
         int descriptors[2];
@@ -510,44 +566,41 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
             return PosixResult(ctx, -1);
         SocketFlags(descriptors[0], ctx.args[1]);
         SocketFlags(descriptors[1], ctx.args[1]);
-        StorePipe(ctx, descriptors[0], descriptors[1], ctx.args[3]);
+        StorePipe(ctx, descriptors[0], descriptors[1], ctx.args[3], ctx.args[1]);
     } else {
 #ifdef __EMSCRIPTEN__
         if ((family == AF_INET || family == AF_INET6) && BrowserNetworkAvailable()) {
             if (type != SOCK_STREAM || (protocol && protocol != IPPROTO_TCP))
                 return Fail(ctx, EPROTONOSUPPORT);
-            return PosixResult(ctx, AdoptFd(*ctx.dbt, OpenBrowserSocket(family, ctx.args[1])));
+            return PosixResult(ctx, AdoptFd(*ctx.dbt, OpenBrowserSocket(family, ctx.args[1]), true, -1, ctx.args[1]));
         }
 #endif
         const auto fd = socket(family, type, protocol);
         SocketFlags(fd, ctx.args[1]);
-        PosixResult(ctx, AdoptFd(*ctx.dbt, fd));
+        PosixResult(ctx, AdoptFd(*ctx.dbt, fd, true, -1, ctx.args[1]));
     }
 }
 
 template <bool Bind> void SetAddress(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     Address address;
-    if (!address.Read(mem, ctx.args[1], ctx.args[2]))
-        return PosixResult(ctx, -1);
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
-    if (fd < 0)
-        return PosixResult(ctx, -1);
+    if (!address.Read(mem, ctx.args[1], ctx.args[2])) return PosixResult(ctx, -1);
+    const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
+    if (fd < 0) return PosixResult(ctx, -1);
+    if constexpr (!Bind) {
+        PosixResult(ctx, ConnectSocket(*ctx.dbt, fd, address));
+    } else {
 #ifdef __EMSCRIPTEN__
-    if (IsBrowserSocket(fd)) {
-        if constexpr (Bind) return PosixResult(ctx, SetBrowserAddress(fd, address, true));
-        return PosixResult(ctx, ConnectBrowserSocket(*ctx.dbt, fd, address));
-    }
+        if (IsBrowserSocket(fd)) return PosixResult(ctx, SetBrowserAddress(fd, address, true));
 #endif
-    const auto result =
-        Bind ? bind(fd, address.data(), address.size) : connect(fd, address.data(), address.size);
-    PosixResult(ctx, result);
+        PosixResult(ctx, bind(fd, address.data(), address.size));
+    }
 }
 
 enum class Addr { Accept, Accept4, Peer, Local };
 template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
     if (fd < 0)
         return PosixResult(ctx, -1);
     Address address;
@@ -562,11 +615,8 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     if (IsBrowserSocket(fd)) {
         if constexpr (accepting) {
             auto& dbt = *ctx.dbt;
-            while ((result = OpenBrowserSocket(AF_INET, flags, fd)) < 0 && errno == EAGAIN &&
-                   !(fcntl(fd, F_GETFL, 0) & O_NONBLOCK)) {
-                Park(dbt, WaitKind::Io, fd, Clock::now() + std::chrono::milliseconds(2));
-            }
-            dbt.running->wait = {};
+            do { result = OpenBrowserSocket(AF_INET, flags, fd); }
+            while (RetrySocketIo(dbt, fd, result, false));
             if (result >= 0) {
                 try {
                     if (ReadBrowserEndpoint(result, true, address) < 0) {
@@ -579,7 +629,7 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
                     close(result);
                     throw;
                 }
-                result = AdoptFd(dbt, result);
+                result = AdoptFd(dbt, result, true, -1, flags);
             }
         } else {
             result = ReadBrowserEndpoint(fd, op == Addr::Peer, address);
@@ -589,7 +639,8 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     }
 #endif
     if constexpr (accepting) {
-        result = accept(fd, address.data(), &address.size);
+        do { result = accept(fd, address.data(), &address.size); }
+        while (RetrySocketIo(*ctx.dbt, fd, result, false));
         SocketFlags(result, flags);
     } else if constexpr (op == Addr::Peer) {
         result = getpeername(fd, address.data(), &address.size);
@@ -604,7 +655,7 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
                 close(result);
                 throw;
             }
-            result = AdoptFd(*ctx.dbt, result);
+            result = AdoptFd(*ctx.dbt, result, true, -1, flags);
         }
     } else if (result == 0) {
         address.Write(mem, ctx.args[1], ctx.args[2]);
@@ -616,7 +667,7 @@ enum class Packet { Send, Receive, SendTo, ReceiveFrom };
 template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto fd = HostFd(*ctx.dbt, args.Next());
+    const auto fd = SocketFd(*ctx.dbt, args.Next());
     if (fd < 0)
         return PosixResult(ctx, -1);
     const auto buffer = args.Next(), size = args.Next(), flags = args.Next();
@@ -638,13 +689,14 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
 #ifdef __EMSCRIPTEN__
         if (browser) {
             do { result = BrowserResult(BrowserSend(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK)); }
-            while (RetryBrowserSocketIo(*ctx.dbt, fd, result, true, flags));
+            while (RetrySocketIo(*ctx.dbt, fd, result, true, flags));
         }
         else
 #endif
-        result = sendto(fd, bytes.data(), bytes.size(), MessageFlags(flags),
-                        to.size ? to.data() : nullptr, to.size);
-        if (result > 0) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
+        do {
+            result = sendto(fd, bytes.data(), bytes.size(), MessageFlags(flags),
+                            to.size ? to.data() : nullptr, to.size);
+        } while (RetrySocketIo(*ctx.dbt, fd, result, true, flags));
     } else {
         Address from;
         uint64_t address = 0, count = 0;
@@ -656,12 +708,14 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
 #ifdef __EMSCRIPTEN__
         if (browser) {
             do { result = BrowserResult(BrowserReceive(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK)); }
-            while (RetryBrowserSocketIo(*ctx.dbt, fd, result, false, flags));
+            while (RetrySocketIo(*ctx.dbt, fd, result, false, flags));
             if (result >= 0 && address && ReadBrowserEndpoint(fd, true, from) < 0) from.size = 0;
         } else
 #endif
-        result = recvfrom(fd, bytes.data(), bytes.size(), MessageFlags(flags),
-                          address ? from.data() : nullptr, address ? &from.size : nullptr);
+        do {
+            result = recvfrom(fd, bytes.data(), bytes.size(), MessageFlags(flags),
+                              address ? from.data() : nullptr, address ? &from.size : nullptr);
+        } while (RetrySocketIo(*ctx.dbt, fd, result, false, flags));
         if (result >= 0) {
             mem.Write(buffer, bytes.data(), std::min<uint64_t>(size, result));
             from.Write(mem, address, count);
@@ -1009,7 +1063,7 @@ template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(w
 void SetSocketNetwork(wa_host_call_ctx_t& ctx) {
     CallReader args(ctx);
     const auto network = args.Next(ArgKind::Long);
-    const int fd = HostFd(*ctx.dbt, args.Next());
+    const auto fd = HostFd(*ctx.dbt, args.Next());
     if (fd < 0) return PosixResult(ctx, -1);
     if (!SupportedNetwork(network)) return Fail(ctx, ENETUNREACH);
     // The descriptor already uses the sole hosted route.
@@ -1337,7 +1391,7 @@ struct GuestMessage {
 
 template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
     if (fd < 0)
         return PosixResult(ctx, -1);
     const auto flags = MessageFlags(ctx.args[Multiple ? 3 : 2]);
@@ -1367,10 +1421,10 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
                 auto target = data.begin();
                 for (const auto& buffer : message.buffers) target = std::ranges::copy(buffer, target).out;
                 do { received = BrowserResult(BrowserSend(fd, data.data(), size, guest_flags, O_NONBLOCK)); }
-                while (RetryBrowserSocketIo(*ctx.dbt, fd, received, true, guest_flags));
+                while (RetrySocketIo(*ctx.dbt, fd, received, true, guest_flags));
             } else {
                 do { received = BrowserResult(BrowserReceive(fd, data.data(), size, guest_flags, O_NONBLOCK)); }
-                while (RetryBrowserSocketIo(*ctx.dbt, fd, received, false, guest_flags));
+                while (RetrySocketIo(*ctx.dbt, fd, received, false, guest_flags));
                 if (received >= 0) {
                     const auto* source = data.data();
                     size_t remaining = received;
@@ -1388,15 +1442,14 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
             }
         } else
 #endif
-        received = Send ? sendmsg(fd, &message.host, flags)
-                        : recvmsg(fd, &message.host, flags | (i ? MSG_DONTWAIT : 0));
+        do {
+            received = Send ? sendmsg(fd, &message.host, flags | (i ? MSG_DONTWAIT : 0))
+                            : recvmsg(fd, &message.host, flags | (i ? MSG_DONTWAIT : 0));
+        } while (RetrySocketIo(*ctx.dbt, fd, received, Send, ctx.args[Multiple ? 3 : 2] | (i ? 0x40 : 0)));
         if (received < 0) {
             if (!i)
                 PosixResult(ctx, received);
             return;
-        }
-        if constexpr (Send) {
-            if (received) WakeLocalReaders(*ctx.dbt, ctx.args[0]);
         }
         if constexpr (!Send)
             message.Store(received);
@@ -1465,42 +1518,67 @@ void WaitForBrowserNetwork(int32_t observed, Deadline until) {
     const auto now = Clock::now();
     if (until <= now) return;
     const auto delay = duration<double, std::milli>(std::min(until - now, Clock::duration(8ms))).count();
-    if (yield_to_browser_at == kNoDeadline) WaitOnClientSignal(observed, delay);
-    else WaitOnClientSignalAsync(observed, delay);
+    if (yield_to_browser_at != kNoDeadline) WaitOnClientSignalAsync(observed, delay);
+    else if (!wa_kern_is_ui_thread()) WaitOnClientSignal(observed, delay);
 }
 
 bool BrowserDnsReady(uint32_t request) { return BrowserResolveReady(request); }
 
 void CancelBrowserDns(uint32_t request) { BrowserFinishResolve(request); }
 
-bool RetryBrowserSocketIo(wa_dbt& dbt, int fd, int64_t result, bool sending, unsigned flags) {
-    auto& thread = *dbt.running;
-    if (result > 0 && !sending && !(flags & 0x2) && dbt.bionic->browser_network && IsBrowserSocket(fd))
-        NoteBrowserSocketRead(dbt);
-    if (result < 0 && errno == EAGAIN && !(flags & 0x40) && IsBrowserSocket(fd) &&
-        !(fcntl(fd, F_GETFL, 0) & O_NONBLOCK)) {
-        using namespace std::chrono;
-        const auto now = Clock::now();
-        if (thread.io_deadline == Deadline{}) {
-            double timeout[2]{};
-            BrowserTimeout(fd, 0, sending, timeout);
-            const auto delay = duration<double>(timeout[0] + timeout[1] / 1e6);
-            thread.io_deadline = delay.count() > 0 && delay < kNoDeadline - now
-                ? now + duration_cast<Clock::duration>(delay)
-                : kNoDeadline;
-        }
-        if (now < thread.io_deadline) {
-            thread.poll_wait.assign(1, pollfd{fd, static_cast<short>(sending ? POLLOUT : POLLIN), 0});
-            Park(dbt, WaitKind::Io, fd, thread.io_deadline);
-            return true;
-        }
-    }
-    thread.io_deadline = {};
-    thread.poll_wait.clear();
-    if (thread.wait.kind == WaitKind::Io && thread.wait.address == uint64_t(fd)) thread.wait = {};
-    return false;
+bool IsBrowserHostFd(int fd) { return IsBrowserSocket(fd); }
+
+void PumpBrowserSocketReadiness() { PumpBrowserReadiness(); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE void wa_bionic_browser_socket_ready(void* context, uint32_t events,
+                                                                      uint32_t pulses, int local) {
+    const auto* backend = static_cast<fd::PosixFd*>(context);
+    fd::notify(backend->descriptor.lock(), events, pulses, local != 0);
+}
+
+void BindBrowserFd(const fd::DescriptorPtr& descriptor) {
+    auto* backend = fd::posix_fd(descriptor);
+    backend->descriptor = descriptor;
+    backend->detach = [](int fd, void* context) { SetBrowserFdNotifier(fd, context, 0); };
+    SetBrowserFdNotifier(backend->fd, backend, 1);
 }
 #endif
+
+bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags) {
+    auto& thread = *dbt.running;
+    const auto host = fd::posix_fd(fd.descriptor);
+    const bool browser = host && host->detach;
+#ifdef __EMSCRIPTEN__
+    if (result > 0 && browser) {
+        if (sending) RefreshEpollNotifications(dbt);
+        else if (!(flags & 0x2) && dbt.bionic->browser_network) NoteBrowserSocketRead(dbt);
+    }
+#endif
+    int64_t next = -1;
+    if (host && !browser && result >= 0) fd::refresh(*fd.descriptor, next);
+    if (host && result < 0 && errno == EAGAIN && !(flags & 0x40) &&
+        !(fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK)) {
+        if (thread.io_deadline == Deadline{}) thread.io_deadline = SocketDeadline(fd, sending);
+        if (Clock::now() < thread.io_deadline) {
+            const auto epoch = fd.descriptor->epoch.load();
+            const auto interest = sending ? WA_EPOLLOUT : WA_EPOLLIN;
+            if (browser && !(flags & 0x100)) {
+                std::lock_guard lock(fd.descriptor->ready_mutex);
+                if (fd.descriptor->mask & (interest | fd::kAlways)) return true;
+            }
+            next = browser ? -1 : wa::deadline_ns(fd::kSampleIntervalNs);
+            const auto error = ParkFd(dbt, WaitKind::Io, fd.descriptor, epoch, thread.io_deadline, next);
+            if (!error) return true;
+            const auto host_error = error == GuestErrno(ETIMEDOUT) ? EAGAIN : HostErrno(error);
+            FinishFdWait(thread);
+            errno = host_error;
+            return false;
+        }
+        errno = EAGAIN;
+    }
+    FinishFdWait(thread);
+    return false;
+}
 
 bool HostedNetworkAvailable() {
 #ifdef __EMSCRIPTEN__
@@ -1556,12 +1634,15 @@ int FinishHostedStreamSocket(int fd) {
     if (result <= 0) return result;
     int32_t error = 0;
 #ifdef __EMSCRIPTEN__
-    if (BrowserResult(BrowserOption(fd, 0, 1, 4, &error, 1)) < 0) return -1;
-    if (error) error = HostErrno(error);
-#else
-    socklen_t size = sizeof(error);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return -1;
+    if (IsBrowserSocket(fd)) {
+        if (BrowserResult(BrowserOption(fd, 0, 1, 4, &error, 1)) < 0) return -1;
+        if (error) error = HostErrno(error);
+    } else
 #endif
+    {
+        socklen_t size = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return -1;
+    }
     if (error == 0) return 1;
     errno = error;
     return -1;

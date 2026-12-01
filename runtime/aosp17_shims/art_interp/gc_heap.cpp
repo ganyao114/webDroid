@@ -202,10 +202,13 @@ GcStats GcHeap::Collect(Runtime& runtime) {
   runtime.jni->SweepNativePeers();
   if (runtime.direct_arrays)
     std::erase_if(*runtime.direct_arrays, [](const auto& entry) { return !entry.first->marked; });
-  std::erase_if(runtime.file_handles, [](const auto& entry) { return !entry.first->marked; });
+  {
+    std::lock_guard lock(runtime.file_handles_mutex);
+    std::erase_if(runtime.file_handles, [](const auto& entry) { return !entry.first->marked; });
+    std::erase_if(runtime.stream_sockets, [](const auto& entry) { return !entry.first->marked; });
+  }
   std::erase_if(runtime.zlib_streams, [](const auto& entry) { return !entry.first->marked; });
   std::erase_if(runtime.tls_clients, [](const auto& entry) { return !entry.first->marked; });
-  std::erase_if(runtime.stream_sockets, [](const auto& entry) { return !entry.first->marked; });
   std::erase_if(runtime.regex_programs, [](const auto& entry) { return !entry.first->marked; });
   std::erase_if(runtime.interned, [](const auto& entry) { return !entry.second->marked; });
   auto survivor = allocated_.begin();

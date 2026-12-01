@@ -44,7 +44,7 @@ if(EMSCRIPTEN)
 endif()
 target_include_directories(aosp17_art_interp PUBLIC "${_interp}"
     PRIVATE "${AOSP17_SOURCE_DIR}/art/runtime" "${CMAKE_CURRENT_LIST_DIR}/../include")
-target_link_libraries(aosp17_art_interp PUBLIC aosp17_libdexfile aosp17_libartbase
+target_link_libraries(aosp17_art_interp PUBLIC aosp17_libdexfile aosp17_libartbase wa_libkern
     PRIVATE aosp17_core_jni aosp17_zlib)
 include("${CMAKE_CURRENT_LIST_DIR}/Aosp17Certificates.cmake")
 if(AOSP17_ART_INTERP_HGRAPH)

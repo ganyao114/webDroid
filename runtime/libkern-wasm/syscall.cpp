@@ -1,4 +1,4 @@
-#include "kernel_internal.h"
+#include "fd_table.h"
 #include "platform.h"
 #include "wasmandroid/libkern_fd.h"
 
@@ -18,18 +18,10 @@
 
 namespace wa::posix {
 
-int32_t openat(int32_t dirfd, const char* path, uint32_t flags, uint32_t mode);
-int32_t close(int32_t fd);
-int32_t pipe(int32_t* output, uint32_t flags);
-int32_t eventfd(uint32_t value, uint32_t flags);
-int32_t epoll_create(uint32_t flags);
-int32_t underlying_fd(int32_t fd);
-int64_t io(int32_t fd, void* buffer, size_t count, bool write);
-int64_t positioned_io(int32_t fd, void* buffer, size_t count, int64_t offset, bool write);
-int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bool write);
 int64_t fcntl(int32_t fd, int32_t command, int32_t argument);
-int32_t dup_to(int32_t fd, int32_t target, uint32_t flags, bool allow_equal);
-int64_t lseek(int32_t fd, int64_t offset, int32_t whence);
+int64_t seek(int32_t fd, int64_t offset, int32_t whence);
+
+int64_t vector_io(int32_t fd, const void* vectors, int32_t count, bool arm32, bool write);
 int32_t fstat(int32_t fd, void* out, bool arm32, bool wide);
 int32_t fstatat(int32_t dirfd, const char* path, void* out, int32_t flags, bool arm32, bool wide);
 int32_t uname(void* out, bool arm32);
@@ -47,7 +39,6 @@ namespace {
 
 #if defined(__EMSCRIPTEN__)
 constinit uint32_t guest_arch = WA_ARCH_ARM64;
-extern "C" WA_IMPORT(clock_ns) int64_t host_clock_ns(int32_t realtime);
 extern "C" WA_IMPORT(identity) uint32_t host_identity(int32_t thread);
 #else
 thread_local uint32_t guest_arch = WA_ARCH_ARM64;
@@ -269,34 +260,6 @@ uint64_t identity(bool thread) {
 
 }  // namespace
 
-int64_t wa::clock_ns(int32_t linux_clock) {
-    const bool realtime = linux_clock == 0 || linux_clock == 5;
-    if (!realtime && linux_clock != 1 && linux_clock != 4 && linux_clock != 6 &&
-        linux_clock != 7) {
-        return -1;
-    }
-#if defined(__EMSCRIPTEN__)
-    return host_clock_ns(realtime);
-#else
-    using namespace std::chrono;
-    if (realtime) {
-        return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-    }
-    if (linux_clock == 7) {
-#if defined(__linux__) && defined(CLOCK_BOOTTIME)
-        constexpr clockid_t boot_clock = CLOCK_BOOTTIME;
-#else
-        constexpr clockid_t boot_clock = CLOCK_MONOTONIC;
-#endif
-        timespec boot{};
-        if (::clock_gettime(boot_clock, &boot) == 0) {
-            return boot.tv_sec * kNsPerSecond + boot.tv_nsec;
-        }
-    }
-    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-#endif
-}
-
 extern "C" int32_t wa_syscall_set_arch(wa_guest_arch_t arch) {
     if (arch != WA_ARCH_ARM32 && arch != WA_ARCH_ARM64) {
         return WA_ERR_INVALID;
@@ -319,37 +282,39 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
     const Call call = arm32 ? arm32_call(nr) : arm64_call(nr);
     const int32_t fd = static_cast<int32_t>(a0);
     namespace posix = wa::posix;
+    const auto table = [&] { return wa::fd::default_table(); };
     switch (call) {
     case Call::Read:
     case Call::Write:
-        return posix::io(fd, pointer<void>(a1), a2, call == Call::Write);
+        return call == Call::Write ? wa_vfs_write(fd, pointer<const void>(a1), a2)
+                                   : wa_vfs_read(fd, pointer<void>(a1), a2);
     case Call::Readv:
     case Call::Writev:
         return posix::vector_io(fd, pointer<const void>(a1), a2, arm32, call == Call::Writev);
     case Call::Close:
-        return posix::close(fd);
+        return wa_vfs_close(fd);
     case Call::OpenAt:
-        return posix::openat(fd, pointer<const char>(a1), a2, a3);
+        return wa::vfs_openat(fd, pointer<const char>(a1), a2, a3);
     case Call::Pread:
     case Call::Pwrite: {
         // ARM EABI pads r3 to place the two halves of the offset in r4/r5.
         const auto offset = std::bit_cast<int64_t>(arm32 ? (a5 << 32) | uint32_t(a4) : a3);
-        return posix::positioned_io(fd, pointer<void>(a1), a2, offset, call == Call::Pwrite);
+        return call == Call::Pwrite ? wa_vfs_pwrite(fd, pointer<const void>(a1), a2, offset)
+                                     : wa_vfs_pread(fd, pointer<void>(a1), a2, offset);
     }
     case Call::Fcntl:
         return posix::fcntl(fd, a1, a2);
     case Call::Dup:
-        return posix::fcntl(fd, 0, 0);
+        return posix::fcntl(fd, WA_F_DUPFD, 0);
     case Call::Dup2:
     case Call::Dup3:
-        return posix::dup_to(fd, a1, call == Call::Dup2 ? 0 : a2, call == Call::Dup2);
-    case Call::Ioctl: {
-        const auto raw = posix::underlying_fd(fd);
-        return wa::is_event_fd(raw) ? wa_kern_fd_ioctl(raw, a1, a2) : WA_ERR_NOSYS;
-    }
+        return call == Call::Dup2 ? wa_kern_fd_table_dup2(table(), fd, a1)
+                                   : wa_kern_fd_table_dup3(table(), fd, a1, a2);
+    case Call::Ioctl:
+        return wa_kern_fd_ioctl(fd, a1, a2);
     case Call::Lseek: {
         const int64_t offset = arm32 ? static_cast<int32_t>(a1) : std::bit_cast<int64_t>(a1);
-        const int64_t position = posix::lseek(fd, offset, a2);
+        const int64_t position = posix::seek(fd, offset, a2);
         return arm32 && position > INT32_MAX ? WA_ERR_OVERFLOW : position;
     }
     case Call::Llseek: {
@@ -357,7 +322,7 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
             return WA_ERR_FAULT;
         }
         const auto offset = std::bit_cast<int64_t>((a1 << 32) | uint32_t(a2));
-        const int64_t position = posix::lseek(fd, offset, a4);
+        const int64_t position = posix::seek(fd, offset, a4);
         if (position < 0) {
             return position;
         }
@@ -380,12 +345,11 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
     case Call::FutexTime64:
         return futex(a0, a1, a2, a3, a5, arm32 && call == Call::Futex);
     case Call::EpollCreate:
-        return fd > 0 ? posix::epoll_create(0) : WA_ERR_INVALID;
+        return fd > 0 ? wa_epoll_create(0) : WA_ERR_INVALID;
     case Call::EpollCreate1:
-        return posix::epoll_create(a0);
+        return wa_epoll_create(a0);
     case Call::EpollCtl:
-        return wa::epoll_control(posix::underlying_fd(fd), a1, a2, posix::underlying_fd(a2),
-                                 pointer<const wa_epoll_event_t>(a3));
+        return wa_epoll_ctl(fd, a1, a2, pointer<const wa_epoll_event_t>(a3));
     case Call::EpollPwait2: {
         if (a4) {
             return WA_ERR_NOTSUP;
@@ -394,9 +358,7 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
         if (timeout < -1) {
             return timeout;
         }
-        const int32_t ms = timeout < 0 ? -1 :
-            std::min<int64_t>(INT32_MAX, timeout / 1'000'000 + (timeout % 1'000'000 != 0));
-        return wa_epoll_wait(posix::underlying_fd(fd), pointer<wa_epoll_event_t>(a1), a2, ms);
+        return wa_kern_fd_table_epoll_wait(table(), fd, pointer<wa_epoll_event_t>(a1), a2, timeout);
     }
     case Call::EpollPwait:
         if (a4) {
@@ -404,15 +366,15 @@ extern "C" int64_t wa_syscall(uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2
         }
         [[fallthrough]];
     case Call::EpollWait:
-        return wa_epoll_wait(posix::underlying_fd(fd), pointer<wa_epoll_event_t>(a1), a2, a3);
+        return wa_epoll_wait(fd, pointer<wa_epoll_event_t>(a1), a2, a3);
     case Call::EventFd:
-        return posix::eventfd(a0, 0);
+        return wa_eventfd(static_cast<uint32_t>(a0), 0);
     case Call::EventFd2:
-        return posix::eventfd(a0, a1);
+        return wa_eventfd(static_cast<uint32_t>(a0), a1);
     case Call::Pipe:
-        return posix::pipe(pointer<int32_t>(a0), 0);
+        return wa_pipe(pointer<int32_t>(a0));
     case Call::Pipe2:
-        return posix::pipe(pointer<int32_t>(a0), a1);
+        return wa_kern_fd_table_pipe2(table(), pointer<int32_t>(a0), a1);
     case Call::ClockGettime:
     case Call::ClockGettime64:
         return gettime(a0, a1, call == Call::ClockGettime);

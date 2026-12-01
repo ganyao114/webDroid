@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <latch>
+#include <memory>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -406,6 +409,115 @@ void test_fd_scale() {
     CHECK(wa_vfs_close(epoll) == WA_OK);
 }
 
+void test_instance_fd_tables() {
+    using Table = std::unique_ptr<wa_kern_fd_table_t, decltype(&wa_kern_fd_table_destroy)>;
+    constexpr size_t workers = 8;
+    constexpr int32_t scale = 540;
+    Table shared(wa_kern_fd_table_create(), wa_kern_fd_table_destroy);
+    CHECK(shared);
+    std::barrier phase(workers);
+    std::array<int32_t, workers> externals{};
+    std::atomic<unsigned> closed{0};
+    const wa_kern_fd_backend_t backend{
+        .ops = {.close = [](void* context) { ++*static_cast<std::atomic<unsigned>*>(context); }},
+    };
+    std::array<std::jthread, workers> pool;
+    for (size_t i = 0; i < workers; ++i) {
+        pool[i] = std::jthread([&, i] {
+            Table table(wa_kern_fd_table_create(), wa_kern_fd_table_destroy);
+            CHECK(table);
+            const auto instance = table.get();
+            CHECK(wa_kern_fd_table_fcntl(instance, 0, WA_F_GETFL, 0) == WA_O_RDONLY);
+            CHECK(wa_kern_fd_table_fcntl(instance, 2, WA_F_GETFL, 0) == WA_O_WRONLY);
+            const auto epoll = wa_kern_fd_table_epoll_create(instance, WA_O_CLOEXEC);
+            CHECK(epoll == 3);
+            const auto event = wa_kern_fd_table_eventfd(instance, 0, WA_O_CLOEXEC);
+            CHECK(event == 4);
+            for (int32_t fd = 5; fd < scale; ++fd)
+                CHECK(wa_kern_fd_table_eventfd(instance, 0, 0) == fd);
+
+            const auto alias = wa_kern_fd_table_dup(instance, event);
+            CHECK(alias == scale);
+            const auto high = wa_kern_fd_table_fcntl(instance, event, WA_F_DUPFD_CLOEXEC, INT32_MAX - 1);
+            CHECK(high == INT32_MAX - 1);
+            CHECK(wa_kern_fd_table_fcntl(instance, alias, WA_F_GETFD, 0) == 0);
+            CHECK(wa_kern_fd_table_fcntl(instance, high, WA_F_GETFD, 0) == WA_FD_CLOEXEC);
+            CHECK(wa_kern_fd_table_fcntl(instance, alias, WA_F_SETFL, WA_O_NONBLOCK) == WA_OK);
+            CHECK(wa_kern_fd_table_fcntl(instance, event, WA_F_GETFL, 0) == (WA_O_RDWR | WA_O_NONBLOCK));
+            CHECK(wa_kern_fd_table_dup2(instance, event, 6) == 6);
+            CHECK(wa_kern_fd_table_dup3(instance, event, 7, WA_O_CLOEXEC) == 7);
+            CHECK(wa_kern_fd_table_dup3(instance, event, event, 0) == WA_ERR_INVALID);
+            CHECK(wa_kern_fd_table_dup2(instance, event, event) == event);
+            CHECK(wa_kern_fd_table_fcntl(instance, 6, WA_F_GETFD, 0) == 0);
+            CHECK(wa_kern_fd_table_fcntl(instance, 7, WA_F_GETFD, 0) == WA_FD_CLOEXEC);
+
+            const wa_epoll_event_t edge{WA_EPOLLIN | WA_EPOLLET, 0, 1};
+            CHECK(wa_kern_fd_table_epoll_ctl(instance, epoll, WA_EPOLL_CTL_ADD, event, &edge) == WA_OK);
+            CHECK(wa_kern_fd_table_close(instance, event) == WA_OK);
+            CHECK(wa_kern_fd_table_timerfd_create(instance, WA_TFD_CLOCK_BOOTTIME, WA_O_NONBLOCK) == event);
+            const uint64_t one = 1;
+            uint64_t value;
+            CHECK(wa_kern_fd_table_write(instance, high, &one, sizeof(one)) == sizeof(one));
+            wa_epoll_event_t out{};
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 0) == 1 && out.data == 1);
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 0) == 0);
+            CHECK(wa_kern_fd_table_write(instance, alias, &one, sizeof(one)) == sizeof(one));
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 0) == 1 && out.events == WA_EPOLLIN);
+            CHECK(wa_kern_fd_table_read(instance, high, &value, sizeof(value)) == sizeof(value) && value == 2);
+            for (const auto fd : {6, 7, alias, high}) CHECK(wa_kern_fd_table_close(instance, fd) == WA_OK);
+
+            const wa_epoll_event_t timer_watch{WA_EPOLLIN | WA_EPOLLONESHOT, 0, 2};
+            CHECK(wa_kern_fd_table_epoll_ctl(instance, epoll, WA_EPOLL_CTL_ADD, event, &timer_watch) == WA_OK);
+            const wa_timerfd_time_t timer{0, 500'000};
+            CHECK(wa_kern_fd_table_timerfd_settime(instance, event, 0, &timer, nullptr) == WA_OK);
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 1'000'000'000) == 1 && out.data == 2);
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 0) == 0);
+            CHECK(wa_kern_fd_table_epoll_ctl(instance, epoll, WA_EPOLL_CTL_MOD, event, &timer_watch) == WA_OK);
+            CHECK(wa_kern_fd_table_epoll_wait(instance, epoll, &out, 1, 0) == 1 && out.data == 2);
+            CHECK(wa_kern_fd_table_read(instance, event, &value, sizeof(value)) == sizeof(value) && value == 1);
+
+            int32_t pipe[2];
+            CHECK(wa_kern_fd_table_pipe2(instance, pipe, WA_O_CLOEXEC) == WA_OK && pipe[0] == 6 && pipe[1] == 7);
+            CHECK(wa_kern_fd_table_write(instance, pipe[1], "p", 1) == 1);
+            CHECK(wa_kern_fd_table_close(instance, pipe[1]) == WA_OK);
+            wa_kern_pollfd_t ready{pipe[0], WA_EPOLLIN, 0};
+            CHECK(wa_kern_fd_table_poll(instance, &ready, 1, 0) == 1 && ready.revents == (WA_EPOLLIN | WA_EPOLLHUP));
+            char byte;
+            CHECK(wa_kern_fd_table_read(instance, pipe[0], &byte, 1) == 1 && byte == 'p');
+            CHECK(wa_kern_fd_table_read(instance, pipe[0], &byte, 1) == 0);
+
+            const auto common = shared.get();
+            const auto poller = wa_kern_fd_table_epoll_create(common, 0);
+            CHECK(poller >= 3);
+            externals[i] = wa_kern_fd_table_register_external(common, &backend, &closed, WA_O_RDWR);
+            CHECK(externals[i] >= 3);
+            phase.arrive_and_wait();
+            const auto target = externals[(i + 1) % workers];
+            const uint32_t events = WA_EPOLLPRI | WA_EPOLLRDHUP;
+            const wa_epoll_event_t watch{events | WA_EPOLLET | WA_EPOLLONESHOT, 0, i};
+            CHECK(wa_kern_fd_table_epoll_ctl(common, poller, WA_EPOLL_CTL_ADD, target, &watch) == WA_OK);
+            phase.arrive_and_wait();
+            CHECK(wa_kern_fd_table_notify(common, externals[i], events) == WA_OK);
+            CHECK(wa_kern_fd_table_epoll_wait(common, poller, &out, 1, 1'000'000'000) == 1);
+            CHECK(out.events == events && out.data == i);
+            CHECK(wa_kern_fd_table_epoll_wait(common, poller, &out, 1, 0) == 0);
+            phase.arrive_and_wait();
+            CHECK(wa_kern_fd_table_epoll_ctl(common, poller, WA_EPOLL_CTL_MOD, target, &watch) == WA_OK);
+            phase.arrive_and_wait();
+            CHECK(wa_kern_fd_table_close(common, externals[i]) == WA_OK);
+            // Adjacent workers retire the watched descriptions while this scan runs.
+            const auto raced = wa_kern_fd_table_epoll_wait(common, poller, &out, 1, 0);
+            CHECK(raced == 0 || (raced == 1 && out.data == i && out.events == events));
+            phase.arrive_and_wait();
+            CHECK(wa_kern_fd_table_epoll_wait(common, poller, &out, 1, 0) == 0);
+            CHECK(wa_kern_fd_table_close(common, poller) == WA_OK);
+        });
+    }
+    for (auto& worker : pool) worker.join();
+    CHECK(closed == workers);
+    CHECK(wa_kern_fd_table_eventfd(shared.get(), 0, 0) == 3);
+}
+
 void test_timer_and_external_fds() {
     const auto epoll = wa_epoll_create(0);
     const auto timer = wa_timerfd_create(WA_TFD_CLOCK_MONOTONIC, WA_O_NONBLOCK);
@@ -508,6 +620,39 @@ void test_timer_and_external_fds() {
     CHECK(wa_vfs_close(external) == WA_OK && backend.closed == 1);
     CHECK(wa_kern_fd_notify(external, WA_EPOLLIN) == WA_ERR_BADF);
     CHECK(wa_vfs_close(epoll) == WA_OK);
+
+    struct PendingRead {
+        std::latch attempted{1};
+        std::atomic<bool> announced{false};
+        std::atomic<bool> available{false};
+    } pending;
+    const wa_kern_external_ops_t pending_ops{
+        .read = [](void* context, void* buffer, size_t) -> int64_t {
+            auto& state = *static_cast<PendingRead*>(context);
+            if (!state.available.load()) {
+                if (!state.announced.exchange(true)) state.attempted.count_down();
+                return WA_ERR_AGAIN;
+            }
+            *static_cast<char*>(buffer) = 'r';
+            return 1;
+        },
+        .poll_mask = [](void*) -> uint32_t { return WA_EPOLLIN; },
+    };
+    const auto retry = wa_kern_fd_register_external(&pending_ops, &pending, 0);
+    CHECK(retry >= 0);
+    std::promise<void> finished;
+    auto completed = finished.get_future();
+    std::jthread blocked([&] {
+        char read = 0;
+        CHECK(wa_vfs_read(retry, &read, 1) == 1 && read == 'r');
+        finished.set_value();
+    });
+    pending.attempted.wait();
+    pending.available = true;
+    CHECK(wa_kern_fd_notify(retry, WA_EPOLLIN) == WA_OK);
+    CHECK(completed.wait_for(1s) == std::future_status::ready);
+    blocked.join();
+    CHECK(wa_vfs_close(retry) == WA_OK);
 
     struct InFlight {
         std::latch entered{1}, release{1};
@@ -773,6 +918,7 @@ int main() {
     test_futex_bitsets();
     test_epoll();
     test_fd_scale();
+    test_instance_fd_tables();
     test_timer_and_external_fds();
     test_binder();
     test_vfs_and_syscalls();

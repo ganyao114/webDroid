@@ -23,6 +23,7 @@ final class HybridBridge {
     static native boolean verifyAbi();
     static native boolean loadPrivateLibrary(String path);
     static native boolean pollTimer();
+    static native boolean exchangeFile(String path, java.io.FileDescriptor fd);
     static native boolean protectImageData();
     static native boolean editBitmap(Bitmap bitmap);
     static native boolean readAsset(AssetManager assets);

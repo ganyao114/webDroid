@@ -5,6 +5,7 @@
 #include "apk_entry_reader.h"
 #include "elf_image.h"
 #include "system_internal.h"
+#include "../libkern-wasm/platform.h"
 #include "wasmandroid/libkern.h"
 
 #include <androidfw/ApkAssets.h>
@@ -480,7 +481,7 @@ struct NativeBacking {
         if (offset > backing.bytes.size() || size > backing.bytes.size() - offset)
             return WA_ERR_INVALID;
         if (backing.fd >= 0)
-            return wa_vfs_pread(backing.fd, out, size, backing.zip_offset + static_cast<int64_t>(offset));
+            return wa::vfs_pread_backing(backing.fd, out, size, backing.zip_offset + static_cast<int64_t>(offset));
         std::memcpy(out, backing.bytes.data() + offset, size);
         return size;
     }

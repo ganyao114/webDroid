@@ -164,20 +164,6 @@ private:
     int64_t end_;
 };
 
-bool is_event_fd(int32_t fd);
-int32_t event_set_nonblock(int32_t fd, bool enabled);
-int32_t event_get_flags(int32_t fd, uint32_t& flags);
-int64_t event_positioned(int32_t fd, void* buf, size_t count, int64_t offset, bool write);
 int32_t vfs_openat(int32_t dirfd, const char* path, uint32_t flags, uint32_t mode);
-int32_t pipe2(int32_t pipefd[2], uint32_t flags);
-int64_t event_read(int32_t fd, void* buf, size_t count);
-int64_t event_write(int32_t fd, const void* buf, size_t count);
-int32_t event_close(int32_t fd);
-int32_t epoll_control(int32_t epfd, int32_t op, int32_t fd, int32_t backing_fd,
-                      const wa_epoll_event_t* event);
 
 }  // namespace wa
-
-namespace wa::posix {
-int32_t close(int32_t fd);
-}

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { createConnection } from 'node:net';
 
-import { Errno, Net, endpointBody, frameOverhead, maxConnections, maxDataBytes, maxDnsAddresses,
+import { Errno, Net, endpointBody, frameOverhead, maxDataBytes, maxDnsAddresses,
   maxFrameBytes, netFrame, readFrame, readTarget, readUint, uintBody, windowBytes,
   wireBytes } from '../../web/launcher/net_bridge_protocol.mjs';
 
@@ -102,7 +102,7 @@ function proxyClient(ws, head, done) {
 
   const send = (type, id, body) => {
     if (closing) return;
-    // TCP reads throttle sooner. Control traffic is bounded by the connection/DNS limits.
+    // TCP reads throttle sooner. The transport also checks the queue before sending control traffic.
     if (ws.writableLength > 2 * maxWebSocketQueue) return disconnect();
     ws.write(webSocketFrame(2, netFrame(type, id, body)));
   };
@@ -125,7 +125,6 @@ function proxyClient(ws, head, done) {
   }
 
   function open(id, target) {
-    if (sockets.size >= maxConnections) return error(id, Errno.EMFILE);
     const socket = createConnection({ host: target.host, port: target.port, allowHalfOpen: true });
     const peer = { id, socket, receiveCredit: windowBytes, writeCredit: windowBytes,
       connected: false, closed: false, readClosed: false, writeClosed: false, failed: false };

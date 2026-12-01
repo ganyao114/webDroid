@@ -13,7 +13,6 @@ export const Errno = Object.freeze({
   EALREADY: 114, EINPROGRESS: 115,
 });
 
-export const maxConnections = 256;
 export const maxDataBytes = 64 * 1024;
 export const maxFrameBytes = maxDataBytes + 5;
 // Keep several TLS records in flight across browser worker turns.
