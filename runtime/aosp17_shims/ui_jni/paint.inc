@@ -81,6 +81,7 @@ wa_text_metrics_t Measure(State& state, const PaintData& paint, std::u16string_v
 namespace {
 
 jlong SetPaintShader(JNIEnv* env, jclass, jlong paint, jlong handle);
+jlong SetPaintColorFilter(JNIEnv* env, jclass, jlong paint, jlong handle);
 
 void SetRuntimeXfermode(JNIEnv* env, jclass, jlong id, jlong blender) {
     if (auto* paint = Paint(env, id)) {
@@ -677,7 +678,7 @@ void RegisterPaint(interp::Vm& vm) {
              Method<PaintColorLong>(vm, "nSetColor", "(JJJ)V"),
              Method<PaintAlpha>(vm, "nSetAlpha", "(JI)V"),
              Method<PaintFlag<0x01>>(vm, "nSetAntiAlias", "(JZ)V"),
-             Method<PaintFlag<0x02>>(vm, "nSetFilterBitmap", "(JZ)V"),
+             Method<PaintFlag<PaintData::kFilterBitmap>>(vm, "nSetFilterBitmap", "(JZ)V"),
              Method<PaintFlag<0x04>>(vm, "nSetDither", "(JZ)V"),
              Method<PaintFlag<0x08>>(vm, "nSetUnderlineText", "(JZ)V"),
              Method<PaintFlag<0x10>>(vm, "nSetStrikeThruText", "(JZ)V"),
@@ -722,7 +723,7 @@ void RegisterPaint(interp::Vm& vm) {
              Method<PaintShadow>(vm, "nSetShadowLayer", "(JFFFJJ)V"),
              Method<PaintHasShadow>(vm, "nHasShadowLayer", "(J)Z"),
              Method<SetPaintShader>(vm, "nSetShader", "(JJ)J"),
-             Method<PaintExchange<&PaintData::color_filter>>(vm, "nSetColorFilter", "(JJ)J"),
+             Method<SetPaintColorFilter>(vm, "nSetColorFilter", "(JJ)J"),
              Method<PaintExchange<&PaintData::mask_filter>>(vm, "nSetMaskFilter", "(JJ)J"),
              Method<SetPaintPathEffect>(vm, "nSetPathEffect", "(JJ)J"),
              Method<PaintTypeface>(vm, "nSetTypeface", "(JJ)V"),

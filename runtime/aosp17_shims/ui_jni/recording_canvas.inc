@@ -30,6 +30,7 @@ struct CanvasData {
     jint width = 0, height = 0;
     bool recording = false;
     uint64_t serial = 0;
+    jint clear_paint_flags = 0, set_paint_flags = 0;
     Frame frame;
     std::vector<Frame> stack;
 
@@ -71,6 +72,26 @@ CanvasTarget Canvas(JNIEnv* env, jlong id) {
     return {state, canvas, bitmap, canvas->recording && state->result == WA_SF_OK ? state->canvas : nullptr};
 }
 
+class CanvasPaint {
+public:
+    CanvasPaint(const CanvasTarget& canvas, const PaintData* paint) : paint_(paint) {
+        if (!canvas || !paint) return;
+        const auto flags = (paint->flags & ~canvas.data->clear_paint_flags) | canvas.data->set_paint_flags;
+        if (flags != paint->flags) {
+            filtered_ = *paint;
+            filtered_->flags = flags;
+        }
+    }
+
+    explicit operator bool() const { return paint_ != nullptr; }
+    const PaintData* operator->() const { return filtered_ ? &*filtered_ : paint_; }
+    const PaintData& operator*() const { return *operator->(); }
+
+private:
+    const PaintData* paint_;
+    std::optional<PaintData> filtered_;
+};
+
 jlong InitRasterCanvas(JNIEnv* env, jclass, jlong bitmap) {
     return CallSafely(env, [&]() -> jlong {
         auto* state = GetState(env);
@@ -97,6 +118,7 @@ void SetCanvasBitmap(JNIEnv* env, jclass, jlong id, jlong bitmap) {
     canvas->width = image ? image->width : 0;
     canvas->height = image ? image->height : 0;
     canvas->recording = false;
+    canvas->clear_paint_flags = canvas->set_paint_flags = 0;
     canvas->Reset();
 }
 void SetRecordingSize(JNIEnv* env, jclass, jlong id, jint width, jint height) {
@@ -404,10 +426,19 @@ const GradientData* PaintGradient(const PaintData& paint) {
 }
 
 #include "shader_raster.inc"
+#include "text_raster.inc"
+
+bool DrawFilterDisablesAA(const CanvasTarget& canvas, const PaintData& paint) {
+    return (canvas.data->clear_paint_flags & ~paint.flags & PaintData::kAntiAlias) != 0;
+}
+
+bool NeedsPathRaster(const CanvasTarget& canvas, const PaintData& paint) {
+    return canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty() || DrawFilterDisablesAA(canvas, paint);
+}
 
 void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
     if (!HasArea(canvas.data->frame.clip)) return;
-    if (canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty()) {
+    if (NeedsPathRaster(canvas, paint)) {
         RasterizePath(canvas, path, paint);
     } else if (canvas.display && !path.Empty()) {
         auto verbs = std::span<const wa_path_verb_t>(path.verbs);
@@ -534,8 +565,8 @@ void DrawCanvasColorLong(JNIEnv* env, jclass cls, jlong id, jlong, jlong color, 
 }
 void DrawCanvasPaint(JNIEnv* env, jclass cls, jlong id, jlong paint) {
     CallSafely(env, [&] {
-        const auto* p = Paint(env, paint);
         const auto canvas = Canvas(env, id);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p) return;
         if (p->shader || !canvas.data->frame.masks.empty()) {
             PathGeometry coverage;
@@ -551,7 +582,8 @@ void DrawCanvasPaint(JNIEnv* env, jclass cls, jlong id, jlong paint) {
 
 bool DrawGradientShape(const CanvasTarget& canvas, wa_round_rect_t shape, const PaintData& paint) {
     const auto* gradient = PaintGradient(paint);
-    if (!gradient || gradient->type != 1 || paint.style == 1 || !canvas.data->frame.masks.empty()) return false;
+    if (!gradient || gradient->type != 1 || paint.style == 1 || paint.color_matrix ||
+        !canvas.data->frame.masks.empty() || DrawFilterDisablesAA(canvas, paint)) return false;
     const auto [x, y, end_x, end_y] = gradient->geometry;
     const float angle = std::atan2(end_y - y, end_x - x) * (180.f / std::numbers::pi_v<float>);
     const float alpha = canvas.data->frame.alpha * (paint.color >> 24) / 255.f;
@@ -564,11 +596,11 @@ bool DrawGradientShape(const CanvasTarget& canvas, wa_round_rect_t shape, const 
 void DrawCanvasRect(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r, jfloat b, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         const auto rect = wa_rect_t{l, t, r, b};
         if (!canvas || !p || !HasArea(rect)) return;
         if (canvas.display && DrawGradientShape(canvas, {rect, 0, 0}, *p)) return;
-        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
+        if (NeedsPathRaster(canvas, *p) || (p->dash_effect && p->style)) {
             PathGeometry path;
             path.Rect(rect);
             EmitPath(canvas, path, *p);
@@ -581,12 +613,12 @@ void DrawCanvasRoundRect(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jflo
                          jfloat rx, jfloat ry, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         const auto rect = wa_rect_t{l, t, r, b};
         if (!canvas || !p || !HasArea(rect)) return;
         const auto round = wa_round_rect_t{rect, std::max(0.f, rx), std::max(0.f, ry)};
         if (canvas.display && DrawGradientShape(canvas, round, *p)) return;
-        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
+        if (NeedsPathRaster(canvas, *p) || (p->dash_effect && p->style)) {
             PathGeometry path;
             path.RoundRect(rect, {rx, ry, rx, ry, rx, ry, rx, ry});
             EmitPath(canvas, path, *p);
@@ -600,7 +632,7 @@ void DrawCanvasRoundRect(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jflo
 void DrawCanvasOval(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r, jfloat b, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p) return;
         PathGeometry path;
         path.Oval({l, t, r, b});
@@ -610,9 +642,9 @@ void DrawCanvasOval(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r,
 void DrawCanvasCircle(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y, jfloat radius, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || !(radius > 0)) return;
-        if (canvas.bitmap || p->shader || (p->dash_effect && p->style) || !canvas.data->frame.masks.empty()) {
+        if (NeedsPathRaster(canvas, *p) || (p->dash_effect && p->style)) {
             PathGeometry path;
             path.Oval({x - radius, y - radius, x + radius, y + radius});
             EmitPath(canvas, path, *p);
@@ -627,7 +659,7 @@ void DrawCanvasArc(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r, 
                    jfloat sweep, jboolean center, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || sweep == 0 || !HasArea({l, t, r, b})) return;
         PathGeometry path;
         if (std::abs(sweep) >= 360) path.Oval({l, t, r, b}, sweep < 0);
@@ -643,13 +675,13 @@ void DrawCanvasPath(JNIEnv* env, jclass, jlong id, jlong path, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
         const auto* g = Path(env, path);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (canvas && g && p) EmitPath(canvas, *g, *p);
     });
 }
 void EmitLine(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint, float x0, float y0,
               float x1, float y1) {
-    if (canvas.bitmap || paint.shader || paint.dash_effect || !canvas.data->frame.masks.empty()) {
+    if (NeedsPathRaster(canvas, paint) || paint.dash_effect) {
         auto p = paint;
         p.style = 1;
         PathGeometry path;
@@ -665,13 +697,13 @@ void DrawCanvasLine(JNIEnv* env, jclass, jlong id, jfloat x0, jfloat y0, jfloat 
                     jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (canvas && p) EmitLine(env, canvas, *p, x0, y0, x1, y1);
     });
 }
 void EmitPoint(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint, float x, float y) {
     const auto radius = std::max(1.f, paint.stroke_width) / 2;
-    if (canvas.display && !paint.shader && canvas.data->frame.masks.empty()) {
+    if (canvas.display && !NeedsPathRaster(canvas, paint)) {
         const auto style = DisplayPaint(canvas, paint);
         auto* display = canvas.display;
         canvas.state->result = paint.cap == 1 ? wa_canvas_draw_circle(display, x, y, radius, style)
@@ -689,7 +721,7 @@ void EmitPoint(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint, 
 void DrawCanvasPoint(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (canvas && p) EmitPoint(env, canvas, *p, x, y);
     });
 }
@@ -697,7 +729,7 @@ template <bool Lines>
 void DrawCanvasPoints(JNIEnv* env, jclass, jlong id, jfloatArray xy, jint offset, jint count, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || count <= 0) return;
         constexpr jint step = Lines ? 4 : 2;
         const jint end = count - count % step;
@@ -720,13 +752,23 @@ void DrawCanvasPoints(JNIEnv* env, jclass, jlong id, jfloatArray xy, jint offset
 }
 
 void EmitText(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint,
-              std::u16string_view text, float x, float y) {
+              std::u16string_view text, float x, float y, bool rtl = false) {
     const auto* p = &paint;
     if (text.empty() || !(p->text_size > 0) || env->ExceptionCheck()) return;
-    if (!canvas.display) {
-        if (canvas.bitmap) Throw(env, "java/lang/UnsupportedOperationException", "Text requires the browser glyph rasterizer");
+    const bool matrix_raster = paint.color_matrix && (paint.shader || !canvas.data->frame.masks.empty());
+    if (canvas.bitmap || matrix_raster || DrawFilterDisablesAA(canvas, paint)) {
+        if (p->shadow_radius > 0 && p->shadow_color >> 24) {
+            auto shadow = paint;
+            shadow.color = p->shadow_color;
+            shadow.shader.reset();
+            shadow.color_filter = 0;
+            shadow.color_matrix.reset();
+            RasterizeCanvasText(canvas, shadow, text, x + p->shadow_dx, y + p->shadow_dy, rtl);
+        }
+        RasterizeCanvasText(canvas, paint, text, x, y, rtl);
         return;
     }
+    if (!canvas.display) return;
     const auto bytes = Utf8(text);
     if (bytes.size() > WA_SF_LAYER_LIST_CAPACITY) {
         canvas.state->result = WA_SF_FULL;
@@ -754,20 +796,20 @@ void EmitText(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint,
         status = wa_canvas_draw_text(canvas.display, &record, bytes.data());
     };
     if (p->shadow_radius > 0 && p->shadow_color >> 24) draw(x + p->shadow_dx, y + p->shadow_dy, p->shadow_color);
-    draw(x, y, p->color);
+    draw(x, y, FilterColor(paint, p->color));
     if (transform && status == WA_SF_OK) status = wa_canvas_restore(canvas.display);
 }
-void EmitText(JNIEnv* env, jlong id, jlong paint, std::u16string_view text, float x, float y) {
+void EmitText(JNIEnv* env, jlong id, jlong paint, std::u16string_view text, float x, float y, bool rtl) {
     const auto canvas = Canvas(env, id);
-    const auto* p = Paint(env, paint);
-    if (canvas && p) EmitText(env, canvas, *p, text, x, y);
+    const CanvasPaint p(canvas, Paint(env, paint));
+    if (canvas && p) EmitText(env, canvas, *p, text, x, y, rtl);
 }
 template <typename Text>
 void DrawCanvasText(JNIEnv* env, jclass, jlong id, Text text, jint start, jint end, jfloat x, jfloat y,
-                    jint, jlong paint) {
+                    jint bidi, jlong paint) {
     CallSafely(env, [&] {
         auto run = Chars(env, text, start, end);
-        if (!env->ExceptionCheck()) EmitText(env, id, paint, run, x, y);
+        if (!env->ExceptionCheck()) EmitText(env, id, paint, run, x, y, (bidi & 1) != 0);
     });
 }
 void DrawCanvasTextRun(JNIEnv* env, jclass cls, jlong id, jstring text, jint start, jint end,
@@ -785,7 +827,8 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
     const float alpha = canvas.data->frame.alpha * (paint.color >> 24) / 255.f;
     if (canvas.bitmap) {
         RasterizeBitmap(canvas, bitmap, src, dst, paint, mask, radius);
-    } else if (canvas.display && canvas.data->frame.masks.empty()) {
+    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_matrix &&
+               !(canvas.data->clear_paint_flags & ~paint.flags & PaintData::kFilterBitmap)) {
         const auto handle = PublishBitmapPixels(*canvas.state, bitmap.pixels, bitmap.width, bitmap.height,
                                                 identity, bitmap.generation, bitmap.has_alpha,
                                                 bitmap.config == 1 ? paint.color & 0xffffffu : 0);
@@ -805,19 +848,19 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
         RasterizePaintedPath(canvas, path, copy, [&](float x, float y) {
             const auto sx = std::lerp(src.l, src.r, (x - dst.l) / (dst.r - dst.l));
             const auto sy = std::lerp(src.t, src.b, (y - dst.t) / (dst.b - dst.t));
-            return Opacity(FilterColor(paint, SampleBitmap(bitmap, 0, 0, paint.flags & 2, sx, sy, paint.color)),
-                           alpha);
+            return Opacity(FilterColor(paint, SampleBitmap(bitmap, 0, 0,
+                paint.flags & PaintData::kFilterBitmap, sx, sy, paint.color)), alpha);
         });
     }
 }
 
-const PaintData* BitmapPaint(JNIEnv* env, jlong paint) {
+CanvasPaint BitmapPaint(JNIEnv* env, const CanvasTarget& canvas, jlong paint) {
     static const PaintData fallback = [] {
         PaintData p;
-        p.flags = 2;
+        p.flags = PaintData::kFilterBitmap;
         return p;
     }();
-    return paint ? Paint(env, paint) : &fallback;
+    return CanvasPaint(canvas, paint ? Paint(env, paint) : &fallback);
 }
 
 void SnapPatchDivisions(std::span<PatchSpan> spans, float scale, float offset) {
@@ -837,7 +880,7 @@ void DrawCanvasNinePatch(JNIEnv* env, jclass, jlong id, jlong bitmap, jlong chun
         const auto canvas = Canvas(env, id);
         const auto* image = Bitmap(env, bitmap);
         const auto* patch = Peer<NinePatchData, &State::nine_patches>(env, chunk);
-        const auto* p = BitmapPaint(env, paint);
+        const auto p = BitmapPaint(env, canvas, paint);
         if (!canvas || !image || !patch || !p || !(right > left && bottom > top)) return;
         const float density = screen_density > 0 && bitmap_density > 0
             ? float(screen_density) / bitmap_density : 1;
@@ -863,7 +906,7 @@ void DrawCanvasBitmapRect(JNIEnv* env, jclass, jlong id, jlong bitmap, jfloat sl
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
         const auto* image = Bitmap(env, bitmap);
-        const auto* p = BitmapPaint(env, paint);
+        const auto p = BitmapPaint(env, canvas, paint);
         if (canvas && image && p) PaintBitmap(canvas, *image, bitmap, {sl, st, sr, sb}, {dl, dt, dr, db}, *p);
     });
 }
@@ -886,7 +929,7 @@ void DrawCanvasBitmapPixels(JNIEnv* env, jclass, jlong id, jintArray colors, jin
                              jfloat x, jfloat y, jint width, jint height, jboolean alpha, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = BitmapPaint(env, paint);
+        const auto p = BitmapPaint(env, canvas, paint);
         if (!canvas || !p || width <= 0 || height <= 0 || width > 4096 || height > 4096) return;
         BitmapData pixels;
         pixels.width = width;
@@ -914,7 +957,7 @@ void DrawCanvasMaskedBitmap(JNIEnv* env, jclass, jlong id, jlong bitmap, jfloat 
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
         const auto* image = Bitmap(env, bitmap);
-        const auto* p = BitmapPaint(env, paint);
+        const auto p = BitmapPaint(env, canvas, paint);
         if (canvas && image && p) PaintBitmap(canvas, *image, bitmap,
             {sl, st, sr, sb}, {dl, dt, dr, db}, *p, mask, radius);
     });

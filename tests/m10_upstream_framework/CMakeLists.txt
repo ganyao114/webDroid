@@ -23,22 +23,20 @@ set(WA_D8_EXECUTABLE "${WA_ANDROID_SDK}/build-tools/36.0.0/d8" CACHE FILEPATH "S
 set(WA_AIDL_EXECUTABLE "${WA_ANDROID_SDK}/build-tools/36.0.0/aidl" CACHE FILEPATH "SDK 36 aidl")
 set(WA_AAPT2_EXECUTABLE "${WA_ANDROID_SDK}/build-tools/36.0.0/aapt2" CACHE FILEPATH "SDK 36 aapt2")
 set(WA_ANDROID_JAR "${WA_ANDROID_SDK}/platforms/android-36/android.jar" CACHE FILEPATH "SDK 36 API")
-include("${repo}/cmake/Aosp17ArtInterp.cmake")
+if(NOT TARGET wa_libkern)
+    add_subdirectory("${repo}/runtime/libkern-wasm" "${CMAKE_CURRENT_BINARY_DIR}/libkern")
+endif()
+include("${repo}/cmake/Aosp17UiFramework.cmake")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-if(NOT TARGET wa_hal_surfaceflinger)
-    add_subdirectory("${repo}/runtime/hal_surfaceflinger" "${CMAKE_CURRENT_BINARY_DIR}/surfaceflinger")
+if(NOT TARGET wa_guest_audio)
+    add_library(wa_guest_audio STATIC "${repo}/runtime/android_system/guest_audio.cpp")
+    target_compile_features(wa_guest_audio PUBLIC cxx_std_20)
+    target_include_directories(wa_guest_audio PRIVATE "${repo}/include")
+    target_link_libraries(wa_guest_audio PRIVATE wa_libkern)
+    target_link_libraries(aosp17_ui_jni PRIVATE wa_guest_audio)
 endif()
-if(TARGET aosp17_ui_jni)
-    set(ui_jni aosp17_ui_jni)
-else()
-    set(ui_jni aosp17_upstream_ui_jni)
-    set(ui_native "${repo}/runtime/aosp17_shims/ui_jni")
-    _wa_art_static(${ui_jni} "${ui_native}" ui_bridge.cpp canvas.cpp path_data.cpp bitmap.cpp apk_signing.cpp)
-    target_include_directories(${ui_jni} PUBLIC "${ui_native}")
-    target_link_libraries(${ui_jni} PUBLIC aosp17_art_interp wa_hal_surfaceflinger
-        PRIVATE aosp17_core_jni aosp17_zlib)
-endif()
+get_target_property(fallback_dex aosp17_framework_core WA_FRAMEWORK_DEX)
 
 set(builder "${repo}/tools/aosp/build_upstream_framework_dex.py")
 set(profile "${repo}/patches/aosp17/frameworks_base")
@@ -66,7 +64,8 @@ add_custom_command(OUTPUT ${artifacts}
     VERBATIM)
 add_custom_target(aosp17_upstream_dex DEPENDS ${artifacts})
 
-set(fixture_source "${CMAKE_CURRENT_SOURCE_DIR}/FrameworkProbe.java")
+set(fixture_sources "${CMAKE_CURRENT_SOURCE_DIR}/FrameworkProbe.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/CanvasProbe.java")
 set(fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fixture")
 set(fixture "${fixture_dir}/classes.dex")
 add_custom_command(OUTPUT "${fixture}"
@@ -74,27 +73,27 @@ add_custom_command(OUTPUT "${fixture}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${fixture_dir}/classes"
     COMMAND "${WA_JAVAC_EXECUTABLE}" --release 17 -encoding UTF-8 -proc:none
         -classpath "${framework_classes}:${services_classes}:${WA_ANDROID_JAR}"
-        -d "${fixture_dir}/classes" "${fixture_source}"
+        -d "${fixture_dir}/classes" ${fixture_sources}
     COMMAND "${CMAKE_COMMAND}" -E chdir "${fixture_dir}/classes"
         "${CMAKE_COMMAND}" -E tar cf "${fixture_dir}/probe.jar" --format=zip org
     COMMAND "${WA_D8_EXECUTABLE}" --release --min-api 26 --lib "${WA_ANDROID_JAR}"
         --classpath "${framework_classes}" --classpath "${services_classes}"
         --output "${fixture_dir}" "${fixture_dir}/probe.jar"
-    DEPENDS "${fixture_source}" "${framework_classes}" "${services_classes}"
+    DEPENDS ${fixture_sources} "${framework_classes}" "${services_classes}"
     COMMENT "Compiling the interpreter test fixture"
     VERBATIM)
 add_custom_target(aosp17_upstream_probe DEPENDS "${fixture}")
 
 add_executable(test_aosp17_upstream_framework test_upstream.cpp)
-target_link_libraries(test_aosp17_upstream_framework PRIVATE ${ui_jni})
-add_dependencies(test_aosp17_upstream_framework aosp17_upstream_dex aosp17_upstream_probe)
+target_link_libraries(test_aosp17_upstream_framework PRIVATE aosp17_ui_jni)
+add_dependencies(test_aosp17_upstream_framework aosp17_upstream_dex aosp17_upstream_probe aosp17_framework_core)
 if(EMSCRIPTEN)
     find_program(WA_NODE_EXECUTABLE node HINTS /opt/homebrew/bin NO_CMAKE_FIND_ROOT_PATH REQUIRED)
     set_target_properties(test_aosp17_upstream_framework PROPERTIES SUFFIX ".mjs")
     target_compile_options(test_aosp17_upstream_framework PRIVATE -fwasm-exceptions)
     target_link_options(test_aosp17_upstream_framework PRIVATE
         -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node -sINVOKE_RUN=0
-        -sFORCE_FILESYSTEM=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152
+        -sFORCE_FILESYSTEM=1 -sALLOW_MEMORY_GROWTH=1 -sALLOW_TABLE_GROWTH=1 -sSTACK_SIZE=2097152
         "-sEXPORTED_RUNTIME_METHODS=FS,callMain")
     set(test_command "${WA_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_wasm.mjs"
         "$<TARGET_FILE:test_aosp17_upstream_framework>")
@@ -105,9 +104,12 @@ add_test(NAME m10_upstream_reproducible COMMAND ${build_command} --check)
 add_test(NAME m10_upstream_strict_patches
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_patches.py")
 add_test(NAME m10_upstream_verify COMMAND ${test_command} verify "${framework}" "${services}")
-add_test(NAME m10_upstream_execute COMMAND ${test_command} execute "${framework}" "${services}" "${fixture}")
+add_test(NAME m10_upstream_execute
+    COMMAND ${test_command} execute "${framework}" "${services}" "${fixture}" "${fallback_dex}")
+add_test(NAME m10_upstream_framework_graphics
+    COMMAND ${test_command} graphics "${framework}" "${services}" "${fixture}" "${fallback_dex}")
 add_test(NAME m10_upstream_resources
     COMMAND ${test_command} resources "${framework}" "${services}" "${fixture}" "${framework_res}")
 set_tests_properties(m10_upstream_reproducible PROPERTIES TIMEOUT 600)
 set_tests_properties(m10_upstream_strict_patches m10_upstream_verify m10_upstream_execute
-    m10_upstream_resources PROPERTIES TIMEOUT 120)
+    m10_upstream_resources m10_upstream_framework_graphics PROPERTIES TIMEOUT 120)

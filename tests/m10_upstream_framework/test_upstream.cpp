@@ -132,219 +132,16 @@ jlong FixtureTime(JNIEnv*, jclass) {
     return 100'000'000;
 }
 
-jlong LocalIdentity(JNIEnv*, jclass) {
-    return 0;
-}
-
-jlong InitQueue(JNIEnv*, jclass) {
-    return 1;
-}
-
-void QueueSignal(JNIEnv*, jclass, jlong) {}
-
-// All due work is posted before entering the loop. A blocking poll would
-// indicate that dispatch failed to deliver the message that quits the queue.
-void PollQueue(JNIEnv* env, jobject, jlong, jint timeout) {
-    if (timeout != 0) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unexpected blocking poll");
-    }
-}
-
 void Dispatch(Vm& vm) {
     Register(vm, "android/os/SystemClock",
              Method<FixtureTime>(vm, "elapsedRealtimeNanos", "()J"));
-    Register(vm, "android/os/Looper",
-             Method<LocalIdentity>(vm, "nativeClearCallingIdentity", "()J"));
-    Register(vm, "android/os/MessageQueue",
-             Method<InitQueue>(vm, "nativeInit", "()J"),
-             Method<QueueSignal>(vm, "nativeDestroy", "(J)V"),
-             Method<QueueSignal>(vm, "nativeWake", "(J)V"),
-             Method<PollQueue>(vm, "nativePollOnce", "(JI)V"));
     Require(vm.CallStatic("Lorg/wasmandroid/test/FrameworkProbe;", "dispatchMessages", "()I").i()
                 == 2134, "Looper dispatch order or quitSafely failed");
     Require(vm.GetMethodStats("Landroid/os/Looper;", "loop", "()V").interpreted == 1,
             "The interpreter did not run Looper.loop");
-    Require(vm.NativeCalls("Landroid/os/MessageQueue;") >= 6,
-            "MessageQueue did not use its native poll interface");
+    Require(vm.GetInstanceMethodStats("Landroid/os/MessageQueue;", "next", "(J)Landroid/os/Message;").interpreted >= 4,
+            "The interpreter did not drain the managed MessageQueue");
     std::cout << "Executed upstream Looper, Handler and MessageQueue, delivered 2, 1, 3, 4\n";
-}
-
-// Test peer state uses the upstream graphics JNI signatures.
-thread_local std::vector<wa_canvas_xy_t> translations;
-thread_local std::vector<std::vector<wa_path_verb_t>> paths;
-struct PaintPeer {
-    uint32_t argb = 0xff000000;
-    jint flags = 0;
-    float text_size = 0;
-};
-thread_local std::vector<PaintPeer> paints;
-thread_local wa_canvas_t* active_canvas = nullptr;
-thread_local wa_bitmap_store_t* active_bitmaps = nullptr;
-constexpr uint32_t kBitmapId = 1;
-
-jlong InitMatrix(JNIEnv*, jclass, jlong source) {
-    const auto translation = source ? translations.at(source - 1) : wa_canvas_xy_t{};
-    translations.push_back(translation);
-    return translations.size();
-}
-
-void SetTranslate(JNIEnv*, jclass, jlong handle, jfloat dx, jfloat dy) {
-    translations.at(handle - 1) = {dx, dy};
-}
-
-void MapPoints(JNIEnv* env, jclass, jlong handle, jfloatArray dest, jint dest_index,
-               jfloatArray source, jint source_index, jint count, jboolean points) {
-    const auto [dx, dy] = translations.at(handle - 1);
-    std::vector<jfloat> xy(2 * count);
-    env->GetFloatArrayRegion(source, source_index, xy.size(), xy.data());
-    if (env->ExceptionCheck()) {
-        return;
-    }
-    if (points) {
-        for (size_t i = 0; i < xy.size(); i += 2) {
-            xy[i] += dx;
-            xy[i + 1] += dy;
-        }
-    }
-    env->SetFloatArrayRegion(dest, dest_index, xy.size(), xy.data());
-}
-
-jlong InitPath(JNIEnv*, jclass) {
-    paths.emplace_back();
-    return paths.size();
-}
-
-void MoveTo(JNIEnv*, jclass, jlong handle, jfloat x, jfloat y) {
-    paths.at(handle - 1).push_back({WA_PATH_MOVE, {x, y}});
-}
-
-void LineTo(JNIEnv*, jclass, jlong handle, jfloat x, jfloat y) {
-    paths.at(handle - 1).push_back({WA_PATH_LINE, {x, y}});
-}
-
-void ClosePath(JNIEnv*, jclass, jlong handle) {
-    paths.at(handle - 1).push_back({WA_PATH_CLOSE, {}});
-}
-
-void RetainPeer(JNIEnv*, jclass, jobject, jlong) {
-    // The fixture retains its native peers until this test's VM is destroyed.
-}
-
-jlong InitCanvas(JNIEnv*, jclass, jlong) {
-    return reinterpret_cast<intptr_t>(active_canvas);
-}
-
-jobject RetainCanvas(JNIEnv*, jclass, jobject, jlong) {
-    // The recording is finalized by the SurfaceFlinger transaction in Draw.
-    return nullptr;
-}
-
-void DrawColor(JNIEnv* env, jclass, jlong handle, jint argb, jint mode) {
-    auto* canvas = reinterpret_cast<wa_canvas_t*>(static_cast<intptr_t>(handle));
-    if (canvas != active_canvas || mode != 3 // SkBlendMode::kSrcOver
-            || wa_canvas_draw_color(canvas, static_cast<uint32_t>(argb)) != WA_SF_OK) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Canvas recording failed");
-    }
-}
-
-jlong InitPaint(JNIEnv*, jclass) {
-    paints.emplace_back();
-    return paints.size();
-}
-
-void SetPaintFlags(JNIEnv*, jclass, jlong handle, jint flags) {
-    paints.at(handle - 1).flags = flags;
-}
-
-jint PaintFlags(JNIEnv*, jclass, jlong handle) {
-    return paints.at(handle - 1).flags;
-}
-
-void SetPaintColor(JNIEnv*, jclass, jlong handle, jint argb) {
-    paints.at(handle - 1).argb = static_cast<uint32_t>(argb);
-}
-
-void SetTextSize(JNIEnv*, jclass, jlong handle, jfloat size) {
-    paints.at(handle - 1).text_size = size;
-}
-
-jint FixtureLocaleId(JNIEnv*, jclass, jlong, jstring) {
-    return 1;
-}
-
-void SetPaintOption(JNIEnv*, jclass, jlong, jint) {}
-
-jboolean UiFontChangeEnabled(JNIEnv*, jclass, jlong) {
-    return JNI_FALSE;
-}
-
-void DrawPath(JNIEnv* env, jclass, jlong canvas_handle, jlong path_handle, jlong paint_handle) {
-    auto* canvas = reinterpret_cast<wa_canvas_t*>(static_cast<intptr_t>(canvas_handle));
-    const auto& verbs = paths.at(path_handle - 1);
-    const auto color = paints.at(paint_handle - 1).argb;
-    if (canvas != active_canvas || wa_canvas_draw_path(canvas, verbs.data(), verbs.size(),
-            WA_PATH_NONZERO, {color, WA_PAINT_FILL, 0}) != WA_SF_OK) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Path recording failed");
-    }
-}
-
-void DrawRoundRect(JNIEnv* env, jclass, jlong handle, jfloat left, jfloat top,
-                   jfloat right, jfloat bottom, jfloat rx, jfloat ry, jlong paint_handle) {
-    auto* canvas = reinterpret_cast<wa_canvas_t*>(static_cast<intptr_t>(handle));
-    const wa_paint_t paint{paints.at(paint_handle - 1).argb, WA_PAINT_FILL, 0};
-    if (canvas != active_canvas
-            || wa_canvas_draw_round_rect(canvas, {{left, top, right, bottom}, rx, ry}, paint) != WA_SF_OK) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Round rect recording failed");
-    }
-}
-
-void DrawText(JNIEnv* env, jclass, jlong handle, jstring text, jint start, jint end,
-              jfloat x, jfloat y, jint, jlong paint_handle) {
-    auto* canvas = reinterpret_cast<wa_canvas_t*>(static_cast<intptr_t>(handle));
-    if (canvas != active_canvas || start != 0 || end != env->GetStringLength(text)) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unexpected text draw arguments");
-        return;
-    }
-    const char* chars = env->GetStringUTFChars(text, nullptr);
-    if (!chars) return;
-    const auto& paint = paints.at(paint_handle - 1);
-    const wa_canvas_text_t draw{0, static_cast<uint32_t>(std::strlen(chars)), x, y, 0,
-        paint.text_size, 400, 0, paint.argb, 0};
-    const auto result = wa_canvas_draw_text(canvas, &draw, chars);
-    env->ReleaseStringUTFChars(text, chars);
-    if (result != WA_SF_OK) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Text recording failed");
-    }
-}
-
-void DrawPixels(JNIEnv* env, jclass, jlong handle, jintArray colors, jint offset, jint stride,
-                jfloat x, jfloat y, jint width, jint height, jboolean has_alpha, jlong paint_handle) {
-    auto* canvas = reinterpret_cast<wa_canvas_t*>(static_cast<intptr_t>(handle));
-    if (canvas != active_canvas || width != 2 || height != 2 || paint_handle != 0) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unexpected bitmap draw arguments");
-        return;
-    }
-    std::array<uint8_t, 16> rgba{};
-    for (jint row = 0; row < height; ++row) {
-        std::array<jint, 2> argb{};
-        env->GetIntArrayRegion(colors, offset + row * stride, width, argb.data());
-        if (env->ExceptionCheck()) return;
-        for (jint col = 0; col < width; ++col) {
-            const auto pixel = static_cast<uint32_t>(argb[col]);
-            const auto index = 4 * (row * width + col);
-            rgba[index] = pixel >> 16;
-            rgba[index + 1] = pixel >> 8;
-            rgba[index + 2] = pixel;
-            rgba[index + 3] = has_alpha ? pixel >> 24 : 255;
-        }
-    }
-    const auto w = static_cast<float>(width);
-    const auto h = static_cast<float>(height);
-    const wa_canvas_bitmap_t draw{kBitmapId, WA_MASK_RECT, {0, 0, w, h}, {x, y, x + w, y + h}, 0, 1};
-    if (wa_bitmap_put(active_bitmaps, kBitmapId, width, height, width * 4, rgba.data()) != WA_SF_OK
-            || wa_canvas_draw_bitmap(canvas, &draw) != WA_SF_OK) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Bitmap recording failed");
-    }
 }
 
 template <typename T>
@@ -355,84 +152,56 @@ T ReadRecord(const uint8_t* bytes, size_t size, size_t offset) {
     return value;
 }
 
-void Draw(Vm& vm, uint32_t argb) {
-    using namespace wa::ui_jni::detail;
-    Register(vm, "android/graphics/Matrix$ExtraNatives", Method<InitMatrix>(vm, "nCreate", "(J)J"));
-    Register(vm, "android/graphics/Matrix",
-             Method<RetainPeer>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/Matrix;J)V"),
-             Method<SetTranslate>(vm, "nSetTranslate", "(JFF)V"),
-             Method<MapPoints>(vm, "nMapPoints", "(J[FI[FIIZ)V"));
-    Register(vm, "android/graphics/Path",
-             Method<RetainPeer>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/Path;J)V"),
-             Method<InitPath>(vm, "nInit", "()J"),
-             Method<MoveTo>(vm, "nMoveTo", "(JFF)V"),
-             Method<LineTo>(vm, "nLineTo", "(JFF)V"),
-             Method<ClosePath>(vm, "nClose", "(J)V"));
-    Register(vm, "android/graphics/Canvas",
-             Method<InitCanvas>(vm, "nInitRaster", "(J)J"),
-             Method<RetainCanvas>(vm, "nRegisterNativeAllocation",
-                                  "(Landroid/graphics/Canvas;J)Ljava/lang/Runnable;"));
-    Register(vm, "android/graphics/BaseCanvas",
-             Method<DrawColor>(vm, "nDrawColor", "(JII)V"),
-             Method<DrawPath>(vm, "nDrawPath", "(JJJ)V"),
-             Method<DrawRoundRect>(vm, "nDrawRoundRect", "(JFFFFFFJ)V"),
-             Method<DrawText>(vm, "nDrawText", "(JLjava/lang/String;IIFFIJ)V"),
-             Method<DrawPixels>(vm, "nDrawBitmap", "(J[IIIFFIIZJ)V"));
-    Register(vm, "android/graphics/Paint",
-             Method<InitPaint>(vm, "nInit", "()J"),
-             Method<RetainPeer>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/Paint;J)V"),
-             Method<SetPaintFlags>(vm, "nSetFlags", "(JI)V"),
-             Method<PaintFlags>(vm, "nGetFlags", "(J)I"),
-             Method<SetPaintColor>(vm, "nSetColor", "(JI)V"),
-             Method<SetTextSize>(vm, "nSetTextSize", "(JF)V"),
-             Method<FixtureLocaleId>(vm, "nSetTextLocales", "(JLjava/lang/String;)I"),
-             Method<SetPaintOption>(vm, "nSetElegantTextHeight", "(JI)V"),
-             Method<UiFontChangeEnabled>(vm, "isUiFontChangeEnabled", "(J)Z"));
-    RegisterPath(vm);
-    ScopedHandleScope scope(vm);
-    const auto svg = scope.Hold(vm.NewString("M1,2 L3,2 L3,6 Z"));
-    Require(vm.CallStatic("Landroid/graphics/Path;", "nativeParsePathData",
-                          "(Ljava/lang/String;)[F", std::array{Value::Ref(svg)}).ref(),
-            "The UI JNI did not parse path data");
-    const auto path = scope.Hold(vm.CallStatic("Lorg/wasmandroid/test/FrameworkProbe;",
-        "translatedPath", "()Landroid/graphics/Path;"));
-    const auto& verbs = paths.at(vm.ReadField(path.ref(), "mNativePath", "J").j() - 1);
-    Require(verbs.size() == 4, "Upstream path did not record four native verbs");
-
-    const std::unique_ptr<wa_sf_t, decltype(&wa_sf_destroy)> surface(wa_sf_create(), wa_sf_destroy);
-    Require(surface != nullptr, "Cannot create a SurfaceFlinger scene");
-    Require(wa_sf_begin(surface.get(), 16, 16, 160) == WA_SF_OK, "Cannot begin frame");
+template <class Draw>
+auto RecordCanvas(Vm& vm, wa_sf_t* surface, Draw&& draw) {
+    auto& state = *wa::ui_jni::detail::GetState(vm.JniEnv());
+    Require(state.Begin({.viewport_w = 16, .viewport_h = 16, .density_dpi = 160}) == WA_SF_OK,
+            "Cannot start the graphics test frame");
     const wa_sf_layer_desc_t layer{.layer_id = 1, .width = 16, .height = 16,
         .scale_x = 1, .scale_y = 1, .alpha = 1, .flags = WA_SF_VISIBLE,
         .surface_kind = WA_SF_SURFACE_DISPLAY_LIST};
-    Require(wa_sf_set_layer(surface.get(), &layer) == WA_SF_OK, "Cannot set layer");
-    auto* canvas = wa_canvas_begin(surface.get(), layer.layer_id);
-    Require(canvas != nullptr, "Cannot record the display list");
-    active_canvas = canvas;
-    active_bitmaps = wa_sf_bitmaps(surface.get());
-    const auto java_canvas = scope.Hold(vm.NewObject("Landroid/graphics/Canvas;"));
-    vm.CallVirtual(java_canvas, "drawARGB", "(IIII)V",
-        std::array{Value::Int(0xff), Value::Int(0x24), Value::Int(0x31), Value::Int(0x47)});
-    const auto paint = scope.Hold(vm.NewObject("Landroid/graphics/Paint;"));
-    vm.CallVirtual(paint, "setColor", "(I)V", std::array{Value::Bits(argb)});
-    vm.CallVirtual(java_canvas, "drawPath", "(Landroid/graphics/Path;Landroid/graphics/Paint;)V",
-                   std::array{path, Value::Ref(paint)});
-    vm.CallStatic("Lorg/wasmandroid/test/FrameworkProbe;", "drawPrimitives",
-                  "(Landroid/graphics/Canvas;Landroid/graphics/Paint;)V",
-                  std::array{Value::Ref(java_canvas), Value::Ref(paint)});
-    active_canvas = nullptr;
-    active_bitmaps = nullptr;
-    Require(wa_canvas_end(canvas) == WA_SF_OK && wa_sf_commit(surface.get()) == WA_SF_OK,
-            "SurfaceFlinger could not publish the display list");
-    const auto release = [&surface](const wa_sf_frame_packet_t* frame) {
-        wa_sf_frame_release(surface.get(), frame);
-    };
-    const std::unique_ptr<const wa_sf_frame_packet_t, decltype(release)> frame(
-        wa_sf_frame_acquire(surface.get()), release);
+    Require(wa_sf_set_layer(surface, &layer) == WA_SF_OK, "Cannot set up the graphics test layer");
+    state.canvas = wa_canvas_begin(surface, layer.layer_id);
+    Require(state.canvas != nullptr, "Cannot open the graphics test display list");
+    ScopedHandleScope scope(vm);
+    const auto canvas = scope.Hold(vm.NewObject("Landroid/graphics/Canvas;", "(III)V",
+        std::array{Value::Int(16), Value::Int(16), Value::Int(160)}));
+    draw(canvas, scope);
+    Require(state.result == WA_SF_OK && wa_canvas_end(state.canvas) == WA_SF_OK,
+            "Cannot record the graphics test display list");
+    state.canvas = nullptr;
+    Require(state.Commit() == WA_SF_OK, "Cannot publish the graphics test display list");
+    const auto release = [surface](const wa_sf_frame_packet_t* frame) { wa_sf_frame_release(surface, frame); };
+    return std::unique_ptr<const wa_sf_frame_packet_t, decltype(release)>(wa_sf_frame_acquire(surface), release);
+}
+
+void Draw(Vm& vm, uint32_t argb) {
+    const std::unique_ptr<wa_sf_t, decltype(&wa_sf_destroy)> surface(wa_sf_create(), wa_sf_destroy);
+    Require(surface != nullptr, "Cannot create a SurfaceFlinger scene");
+    wa::ui_jni::UiBridge bridge;
+    bridge.RegisterNatives(vm);
+    bridge.BindSurfaceFlinger(surface.get(), 1);
+    const auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope& scope) {
+        const auto svg = scope.Hold(vm.NewString("M1,2 L3,2 L3,6 Z"));
+        const auto parsed = scope.Hold(vm.CallStatic("Landroid/util/PathParser;", "createPathFromPathData",
+            "(Ljava/lang/String;)Landroid/graphics/Path;", std::array{Value::Ref(svg)}));
+        Require(parsed.ref() && !vm.CallVirtual(parsed.ref(), "isEmpty", "()Z").i(),
+                "The UI JNI did not parse path data");
+        constexpr auto probe = "Lorg/wasmandroid/test/FrameworkProbe;";
+        const auto path = scope.Hold(vm.CallStatic(probe, "translatedPath", "()Landroid/graphics/Path;"));
+        vm.CallVirtual(canvas, "drawARGB", "(IIII)V",
+            std::array{Value::Int(0xff), Value::Int(0x24), Value::Int(0x31), Value::Int(0x47)});
+        const auto paint = scope.Hold(vm.NewObject("Landroid/graphics/Paint;"));
+        vm.CallVirtual(paint, "setColor", "(I)V", std::array{Value::Bits(argb)});
+        vm.CallVirtual(canvas, "drawPath", "(Landroid/graphics/Path;Landroid/graphics/Paint;)V",
+                       std::array{path, Value::Ref(paint)});
+        vm.CallStatic(probe, "drawPrimitives", "(Landroid/graphics/Canvas;Landroid/graphics/Paint;)V",
+                      std::array{Value::Ref(canvas), Value::Ref(paint)});
+    });
     Require(frame && frame->layer_count == 1 && frame->viewport_w == 16,
             "Unexpected SurfaceFlinger frame metadata");
     const auto* entry = wa_sf_frame_layers(frame.get());
-    Require(entry && entry->desc.layer_id == layer.layer_id, "Unexpected SurfaceFlinger layer");
+    Require(entry && entry->desc.layer_id == 1, "Unexpected SurfaceFlinger layer");
     const uint8_t* list = wa_sf_frame_list(frame.get(), entry);
     Require(list != nullptr, "Missing SurfaceFlinger display list");
     const auto background = ReadRecord<wa_canvas_record_t>(list, entry->list_size, 0);
@@ -489,7 +258,7 @@ void Draw(Vm& vm, uint32_t argb) {
                 && bitmap.byte_size == sizeof(bitmap) + sizeof(wa_canvas_bitmap_t),
             "Missing bitmap record");
     const auto blit = ReadRecord<wa_canvas_bitmap_t>(list, remaining, offset + sizeof(bitmap));
-    Require(blit.bitmap_id == kBitmapId && blit.src.r == 2 && blit.src.b == 2
+    Require(blit.bitmap_id != 0 && blit.src.r == 2 && blit.src.b == 2
                 && blit.dst.l == 8 && blit.dst.t == 9 && blit.dst.r == 10 && blit.dst.b == 11,
             "The bitmap record lost the source and destination geometry");
     auto* store = wa_sf_bitmaps(surface.get());
@@ -568,6 +337,61 @@ void Execute(Vm& vm) {
     Draw(vm, static_cast<uint32_t>(argb.i()));
 }
 
+void VerifyCanvasRaster(Vm& vm) {
+    constexpr auto probe = "Lorg/wasmandroid/test/CanvasProbe;";
+    const std::unique_ptr<wa_sf_t, decltype(&wa_sf_destroy)> surface(wa_sf_create(), wa_sf_destroy);
+    Require(surface != nullptr, "Cannot create the graphics test scene");
+    wa::ui_jni::UiBridge bridge;
+    bridge.RegisterNatives(vm);
+    bridge.BindSurfaceFlinger(surface.get(), 1);
+    vm.CallStatic(probe, "offscreenText", "()V");
+    vm.CallStatic(probe, "colorMatrix", "()V");
+    vm.CallStatic(probe, "drawFilter", "()V");
+
+    const auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
+        vm.CallStatic(probe, "recordColorMatrix", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
+    });
+    Require(frame && frame->layer_count == 1, "Missing the color matrix display-list layer");
+    const auto* entry = wa_sf_frame_layers(frame.get());
+    const auto* list = wa_sf_frame_list(frame.get(), entry);
+    Require(list != nullptr, "Missing the color matrix display list");
+    const auto size = entry->list_size;
+    size_t rects = 0, texts = 0, bitmaps = 0;
+    for (size_t offset = 0; offset < size;) {
+        const auto header = ReadRecord<wa_canvas_record_t>(list, size, offset);
+        Require(header.byte_size >= sizeof(header) && header.byte_size <= size - offset, "Invalid graphics record");
+        const auto* record = list + offset;
+        if (header.opcode == WA_CANVAS_DRAW_RECT) {
+            const auto rect = ReadRecord<wa_canvas_rect_draw_t>(record, header.byte_size, sizeof(header));
+            Require(rect.paint.argb == (rects++ == 0 ? 0xc6ff00ae : 0xff3264c8),
+                    "Recorded shape color did not reflect the matrix at draw time");
+        } else if (header.opcode == WA_CANVAS_DRAW_TEXT) {
+            const auto text = ReadRecord<wa_canvas_text_t>(record, header.byte_size, sizeof(header));
+            Require(text.argb == 0xc6ff00ae, "Recorded text lost its filtered color");
+            ++texts;
+        } else if (header.opcode == WA_CANVAS_DRAW_BITMAP) {
+            const auto bitmap = ReadRecord<wa_canvas_bitmap_t>(record, header.byte_size, sizeof(header));
+            auto* store = wa_sf_bitmaps(surface.get());
+            const auto release_bitmap = [store](const wa_bitmap_view_t* bitmap) { wa_bitmap_release(store, bitmap); };
+            const std::unique_ptr<const wa_bitmap_view_t, decltype(release_bitmap)> image(
+                wa_bitmap_acquire(store, bitmap.bitmap_id), release_bitmap);
+            Require(image && bitmap.dst.l <= 6 && bitmap.dst.r > 6 && bitmap.dst.t <= 1 && bitmap.dst.b > 1,
+                    "Missing the recorded color matrix bitmap");
+            const auto x = static_cast<size_t>(6 - bitmap.dst.l);
+            const auto y = static_cast<size_t>(1 - bitmap.dst.t);
+            const std::array<uint8_t, 4> expected{255, 0, 110, 134};
+            Require(x < image->width && y < image->height &&
+                    std::memcmp(wa_bitmap_pixels(image.get()) + y * image->stride + x * 4,
+                                expected.data(), expected.size()) == 0,
+                    "Recorded bitmap pixels lost the color matrix transformation");
+            ++bitmaps;
+        }
+        offset += header.byte_size;
+    }
+    Require(rects == 2 && texts == 1 && bitmaps == 1, "Color matrix recording dropped a draw operation");
+    std::cout << "Verified bitmap text, draw flags and color matrices through upstream graphics JNI\n";
+}
+
 void ReadFrameworkResources(Vm& vm, const char* framework_res) {
     auto* env = vm.JniEnv();
     Require(env->PushLocalFrame(32) == JNI_OK, "Cannot allocate a resource JNI frame");
@@ -623,9 +447,9 @@ int main(int argc, char** argv) {
         if (mode == "verify") {
             Verify(argv[2], kFrameworkClasses);
             Verify(argv[3], kServiceClasses);
-        } else if (mode == "execute" || mode == "resources") {
-            Require(argc == (mode == "resources" ? 6 : 5), "Expected runtime fixture inputs");
-            Vm vm;
+        } else if (mode == "execute" || mode == "resources" || mode == "graphics") {
+            Require(argc == 6, "Expected runtime fixture inputs");
+            Vm vm({.capture_exception_stack = true});
             try {
                 vm.LoadDexFile(argv[2]);
                 vm.LoadDexFile(argv[3]);
@@ -633,9 +457,15 @@ int main(int argc, char** argv) {
                 if (mode == "resources") {
                     ReadFrameworkResources(vm, argv[5]);
                 } else {
-                    Execute(vm);
+                    vm.LoadFallbackDexFile(argv[5]);
+                    if (mode == "graphics") {
+                        VerifyCanvasRaster(vm);
+                    } else {
+                        Execute(vm);
+                    }
                 }
             } catch (const wa::interp::ManagedException&) {
+                for (const auto& frame : vm.ExceptionStackTrace()) std::cerr << frame << '\n';
                 throw std::runtime_error(vm.ExceptionSummary());
             }
         } else {

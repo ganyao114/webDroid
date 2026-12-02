@@ -2,6 +2,7 @@ namespace {
 
 using ShaderPeer = std::shared_ptr<const ShaderData>;
 using DashPeer = std::shared_ptr<const DashPathData>;
+using ColorMatrixPeer = std::shared_ptr<ColorMatrix>;
 
 jlong CreateDashPathEffect(JNIEnv* env, jclass, jfloatArray intervals, jfloat phase) {
     return CallSafely(env, [&]() -> jlong {
@@ -142,6 +143,50 @@ jlong CreateBlendFilter(JNIEnv*, jclass, jint color, jint mode) {
     return jlong(uint32_t(mode + 1)) << 32 | uint32_t(color);
 }
 
+jlong CreateColorMatrixFilter(JNIEnv* env, jclass, jfloatArray values) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state) return 0;
+        ColorMatrix matrix;
+        env->GetFloatArrayRegion(values, 0, matrix.size(), matrix.data());
+        if (env->ExceptionCheck()) return 0;
+        // Blend filters use positive handles and Java Paint reserves -1 to invalidate its cache.
+        return ~Peers<ColorMatrixPeer, &State::color_matrices>(*state).Insert(
+            std::make_shared<ColorMatrix>(matrix));
+    });
+}
+
+ColorMatrixPeer FindColorMatrix(State& state, jlong handle) {
+    if (handle >= -1 || !state.color_matrices) return {};
+    const auto* peer = state.color_matrices->Find(~handle);
+    return peer ? *peer : nullptr;
+}
+
+void UpdateColorMatrixFilter(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
+    auto* state = GetState(env);
+    if (!state) return;
+    const auto matrix = FindColorMatrix(*state, handle);
+    if (!matrix) {
+        Throw(env, "java/lang/IllegalStateException", "Invalid native color matrix handle");
+        return;
+    }
+    ColorMatrix update;
+    env->GetFloatArrayRegion(values, 0, update.size(), update.data());
+    if (!env->ExceptionCheck()) *matrix = update;
+}
+
+jlong SetPaintColorFilter(JNIEnv* env, jclass, jlong paint, jlong handle) {
+    auto* target = Paint(env, paint);
+    if (!target) return 0;
+    auto matrix = FindColorMatrix(*GetState(env), handle);
+    if (handle < 0 && !matrix) {
+        Throw(env, "java/lang/IllegalStateException", "Invalid native color matrix handle");
+        return 0;
+    }
+    target->color_matrix = std::move(matrix);
+    return std::exchange(target->color_filter, handle);
+}
+
 void RgbToHsv(JNIEnv* env, jclass, jint red, jint green, jint blue, jfloatArray hsv) {
     const float r = std::clamp(red, 0, 255) / 255.f;
     const float g = std::clamp(green, 0, 255) / 255.f;
@@ -276,12 +321,22 @@ uint32_t BlendColor(uint32_t tint, uint32_t color, jint mode) {
 }
 
 uint32_t FilterColor(const PaintData& paint, uint32_t color) {
+    if (paint.color_matrix) {
+        const double r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255, a = color >> 24;
+        const auto& matrix = *paint.color_matrix;
+        const auto channel = [&](size_t row) -> uint32_t {
+            const double value = matrix[row] * r + matrix[row + 1] * g + matrix[row + 2] * b +
+                                 matrix[row + 3] * a + matrix[row + 4];
+            return value > 0 ? static_cast<uint32_t>(std::lround(std::min(value, 255.0))) : 0;
+        };
+        return channel(0) << 16 | channel(5) << 8 | channel(10) | channel(15) << 24;
+    }
     const auto handle = static_cast<uint64_t>(paint.color_filter);
-    return handle ? BlendColor(static_cast<uint32_t>(handle), color, (handle >> 32) - 1) : color;
+    return paint.color_filter > 0 ? BlendColor(static_cast<uint32_t>(handle), color, (handle >> 32) - 1) : color;
 }
 
-void RetainColorFilter(JNIEnv*, jclass, jobject, jlong) {
-    // Blend filters encode the mode and color in the handle itself.
+void RetainColorFilter(JNIEnv* env, jclass type, jobject owner, jlong handle) {
+    if (handle < -1) RetainPeer<ColorMatrixPeer, &State::color_matrices>(env, type, owner, ~handle);
 }
 
 void RegisterPaintEffects(interp::Vm& vm) {
@@ -293,6 +348,9 @@ void RegisterPaintEffects(interp::Vm& vm) {
     if (vm.HasClass("Landroid/graphics/ColorFilter;"))
         RegisterIfDeclared(vm, "android/graphics/ColorFilter",
             Method<RetainColorFilter>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/ColorFilter;J)V"));
+    constexpr auto color_matrix = "android/graphics/ColorMatrixColorFilter";
+    RegisterIfDeclared(vm, color_matrix, Method<CreateColorMatrixFilter>(vm, "nativeColorMatrixFilter", "([F)J"));
+    RegisterIfDeclared(vm, color_matrix, Method<UpdateColorMatrixFilter>(vm, "nativeSetColorMatrix", "(J[F)V"));
     if (RegisterIfDeclared(vm, "android/graphics/Color", Method<RgbToHsv>(vm, "nativeRGBToHSV", "(III[F)V")))
         Register(vm, "android/graphics/Color", Method<HsvToColor>(vm, "nativeHSVToColor", "(I[F)I"));
     if (vm.HasClass("Landroid/graphics/Shader;")) {

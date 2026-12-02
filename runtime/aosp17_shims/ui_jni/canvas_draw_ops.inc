@@ -1,7 +1,7 @@
 void DrawDoubleRoundRects(JNIEnv* env, jlong id, wa_rect_t outer, const std::array<float, 8>& outer_radii,
                           wa_rect_t inner, const std::array<float, 8>& inner_radii, jlong paint) {
     const auto canvas = Canvas(env, id);
-    const auto* p = Paint(env, paint);
+    const CanvasPaint p(canvas, Paint(env, paint));
     if (!canvas || !p || !HasArea(outer)) return;
     PathGeometry path;
     path.RoundRect(outer, outer_radii);
@@ -32,7 +32,7 @@ void DrawCanvasRegion(JNIEnv* env, jclass, jlong id, jlong region, jlong paint) 
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
         const auto* r = GetRegion(env, region);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (canvas && r && p) EmitPath(canvas, RegionPath(*r), *p);
     });
 }
@@ -79,7 +79,7 @@ void RestoreUnclippedLayer(JNIEnv* env, jclass type, jlong id, jint count, jlong
         if (count < 1 || count >= CanvasSaveCount(env, type, id)) return;
         RestoreCanvasToCount(env, type, id, count + 1);
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || CanvasSaveCount(env, type, id) != count + 1) return;
         if (const auto& backdrop = canvas.data->frame.backdrop; backdrop && canvas.bitmap) {
             auto& frame = canvas.data->frame;
@@ -95,8 +95,11 @@ void RestoreUnclippedLayer(JNIEnv* env, jclass type, jlong id, jint count, jlong
     });
 }
 void SetCanvasDrawFilter(JNIEnv* env, jclass, jlong id, jlong filter) {
-    if (Canvas(env, id) && filter)
-        Throw(env, "java/lang/UnsupportedOperationException", "Native draw filters require Skia");
+    if (const auto canvas = Canvas(env, id)) {
+        const auto bits = static_cast<uint64_t>(filter);
+        canvas.data->clear_paint_flags = static_cast<jint>(bits >> 32);
+        canvas.data->set_paint_flags = static_cast<jint>(bits);
+    }
 }
 void PunchCanvasHole(JNIEnv* env, jclass, jlong id, jfloat l, jfloat t, jfloat r, jfloat b,
                      jfloat rx, jfloat ry, jfloat alpha) {
@@ -116,12 +119,8 @@ void EmitPositionedText(JNIEnv* env, const CanvasTarget& canvas, const PaintData
                         std::u16string_view text, float x, float y, float angle = 0) {
     auto paint = original;
     paint.align = 0;
-    const auto rotate = AtPivot(Degrees(angle), x, y);
-    if (canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty()) {
-        PathGeometry glyph;
-        AppendTextBounds(*canvas.state, glyph, paint, text, x, y);
-        if (angle != 0) glyph.Transform(rotate);
-        EmitPath(canvas, glyph, paint);
+    if (NeedsPathRaster(canvas, paint)) {
+        RasterizeCanvasText(canvas, paint, text, x, y, false, angle);
     } else if (canvas.display) {
         if (angle == 0) {
             EmitText(env, canvas, paint, text, x, y);
@@ -131,7 +130,7 @@ void EmitPositionedText(JNIEnv* env, const CanvasTarget& canvas, const PaintData
         if (status != WA_SF_OK) return;
         status = wa_canvas_save(canvas.display);
         if (status != WA_SF_OK) return;
-        EmitMatrix(canvas, rotate);
+        EmitMatrix(canvas, AtPivot(Degrees(angle), x, y));
         EmitText(env, canvas, paint, text, x, y);
         const auto restored = wa_canvas_restore(canvas.display);
         if (status == WA_SF_OK) status = restored;
@@ -140,7 +139,7 @@ void EmitPositionedText(JNIEnv* env, const CanvasTarget& canvas, const PaintData
 
 void DrawTextOnPath(JNIEnv* env, jlong id, std::u16string_view text, jlong path, float x, float y, jlong paint) {
     const auto canvas = Canvas(env, id);
-    const auto* p = Paint(env, paint);
+    const CanvasPaint p(canvas, Paint(env, paint));
     const auto* geometry = Path(env, path);
     if (!canvas || !p || !geometry || env->ExceptionCheck()) return;
     const auto contours = interp::software_raster::Flatten(RasterPathValues(*geometry), geometry->verbs.size());
@@ -188,7 +187,7 @@ void DrawCanvasGlyphs(JNIEnv* env, jclass, jlong id, jintArray glyphs, jfloatArr
                       jint glyph_offset, jint position_offset, jint count, jlong font, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || count <= 0 || count > INT32_MAX / 2) return;
         std::vector<jint> ids(count);
         std::vector<jfloat> xy(size_t(count) * 2);
@@ -259,7 +258,8 @@ void DrawCanvasTriangles(JNIEnv* env, const CanvasTarget& canvas, const PaintDat
             const auto ta = 1 - tb - tc;
             if (std::min({ta, tb, tc}) < -1e-8) continue;
             const auto uv = a.texture * ta + b.texture * tb + c.texture * tc;
-            const auto sample = image ? SampleBitmap(*image, 0, 0, paint.flags & 2, uv.x, uv.y, paint.color)
+            const auto sample = image ? SampleBitmap(*image, 0, 0, paint.flags & PaintData::kFilterBitmap,
+                                                       uv.x, uv.y, paint.color)
                               : paint.shader ? SampleShader(*paint.shader, uv.x, uv.y, paint.color) : paint.color;
             uint32_t color = sample;
             if (vertex_colors) {
@@ -290,7 +290,7 @@ void DrawBitmapMesh(JNIEnv* env, jclass, jlong id, jlong image, jint w, jint h,
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
         const auto* bitmap = Bitmap(env, image);
-        const auto* p = BitmapPaint(env, paint);
+        const auto p = BitmapPaint(env, canvas, paint);
         if (!canvas || !bitmap || !p || bitmap->recycled || w <= 0 || h <= 0) return;
         const auto count = (int64_t(w) + 1) * (int64_t(h) + 1);
         if (count > INT32_MAX / 2) {
@@ -326,7 +326,7 @@ void DrawCanvasVertices(JNIEnv* env, jclass, jlong id, jint mode, jint count, jf
                         jshortArray indices, jint index_offset, jint index_count, jlong paint) {
     CallSafely(env, [&] {
         const auto canvas = Canvas(env, id);
-        const auto* p = Paint(env, paint);
+        const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p || count < 6 || mode < 0 || mode > 2) return;
         const auto xy = ReadVertexCoordinates(env, points, offset, count);
         if (env->ExceptionCheck()) return;

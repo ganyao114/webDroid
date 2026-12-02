@@ -146,8 +146,12 @@ jlong EmbeddedFontFamily(JNIEnv* env, jclass, jobject owner, jlongArray faces) {
     });
 }
 
-void ReleaseAbsentEffect(JNIEnv*, jclass, jlong) {
-    // DrawFilter has no allocating subclasses in this framework build.
+void ReleaseDrawFilter(JNIEnv*, jclass, jlong) {
+    // PaintFlagsDrawFilter stores its masks directly in the handle.
+}
+
+jlong CreatePaintFlagsDrawFilter(JNIEnv*, jclass, jint clear, jint set) {
+    return std::bit_cast<jlong>(uint64_t(uint32_t(clear)) << 32 | uint32_t(set));
 }
 
 void RegisterGraphicsCompatibility(interp::Vm& vm) {
@@ -176,7 +180,9 @@ void RegisterGraphicsCompatibility(interp::Vm& vm) {
                  Method<AddFontAxis>(vm, "nAddAxisValue", "(JIF)V"));
     if (vm.HasClass("Landroid/graphics/DrawFilter;"))
         RegisterIfDeclared(vm, "android/graphics/DrawFilter",
-            Method<ReleaseAbsentEffect>(vm, "nativeDestructor", "(J)V"));
+            Method<ReleaseDrawFilter>(vm, "nativeDestructor", "(J)V"));
+    RegisterIfDeclared(vm, "android/graphics/PaintFlagsDrawFilter",
+        Method<CreatePaintFlagsDrawFilter>(vm, "nativeConstructor", "(II)J"));
 }
 
 } // namespace

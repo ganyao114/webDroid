@@ -20,10 +20,15 @@ The resource test opens `res/layout/simple_list_item_1.xml` from that APK throug
 and advances to its end tag in the interpreter. The probe checks the
 `TextView` tag, resource ID, typed dimensions, and the generated styleable IDs.
 The graphics test executes upstream `Canvas`, `BaseCanvas`, `Matrix`, `Paint`, and
-`Path`. Test JNI peers submit path, round rect, text and pixel-array bitmap
-commands to SurfaceFlinger. The test checks the final frame packet and bitmap
+`Path`. The UI JNI bridge records path, round rect, text and pixel-array bitmap
+commands for SurfaceFlinger. The test checks the final frame packet and bitmap
 pixels. The earlier probes exercise Looper message delivery, Bundle storage,
 and `IntentResolver` filter indexing, MIME matching and removal.
+
+`m10_upstream_framework_graphics` uses the production UI JNI bridge on Host and
+wasm32. It checks offscreen text coverage and clipping, text run overloads,
+Porter-Duff compositing, color matrix updates and recorded colors, and the
+effect of draw filter flags on glyph edges and bitmap sampling.
 
 ## Platform dependencies
 

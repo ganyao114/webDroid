@@ -116,6 +116,8 @@ inline uint32_t TypefaceFace(jlong typeface) {
 }
 
 struct PaintData {
+    static constexpr jint kAntiAlias = 0x01, kFilterBitmap = 0x02, kFakeBold = 0x20;
+
     uint32_t color = 0xff000000u;
     jint flags = 0, style = 0, align = 0, cap = 0, join = 0;
     jint hinting = 1, elegant = 0, start_hyphen = 0, end_hyphen = 0, locale = 0, blend = 3;
@@ -127,6 +129,7 @@ struct PaintData {
     jlong shader_handle = 0, color_filter = 0, mask_filter = 0, path_effect = 0, typeface = 0;
     std::shared_ptr<const ShaderData> shader;
     std::shared_ptr<const DashPathData> dash_effect;
+    std::shared_ptr<const ColorMatrix> color_matrix;
     std::string features;
     FontVariation variation;
 
@@ -134,7 +137,7 @@ struct PaintData {
     uint32_t Weight() const {
         const uint32_t weight = variation.weight ? variation.weight
             : typeface ? static_cast<uint32_t>(typeface >> 1) & 1023u : 400u;
-        return flags & 0x20 ? std::max(700u, weight) : weight;
+        return flags & kFakeBold ? std::max(700u, weight) : weight;
     }
     bool Italic() const { return variation.italic.value_or(typeface & 1); }
 };

@@ -134,7 +134,8 @@ RasterBounds PathRasterBounds(const CanvasData& canvas, const PathGeometry& path
 }
 
 std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData& paint,
-                                       std::span<const float> transform, RasterBounds bounds) {
+                                       std::span<const float> transform, RasterBounds bounds,
+                                       bool antialias = false) {
     using namespace interp::software_raster;
     const int width = bounds.Width(), height = bounds.Height();
     std::vector<uint8_t> coverage(static_cast<size_t>(width) * height);
@@ -147,31 +148,50 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
         edges[1] = StrokeEdges(std::move(contours), transform, paint.stroke_width, paint.cap, paint.join, paint.miter);
     std::vector<std::tuple<double, int, int>> crossings;
     crossings.reserve(edges[0].size() + edges[1].size());
+    const int samples = antialias ? 4 : 1;
     for (int row = 0; row < height; ++row) {
-        const double scan = bounds.top + row + .5;
-        crossings.clear();
-        for (int channel = 0; channel < 2; ++channel) {
-            for (const auto& [a, b] : edges[channel]) {
-                if (scan < std::min(a.y, b.y) || scan >= std::max(a.y, b.y)) continue;
-                const double x = a.x + (b.x - a.x) * (scan - a.y) / (b.y - a.y);
-                crossings.emplace_back(x, a.y < b.y ? 1 : -1, channel);
-            }
-        }
-        std::ranges::sort(crossings);
         auto* result = coverage.data() + static_cast<size_t>(row) * width;
-        std::array<int, 2> winding{};
-        int begin = 0;
-        const auto fill_to = [&](int end) {
-            const bool fill = path.fill & 1 ? winding[0] % 2 != 0 : winding[0] != 0;
-            if ((paint.style != 1 && fill == (path.fill < 2)) || winding[1] != 0)
-                std::fill(result + begin, result + end, 255);
-            begin = end;
-        };
-        for (auto [x, sign, channel] : crossings) {
-            fill_to(static_cast<int>(std::clamp(std::ceil(x - .5) - bounds.left, 0.0, double(width))));
-            winding[channel] += sign;
+        for (int sample = 0; sample < samples; ++sample) {
+            const double scan = bounds.top + row + (sample + .5) / samples;
+            crossings.clear();
+            for (int channel = 0; channel < 2; ++channel) {
+                for (const auto& [a, b] : edges[channel]) {
+                    if (scan < std::min(a.y, b.y) || scan >= std::max(a.y, b.y)) continue;
+                    const double x = a.x + (b.x - a.x) * (scan - a.y) / (b.y - a.y);
+                    crossings.emplace_back(x, a.y < b.y ? 1 : -1, channel);
+                }
+            }
+            std::ranges::sort(crossings);
+            std::array<int, 2> winding{};
+            int begin = 0;
+            const auto fill_to = [&](int end) {
+                const bool fill = path.fill & 1 ? winding[0] % 2 != 0 : winding[0] != 0;
+                if ((paint.style != 1 && fill == (path.fill < 2)) || winding[1] != 0) {
+                    if (!antialias) {
+                        std::fill(result + begin, result + end, 255);
+                    } else {
+                        while (begin < end) {
+                            const int column = begin / samples;
+                            const int next = std::min(end, (column + 1) * samples);
+                            result[column] += next - begin;
+                            begin = next;
+                        }
+                    }
+                }
+                begin = end;
+            };
+            for (auto [x, sign, channel] : crossings) {
+                const auto column = std::ceil((x - bounds.left) * samples - .5);
+                fill_to(static_cast<int>(std::clamp(column, 0.0, double(width) * samples)));
+                winding[channel] += sign;
+            }
+            fill_to(width * samples);
         }
-        fill_to(width);
+        if (antialias) {
+            const int area = samples * samples;
+            for (int column = 0; column < width; ++column)
+                result[column] = (result[column] * 255 + area / 2) / area;
+        }
     }
     const uint64_t mask = paint.mask_filter;
     const float blur = mask ? std::bit_cast<float>(uint32_t(mask)) : 0.f;
@@ -190,23 +210,15 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
     return coverage;
 }
 
-// Use the same path scan conversion for both targets. A recording owns the
-// sampled pixels so later bitmap, shader and paint changes cannot affect it.
 template <class Sample>
-void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
-                          const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {}) {
+void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::span<const uint8_t> coverage,
+                       const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {}) {
     const auto& frame = canvas.data->frame;
     const auto inverse = Inverse(frame.matrix);
-    auto bounds = PathRasterBounds(*canvas.data, path, paint);
-    if (canvas.bitmap) {
-        bounds.right = std::min(bounds.right, canvas.bitmap->width);
-        bounds.bottom = std::min(bounds.bottom, canvas.bitmap->height);
-    }
     const int width = bounds.Width(), height = bounds.Height();
-    if (!inverse || width <= 0 || height <= 0 || (!canvas.bitmap && !canvas.display)) return;
+    if (!inverse || width <= 0 || height <= 0) return;
 
     const auto clips = RasterTransform(frame);
-    const auto coverage = RasterizeCoverage(path, paint, clips, bounds);
     std::vector<jint> pixels(coverage.size());
     bool visible = false;
     for (int row = 0; row < height; ++row) {
@@ -264,16 +276,38 @@ void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
     if (result == WA_SF_OK) result = restored;
 }
 
-void RasterizePath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint,
-                   const GradientData* gradient = nullptr, std::span<const uint8_t> mask = {}) {
+// A recording owns the sampled pixels, including any color filter applied at draw time.
+template <class Sample>
+void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
+                          const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {},
+                          bool antialias = false) {
+    auto bounds = PathRasterBounds(*canvas.data, path, paint);
+    if (canvas.bitmap) {
+        bounds.right = std::min(bounds.right, canvas.bitmap->width);
+        bounds.bottom = std::min(bounds.bottom, canvas.bitmap->height);
+    }
+    if (bounds.Width() <= 0 || bounds.Height() <= 0 || (!canvas.bitmap && !canvas.display)) return;
+    const bool draw_filter_aa = paint.flags & canvas.data->set_paint_flags & PaintData::kAntiAlias;
+    const auto coverage = RasterizeCoverage(path, paint, canvas.data->frame.matrix, bounds,
+                                            antialias || draw_filter_aa);
+    CompositeCoverage(canvas, bounds, coverage, paint, std::forward<Sample>(sample), mask);
+}
+
+auto PaintSampler(const CanvasTarget& canvas, const PaintData& paint, const GradientData* gradient = nullptr) {
     const float alpha = canvas.data->frame.alpha;
     const auto solid = Opacity(FilterColor(paint, paint.color), alpha);
-    RasterizePaintedPath(canvas, path, paint, [&](float x, float y) {
+    return [&paint, gradient, solid, alpha](float x, float y) {
         if (!paint.shader && !gradient) return solid;
         const auto color = gradient ? SampleGradientShader(*gradient, x, y)
                                     : SampleShader(*paint.shader, x, y, paint.color);
         return Opacity(FilterColor(paint, color), alpha * (paint.color >> 24) / 255.f);
-    }, mask);
+    };
+}
+
+void RasterizePath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint,
+                   const GradientData* gradient = nullptr, std::span<const uint8_t> mask = {},
+                   bool antialias = false) {
+    RasterizePaintedPath(canvas, path, paint, PaintSampler(canvas, paint, gradient), mask, antialias);
 }
 
 void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_rect_t src, wa_rect_t dst,
@@ -316,7 +350,7 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
             if (!(sx >= 0 && sx < source.width && sy >= 0 && sy < source.height)) continue;
             const auto coverage = ClipOpacity(frame, clips, device_x, device_y);
             if (coverage == 0) continue;
-            const auto color = SampleBitmap(source, 0, 0, paint.flags & 2, sx, sy, paint.color);
+            const auto color = SampleBitmap(source, 0, 0, paint.flags & PaintData::kFilterBitmap, sx, sy, paint.color);
             auto& out = target.pixels[static_cast<size_t>(y) * target.width + x];
             out = target.PutColor(BlendWithCoverage(Opacity(FilterColor(paint, color), opacity), out,
                                                     paint.blend, coverage));

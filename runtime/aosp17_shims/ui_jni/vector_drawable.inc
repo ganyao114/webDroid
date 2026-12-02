@@ -443,10 +443,11 @@ void RasterizeVector(JNIEnv* env, const CanvasTarget& destination, VectorTree& t
     const auto size = [aa](float extent) {
         return static_cast<jint>(std::clamp(std::ceil(extent * aa), 1.f, 2048.f));
     };
+    const auto blend_filter = std::max<jlong>(filter, 0);
     const jint width = size((bounds.r - bounds.l) * std::hypot(matrix[0], matrix[3]));
     const jint height = size((bounds.b - bounds.t) * std::hypot(matrix[1], matrix[4]));
     if (!tree.allow_caching || !reuse || cache.width != width || cache.height != height ||
-        tree.cached_filter != filter || tree.cache_generation != tree.root->revision) {
+        tree.cached_filter != blend_filter || tree.cache_generation != tree.root->revision) {
         cache.width = width;
         cache.height = height;
         cache.pixels.assign(size_t(width) * height, 0);
@@ -457,22 +458,25 @@ void RasterizeVector(JNIEnv* env, const CanvasTarget& destination, VectorTree& t
         data.frame.matrix = Scaling(width / tree.width, height / tree.height);
         RasterVectorGroup(CanvasTarget{&state, &data, &cache}, *tree.root);
         if (env->ExceptionCheck()) return;
-        if (filter) {
+        if (blend_filter) {
             PaintData paint;
-            paint.color_filter = filter;
+            paint.color_filter = blend_filter;
             for (auto& pixel : cache.pixels) pixel = FilterColor(paint, pixel);
         }
         cache.Changed();
-        tree.cached_filter = filter;
+        tree.cached_filter = blend_filter;
         tree.cache_generation = tree.root->revision;
     }
     VectorCanvasScope scope(destination);
     if (mirrored) ConcatCanvas(destination, {-1, 0, bounds.l + bounds.r, 0, 1, 0, 0, 0, 1});
     PaintData paint;
     paint.color = Opacity(0xffffffffu, tree.alpha);
-    paint.flags = tree.antialias ? 2 : 0;
+    paint.flags = tree.antialias ? PaintData::kFilterBitmap : 0;
+    paint.color_matrix = FindColorMatrix(state, filter);
+    if (paint.color_matrix) paint.color_filter = filter;
+    const CanvasPaint filtered(destination, &paint);
     PaintBitmap(destination, cache, std::numeric_limits<jlong>::min() + id,
-                {0, 0, float(width), float(height)}, bounds, paint);
+                {0, 0, float(width), float(height)}, bounds, *filtered);
 }
 
 jint DrawVector(JNIEnv* env, jclass, jlong id, jlong canvas_id, jlong filter, jobject rect,

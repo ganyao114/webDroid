@@ -20,6 +20,7 @@ const fontPorts = new Set();
 export let fontRevision = 0;
 let nextFontFace = families.length;
 let fontMeasure;
+let textMaskContext;
 
 // A browser FontFace takes one SFNT face. TTC table records use offsets
 // relative to the collection, so copy the selected directory and its tables.
@@ -122,6 +123,7 @@ globalThis.waSurfaceFonts = {
     fontMeasure.font = canvasFont(size, weight, id);
     return fontMeasure.measureText(text);
   },
+  rasterize: rasterizeTextMask,
 };
 
 export async function loadAospRoboto(document) {
@@ -145,13 +147,67 @@ export function canvas2D(width, height) {
   return Object.assign(document.createElement('canvas'), { width, height });
 }
 
-export function canvasFont(px, weight, face) {
+export function canvasFont(px, weight, face, italic = false) {
   if (face >= families.length) {
     const embedded = embeddedFonts.get(face);
     if (embedded?.font.status === 'loaded')
-      return `${embedded.style} ${weight || 400} ${px}px "${embedded.name}", ${sansSerif}`;
+      return `${italic ? 'italic' : embedded.style} ${weight || 400} ${px}px "${embedded.name}", ${sansSerif}`;
   }
-  return `${weight || 400} ${px}px ${families[face] ?? families[0]}`;
+  return `${italic ? 'italic ' : ''}${weight || 400} ${px}px ${families[face] ?? families[0]}`;
+}
+
+// Return a device-space glyph mask for synchronous Canvas(Bitmap) draws. JNI
+// applies paint color, clipping and blending after reading the coverage.
+function rasterizeTextMask(text, options) {
+  const { size, weight, face, align, italic, rtl, style, stroke, letterSpacing, wordSpacing, matrix, clip } = options;
+  if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') return undefined;
+  const [a, c, tx, b, d, ty] = matrix;
+  if (!matrix.every(Number.isFinite) || a * d === b * c) return {};
+  try {
+    textMaskContext ??= canvas2D(1, 1).getContext('2d', { willReadFrequently: true });
+    const ctx = textMaskContext;
+    if (!ctx) return undefined;
+    const lineWidth = stroke > 0 ? stroke : 1 / Math.max(Math.hypot(a, b), Math.hypot(c, d));
+    const configure = () => {
+      ctx.font = canvasFont(size, weight, face, italic);
+      ctx.textAlign = ['left', 'center', 'right'][align] ?? 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.direction = rtl ? 'rtl' : 'ltr';
+      ctx.letterSpacing = `${letterSpacing}px`;
+      ctx.wordSpacing = `${wordSpacing}px`;
+      ctx.lineWidth = lineWidth;
+      ctx.miterLimit = 4;
+    };
+    configure();
+    const metrics = ctx.measureText(text);
+    const pad = style ? 2 * lineWidth : 0;
+    const l = -metrics.actualBoundingBoxLeft - pad, r = metrics.actualBoundingBoxRight + pad;
+    const t = -metrics.actualBoundingBoxAscent - pad, bot = metrics.actualBoundingBoxDescent + pad;
+    const points = [[l, t], [l, bot], [r, t], [r, bot]];
+    const xs = points.map(([x, y]) => a * x + c * y + tx);
+    const ys = points.map(([x, y]) => b * x + d * y + ty);
+    const left = Math.floor(Math.max(clip[0], Math.min(...xs) - 1));
+    const top = Math.floor(Math.max(clip[1], Math.min(...ys) - 1));
+    const right = Math.ceil(Math.min(clip[2], Math.max(...xs) + 1));
+    const bottom = Math.ceil(Math.min(clip[3], Math.max(...ys) + 1));
+    const width = right - left, height = bottom - top;
+    if (!(width > 0 && height > 0)) return {};
+    if (width > 4096 || height > 4096) return undefined;
+    if (ctx.canvas.width !== width || ctx.canvas.height !== height) {
+      ctx.canvas.width = width;
+      ctx.canvas.height = height;
+      configure();
+    } else {
+      ctx.resetTransform();
+      ctx.clearRect(0, 0, width, height);
+    }
+    ctx.setTransform(a, b, c, d, tx - left, ty - top);
+    if (style !== 1) ctx.fillText(text, 0, 0);
+    if (style !== 0) ctx.strokeText(text, 0, 0);
+    return { bounds: [left, top, right, bottom], data: ctx.getImageData(0, 0, width, height).data };
+  } catch {
+    return undefined;
+  }
 }
 
 function hashRange(bytes, start, end, a, b, c, d, e, type) {
