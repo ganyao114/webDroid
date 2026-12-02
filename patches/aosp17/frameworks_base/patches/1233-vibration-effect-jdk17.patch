@@ -1,0 +1,19 @@
+--- a/frameworks/base/core/java/android/os/VibrationEffect.java
++++ b/frameworks/base/core/java/android/os/VibrationEffect.java
+@@ -1732 +1732 @@
+-                PwleSegment firstSegment = mSegments.getFirst();
++                PwleSegment firstSegment = mSegments.get(0);
+@@ -1891 +1891 @@
+-                BasicPwleSegment firstSegment = mSegments.getFirst();
++                BasicPwleSegment firstSegment = mSegments.get(0);
+@@ -1961 +1961 @@
+-            if (mSegments.getLast().getEndIntensity() != 0) {
++            if (mSegments.get(mSegments.size() - 1).getEndIntensity() != 0) {
+--- a/frameworks/base/core/java/android/os/VibratorInfo.java
++++ b/frameworks/base/core/java/android/os/VibratorInfo.java
+@@ -26 +26 @@
+-import android.util.Slog;
++import android.util.Log;
+@@ -600 +600 @@
+-                Slog.e(TAG, "Invalid frequency profile received from HAL."
++                Log.e(TAG, "Invalid frequency profile received from HAL."

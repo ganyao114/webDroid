@@ -1,0 +1,312 @@
+--- a/frameworks/base/core/java/android/app/ActivityOptions.java
++++ b/frameworks/base/core/java/android/app/ActivityOptions.java
+@@ -28 +27,0 @@
+-import static android.window.DisplayAreaOrganizer.FEATURE_UNDEFINED;
+@@ -38,2 +36,0 @@
+-import android.app.ExitTransitionCoordinator.ActivityExitTransitionCallbacks;
+-import android.app.ExitTransitionCoordinator.ExitTransitionCallbacks;
+@@ -59 +55,0 @@
+-import android.transition.TransitionManager;
+@@ -61,2 +57 @@
+-import android.util.Slog;
+-import android.view.RemoteAnimationAdapter;
++import android.util.Log;
+@@ -66 +60,0 @@
+-import android.window.RemoteTransition;
+@@ -68 +61,0 @@
+-import android.window.WindowContainerToken;
+@@ -308 +300,0 @@
+-     * @see #setLaunchTaskDisplayArea(WindowContainerToken)
+@@ -324 +315,0 @@
+-     * @see #setLaunchRootTask(WindowContainerToken)
+@@ -551 +542 @@
+-    private WindowContainerToken mLaunchTaskDisplayArea;
++    private static final int FEATURE_UNDEFINED = -1;
+@@ -553 +543,0 @@
+-    private WindowContainerToken mLaunchRootTask;
+@@ -576 +565,0 @@
+-    private RemoteAnimationAdapter mRemoteAnimationAdapter;
+@@ -578 +566,0 @@
+-    private RemoteTransition mRemoteTransition;
+@@ -581,2 +569 @@
+-    @SplashScreen.SplashScreenStyle
+-    private int mSplashScreenStyle = SplashScreen.SPLASH_SCREEN_STYLE_UNDEFINED;
++    private int mSplashScreenStyle = -1;
+@@ -1027,0 +1015,3 @@
++        if (activity.getWindow().hasFeature(Window.FEATURE_ACTIVITY_TRANSITIONS)) {
++            throw new UnsupportedOperationException("Cross-activity scene transitions are unavailable");
++        }
+@@ -1029,134 +1019 @@
+-        ExitTransitionCoordinator exit = makeSceneTransitionAnimation(
+-                new ActivityExitTransitionCallbacks(activity), activity.mExitTransitionListener,
+-                activity.getWindow(), opts, sharedElements);
+-        final SceneTransitionInfo info = opts.getSceneTransitionInfo();
+-        if (info != null) {
+-            info.setExitCoordinatorKey(
+-                    activity.mActivityTransitionState.addExitTransitionCoordinator(exit));
+-        }
+-        return opts;
+-    }
+-
+-    /**
+-     * Call this immediately prior to startActivity to begin a shared element transition
+-     * from a non-Activity. The window must support Window.FEATURE_ACTIVITY_TRANSITIONS.
+-     * The exit transition will start immediately and the shared element transition will
+-     * start once the launched Activity's shared element is ready.
+-     * <p>
+-     * When all transitions have completed and the shared element has been transfered,
+-     * the window's decor View will have its visibility set to View.GONE.
+-     *
+-     * @hide
+-     */
+-    @SafeVarargs
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = Window.class)
+-    public static Pair<ActivityOptions, ExitTransitionCoordinator> startSharedElementAnimation(
+-            Window window, ExitTransitionCallbacks exitCallbacks, SharedElementCallback callback,
+-            Pair<View, String>... sharedElements) {
+-        ActivityOptions opts = new ActivityOptions();
+-        ExitTransitionCoordinator exit = makeSceneTransitionAnimation(
+-                exitCallbacks, callback, window, opts, sharedElements);
+-        final SceneTransitionInfo info = opts.getSceneTransitionInfo();
+-        if (info != null) {
+-            info.setExitCoordinatorKey(-1);
+-        }
+-        return Pair.create(opts, exit);
+-    }
+-
+-    /**
+-     * This method should be called when the {@link #startSharedElementAnimation(Window,
+-     * ExitTransitionCallbacks, SharedElementCallback, Pair[])}
+-     * animation must be stopped and the Views reset. This can happen if there was an error
+-     * from startActivity or a springboard activity and the animation should stop and reset.
+-     *
+-     * @hide
+-     */
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = Window.class)
+-    public static void stopSharedElementAnimation(Window window) {
+-        final View decorView = window.getDecorView();
+-        if (decorView == null) {
+-            return;
+-        }
+-        final ExitTransitionCoordinator exit = (ExitTransitionCoordinator)
+-                decorView.getTag(com.android.internal.R.id.cross_task_transition);
+-        if (exit != null) {
+-            exit.cancelPendingTransitions();
+-            decorView.setTagInternal(com.android.internal.R.id.cross_task_transition, null);
+-            TransitionManager.endTransitions((ViewGroup) decorView);
+-            exit.resetViews();
+-            exit.clearState();
+-            decorView.setVisibility(View.VISIBLE);
+-        }
+-    }
+-
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = Window.class)
+-    static ExitTransitionCoordinator makeSceneTransitionAnimation(
+-            ExitTransitionCallbacks exitCallbacks, SharedElementCallback callback, Window window,
+-            ActivityOptions opts, Pair<View, String>[] sharedElements) {
+-        if (!window.hasFeature(Window.FEATURE_ACTIVITY_TRANSITIONS)) {
+-            opts.mAnimationType = ANIM_DEFAULT;
+-            return null;
+-        }
+-        opts.mAnimationType = ANIM_SCENE_TRANSITION;
+-
+-        ArrayList<String> names = new ArrayList<String>();
+-        ArrayList<View> views = new ArrayList<View>();
+-
+-        if (sharedElements != null) {
+-            for (int i = 0; i < sharedElements.length; i++) {
+-                Pair<View, String> sharedElement = sharedElements[i];
+-                String sharedElementName = sharedElement.second;
+-                if (sharedElementName == null) {
+-                    throw new IllegalArgumentException("Shared element name must not be null");
+-                }
+-                names.add(sharedElementName);
+-                View view = sharedElement.first;
+-                if (view == null) {
+-                    throw new IllegalArgumentException("Shared element must not be null");
+-                }
+-                views.add(sharedElement.first);
+-            }
+-        }
+-
+-        ExitTransitionCoordinator exit = new ExitTransitionCoordinator(exitCallbacks, window,
+-                callback, names, names, views, false);
+-        final SceneTransitionInfo info = new SceneTransitionInfo();
+-        info.setResultReceiver(exit);
+-        info.setSharedElementNames(names);
+-        info.setReturning(false);
+-        opts.setSceneTransitionInfo(info);
+-        return exit;
+-    }
+-
+-    /**
+-     * Needed for virtual devices because they can be slow enough that the 1 second timeout
+-     * triggers when it doesn't on normal devices.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    public static void setExitTransitionTimeout(long timeoutMillis) {
+-        ExitTransitionCoordinator.sMaxWaitMillis = timeoutMillis;
+-    }
+-
+-    /** @hide */
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = Activity.class)
+-    static ActivityOptions makeSceneTransitionAnimation(Activity activity,
+-            ExitTransitionCoordinator exitCoordinator, ArrayList<String> sharedElementNames,
+-            int resultCode, Intent resultData) {
+-        ActivityOptions opts = new ActivityOptions();
+-        opts.mAnimationType = ANIM_SCENE_TRANSITION;
+-        final SceneTransitionInfo info = new SceneTransitionInfo();
+-        info.setSharedElementNames(sharedElementNames);
+-        info.setResultReceiver(exitCoordinator);
+-        info.setReturning(true);
+-        info.setResultCode(resultCode);
+-        info.setResultData(resultData);
+-        if (activity == null) {
+-            info.setExitCoordinatorKey(-1);
+-        } else {
+-            info.setExitCoordinatorKey(
+-                    activity.mActivityTransitionState.addExitTransitionCoordinator(
+-                            exitCoordinator));
+-        }
+-        opts.setSceneTransitionInfo(info);
++        opts.mAnimationType = ANIM_DEFAULT;
+@@ -1195,45 +1051,0 @@
+-        return opts;
+-    }
+-
+-    /**
+-     * Create an {@link ActivityOptions} instance that lets the application control the entire
+-     * animation using a {@link RemoteAnimationAdapter}.
+-     * @hide
+-     */
+-    @RequiresPermission(CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS)
+-    @UnsupportedAppUsage
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = RemoteAnimationAdapter.class)
+-    public static ActivityOptions makeRemoteAnimation(
+-            RemoteAnimationAdapter remoteAnimationAdapter) {
+-        final ActivityOptions opts = new ActivityOptions();
+-        opts.mRemoteAnimationAdapter = remoteAnimationAdapter;
+-        opts.mAnimationType = ANIM_REMOTE_ANIMATION;
+-        return opts;
+-    }
+-
+-    /**
+-     * Create an {@link ActivityOptions} instance that lets the application control the entire
+-     * animation using a {@link RemoteAnimationAdapter}.
+-     * @hide
+-     */
+-    @RequiresPermission(CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS)
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = RemoteAnimationAdapter.class)
+-    public static ActivityOptions makeRemoteAnimation(RemoteAnimationAdapter remoteAnimationAdapter,
+-            RemoteTransition remoteTransition) {
+-        final ActivityOptions opts = new ActivityOptions();
+-        opts.mRemoteAnimationAdapter = remoteAnimationAdapter;
+-        opts.mAnimationType = ANIM_REMOTE_ANIMATION;
+-        opts.mRemoteTransition = remoteTransition;
+-        return opts;
+-    }
+-
+-    /**
+-     * Create an {@link ActivityOptions} instance that lets the application control the entire
+-     * transition using a {@link RemoteTransition}.
+-     * @hide
+-     */
+-    @RequiresPermission(CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS)
+-    @android.ravenwood.annotation.RavenwoodThrow(blockedBy = RemoteAnimationAdapter.class)
+-    public static ActivityOptions makeRemoteTransition(RemoteTransition remoteTransition) {
+-        final ActivityOptions opts = new ActivityOptions();
+-        opts.mRemoteTransition = remoteTransition;
+@@ -1279 +1091 @@
+-            Slog.w(TAG, e);
++            Log.w(TAG, e);
+@@ -1328 +1139,0 @@
+-        mLaunchTaskDisplayArea = opts.getParcelable(KEY_LAUNCH_TASK_DISPLAY_AREA_TOKEN, android.window.WindowContainerToken.class);
+@@ -1331 +1141,0 @@
+-        mLaunchRootTask = opts.getParcelable(KEY_LAUNCH_ROOT_TASK_TOKEN, android.window.WindowContainerToken.class);
+@@ -1358 +1167,0 @@
+-        mRemoteAnimationAdapter = opts.getParcelable(KEY_REMOTE_ANIMATION_ADAPTER, android.view.RemoteAnimationAdapter.class);
+@@ -1360 +1168,0 @@
+-        mRemoteTransition = opts.getParcelable(KEY_REMOTE_TRANSITION, android.window.RemoteTransition.class);
+@@ -1510,21 +1317,0 @@
+-    public RemoteAnimationAdapter getRemoteAnimationAdapter() {
+-        return mRemoteAnimationAdapter;
+-    }
+-
+-    /** @hide */
+-    public void setRemoteAnimationAdapter(RemoteAnimationAdapter remoteAnimationAdapter) {
+-        mRemoteAnimationAdapter = remoteAnimationAdapter;
+-    }
+-
+-    /** @hide */
+-    public RemoteTransition getRemoteTransition() {
+-        return mRemoteTransition;
+-    }
+-
+-    /** @hide */
+-    public ActivityOptions setRemoteTransition(@Nullable RemoteTransition remoteTransition) {
+-        mRemoteTransition = remoteTransition;
+-        return this;
+-    }
+-
+-    /** @hide */
+@@ -1545 +1331,0 @@
+-                || options.getLaunchTaskDisplayArea() != null
+@@ -1547 +1332,0 @@
+-                || options.getLaunchRootTask() != null
+@@ -1589 +1374 @@
+-    public @SplashScreen.SplashScreenStyle int getSplashScreenStyle() {
++    public int getSplashScreenStyle() {
+@@ -1600 +1385 @@
+-    public ActivityOptions setSplashScreenStyle(@SplashScreen.SplashScreenStyle int style) {
++    public ActivityOptions setSplashScreenStyle(int style) {
+@@ -1715,12 +1499,0 @@
+-    public WindowContainerToken getLaunchTaskDisplayArea() {
+-        return mLaunchTaskDisplayArea;
+-    }
+-
+-    /** @hide */
+-    public ActivityOptions setLaunchTaskDisplayArea(
+-            WindowContainerToken windowContainerToken) {
+-        mLaunchTaskDisplayArea = windowContainerToken;
+-        return this;
+-    }
+-
+-    /** @hide */
+@@ -1741,11 +1513,0 @@
+-    }
+-
+-    /** @hide */
+-    public WindowContainerToken getLaunchRootTask() {
+-        return mLaunchRootTask;
+-    }
+-
+-    /** @hide */
+-    public ActivityOptions setLaunchRootTask(WindowContainerToken windowContainerToken) {
+-        mLaunchRootTask = windowContainerToken;
+-        return this;
+@@ -1920 +1682 @@
+-    public void setPendingIntentLaunchFlags(@android.content.Intent.Flags int flags) {
++    public void setPendingIntentLaunchFlags(int flags) {
+@@ -2405 +2166,0 @@
+-        mRemoteAnimationAdapter = otherOptions.mRemoteAnimationAdapter;
+@@ -2464 +2225 @@
+-                        Slog.w(TAG, "Failed to copy thumbnail");
++                        Log.w(TAG, "Failed to copy thumbnail");
+@@ -2492,3 +2252,0 @@
+-        if (mLaunchTaskDisplayArea != null) {
+-            b.putParcelable(KEY_LAUNCH_TASK_DISPLAY_AREA_TOKEN, mLaunchTaskDisplayArea);
+-        }
+@@ -2497,3 +2254,0 @@
+-        }
+-        if (mLaunchRootTask != null) {
+-            b.putParcelable(KEY_LAUNCH_ROOT_TASK_TOKEN, mLaunchRootTask);
+@@ -2560,3 +2314,0 @@
+-        if (mRemoteAnimationAdapter != null) {
+-            b.putParcelable(KEY_REMOTE_ANIMATION_ADAPTER, mRemoteAnimationAdapter);
+-        }
+@@ -2565,3 +2316,0 @@
+-        }
+-        if (mRemoteTransition != null) {
+-            b.putParcelable(KEY_REMOTE_TRANSITION, mRemoteTransition);

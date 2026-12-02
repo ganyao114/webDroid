@@ -235,6 +235,28 @@ def missing_runtime_classes(args, names):
     return set(result.stdout.splitlines())
 
 
+def sdk_classes(path):
+    with ZipFile(path) as jar:
+        return {"L" + name.removesuffix(".class") + ";" for name in jar.namelist()
+                if name.endswith(".class")}
+
+
+def print_coverage(uncovered, sdk):
+    type_ids = set()
+    layouts = set()
+    for names, sites in uncovered:
+        sources = {source for source, _ in sites}
+        if "type_ids" in sources and not names[0].startswith("Ldalvik/annotation/"):
+            type_ids.add(names[0])
+        if sdk is not None and "layout" in sources:
+            layouts.update(name for name in names if name.startswith("Landroid/") and name in sdk)
+    print(f"Missing APK type_ids (excluding dalvik annotations): {len(type_ids)}")
+    if sdk is not None:
+        print(f"Missing public SDK type_ids: {len(type_ids & sdk)}")
+        print(f"Missing standard Android layout classes: {len(layouts)}"
+              + (f" ({', '.join(sorted(layouts))})" if layouts else ""))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path, nargs="+")
@@ -242,7 +264,10 @@ def main():
     parser.add_argument("--host-probe", type=Path, required=True, help="Host test_aosp17_ui_framework executable")
     parser.add_argument("--framework", type=Path, required=True, help="Upstream framework DEX archive")
     parser.add_argument("--fallback", type=Path, required=True, help="Fallback framework DEX")
+    parser.add_argument("--android-jar", type=Path, help="SDK API JAR for public types and layout classes")
+    parser.add_argument("--summary", action="store_true", help="omit individual unresolved reference sites")
     args = parser.parse_args()
+    sdk = sdk_classes(args.android_jar) if args.android_jar else None
 
     framework_refs = defaultdict(set)
     for path in (args.framework, args.fallback):
@@ -258,6 +283,10 @@ def main():
         uncovered = [(names, sites) for names, sites in refs.items() if all(name in missing for name in names)]
         print(f"{apk.name}\t{len(definitions)} APK DEX classes\t{layouts} layouts"
               f"\t{len(uncovered)} unresolved class names and inflater candidates")
+        if args.summary or sdk is not None:
+            print_coverage(uncovered, sdk)
+        if args.summary:
+            continue
         print("class (or inflater candidates)\tsource\tcount\texample")
         for names, sites in sorted(uncovered, key=lambda row: (-len(row[1]), row[0])):
             by_source = defaultdict(list)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the source-selected Android 17 framework and service DEX files."""
+"""Build the upstream Android 17 framework and service DEX files."""
 
 import argparse
 import base64
@@ -21,9 +21,10 @@ sys.dont_write_bytecode = True
 from build_pm_dex import dex_profile, run, sdk_declarations, write_depfile, write_jar
 
 
-REPO = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 PROFILE = REPO / "patches/aosp17/frameworks_base"
-COMPATIBILITY = Path(__file__).with_name("framework_build")
+COMPATIBILITY = HERE / "framework_build"
 JAVA_BASE = Path("libcore/ojluni/src/main/java")
 LIBCORE_LUNI = Path("libcore/luni/src/main/java")
 LIBCORE_JSON = Path("libcore/json/src/main/java")
@@ -32,9 +33,12 @@ LIBCORE_XML = Path("libcore/xml/src/main/java")
 JAVA_BASE_ADAPTERS = {
     Path("java/util/Collections.java"): Path("java/util/EmbeddedSynchronizedCollections.java"),
 }
+THREAD_SOURCE = (JAVA_BASE / "java/lang/Thread.java").as_posix()
 SPARSE_LIBCORE_ROOTS = (JAVA_BASE, LIBCORE_LUNI, LIBCORE_JSON, LIBCORE_DALVIK, LIBCORE_XML)
-SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/media/java",
-                          "frameworks/base/location/java")
+SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/graphics/java",
+                          "frameworks/base/media/java", "frameworks/base/location/java",
+                          "frameworks/base/opengl/java", "frameworks/base/libs/hwui/apex/java",
+                          "frameworks/base/mime/java")
 CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
 WIFI_PROJECT = "packages/modules/Wifi"
 WIFI_REVISION = "67beff9acf0e91046d2a9a36a68cb06ef263d1f1"  # android-17.0.0_r1
@@ -73,6 +77,9 @@ SERVICES_DEX = "aosp17_upstream_services.dex"
 SERVICES_JAR = "aosp17_upstream_services_classes.jar"
 FRAMEWORK_RES = "framework-res-upstream.apk"
 PROVENANCE = "framework_provenance.json"
+VIBRATOR_AIDL = "vibrator/aidl/android/hardware/vibrator/IVibrator.aidl"
+VIBRATOR_AIDL_SHA256 = "93ac3a7d5a67b29d7c38ff03845648bec95a8f470f83d302b129fd81f078326f"
+DEBIAN_MIME_TYPES_SHA256 = "2e4805b0a9a4ce58fa18f6758d1b74cb51866550a9d2df33b8e09048d6a05e8c"
 ARTIFACTS = (FRAMEWORK_DEX, FRAMEWORK_ARCHIVE, FRAMEWORK_JAR, SERVICES_DEX, FRAMEWORK_RES, PROVENANCE)
 HUNK = re.compile(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?\n")
 RESOURCE_FLAG = re.compile(rb'\bandroid:featureFlag\s*=\s*"!?([\w.]+)"')
@@ -211,28 +218,64 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def upstream_git(repo, *args, **options):
+    # Prevent partial clones from fetching objects into the read-only tree.
+    return subprocess.run(("git", "--no-optional-locks", "-C", repo, *args),
+                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                          capture_output=True, **options)
+
+
+def track_git_head(repo, inputs):
+    git_entry = repo / ".git"
+    loose_head = git_entry / "HEAD"
+    if loose_head in inputs or git_entry in inputs:
+        return
+    if git_entry.is_file():
+        inputs.add(git_entry)
+    if loose_head.is_file():
+        inputs.add(loose_head)
+    ref = upstream_git(repo, "symbolic-ref", "--quiet", "HEAD", text=True).stdout.strip()
+    paths = ["HEAD", "packed-refs", ref] if ref else ["HEAD"]
+    result = upstream_git(repo, "rev-parse", "--path-format=absolute",
+                          *(arg for path in paths for arg in ("--git-path", path)),
+                          text=True, check=True)
+    for name in result.stdout.splitlines():
+        path = Path(name)
+        # In a packed checkout the loose reference can appear on the next commit.
+        inputs.add(next(p for p in (path, *path.parents) if p.exists()))
+
+
+def track_source_directory(directory, inputs):
+    # A directory timestamp catches newly checked out sources, including when a
+    # sparse subtree first appears under an existing ancestor.
+    inputs.add(next(p for p in (directory, *directory.parents) if p.is_dir()))
+
+
 def read_sparse_source(args, name, inputs, project, source_root):
     """Read the checkout's exact Git blob without modifying the sparse checkout."""
     repo = args.aosp_root / project
-    git = ("git", "--no-optional-locks", "-C", repo)
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
-    head = subprocess.check_output(
-        [*git, "rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
-        env=env, text=True).strip()
-    inputs.add(Path(head))
+    track_git_head(repo, inputs)
     tree_path = Path(name).relative_to(project).as_posix()
-    blob = subprocess.check_output([*git, "rev-parse", "--verify", f"HEAD:{tree_path}"],
-                                   env=env).strip()
-    local = subprocess.run([*git, "cat-file", "blob", blob.decode("ascii")],
-                           env=env, capture_output=True, check=False)
-    if local.returncode == 0:
-        return local.stdout
+    commit, blob = upstream_git(repo, "rev-parse", "HEAD", f"HEAD:{tree_path}",
+                                text=True, check=True).stdout.splitlines()
+    track_source_directory((args.aosp_root / name).parent, inputs)
     # Only use the SDK source bundle when Git confirms that every byte matches
     # the selected upstream blob.
     def matches(data):
-        return subprocess.check_output(
-            [*git, "hash-object", "--stdin"], input=data, env=env).strip() == blob
+        algorithm = "sha1" if len(blob) == 40 else "sha256"
+        checksum = hashlib.new(algorithm, f"blob {len(data)}\0".encode("ascii"))
+        checksum.update(data)
+        return checksum.hexdigest() == blob
 
+    cache = args.out_dir / ".upstream-sources" / blob
+    if cache.is_file():
+        data = cache.read_bytes()
+        if matches(data):
+            inputs.add(cache)
+            return data
+    local = upstream_git(repo, "cat-file", "blob", blob)
+    if local.returncode == 0:
+        return local.stdout
     mirror = args.sdk_sources / Path(name).relative_to(source_root)
     if mirror.is_file():
         data = mirror.read_bytes()
@@ -247,9 +290,8 @@ def read_sparse_source(args, name, inputs, project, source_root):
             if matches(staged[name]):
                 return staged[name]
 
-    commit = subprocess.check_output([*git, "rev-parse", "HEAD"], env=env, text=True).strip()
     url = f"https://android.googlesource.com/platform/{project}/+/{commit}/{tree_path}?format=TEXT"
-    return cached_upstream_source(args, inputs, url, blob.decode("ascii"), matches)
+    return cached_upstream_source(args, inputs, url, blob, matches)
 
 
 def cached_upstream_source(args, inputs, url, cache_key, matches):
@@ -271,9 +313,22 @@ def cached_upstream_source(args, inputs, url, cache_key, matches):
     return data
 
 
+def read_release_source(args, inputs, project, name, expected):
+    path = args.aosp_root / project / name
+    track_source_directory(path.parent, inputs)
+    if path.is_file():
+        inputs.add(path)
+        data = path.read_bytes()
+        if digest(data) != expected:
+            raise ValueError(f"{path}: does not match the Android 17 release source")
+        return data
+    url = f"https://android.googlesource.com/platform/{project}/+/refs/tags/android-17.0.0_r1/{name}?format=TEXT"
+    return cached_upstream_source(args, inputs, url, expected, lambda data: digest(data) == expected)
+
+
 def read_upstream_java(args, name, inputs):
     path = args.aosp_root / name
-    if name.startswith(f"{WIFI_PROJECT}/framework/java/android/net/wifi/"):
+    if name.startswith(f"{WIFI_PROJECT}/framework/java/android/net/wifi/") and path.name in WIFI_SOURCES:
         expected = WIFI_SOURCES[path.name]
 
         def matches(data):
@@ -296,6 +351,35 @@ def read_upstream_java(args, name, inputs):
     return path.read_bytes()
 
 
+def directory_sources(aosp_root, directory, recursive, inputs):
+    root = aosp_root / directory
+    track_source_directory(root, inputs)
+    files = set()
+    for path, _, names in os.walk(root):
+        folder = Path(path)
+        inputs.add(folder)
+        files.update((folder / name).relative_to(aosp_root).as_posix()
+                     for name in names if name.endswith(".java"))
+        if not recursive:
+            break
+
+    # Some of the AOSP checkout is sparse. Enumerating the pinned Git tree
+    # makes a package selection independent of which sources were checked out.
+    for project, roots in SPARSE_SOURCE_ROOTS.items():
+        repo = aosp_root / project
+        if not (repo / ".git").exists() or not any(directory.is_relative_to(p) for p in roots):
+            continue
+        track_git_head(repo, inputs)
+        relative = directory.relative_to(project)
+        options = ("-r",) if recursive else ()
+        result = upstream_git(repo, "ls-tree", *options, "--name-only", "-z", "HEAD",
+                              "--", relative.as_posix() + "/", check=True)
+        files.update(f"{project}/{name}" for name in os.fsdecode(result.stdout).split("\0")
+                     if name.endswith(".java"))
+        break
+    return sorted(files)
+
+
 def profile_sources(aosp_root, inputs, manifest=PROFILE / "sources.txt"):
     groups = defaultdict(list)
     directories = defaultdict(list)
@@ -316,9 +400,9 @@ def profile_sources(aosp_root, inputs, manifest=PROFILE / "sources.txt"):
             raise ValueError(f"{manifest}:{number}: invalid source path {name!r}")
         if not directive and not name.startswith("@"):
             groups[group].append(name)
-        elif group in ("framework", "java-xml", "services") and directive == "@dir":
-            directories[group].append(path)
-        elif group in ("framework", "java-xml", "services") and directive == "@exclude":
+        elif group in PROGRAM_GROUPS and directive in ("@dir", "@package"):
+            directories[group].append((path, directive == "@dir"))
+        elif group in PROGRAM_GROUPS and directive == "@exclude":
             if name in exclusions[group]:
                 raise ValueError(f"{manifest}:{number}: repeated source exclusion {name}")
             exclusions[group].add(name)
@@ -327,18 +411,15 @@ def profile_sources(aosp_root, inputs, manifest=PROFILE / "sources.txt"):
     seen = set()
     for group in sorted(groups.keys() | directories.keys() | exclusions.keys()):
         expanded = []
-        for directory in directories[group]:
-            root = aosp_root / directory
-            java_files = sorted(root.rglob("*.java"))
+        for directory, recursive in directories[group]:
+            java_files = directory_sources(aosp_root, directory, recursive, inputs)
             if not java_files:
                 raise ValueError(f"{manifest}: no Java files under {directory}")
-            inputs.add(root)
-            inputs.update(path for path in root.rglob("*") if path.is_dir())
-            expanded.extend(path.relative_to(aosp_root).as_posix() for path in java_files)
+            expanded.extend(java_files)
         missing = exclusions[group].difference(expanded)
         if missing:
             raise ValueError(f"{manifest}: exclusions outside selected directories: {sorted(missing)}")
-        groups[group].extend(name for name in expanded if name not in exclusions[group])
+        groups[group].extend(name for name in sorted(expanded) if name not in exclusions[group])
         for name in groups[group]:
             if name in seen:
                 raise ValueError(f"{manifest}: duplicate source {name}")
@@ -547,15 +628,24 @@ def resource_flag_declarations(symbols, destination, program_sources):
                      "kind": "compile_only", "sha256": digest(file.read_bytes())}
 
 
-def javac(args, files, classes, classpath, *options, sourcepath=(), debug_info="source,lines"):
+def javac(args, files, classes, classpath, *options, sourcepath=(), debug_info="source,lines", release=17):
     classes.mkdir()
     if files:
         sources = classes.with_suffix(".sources")
         sources.write_text("".join(json.dumps(str(file), ensure_ascii=False) + "\n"
                                    for file in sorted(files)), encoding="utf-8")
-        run(args.javac, "--release", "17", *options, "-encoding", "UTF-8", "-proc:none", "-implicit:none",
+        run(args.javac, "--release", str(release), *options, "-encoding", "UTF-8", "-proc:none", "-implicit:none",
             f"-g:{debug_info}", "-XDstringConcat=inline", "-sourcepath", os.pathsep.join(map(str, sourcepath)),
             "-classpath", os.pathsep.join(map(str, classpath)), "-d", classes, "@" + str(sources))
+
+
+def thread_state_source(upstream):
+    # Keep Thread in the VM boot namespace and compile its self-contained enum
+    # with the original enclosing type and binary name.
+    enum = re.search(rb"^    public enum State \{\n.*?^    \}", upstream, re.MULTILINE | re.DOTALL)
+    if enum is None:
+        raise ValueError(f"{THREAD_SOURCE}: missing Thread.State enum")
+    return b"package java.lang;\npublic class Thread {\n" + enum[0] + b"\n}\n"
 
 
 def compatibility_source_path(args, stage, inputs, primary_sources):
@@ -659,6 +749,57 @@ def compile_only_platform_sources(args, stage, inputs):
         yield stage_java(stage, name, (code + "}\n").encode())
 
 
+def vibrator_capabilities(args, stage, inputs):
+    """Project the HAL bit constants, which javac inlines into the effect classes."""
+    expected = VIBRATOR_AIDL_SHA256
+    aidl = read_release_source(args, inputs, "hardware/interfaces", VIBRATOR_AIDL, expected)
+    fields = re.findall(rb"^\s*const int (CAP_[A-Z0-9_]+) = (1 << \d+);", aidl, re.MULTILINE)
+    if not fields:
+        raise ValueError(f"{VIBRATOR_AIDL}: no vibrator capability declarations")
+    code = b"package android.hardware.vibrator;\npublic interface IVibrator {\n"
+    code += b"".join(b"    int " + name + b" = " + value + b";\n" for name, value in fields)
+    path = stage_java(stage, "android/hardware/vibrator/IVibrator.java", code + b"}\n")
+    record = {"path": "hardware/interfaces/" + VIBRATOR_AIDL, "kind": "compile_api", "sha256": expected}
+    return path, record
+
+
+def mime_type_tables(args, stage, inputs):
+    """Use the stock minimized MIME tables with the upstream parser."""
+    project = "external/mime-support"
+    debian = read_release_source(args, inputs, project, "mime.types", DEBIAN_MIME_TYPES_SHA256)
+    tables = [("debian.mime.types", f"{project}/mime.types", debian)]
+    for name in ("android.mime.types", "vendor.mime.types"):
+        path = f"frameworks/base/mime/java-res/{name}"
+        source = args.aosp_root / path
+        if source.is_file():
+            inputs.add(source)
+            data = source.read_bytes()
+        else:
+            data = read_sparse_source(args, path, inputs, "frameworks/base", "frameworks/base/mime")
+        tables.append((name, path, data))
+
+    code = ["package android.content.type;", "import java.io.ByteArrayInputStream;",
+            "import java.io.InputStream;", "import java.nio.charset.StandardCharsets;",
+            "final class EmbeddedMimeTypes {", "    static InputStream open(String name) {",
+            "        String data = switch (name) {"]
+    records = []
+    for name, path, data in tables:
+        rows = []
+        for line in data.decode("ascii").splitlines():
+            fields = line.partition("#")[0].split()
+            if len(fields) > 1:
+                if name == "vendor.mime.types":
+                    fields = ["?" + field.removeprefix("?") for field in fields]
+                rows.append(" ".join(fields) + "\n")
+        code.append(f"            case {json.dumps(name)} -> {json.dumps(''.join(rows))};")
+        records.append({"path": path, "kind": "mime_data", "sha256": digest(data)})
+    code.extend(("            default -> throw new IllegalArgumentException(name);", "        };",
+                 "        return new ByteArrayInputStream(data.getBytes(StandardCharsets.US_ASCII));",
+                 "    }", "}", ""))
+    path = stage_java(stage, "android/content/type/EmbeddedMimeTypes.java", "\n".join(code).encode())
+    return path, records
+
+
 def sdk_annotation_sources(args, names, inputs):
     """Resolve the SDK annotations shared by the two framework javac invocations."""
     for name in sorted(names):
@@ -682,11 +823,12 @@ def write_dex_archive(path, shards, compression=zipfile.ZIP_DEFLATED):
                              compress_type=compression, compresslevel=9)
 
 
-def dex_from_jar(args, stage, jar, output, classpath, *, compressed_archive=False, artifact_name=None):
+def dex_from_jar(args, stage, jar, output, classpath, *, min_api=26, compressed_archive=False,
+                 artifact_name=None):
     out = stage / output
     out.mkdir()
     libraries = [arg for path in classpath for arg in ("--classpath", path)]
-    run(args.d8, "--release", "--min-api", "26", "--lib", args.android_jar,
+    run(args.d8, "--release", "--min-api", str(min_api), "--lib", args.android_jar,
         *libraries, "--output", out, jar)
     count = len(list(out.glob("*.dex")))
     names = [dex_entry_name(i) for i in range(1, count + 1)]
@@ -720,9 +862,12 @@ def audit_dex_files(stage, dex_files):
         for name, dex in zip(names, dex_entries(stage / artifact), strict=True):
             profile = dex_profile(dex, set(), set())
             method_ids, _, classes = struct.unpack_from("<3I", dex, 88)
-            if method_ids > 1 << 16:
-                raise ValueError(f"{artifact}!{name}: {method_ids} method IDs exceed the DEX limit")
-            shards[artifact].append({"entry": name, "method_ids": method_ids, "class_definitions": classes})
+            type_ids, = struct.unpack_from("<I", dex, 64)
+            if method_ids > 1 << 16 or type_ids > 0xffff:
+                raise ValueError(f"{artifact}!{name}: {method_ids} method IDs or {type_ids} type IDs "
+                                 "exceed the DEX limit")
+            shards[artifact].append({"entry": name, "method_ids": method_ids, "type_ids": type_ids,
+                                     "class_definitions": classes, "size_bytes": len(dex)})
             for line in profile.splitlines():
                 if line.startswith("L"):
                     descriptor, methods, _ = line.split()
@@ -735,7 +880,7 @@ def audit_dex_files(stage, dex_files):
 
 def build(args, stage):
     manifest = PROFILE / "sources.txt"
-    inputs = {Path(__file__).resolve(), Path(__file__).with_name("build_pm_dex.py").resolve(),
+    inputs = {Path(__file__).resolve(), HERE / "build_pm_dex.py",
               manifest, PROFILE, args.javac, args.android_jar, args.d8, args.aapt2}
     groups = profile_sources(args.aosp_root, inputs, manifest)
     toolchain = {"android_jar": args.android_jar, "javac": args.javac, "d8": args.d8,
@@ -754,8 +899,12 @@ def build(args, stage):
     originals = {name: digest(data) for name, data in java.items()}
     patches = {}
     for name in groups["patches"]:
-        path = PROFILE / name
-        if path.suffix != ".patch" or path.parent not in (PROFILE, PROFILE / "patches"):
+        if name.startswith("compatibility/"):
+            path = COMPATIBILITY / "patches" / name.removeprefix("compatibility/")
+        else:
+            path = PROFILE / name
+        if path.suffix != ".patch" or path.parent not in (
+                PROFILE, PROFILE / "patches", COMPATIBILITY / "patches"):
             raise ValueError(f"{manifest}: expected a patch in the framework profile: {name}")
         inputs.add(path)
         patches[path.name] = apply_patch(path, java)
@@ -763,10 +912,14 @@ def build(args, stage):
     staged = defaultdict(list)
     java_base = stage / "java-base"
     java_xml = stage / "java-xml"
+    thread_state = stage / "thread-state"
     for group in PROGRAM_GROUPS:
         for name in sorted(groups[group]):
             data = java[name]
-            if group == "java-base":
+            if name == THREAD_SOURCE:
+                data = thread_state_source(data)
+                staged["thread-state"].append(stage_java(thread_state, "java/lang/Thread.java", data))
+            elif group == "java-base":
                 staged[group].append(stage_java(java_base, java_base_path(name), data))
             elif group == "java-xml":
                 staged[group].append(stage_java(java_xml, Path(name).relative_to(LIBCORE_LUNI), data))
@@ -775,10 +928,13 @@ def build(args, stage):
             applied = {patch: stat["files"][name] for patch, stat in patches.items()
                        if name in stat["files"]}
             target = "services" if group == "services" else "framework"
-            records.append({"path": name, "target": target, "kind": "patched" if applied else "verbatim",
-                            "sha256": originals[name], "compiled_sha256": digest(data),
-                            "patches": applied, "added": sum(p["added"] for p in applied.values()),
-                            "removed": sum(p["removed"] for p in applied.values())})
+            record = {"path": name, "target": target, "kind": "patched" if applied else "verbatim",
+                      "sha256": originals[name], "compiled_sha256": digest(data),
+                      "patches": applied, "added": sum(p["added"] for p in applied.values()),
+                      "removed": sum(p["removed"] for p in applied.values())}
+            if name == THREAD_SOURCE:
+                record.update(kind="source_fragment", emitted_classes=["java.lang.Thread$State"])
+            records.append(record)
 
     aconfig = {}
     for name in sorted(groups["aconfig"]):
@@ -797,6 +953,12 @@ def build(args, stage):
         staged["framework"].append(file)
         generated.append(record)
         program_flags.add(record["path"])
+    if "frameworks/base/mime/java/android/content/type/DefaultMimeMapFactory.java" in java:
+        file, mime_records = mime_type_tables(args, stage / "generated", inputs)
+        staged["framework"].append(file)
+        records.extend(mime_records)
+        generated.append({"path": file.relative_to(stage / "generated").as_posix(),
+                          "generator": "mime_type_tables", "sha256": digest(file.read_bytes())})
 
     if groups["aidl"]:
         framework_aidl = args.android_jar.with_name("framework.aidl")
@@ -835,7 +997,11 @@ def build(args, stage):
         annotation_files.append(file)
         generated.append(record)
     annotation_files.extend(compile_only_platform_sources(args, stage / "platform-api", inputs))
-    thread_context = Path(__file__).with_name("framework_build") / "boot_api/org/wasmandroid/ui/ThreadContext.java"
+    if "frameworks/base/core/java/android/os/VibrationEffect.java" in java:
+        path, record = vibrator_capabilities(args, stage / "platform-api", inputs)
+        annotation_files.append(path)
+        records.append(record)
+    thread_context = COMPATIBILITY / "boot_api/org/wasmandroid/ui/ThreadContext.java"
     annotation_files.append(thread_context)
     inputs.add(thread_context)
     annotation_files.append(stage_java(stage / "platform-api",
@@ -876,6 +1042,12 @@ def build(args, stage):
     javac(args, [*staged["java-base"], boot_thread_context], core_library, sdk_classpath,
           "--patch-module", f"java.base={java_base_inputs}", debug_info="none")
     (core_library / (thread_api + ".class")).unlink()
+    if staged["thread-state"]:
+        classes = stage / "thread-state-classes"
+        # Java 8 classfiles do not require D8 to read the enclosing class as a nestmate.
+        javac(args, staged["thread-state"], classes, [], debug_info="none", release=8)
+        state_class = "java/lang/Thread$State.class"
+        (classes / state_class).replace(core_library / state_class)
     java_xml_inputs = os.pathsep.join(map(str, (java_xml, annotations, framework)))
     javac(args, staged["java-xml"], xml_library, sdk_classpath,
           "--patch-module", f"java.xml={java_xml_inputs}", debug_info="none")
@@ -896,9 +1068,11 @@ def build(args, stage):
     jar_from_classes(framework_program, framework, core_library, xml_library, exclude=compile_only_symbols)
     write_jar(framework_symbols, {name: (framework / name).read_bytes() for name in compile_only_symbols})
     dex_files = {
+        # D8's API 26 return-type backport rewrites javac's NIO bridges to call
+        # themselves. Keep both original and covariant signatures in the framework.
         FRAMEWORK_ARCHIVE: dex_from_jar(args, stage, framework_program, Path(FRAMEWORK_ARCHIVE).stem,
-                                    [framework_symbols],
-                                    compressed_archive=True, artifact_name=FRAMEWORK_ARCHIVE),
+                                        [framework_symbols], min_api=29, compressed_archive=True,
+                                        artifact_name=FRAMEWORK_ARCHIVE),
         SERVICES_DEX: dex_from_jar(args, stage, services_jar, Path(SERVICES_DEX).stem, [framework_jar]),
     }
     defined_methods, shards = audit_dex_files(stage, dex_files)
@@ -908,7 +1082,7 @@ def build(args, stage):
     records.extend({"path": name, "kind": "aconfig", "sha256": digest(data)}
                    for name, data in aconfig.items())
     stats = {kind: sum(item["kind"] == kind for item in records)
-             for kind in ("verbatim", "patched", "aidl", "aconfig", "compile_api")}
+             for kind in ("verbatim", "patched", "source_fragment", "aidl", "aconfig", "compile_api", "mime_data")}
     stats.update(added=sum(p["added"] for p in patches.values()),
                  removed=sum(p["removed"] for p in patches.values()),
                  framework_base_java=sum(name.startswith("frameworks/base/")

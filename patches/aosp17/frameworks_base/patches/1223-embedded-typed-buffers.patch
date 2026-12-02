@@ -1,0 +1,366 @@
+--- a/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java
+@@ -43 +42,0 @@
+-import jdk.internal.misc.Unsafe;
+@@ -45,2 +43,0 @@
+-import libcore.io.Memory;
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -277 +273,0 @@
+-    private static final long ARRAY_BASE_OFFSET = Unsafe.ARRAY_SHORT_BASE_OFFSET;
+@@ -1647 +1642,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1650 +1645 @@
+-    Buffer position(int newPosition) {
++    ShortBuffer position(int newPosition) {
+@@ -1659 +1653,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1662 +1656 @@
+-    Buffer limit(int newLimit) {
++    ShortBuffer limit(int newLimit) {
+@@ -1672 +1665,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1674 +1667 @@
+-    Buffer mark() {
++    ShortBuffer mark() {
+@@ -1683 +1675,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1686 +1678 @@
+-    Buffer reset() {
++    ShortBuffer reset() {
+@@ -1695 +1686,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1698 +1689 @@
+-    Buffer clear() {
++    ShortBuffer clear() {
+@@ -1707 +1697,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1710 +1700 @@
+-    Buffer flip() {
++    ShortBuffer flip() {
+@@ -1720 +1709,0 @@
+-    @CovariantReturnType(returnType = ShortBuffer.class, presentAfter = 28)
+@@ -1722 +1711 @@
+-    Buffer rewind() {
++    ShortBuffer rewind() {
+--- a/libcore/ojluni/src/main/java/java/nio/HeapShortBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapShortBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBufferAsShortBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBufferAsShortBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+@@ -74 +73 @@
+-        if (bb instanceof DirectByteBuffer) {
++        if (bb.isDirect()) {
+@@ -291,2 +289,0 @@
+-        // Android-changed: Improve the efficiency.
+-        /*
+@@ -299,8 +295,0 @@
+-        */
+-        if (!(bb instanceof DirectByteBuffer)) {
+-            System.arraycopy(bb.array(), ix(pos), bb.array(), ix(0), rem << 1);
+-        } else {
+-            // Use pos << 1 instead of ix(pos) to avoid double counting of the offset
+-            // because this.address == bb.address + offset;
+-            Memory.memmove(this, 0, this, pos << 1, rem << 1);
+-        }
+--- a/libcore/ojluni/src/main/java/java/nio/IntBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/IntBuffer.java
+@@ -43 +42,0 @@
+-import jdk.internal.misc.Unsafe;
+@@ -45,2 +43,0 @@
+-import libcore.io.Memory;
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -277 +273,0 @@
+-    private static final long ARRAY_BASE_OFFSET = Unsafe.ARRAY_INT_BASE_OFFSET;
+@@ -1647 +1642,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1650 +1645 @@
+-    Buffer position(int newPosition) {
++    IntBuffer position(int newPosition) {
+@@ -1659 +1653,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1662 +1656 @@
+-    Buffer limit(int newLimit) {
++    IntBuffer limit(int newLimit) {
+@@ -1672 +1665,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1674 +1667 @@
+-    Buffer mark() {
++    IntBuffer mark() {
+@@ -1683 +1675,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1686 +1678 @@
+-    Buffer reset() {
++    IntBuffer reset() {
+@@ -1695 +1686,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1698 +1689 @@
+-    Buffer clear() {
++    IntBuffer clear() {
+@@ -1707 +1697,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1710 +1700 @@
+-    Buffer flip() {
++    IntBuffer flip() {
+@@ -1720 +1709,0 @@
+-    @CovariantReturnType(returnType = IntBuffer.class, presentAfter = 28)
+@@ -1722 +1711 @@
+-    Buffer rewind() {
++    IntBuffer rewind() {
+--- a/libcore/ojluni/src/main/java/java/nio/HeapIntBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapIntBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBufferAsIntBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBufferAsIntBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+@@ -74 +73 @@
+-        if (bb instanceof DirectByteBuffer) {
++        if (bb.isDirect()) {
+@@ -291,2 +289,0 @@
+-        // Android-changed: Improve the efficiency.
+-        /*
+@@ -299,8 +295,0 @@
+-        */
+-        if (!(bb instanceof DirectByteBuffer)) {
+-            System.arraycopy(bb.array(), ix(pos), bb.array(), ix(0), rem << 2);
+-        } else {
+-            // Use pos << 2 instead of ix(pos) to avoid double counting of the offset
+-            // because this.address == bb.address + offset;
+-            Memory.memmove(this, 0, this, pos << 2, rem << 2);
+-        }
+--- a/libcore/ojluni/src/main/java/java/nio/LongBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/LongBuffer.java
+@@ -43 +42,0 @@
+-import jdk.internal.misc.Unsafe;
+@@ -45,2 +43,0 @@
+-import libcore.io.Memory;
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -277 +273,0 @@
+-    private static final long ARRAY_BASE_OFFSET = Unsafe.ARRAY_LONG_BASE_OFFSET;
+@@ -1647 +1642,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1650 +1645 @@
+-    Buffer position(int newPosition) {
++    LongBuffer position(int newPosition) {
+@@ -1659 +1653,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1662 +1656 @@
+-    Buffer limit(int newLimit) {
++    LongBuffer limit(int newLimit) {
+@@ -1672 +1665,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1674 +1667 @@
+-    Buffer mark() {
++    LongBuffer mark() {
+@@ -1683 +1675,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1686 +1678 @@
+-    Buffer reset() {
++    LongBuffer reset() {
+@@ -1695 +1686,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1698 +1689 @@
+-    Buffer clear() {
++    LongBuffer clear() {
+@@ -1707 +1697,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1710 +1700 @@
+-    Buffer flip() {
++    LongBuffer flip() {
+@@ -1720 +1709,0 @@
+-    @CovariantReturnType(returnType = LongBuffer.class, presentAfter = 28)
+@@ -1722 +1711 @@
+-    Buffer rewind() {
++    LongBuffer rewind() {
+--- a/libcore/ojluni/src/main/java/java/nio/HeapLongBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapLongBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBufferAsLongBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBufferAsLongBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+@@ -74 +73 @@
+-        if (bb instanceof DirectByteBuffer) {
++        if (bb.isDirect()) {
+@@ -291,2 +289,0 @@
+-        // Android-changed: Improve the efficiency.
+-        /*
+@@ -299,8 +295,0 @@
+-        */
+-        if (!(bb instanceof DirectByteBuffer)) {
+-            System.arraycopy(bb.array(), ix(pos), bb.array(), ix(0), rem << 3);
+-        } else {
+-            // Use pos << 3 instead of ix(pos) to avoid double counting of the offset
+-            // because this.address == bb.address + offset;
+-            Memory.memmove(this, 0, this, pos << 3, rem << 3);
+-        }
+--- a/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java
+@@ -43 +42,0 @@
+-import jdk.internal.misc.Unsafe;
+@@ -45,2 +43,0 @@
+-import libcore.io.Memory;
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -277 +273,0 @@
+-    private static final long ARRAY_BASE_OFFSET = Unsafe.ARRAY_FLOAT_BASE_OFFSET;
+@@ -1647 +1642,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1650 +1645 @@
+-    Buffer position(int newPosition) {
++    FloatBuffer position(int newPosition) {
+@@ -1659 +1653,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1662 +1656 @@
+-    Buffer limit(int newLimit) {
++    FloatBuffer limit(int newLimit) {
+@@ -1672 +1665,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1674 +1667 @@
+-    Buffer mark() {
++    FloatBuffer mark() {
+@@ -1683 +1675,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1686 +1678 @@
+-    Buffer reset() {
++    FloatBuffer reset() {
+@@ -1695 +1686,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1698 +1689 @@
+-    Buffer clear() {
++    FloatBuffer clear() {
+@@ -1707 +1697,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1710 +1700 @@
+-    Buffer flip() {
++    FloatBuffer flip() {
+@@ -1720 +1709,0 @@
+-    @CovariantReturnType(returnType = FloatBuffer.class, presentAfter = 28)
+@@ -1722 +1711 @@
+-    Buffer rewind() {
++    FloatBuffer rewind() {
+--- a/libcore/ojluni/src/main/java/java/nio/HeapFloatBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapFloatBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBufferAsFloatBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBufferAsFloatBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+@@ -74 +73 @@
+-        if (bb instanceof DirectByteBuffer) {
++        if (bb.isDirect()) {
+@@ -291,2 +289,0 @@
+-        // Android-changed: Improve the efficiency.
+-        /*
+@@ -299,8 +295,0 @@
+-        */
+-        if (!(bb instanceof DirectByteBuffer)) {
+-            System.arraycopy(bb.array(), ix(pos), bb.array(), ix(0), rem << 2);
+-        } else {
+-            // Use pos << 2 instead of ix(pos) to avoid double counting of the offset
+-            // because this.address == bb.address + offset;
+-            Memory.memmove(this, 0, this, pos << 2, rem << 2);
+-        }
+--- a/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java
+@@ -43 +42,0 @@
+-import jdk.internal.misc.Unsafe;
+@@ -45,2 +43,0 @@
+-import libcore.io.Memory;
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -277 +273,0 @@
+-    private static final long ARRAY_BASE_OFFSET = Unsafe.ARRAY_DOUBLE_BASE_OFFSET;
+@@ -1647 +1642,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1650 +1645 @@
+-    Buffer position(int newPosition) {
++    DoubleBuffer position(int newPosition) {
+@@ -1659 +1653,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1662 +1656 @@
+-    Buffer limit(int newLimit) {
++    DoubleBuffer limit(int newLimit) {
+@@ -1672 +1665,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1674 +1667 @@
+-    Buffer mark() {
++    DoubleBuffer mark() {
+@@ -1683 +1675,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1686 +1678 @@
+-    Buffer reset() {
++    DoubleBuffer reset() {
+@@ -1695 +1686,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1698 +1689 @@
+-    Buffer clear() {
++    DoubleBuffer clear() {
+@@ -1707 +1697,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1710 +1700 @@
+-    Buffer flip() {
++    DoubleBuffer flip() {
+@@ -1720 +1709,0 @@
+-    @CovariantReturnType(returnType = DoubleBuffer.class, presentAfter = 28)
+@@ -1722 +1711 @@
+-    Buffer rewind() {
++    DoubleBuffer rewind() {
+--- a/libcore/ojluni/src/main/java/java/nio/HeapDoubleBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapDoubleBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBufferAsDoubleBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBufferAsDoubleBuffer.java
+@@ -33 +32,0 @@
+-import libcore.io.Memory;
+@@ -74 +73 @@
+-        if (bb instanceof DirectByteBuffer) {
++        if (bb.isDirect()) {
+@@ -291,2 +289,0 @@
+-        // Android-changed: Improve the efficiency.
+-        /*
+@@ -299,8 +295,0 @@
+-        */
+-        if (!(bb instanceof DirectByteBuffer)) {
+-            System.arraycopy(bb.array(), ix(pos), bb.array(), ix(0), rem << 3);
+-        } else {
+-            // Use pos << 3 instead of ix(pos) to avoid double counting of the offset
+-            // because this.address == bb.address + offset;
+-            Memory.memmove(this, 0, this, pos << 3, rem << 3);
+-        }
+--- a/libcore/ojluni/src/main/java/java/nio/MappedByteBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/MappedByteBuffer.java
+@@ -29 +28,0 @@
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -413,2 +411,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -425,2 +421,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -437,2 +431,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -449,2 +441,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -461,2 +451,0 @@
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+@@ -473,2 +461,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -485,2 +471,0 @@
+-    @CovariantReturnType(returnType = ByteBuffer.class, presentAfter = 34)
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -503 +487,0 @@
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -528 +511,0 @@
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)
+@@ -536 +518,0 @@
+-    @CovariantReturnType(returnType = MappedByteBuffer.class, presentAfter = 34)

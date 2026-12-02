@@ -1,0 +1,16 @@
+--- a/libcore/luni/src/main/java/org/apache/harmony/xml/parsers/SAXParserImpl.java
++++ b/libcore/luni/src/main/java/org/apache/harmony/xml/parsers/SAXParserImpl.java
+@@ -23 +23,2 @@
+-import org.apache.harmony.xml.ExpatReader;
++import org.xmlpull.v1.sax2.Driver;
++import org.xmlpull.v1.XmlPullParserException;
+@@ -32 +33 @@
+- * A SAX parser based on Expat.
++ * A SAX parser backed by the Java XML pull parser.
+@@ -50 +51,5 @@
+-        reader = new ExpatReader();
++        try {
++            reader = new Driver();
++        } catch (XmlPullParserException error) {
++            throw new SAXNotSupportedException(error.toString());
++        }

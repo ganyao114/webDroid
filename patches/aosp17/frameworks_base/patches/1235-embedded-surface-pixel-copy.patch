@@ -1,0 +1,52 @@
+--- a/frameworks/base/graphics/java/android/view/PixelCopy.java
++++ b/frameworks/base/graphics/java/android/view/PixelCopy.java
+@@ -24 +24,2 @@
+-import android.graphics.HardwareRenderer;
++import android.graphics.Canvas;
++import android.graphics.Paint;
+@@ -190,6 +191,2 @@
+-        HardwareRenderer.copySurfaceInto(source, new HardwareRenderer.CopyRequest(srcRect, dest) {
+-            @Override
+-            public void onCopyFinished(int result) {
+-                listenerThread.post(() -> listener.onPixelCopyFinished(result));
+-            }
+-        });
++        Result result = copySurface(source, srcRect, dest);
++        listenerThread.post(() -> listener.onPixelCopyFinished(result.getStatus()));
+@@ -288,0 +286,25 @@
++    }
++
++    private static Result copySurface(Surface surface, Rect area, Bitmap destination) {
++        if (!surface.isValid()) {
++            return new Result(ERROR_SOURCE_INVALID, null);
++        }
++        Bitmap source = surface.getEmbeddedBitmap();
++        if (source == null || source.isRecycled()) {
++            return new Result(ERROR_SOURCE_NO_DATA, null);
++        }
++        Rect bounds = new Rect(0, 0, source.getWidth(), source.getHeight());
++        if (area != null && !bounds.intersect(area)) {
++            return new Result(ERROR_SOURCE_NO_DATA, null);
++        }
++        if (destination == null) {
++            destination = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888);
++        } else if (destination.isRecycled() || !destination.isMutable()) {
++            return new Result(ERROR_DESTINATION_INVALID, null);
++        }
++        Canvas canvas = new Canvas(destination);
++        Rect target = new Rect(0, 0, destination.getWidth(), destination.getHeight());
++        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
++        paint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC));
++        canvas.drawBitmap(source, bounds, target, paint);
++        return new Result(SUCCESS, destination);
+@@ -512,8 +534,2 @@
+-            HardwareRenderer.copySurfaceInto(mSource, new HardwareRenderer.CopyRequest(
+-                    adjustSourceRectForInsets(mSourceInsets, mSrcRect), mDest) {
+-                @Override
+-                public void onCopyFinished(int result) {
+-                    callbackExecutor.execute(() -> listener.accept(
+-                            new Result(result, mDestinationBitmap)));
+-                }
+-            });
++            Result result = copySurface(mSource, mSrcRect, mDest);
++            callbackExecutor.execute(() -> listener.accept(result));

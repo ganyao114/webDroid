@@ -1,0 +1,70 @@
+--- a/frameworks/base/opengl/java/android/opengl/Matrix.java
++++ b/frameworks/base/opengl/java/android/opengl/Matrix.java
+@@ -19 +19 @@
+-import androidx.annotation.NonNull;
++import android.annotation.NonNull;
+--- a/frameworks/base/opengl/java/com/google/android/gles_jni/GLImpl.java
++++ b/frameworks/base/opengl/java/com/google/android/gles_jni/GLImpl.java
+@@ -22 +22,2 @@
+-import android.app.AppGlobals;
++import android.app.ActivityThread;
++import android.app.Application;
+@@ -25 +26 @@
+-import android.content.pm.IPackageManager;
++import android.content.pm.PackageManager;
+@@ -27 +27,0 @@
+-import android.os.UserHandle;
+@@ -72 +72 @@
+-        IPackageManager pm = AppGlobals.getPackageManager();
++        Application app = ActivityThread.currentApplication();
+@@ -74 +74,2 @@
+-            ApplicationInfo applicationInfo = pm.getApplicationInfo(appName, 0, UserHandle.myUserId());
++            ApplicationInfo applicationInfo = app == null ? null
++                    : app.getPackageManager().getApplicationInfo(appName, 0);
+@@ -78 +79 @@
+-        } catch (android.os.RemoteException e) {
++        } catch (PackageManager.NameNotFoundException e) {
+--- a/frameworks/base/core/java/android/widget/DatePickerSpinnerDelegate.java
++++ b/frameworks/base/core/java/android/widget/DatePickerSpinnerDelegate.java
+@@ -644 +644 @@
+-                inputMethodManager.hideSoftInputFromView(mYearSpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mYearSpinnerInput.getWindowToken(), 0);
+@@ -647 +647 @@
+-                inputMethodManager.hideSoftInputFromView(mMonthSpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mMonthSpinnerInput.getWindowToken(), 0);
+@@ -650 +650 @@
+-                inputMethodManager.hideSoftInputFromView(mDaySpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mDaySpinnerInput.getWindowToken(), 0);
+--- a/frameworks/base/core/java/android/widget/TimePickerSpinnerDelegate.java
++++ b/frameworks/base/core/java/android/widget/TimePickerSpinnerDelegate.java
+@@ -475 +475 @@
+-                inputMethodManager.hideSoftInputFromView(mHourSpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mHourSpinnerInput.getWindowToken(), 0);
+@@ -478 +478 @@
+-                inputMethodManager.hideSoftInputFromView(mMinuteSpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mMinuteSpinnerInput.getWindowToken(), 0);
+@@ -481 +481 @@
+-                inputMethodManager.hideSoftInputFromView(mAmPmSpinnerInput, 0);
++                inputMethodManager.hideSoftInputFromWindow(mAmPmSpinnerInput.getWindowToken(), 0);
+--- a/frameworks/base/core/java/android/widget/TimePicker.java
++++ b/frameworks/base/core/java/android/widget/TimePicker.java
+@@ -426 +426 @@
+-        String[] narrowAmPm = dfs.getAmpmNarrowStrings();
++        String[] narrowAmPm = dfs.getAmPmStrings();
+--- a/frameworks/base/core/java/android/widget/TextViewTranslationCallback.java
++++ b/frameworks/base/core/java/android/widget/TextViewTranslationCallback.java
+@@ -47 +47 @@
+-    private static final boolean DEBUG = Log.isLoggable(UiTranslationManager.LOG_TAG, Log.DEBUG);
++    private static final boolean DEBUG = Log.isLoggable("UiTranslation", Log.DEBUG);
+--- a/frameworks/base/core/java/android/view/GhostView.java
++++ b/frameworks/base/core/java/android/view/GhostView.java
+@@ -60,0 +61,6 @@
++        } else {
++            int save = canvas.save();
++            canvas.translate(mView.getLeft(), mView.getTop());
++            canvas.concat(mView.getMatrix());
++            mView.draw(canvas);
++            canvas.restoreToCount(save);
+@@ -65 +71 @@
+-        mRenderNode.setAnimationMatrix(matrix);
++        setAnimationMatrix(matrix);

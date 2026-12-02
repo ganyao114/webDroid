@@ -1,0 +1,5 @@
+--- a/frameworks/base/core/java/android/view/View.java
++++ b/frameworks/base/core/java/android/view/View.java
+@@ -921,0 +922,2 @@
++
++    GhostView mGhostView;

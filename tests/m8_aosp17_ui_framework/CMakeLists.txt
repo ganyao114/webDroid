@@ -14,6 +14,8 @@ if(NOT TARGET wa_guest_audio)
     target_link_libraries(aosp17_ui_jni PRIVATE wa_guest_audio)
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME m8_aosp17_ui_framework_sources COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_profile_sources.py")
 
 set(WA_AAPT2_EXECUTABLE "${WA_ANDROID_SDK}/build-tools/36.0.0/aapt2" CACHE FILEPATH "SDK 36 aapt2")
 set(WA_ZIPALIGN_EXECUTABLE "${WA_ANDROID_SDK}/build-tools/36.0.0/zipalign" CACHE FILEPATH "SDK 36 zipalign")

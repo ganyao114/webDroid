@@ -1,0 +1,27 @@
+--- a/frameworks/base/mime/java/android/content/type/DefaultMimeMapFactory.java
++++ b/frameworks/base/mime/java/android/content/type/DefaultMimeMapFactory.java
+@@ -49,3 +49 @@
+-        Class c = DefaultMimeMapFactory.class;
+-        // The resources are placed into the res/ path by the "mimemap-res.jar" genrule.
+-        return create(resourceName -> c.getResourceAsStream("/res/" + resourceName));
++        return create(EmbeddedMimeTypes::open);
+--- a/libcore/luni/src/main/java/libcore/content/type/MimeMap.java
++++ b/libcore/luni/src/main/java/libcore/content/type/MimeMap.java
+@@ -76,6 +75,0 @@
+-    /**
+-     * A basic implementation of MimeMap used if a new default isn't explicitly
+-     * {@link MimeMap#setDefaultSupplier(Supplier) installed}. Hard-codes enough
+-     * mappings to satisfy libcore tests. Android framework code is expected to
+-     * replace this implementation during runtime initialization.
+-     */
+@@ -83,9 +77 @@
+-            new MemoizingSupplier<>(
+-                    () -> builder()
+-                            .addMimeMapping("application/pdf", "pdf")
+-                            .addMimeMapping("image/jpeg", "jpg")
+-                            .addMimeMapping("image/x-ms-bmp", "bmp")
+-                            .addMimeMapping("text/html", Arrays.asList("htm", "html"))
+-                            .addMimeMapping("text/plain", Arrays.asList("text", "txt"))
+-                            .addMimeMapping("text/x-java", "java")
+-                            .build());
++            new MemoizingSupplier<>(android.content.type.DefaultMimeMapFactory::create);

@@ -1,0 +1,42 @@
+--- a/libcore/ojluni/src/main/java/java/text/NumberFormat.java
++++ b/libcore/ojluni/src/main/java/java/text/NumberFormat.java
+@@ -56,3 +55,0 @@
+-import libcore.icu.DecimalFormatData;
+-import libcore.icu.ICU;
+-import libcore.icu.LocaleData;
+@@ -704 +701 @@
+-        return ICU.getAvailableLocales();
++        return Locale.getAvailableLocales();
+@@ -969,31 +966 @@
+-        // BEGIN Android-changed: Removed use of NumberFormatProvider. Switched to use ICU.
+-        /*
+-        LocaleProviderAdapter adapter;
+-        adapter = LocaleProviderAdapter.getAdapter(NumberFormatProvider.class,
+-                desiredLocale);
+-        NumberFormat numberFormat = getInstance(adapter, desiredLocale,
+-                formatStyle, choice);
+-        if (numberFormat == null) {
+-            numberFormat = getInstance(LocaleProviderAdapter.forJRE(),
+-                                       desiredLocale, choice);
+-        */
+-        String[] numberPatterns = new String[3];
+-        DecimalFormatData data = DecimalFormatData.getInstance(desiredLocale);
+-        numberPatterns[NUMBERSTYLE] = data.getNumberPattern();
+-        numberPatterns[CURRENCYSTYLE] = data.getCurrencyPattern();
+-        numberPatterns[PERCENTSTYLE] = data.getPercentPattern();
+-
+-        // Note: the following lines are from NumberFormatProviderImpl upstream.
+-        DecimalFormatSymbols symbols = DecimalFormatSymbols.getInstance(desiredLocale);
+-        int entry = (choice == INTEGERSTYLE) ? NUMBERSTYLE : choice;
+-        DecimalFormat numberFormat = new DecimalFormat(numberPatterns[entry], symbols);
+-
+-        if (choice == INTEGERSTYLE) {
+-            numberFormat.setMaximumFractionDigits(0);
+-            numberFormat.setDecimalSeparatorAlwaysShown(false);
+-            numberFormat.setParseIntegerOnly(true);
+-        } else if (choice == CURRENCYSTYLE) {
+-            numberFormat.adjustForCurrencyDefaultFractionDigits();
+-        }
+-        // END Android-changed: Removed use of NumberFormatProvider. Switched to use ICU.
+-        return numberFormat;
++        throw new UnsupportedOperationException("ICU number formatting is unavailable");

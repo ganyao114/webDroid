@@ -1,0 +1,80 @@
+--- a/libcore/ojluni/src/main/java/java/text/Format.java
++++ b/libcore/ojluni/src/main/java/java/text/Format.java
+@@ -208 +208 @@
+-        throw new UnsupportedOperationException("Attributed formatting is unavailable");
++        return createAttributedCharacterIterator(format(obj));
+@@ -266,0 +267,74 @@
++
++    //
++    // Convenience methods for creating AttributedCharacterIterators from
++    // different parameters.
++    //
++
++    /**
++     * Creates an {@code AttributedCharacterIterator} for the String
++     * {@code s}.
++     *
++     * @param s String to create AttributedCharacterIterator from
++     * @return AttributedCharacterIterator wrapping s
++     */
++    AttributedCharacterIterator createAttributedCharacterIterator(String s) {
++        AttributedString as = new AttributedString(s);
++
++        return as.getIterator();
++    }
++
++    /**
++     * Creates an {@code AttributedCharacterIterator} containing the
++     * concatenated contents of the passed in
++     * {@code AttributedCharacterIterator}s.
++     *
++     * @param iterators AttributedCharacterIterators used to create resulting
++     *                  AttributedCharacterIterators
++     * @return AttributedCharacterIterator wrapping passed in
++     *         AttributedCharacterIterators
++     */
++    AttributedCharacterIterator createAttributedCharacterIterator(
++                       AttributedCharacterIterator[] iterators) {
++        AttributedString as = new AttributedString(iterators);
++
++        return as.getIterator();
++    }
++
++    /**
++     * Returns an AttributedCharacterIterator with the String
++     * {@code string} and additional key/value pair {@code key},
++     * {@code value}.
++     *
++     * @param string String to create AttributedCharacterIterator from
++     * @param key Key for AttributedCharacterIterator
++     * @param value Value associated with key in AttributedCharacterIterator
++     * @return AttributedCharacterIterator wrapping args
++     */
++    AttributedCharacterIterator createAttributedCharacterIterator(
++                      String string, AttributedCharacterIterator.Attribute key,
++                      Object value) {
++        AttributedString as = new AttributedString(string);
++
++        as.addAttribute(key, value);
++        return as.getIterator();
++    }
++
++    /**
++     * Creates an AttributedCharacterIterator with the contents of
++     * {@code iterator} and the additional attribute {@code key}
++     * {@code value}.
++     *
++     * @param iterator Initial AttributedCharacterIterator to add arg to
++     * @param key Key for AttributedCharacterIterator
++     * @param value Value associated with key in AttributedCharacterIterator
++     * @return AttributedCharacterIterator wrapping args
++     */
++    AttributedCharacterIterator createAttributedCharacterIterator(
++              AttributedCharacterIterator iterator,
++              AttributedCharacterIterator.Attribute key, Object value) {
++        AttributedString as = new AttributedString(iterator);
++
++        as.addAttribute(key, value);
++        return as.getIterator();
++    }
++

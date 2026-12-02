@@ -1,0 +1,234 @@
+--- a/frameworks/base/core/java/android/widget/AdapterViewAnimator.java
++++ b/frameworks/base/core/java/android/widget/AdapterViewAnimator.java
+@@ -21 +20,0 @@
+-import android.companion.virtualdevice.flags.Flags;
+@@ -32,0 +32 @@
++
+@@ -48 +48 @@
+-        implements RemoteViewsAdapter.RemoteAdapterConnectionCallback, Advanceable {
++        implements Advanceable {
+@@ -57,6 +56,0 @@
+-     * The index of the child to restore after the asynchronous connection from the
+-     * RemoteViewsAdapter has been.
+-     */
+-    private int mRestoreWhichChild = -1;
+-
+-    /**
+@@ -114,10 +107,0 @@
+-
+-    /**
+-     * The {@link RemoteViewsAdapter} for this {@link AdapterViewAnimator}
+-     */
+-    RemoteViewsAdapter mRemoteViewsAdapter;
+-
+-    /**
+-     * The remote adapter containing the data to be displayed by this view to be set
+-     */
+-    boolean mDeferNotifyDataSetChanged = false;
+@@ -209,3 +193 @@
+-        mTapTimeoutMillis = Flags.viewconfigurationApis()
+-                ? ViewConfiguration.get(context).getTapTimeoutMillis()
+-                : ViewConfiguration.getTapTimeout();
++        mTapTimeoutMillis = ViewConfiguration.getTapTimeout();
+@@ -580,5 +561,0 @@
+-            if (mRemoteViewsAdapter != null) {
+-                int adapterStart = modulo(mCurrentWindowStart, adapterCount);
+-                int adapterEnd = modulo(mCurrentWindowEnd, adapterCount);
+-                mRemoteViewsAdapter.setVisibleRangeHint(adapterStart, adapterEnd);
+-            }
+@@ -832,3 +808,0 @@
+-        if (mRemoteViewsAdapter != null) {
+-            mRemoteViewsAdapter.saveRemoteViewsCache();
+-        }
+@@ -848,9 +822 @@
+-        // When using RemoteAdapters, the async connection process can lead to
+-        // onRestoreInstanceState to be called before setAdapter(), so we need to save the previous
+-        // values to restore the list position after we connect, and can skip setting the displayed
+-        // child until then.
+-        if (mRemoteViewsAdapter != null && mAdapter == null) {
+-            mRestoreWhichChild = mWhichChild;
+-        } else {
+-            setDisplayedChild(mWhichChild, false);
+-        }
++        setDisplayedChild(mWhichChild, false);
+@@ -991 +957 @@
+-    @android.view.RemotableViewMethod(asyncImpl="setRemoteViewsAdapterAsync")
++    @android.view.RemotableViewMethod
+@@ -993,27 +959 @@
+-        setRemoteViewsAdapter(intent, false);
+-    }
+-
+-    /** @hide **/
+-    public Runnable setRemoteViewsAdapterAsync(final Intent intent) {
+-        return new RemoteViewsAdapter.AsyncRemoteAdapterAction(this, intent);
+-    }
+-
+-    /** @hide **/
+-    @Override
+-    public void setRemoteViewsAdapter(Intent intent, boolean isAsync) {
+-        // Ensure that we don't already have a RemoteViewsAdapter that is bound to an existing
+-        // service handling the specified intent.
+-        if (mRemoteViewsAdapter != null) {
+-            Intent.FilterComparison fcNew = new Intent.FilterComparison(intent);
+-            Intent.FilterComparison fcOld = new Intent.FilterComparison(
+-                    mRemoteViewsAdapter.getRemoteViewsServiceIntent());
+-            if (fcNew.equals(fcOld)) {
+-                return;
+-            }
+-        }
+-        mDeferNotifyDataSetChanged = false;
+-        // Otherwise, create a new RemoteViewsAdapter for binding
+-        mRemoteViewsAdapter = new RemoteViewsAdapter(getContext(), intent, this, isAsync);
+-        if (mRemoteViewsAdapter.isDataReady()) {
+-            setAdapter(mRemoteViewsAdapter);
+-        }
++        throw new UnsupportedOperationException("Remote adapter services are unavailable");
+@@ -1030,5 +970 @@
+-        // Ensure that we don't already have a RemoteViewsAdapter that is bound to an existing
+-        // service handling the specified intent.
+-        if (mRemoteViewsAdapter != null) {
+-            mRemoteViewsAdapter.setRemoteViewsInteractionHandler(handler);
+-        }
++        throw new UnsupportedOperationException("Remote adapter services are unavailable");
+@@ -1045,44 +980,0 @@
+-    }
+-
+-    /**
+-     * This defers a notifyDataSetChanged on the pending RemoteViewsAdapter if it has not
+-     * connected yet.
+-     */
+-    public void deferNotifyDataSetChanged() {
+-        mDeferNotifyDataSetChanged = true;
+-    }
+-
+-    /**
+-     * Called back when the adapter connects to the RemoteViewsService.
+-     */
+-    public boolean onRemoteAdapterConnected() {
+-        if (mRemoteViewsAdapter != mAdapter) {
+-            setAdapter(mRemoteViewsAdapter);
+-
+-            if (mDeferNotifyDataSetChanged) {
+-                mRemoteViewsAdapter.notifyDataSetChanged();
+-                mDeferNotifyDataSetChanged = false;
+-            }
+-
+-            // Restore the previous position (see onRestoreInstanceState)
+-            if (mRestoreWhichChild > -1) {
+-                setDisplayedChild(mRestoreWhichChild, false);
+-                mRestoreWhichChild = -1;
+-            }
+-            return false;
+-        } else if (mRemoteViewsAdapter != null) {
+-            mRemoteViewsAdapter.superNotifyDataSetChanged();
+-            return true;
+-        }
+-        return false;
+-    }
+-
+-    /**
+-     * Called back when the adapter disconnects from the RemoteViewsService.
+-     */
+-    public void onRemoteAdapterDisconnected() {
+-        // If the remote adapter disconnects, we keep it around
+-        // since the currently displayed items are still cached.
+-        // Further, we want the service to eventually reconnect
+-        // when necessary, as triggered by this view requesting
+-        // items from the Adapter.
+--- a/frameworks/base/core/java/android/widget/FastScroller.java
++++ b/frameworks/base/core/java/android/widget/FastScroller.java
+@@ -26 +25,0 @@
+-import android.companion.virtualdevice.flags.Flags;
+@@ -265,2 +264 @@
+-        mTapTimeoutMillis = Flags.viewconfigurationApis()
+-                ? viewConfiguration.getTapTimeoutMillis() : ViewConfiguration.getTapTimeout();
++        mTapTimeoutMillis = ViewConfiguration.getTapTimeout();
+--- a/frameworks/base/core/java/android/widget/NumberPicker.java
++++ b/frameworks/base/core/java/android/widget/NumberPicker.java
+@@ -37 +36,0 @@
+-import android.icu.text.DecimalFormatSymbols;
+@@ -184 +183 @@
+-        char mZeroDigit;
++        Locale mLocale;
+@@ -196 +195 @@
+-            mZeroDigit = getZeroDigit(locale);
++            mLocale = locale;
+@@ -201 +200 @@
+-            if (mZeroDigit != getZeroDigit(currentLocale)) {
++            if (!mLocale.equals(currentLocale)) {
+@@ -210,3 +209 @@
+-        private static char getZeroDigit(Locale locale) {
+-            return DecimalFormatSymbols.getInstance(locale).getZeroDigit();
+-        }
++
+@@ -788,2 +785 @@
+-        mTapTimeoutMillis = android.companion.virtualdevice.flags.Flags.viewconfigurationApis()
+-                ? configuration.getTapTimeoutMillis() : ViewConfiguration.getTapTimeout();
++        mTapTimeoutMillis = ViewConfiguration.getTapTimeout();
+@@ -1339 +1335 @@
+-            inputMethodManager.hideSoftInputFromView(mInputText, 0);
++            inputMethodManager.hideSoftInputFromWindow(mInputText.getWindowToken(), 0);
+--- a/frameworks/base/core/java/android/widget/AnalogClock.java
++++ b/frameworks/base/core/java/android/widget/AnalogClock.java
+@@ -21 +20,0 @@
+-import android.app.AppGlobals;
+@@ -118,5 +117,2 @@
+-        mSecondsHandFps = AppGlobals.getIntCoreSetting(
+-                WidgetFlags.KEY_ANALOG_CLOCK_SECONDS_HAND_FPS,
+-                context.getResources()
+-                        .getInteger(com.android.internal.R.integer
+-                                .config_defaultAnalogClockSecondsHandFps));
++        mSecondsHandFps = context.getResources().getInteger(
++                com.android.internal.R.integer.config_defaultAnalogClockSecondsHandFps);
+--- a/frameworks/base/core/java/android/widget/ChronometerAdaptiveFormat.java
++++ b/frameworks/base/core/java/android/widget/ChronometerAdaptiveFormat.java
+@@ -23 +23 @@
+-import androidx.annotation.NonNull;
++import android.annotation.NonNull;
+--- a/frameworks/base/core/java/android/widget/MediaController.java
++++ b/frameworks/base/core/java/android/widget/MediaController.java
+@@ -34 +33,0 @@
+-import android.view.ViewRootImpl;
+@@ -749,4 +748,3 @@
+-        ViewRootImpl viewRootImpl = mDecor.getViewRootImpl();
+-        if (viewRootImpl != null
+-                && viewRootImpl.getOnBackInvokedDispatcher().isOnBackInvokedCallbackEnabled()) {
+-            viewRootImpl.getOnBackInvokedDispatcher()
++        OnBackInvokedDispatcher dispatcher = mDecor.findOnBackInvokedDispatcher();
++        if (dispatcher != null) {
++            dispatcher
+@@ -763,4 +761,3 @@
+-        ViewRootImpl viewRootImpl = mDecor.getViewRootImpl();
+-        if (viewRootImpl != null
+-                && viewRootImpl.getOnBackInvokedDispatcher().isOnBackInvokedCallbackEnabled()) {
+-            viewRootImpl.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
++        OnBackInvokedDispatcher dispatcher = mDecor.findOnBackInvokedDispatcher();
++        if (dispatcher != null) {
++            dispatcher.registerOnBackInvokedCallback(
+--- a/frameworks/base/core/java/android/widget/SuggestionsAdapter.java
++++ b/frameworks/base/core/java/android/widget/SuggestionsAdapter.java
+@@ -19 +18,0 @@
+-import android.app.SearchDialog;
+@@ -53 +52 @@
+- * Provides the contents for the suggestion drop-down list.in {@link SearchDialog}.
++ * Provides the contents for the suggestion search suggestion drop-down list.
+--- a/frameworks/base/core/java/android/preference/PreferenceActivity.java
++++ b/frameworks/base/core/java/android/preference/PreferenceActivity.java
+@@ -239,2 +239,2 @@
+-                    if (mAdapter instanceof BaseAdapter) {
+-                        ((BaseAdapter) mAdapter).notifyDataSetChanged();
++                    if (getListAdapter() instanceof BaseAdapter) {
++                        ((BaseAdapter) getListAdapter()).notifyDataSetChanged();
+@@ -1116,2 +1116,2 @@
+-        if (mAdapter != null) {
+-            Object item = mAdapter.getItem(position);
++        if (getListAdapter() != null) {
++            Object item = getListAdapter().getItem(position);
+@@ -1508 +1508 @@
+-            if (mAdapter == null) {
++            if (getListAdapter() == null) {
+--- a/frameworks/base/core/java/android/preference/RingtonePreference.java
++++ b/frameworks/base/core/java/android/preference/RingtonePreference.java
+@@ -182,2 +181,0 @@
+-        ringtonePickerIntent.putExtra(RingtoneManager.EXTRA_RINGTONE_AUDIO_ATTRIBUTES_FLAGS,
+-                AudioAttributes.FLAG_BYPASS_INTERRUPTION_POLICY);

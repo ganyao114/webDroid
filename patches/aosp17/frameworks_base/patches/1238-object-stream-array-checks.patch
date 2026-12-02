@@ -1,0 +1,78 @@
+--- a/libcore/ojluni/src/main/java/java/io/ObjectInputStream.java
++++ b/libcore/ojluni/src/main/java/java/io/ObjectInputStream.java
+@@ -48 +47,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1142 +1141 @@
+-     * This private method is called via SharedSecrets.
++     * @hide For the collection deserializers in libcore.
+@@ -1151 +1150 @@
+-    private void checkArray(Class<?> arrayType, int arrayLength) throws InvalidClassException {
++    public final void checkArray(Class<?> arrayType, int arrayLength) throws InvalidClassException {
+@@ -3933,3 +3931,0 @@
+-    static {
+-        SharedSecrets.setJavaObjectInputStreamAccess(ObjectInputStream::checkArray);
+-    }
+--- a/libcore/ojluni/src/main/java/java/util/ArrayDeque.java
++++ b/libcore/ojluni/src/main/java/java/util/ArrayDeque.java
+@@ -40 +39,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1211 +1210 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Object[].class, size + 1);
++        s.checkArray(Object[].class, size + 1);
+--- a/libcore/ojluni/src/main/java/java/util/Hashtable.java
++++ b/libcore/ojluni/src/main/java/java/util/Hashtable.java
+@@ -33 +32,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1302 +1301 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Map.Entry[].class, length);
++        s.checkArray(Map.Entry[].class, length);
+--- a/libcore/ojluni/src/main/java/java/util/IdentityHashMap.java
++++ b/libcore/ojluni/src/main/java/java/util/IdentityHashMap.java
+@@ -34 +33,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1330 +1329 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Object[].class, cap*2);
++        s.checkArray(Object[].class, cap*2);
+--- a/libcore/ojluni/src/main/java/java/util/PriorityQueue.java
++++ b/libcore/ojluni/src/main/java/java/util/PriorityQueue.java
+@@ -37 +36,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -809 +808 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Object[].class, size);
++        s.checkArray(Object[].class, size);
+--- a/libcore/ojluni/src/main/java/java/util/Properties.java
++++ b/libcore/ojluni/src/main/java/java/util/Properties.java
+@@ -50 +49,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1563,2 +1562 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess()
+-                     .checkArray(s, Map.Entry[].class, HashMap.tableSizeFor((int)(elements / 0.75)));
++        s.checkArray(Map.Entry[].class, HashMap.tableSizeFor((int)(elements / 0.75)));
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/CopyOnWriteArrayList.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/CopyOnWriteArrayList.java
+@@ -58 +57,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -1040 +1039 @@
+-        SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Object[].class, len);
++        s.checkArray(Object[].class, len);
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/PriorityBlockingQueue.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/PriorityBlockingQueue.java
+@@ -53 +52,0 @@
+-import jdk.internal.access.SharedSecrets;
+@@ -926 +925 @@
+-            SharedSecrets.getJavaObjectInputStreamAccess().checkArray(s, Object[].class, sz);
++            s.checkArray(Object[].class, sz);
+--- a/libcore/ojluni/src/main/java/java/io/ObjectOutputStream.java
++++ b/libcore/ojluni/src/main/java/java/io/ObjectOutputStream.java
+@@ -1179,2 +1179,3 @@
+-            desc = ObjectStreamClass.lookup(cl, true);
+-            if (desc.hasWriteReplaceMethod() &&
++            // Strings use the stream's dedicated encoding and have no writeReplace method.
++            desc = obj instanceof String ? null : ObjectStreamClass.lookup(cl, true);
++            if (desc != null && desc.hasWriteReplaceMethod() &&
+@@ -1185 +1186 @@
+-                desc = ObjectStreamClass.lookup(cl, true);
++                desc = obj instanceof String ? null : ObjectStreamClass.lookup(cl, true);
+@@ -1193 +1194 @@
+-                    desc = ObjectStreamClass.lookup(cl, true);
++                    desc = rep instanceof String ? null : ObjectStreamClass.lookup(cl, true);

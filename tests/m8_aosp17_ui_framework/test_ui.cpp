@@ -34,6 +34,10 @@ using wa::ui_jni::PackageActivity;
 constexpr char kActivity[] = "Lorg/wasmandroid/uismoke/SmokeActivity;";
 // The fixture's footer must fit below the card after the window applies its system insets.
 constexpr uint32_t kLayer = 42, kWidth = 400, kHeight = 432, kDpi = 240;
+constexpr std::string_view kUnavailableGraphicsNatives[] = {
+#include "unavailable_graphics_natives.inc"
+};
+static_assert(std::ranges::is_sorted(kUnavailableGraphicsNatives));
 
 void Require(bool condition, std::string_view message) {
     if (!condition)
@@ -46,6 +50,7 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
     std::unordered_set<std::string_view> classes;
     std::vector<uint32_t> method_ids;
     size_t declarations = 0;
+    size_t unavailable = 0;
     std::string missing;
     for (const auto& dex : linker.LoadedDexFiles()) {
         const std::string_view location = dex->GetLocation();
@@ -56,6 +61,7 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
             Require(location.substr(owner.size()) == "!" + name, "Framework DEX shard order");
             const uint32_t methods = dex->NumMethodIds();
             Require(methods > 0 && methods <= (1u << 16), "DEX method ID limit in " + name);
+            Require(dex->NumTypeIds() > 0 && dex->NumTypeIds() <= 0xffffu, "DEX type ID limit in " + name);
             method_ids.push_back(methods);
         }
         for (uint32_t i = 0; i < dex->NumClassDefs(); ++i) {
@@ -92,14 +98,20 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                     if (found != type->methods.end() && (found->second.native || found->second.builtin))
                         continue;
                 }
-                missing += std::string(name) + "->" + std::string(method_name) + signature + '\n';
+                const auto declaration = std::string(name) + "->" + std::string(method_name) + signature;
+                if (std::ranges::binary_search(kUnavailableGraphicsNatives, std::string_view(declaration))) {
+                    ++unavailable;
+                    continue;
+                }
+                missing += declaration + '\n';
             }
         }
     }
-    Require(method_ids.size() >= 2, "The framework fixture spans multiple DEX shards");
+    Require(method_ids.size() >= 3, "The framework spans multiple DEX shards before adding the test probe");
     Require(declarations != 0, "The upstream DEX declares native methods");
     Require(missing.empty(), "Unregistered upstream JNI declarations\n" + missing);
-    std::cout << "Audited " << declarations << " upstream framework JNI declarations, 0 unbound native methods, "
+    std::cout << "Audited " << declarations << " upstream framework JNI declarations, "
+              << unavailable << " documented unavailable natives, 0 unexpected unbound methods, "
               << "0 duplicate DEX classes. Framework DEX method IDs by shard";
     for (const auto methods : method_ids) std::cout << ' ' << methods;
     std::cout << '\n';
@@ -771,6 +783,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadBool(vm, "verifyFrameworkGrid"),
             "Framework widgets resolve for DEX, inflation, and reflection, and absent optional classes can be caught");
     Require(ReadBool(vm, "verifyFrameworkWidgets"), "Inflate the platform widgets identified in compiled APK layouts");
+    Require(ReadBool(vm, "verifyUpstreamPackages"), "Run APIs from the expanded upstream framework packages");
     Require(ReadBool(vm, "packagesVerified") && user_forwarded && queried == 2 && applications >= 1,
             "PackageManager and LauncherApps query the host and load icon resources");
     vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", "verify", "()V");

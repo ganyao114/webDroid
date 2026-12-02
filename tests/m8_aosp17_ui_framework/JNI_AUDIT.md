@@ -6,7 +6,13 @@ on its framework superclass from a different shard. The audit covers
 `android.graphics` and its subpackages, `AndroidCharacter`, `Hyphenator`,
 `MotionEvent`, `KeyEvent`, and `com.android.internal.util`.
 
-| Release DEX declarations | Unbound at `9980580` | Unbound after this change |
+The expanded graphics sources retain their AOSP native declarations for hardware
+recording canvases, meshes, and additional image decoders, filters, and effects.
+[`unavailable_graphics_natives.inc`](unavailable_graphics_natives.inc) lists the
+individual signatures that require an unavailable native backend. Any other
+unbound signature in the audit fails the test.
+
+| Original DEX declarations | Unbound at `9980580` | Unbound after JNI registration |
 | --- | --- | --- |
 | 578 | 139 | 0 |
 

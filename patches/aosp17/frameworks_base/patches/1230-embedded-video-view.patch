@@ -1,0 +1,516 @@
+--- a/frameworks/base/core/java/android/widget/VideoView.java
++++ b/frameworks/base/core/java/android/widget/VideoView.java
+@@ -25 +24,0 @@
+-import android.graphics.Canvas;
+@@ -28,2 +27 @@
+-import android.media.Cea708CaptionRenderer;
+-import android.media.ClosedCaptionRenderer;
++import android.media.AudioFocusRequest;
+@@ -35,5 +32,0 @@
+-import android.media.Metadata;
+-import android.media.SubtitleController;
+-import android.media.SubtitleTrack.RenderingWidget;
+-import android.media.TtmlRenderer;
+-import android.media.WebVttRenderer;
+@@ -42 +34,0 @@
+-import android.os.Looper;
+@@ -45 +36,0 @@
+-import android.util.Pair;
+@@ -56 +46,0 @@
+-import java.util.Vector;
+@@ -84 +74 @@
+-        implements MediaPlayerControl, SubtitleController.Anchor {
++        implements MediaPlayerControl {
+@@ -97,2 +86,0 @@
+-    private final Vector<Pair<InputStream, MediaFormat>> mPendingSubtitleTracks = new Vector<>();
+-
+@@ -139,0 +128,2 @@
++    private static final int AUDIOFOCUS_NONE = 0;
++    private AudioFocusRequest mFocusRequest;
+@@ -142,6 +131,0 @@
+-
+-    /** Subtitle rendering widget overlaid on top of the video. */
+-    private RenderingWidget mSubtitleWidget;
+-
+-    /** Listener for changes to subtitle data, used to redraw when needed. */
+-    private RenderingWidget.OnChangedListener mSubtitlesChangedListener;
+@@ -298 +282 @@
+-     * {@link AudioManager#AUDIOFOCUS_NONE} to express that audio focus should not be
++     * {@link #AUDIOFOCUS_NONE} to express that audio focus should not be
+@@ -303 +287 @@
+-     *    {@link AudioManager#AUDIOFOCUS_NONE} to disable the use audio focus during playback.
++     *    {@link #AUDIOFOCUS_NONE} to disable the use audio focus during playback.
+@@ -306 +290 @@
+-        if (focusGain != AudioManager.AUDIOFOCUS_NONE
++        if (focusGain != AUDIOFOCUS_NONE
+@@ -350,10 +334 @@
+-        if (mMediaPlayer == null) {
+-            mPendingSubtitleTracks.add(Pair.create(is, format));
+-        } else {
+-            try {
+-                mMediaPlayer.addSubtitleSource(is, format);
+-            } catch (IllegalStateException e) {
+-                mInfoListener.onInfo(
+-                        mMediaPlayer, MediaPlayer.MEDIA_INFO_UNSUPPORTED_SUBTITLE, 0);
+-            }
+-        }
++        throw new UnsupportedOperationException("External subtitle rendering is unavailable");
+@@ -369,2 +344,140 @@
+-            mAudioManager.abandonAudioFocus(null);
+-        }
++            abandonAudioFocus();
++        }
++    }
++
++    private void initializeMediaListeners() {
++        mSizeChangedListener = new MediaPlayer.OnVideoSizeChangedListener() {
++                public void onVideoSizeChanged(MediaPlayer mp, int width, int height) {
++                    mVideoWidth = mp.getVideoWidth();
++                    mVideoHeight = mp.getVideoHeight();
++                    if (mVideoWidth != 0 && mVideoHeight != 0) {
++                        getHolder().setFixedSize(mVideoWidth, mVideoHeight);
++                        requestLayout();
++                    }
++                }
++        };
++        mPreparedListener = new MediaPlayer.OnPreparedListener() {
++            public void onPrepared(MediaPlayer mp) {
++                mCurrentState = STATE_PREPARED;
++                mCanPause = mCanSeekBack = mCanSeekForward = true;
++
++                if (mOnPreparedListener != null) {
++                    mOnPreparedListener.onPrepared(mMediaPlayer);
++                }
++                if (mMediaController != null) {
++                    mMediaController.setEnabled(true);
++                }
++                mVideoWidth = mp.getVideoWidth();
++                mVideoHeight = mp.getVideoHeight();
++
++                int seekToPosition = mSeekWhenPrepared;  // mSeekWhenPrepared may be changed after seekTo() call
++                if (seekToPosition != 0) {
++                    seekTo(seekToPosition);
++                }
++                if (mVideoWidth != 0 && mVideoHeight != 0) {
++                    //Log.i("@@@@", "video size: " + mVideoWidth +"/"+ mVideoHeight);
++                    getHolder().setFixedSize(mVideoWidth, mVideoHeight);
++                    if (mSurfaceWidth == mVideoWidth && mSurfaceHeight == mVideoHeight) {
++                        // We didn't actually change the size (it was already at the size
++                        // we need), so we won't get a "surface changed" callback, so
++                        // start the video here instead of in the callback.
++                        if (mTargetState == STATE_PLAYING) {
++                            start();
++                            if (mMediaController != null) {
++                                mMediaController.show();
++                            }
++                        } else if (!isPlaying() &&
++                                   (seekToPosition != 0 || getCurrentPosition() > 0)) {
++                           if (mMediaController != null) {
++                               // Show the media controls when we're paused into a video and make 'em stick.
++                               mMediaController.show(0);
++                           }
++                       }
++                    }
++                } else {
++                    // We don't know the video size yet, but should start anyway.
++                    // The video size might be reported to us later.
++                    if (mTargetState == STATE_PLAYING) {
++                        start();
++                    }
++                }
++            }
++        };
++        mCompletionListener = new MediaPlayer.OnCompletionListener() {
++            public void onCompletion(MediaPlayer mp) {
++                mCurrentState = STATE_PLAYBACK_COMPLETED;
++                mTargetState = STATE_PLAYBACK_COMPLETED;
++                if (mMediaController != null) {
++                    mMediaController.hide();
++                }
++                if (mOnCompletionListener != null) {
++                    mOnCompletionListener.onCompletion(mMediaPlayer);
++                }
++                if (mAudioFocusType != AUDIOFOCUS_NONE) {
++                    abandonAudioFocus();
++                }
++            }
++        };
++        mInfoListener = new MediaPlayer.OnInfoListener() {
++            public  boolean onInfo(MediaPlayer mp, int arg1, int arg2) {
++                if (mOnInfoListener != null) {
++                    mOnInfoListener.onInfo(mp, arg1, arg2);
++                }
++                return true;
++            }
++        };
++        mErrorListener = new MediaPlayer.OnErrorListener() {
++            public boolean onError(MediaPlayer mp, int framework_err, int impl_err) {
++                Log.d(TAG, "Error: " + framework_err + "," + impl_err);
++                mCurrentState = STATE_ERROR;
++                mTargetState = STATE_ERROR;
++                if (mMediaController != null) {
++                    mMediaController.hide();
++                }
++
++                /* If an error handler has been supplied, use it and finish. */
++                if (mOnErrorListener != null) {
++                    if (mOnErrorListener.onError(mMediaPlayer, framework_err, impl_err)) {
++                        return true;
++                    }
++                }
++
++                /* Otherwise, pop up an error dialog so the user knows that
++                 * something bad has happened. Only try and pop up the dialog
++                 * if we're attached to a window. When we're going away and no
++                 * longer have a window, don't bother showing the user an error.
++                 */
++                if (getWindowToken() != null) {
++                    Resources r = mContext.getResources();
++                    int messageId;
++
++                    if (framework_err == MediaPlayer.MEDIA_ERROR_NOT_VALID_FOR_PROGRESSIVE_PLAYBACK) {
++                        messageId = com.android.internal.R.string.VideoView_error_text_invalid_progressive_playback;
++                    } else {
++                        messageId = com.android.internal.R.string.VideoView_error_text_unknown;
++                    }
++
++                    new AlertDialog.Builder(mContext)
++                            .setMessage(messageId)
++                            .setPositiveButton(com.android.internal.R.string.VideoView_error_button,
++                                    new DialogInterface.OnClickListener() {
++                                        public void onClick(DialogInterface dialog, int whichButton) {
++                                            /* If we get here, there is no onError listener, so
++                                             * at least inform them that the video is over.
++                                             */
++                                            if (mOnCompletionListener != null) {
++                                                mOnCompletionListener.onCompletion(mMediaPlayer);
++                                            }
++                                        }
++                                    })
++                            .setCancelable(false)
++                            .show();
++                }
++                return true;
++            }
++        };
++        mBufferingUpdateListener = new MediaPlayer.OnBufferingUpdateListener() {
++            public void onBufferingUpdate(MediaPlayer mp, int percent) {
++                mCurrentBufferPercentage = percent;
++            }
++        };
+@@ -382 +495 @@
+-        if (mAudioFocusType != AudioManager.AUDIOFOCUS_NONE) {
++        if (mAudioFocusType != AUDIOFOCUS_NONE) {
+@@ -384 +497,3 @@
+-            mAudioManager.requestAudioFocus(null, mAudioAttributes, mAudioFocusType, 0 /*flags*/);
++            mFocusRequest = new AudioFocusRequest.Builder(mAudioFocusType)
++                    .setAudioAttributes(mAudioAttributes).build();
++            mAudioManager.requestAudioFocus(mFocusRequest);
+@@ -387,0 +503 @@
++            initializeMediaListeners();
+@@ -389,11 +504,0 @@
+-            // TODO: create SubtitleController in MediaPlayer, but we need
+-            // a context for the subtitle renderers
+-            final Context context = getContext();
+-            final SubtitleController controller = new SubtitleController(
+-                    context, mMediaPlayer.getMediaTimeProvider(), mMediaPlayer);
+-            controller.registerRenderer(new WebVttRenderer(context));
+-            controller.registerRenderer(new TtmlRenderer(context));
+-            controller.registerRenderer(new Cea708CaptionRenderer(context));
+-            controller.registerRenderer(new ClosedCaptionRenderer(context));
+-            mMediaPlayer.setSubtitleAnchor(controller, this);
+-
+@@ -417,9 +521,0 @@
+-
+-            for (Pair<InputStream, MediaFormat> pending: mPendingSubtitleTracks) {
+-                try {
+-                    mMediaPlayer.addSubtitleSource(pending.first, pending.second);
+-                } catch (IllegalStateException e) {
+-                    mInfoListener.onInfo(
+-                            mMediaPlayer, MediaPlayer.MEDIA_INFO_UNSUPPORTED_SUBTITLE, 0);
+-                }
+-            }
+@@ -444 +539,0 @@
+-            mPendingSubtitleTracks.clear();
+@@ -466,101 +561,8 @@
+-    MediaPlayer.OnVideoSizeChangedListener mSizeChangedListener =
+-        new MediaPlayer.OnVideoSizeChangedListener() {
+-            public void onVideoSizeChanged(MediaPlayer mp, int width, int height) {
+-                mVideoWidth = mp.getVideoWidth();
+-                mVideoHeight = mp.getVideoHeight();
+-                if (mVideoWidth != 0 && mVideoHeight != 0) {
+-                    getHolder().setFixedSize(mVideoWidth, mVideoHeight);
+-                    requestLayout();
+-                }
+-            }
+-    };
+-
+-    @UnsupportedAppUsage
+-    MediaPlayer.OnPreparedListener mPreparedListener = new MediaPlayer.OnPreparedListener() {
+-        public void onPrepared(MediaPlayer mp) {
+-            mCurrentState = STATE_PREPARED;
+-
+-            // Get the capabilities of the player for this stream
+-            Metadata data = mp.getMetadata(MediaPlayer.METADATA_ALL,
+-                                      MediaPlayer.BYPASS_METADATA_FILTER);
+-
+-            if (data != null) {
+-                mCanPause = !data.has(Metadata.PAUSE_AVAILABLE)
+-                        || data.getBoolean(Metadata.PAUSE_AVAILABLE);
+-                mCanSeekBack = !data.has(Metadata.SEEK_BACKWARD_AVAILABLE)
+-                        || data.getBoolean(Metadata.SEEK_BACKWARD_AVAILABLE);
+-                mCanSeekForward = !data.has(Metadata.SEEK_FORWARD_AVAILABLE)
+-                        || data.getBoolean(Metadata.SEEK_FORWARD_AVAILABLE);
+-            } else {
+-                mCanPause = mCanSeekBack = mCanSeekForward = true;
+-            }
+-
+-            if (mOnPreparedListener != null) {
+-                mOnPreparedListener.onPrepared(mMediaPlayer);
+-            }
+-            if (mMediaController != null) {
+-                mMediaController.setEnabled(true);
+-            }
+-            mVideoWidth = mp.getVideoWidth();
+-            mVideoHeight = mp.getVideoHeight();
+-
+-            int seekToPosition = mSeekWhenPrepared;  // mSeekWhenPrepared may be changed after seekTo() call
+-            if (seekToPosition != 0) {
+-                seekTo(seekToPosition);
+-            }
+-            if (mVideoWidth != 0 && mVideoHeight != 0) {
+-                //Log.i("@@@@", "video size: " + mVideoWidth +"/"+ mVideoHeight);
+-                getHolder().setFixedSize(mVideoWidth, mVideoHeight);
+-                if (mSurfaceWidth == mVideoWidth && mSurfaceHeight == mVideoHeight) {
+-                    // We didn't actually change the size (it was already at the size
+-                    // we need), so we won't get a "surface changed" callback, so
+-                    // start the video here instead of in the callback.
+-                    if (mTargetState == STATE_PLAYING) {
+-                        start();
+-                        if (mMediaController != null) {
+-                            mMediaController.show();
+-                        }
+-                    } else if (!isPlaying() &&
+-                               (seekToPosition != 0 || getCurrentPosition() > 0)) {
+-                       if (mMediaController != null) {
+-                           // Show the media controls when we're paused into a video and make 'em stick.
+-                           mMediaController.show(0);
+-                       }
+-                   }
+-                }
+-            } else {
+-                // We don't know the video size yet, but should start anyway.
+-                // The video size might be reported to us later.
+-                if (mTargetState == STATE_PLAYING) {
+-                    start();
+-                }
+-            }
+-        }
+-    };
+-
+-    private MediaPlayer.OnCompletionListener mCompletionListener =
+-        new MediaPlayer.OnCompletionListener() {
+-        public void onCompletion(MediaPlayer mp) {
+-            mCurrentState = STATE_PLAYBACK_COMPLETED;
+-            mTargetState = STATE_PLAYBACK_COMPLETED;
+-            if (mMediaController != null) {
+-                mMediaController.hide();
+-            }
+-            if (mOnCompletionListener != null) {
+-                mOnCompletionListener.onCompletion(mMediaPlayer);
+-            }
+-            if (mAudioFocusType != AudioManager.AUDIOFOCUS_NONE) {
+-                mAudioManager.abandonAudioFocus(null);
+-            }
+-        }
+-    };
+-
+-    private MediaPlayer.OnInfoListener mInfoListener =
+-        new MediaPlayer.OnInfoListener() {
+-        public  boolean onInfo(MediaPlayer mp, int arg1, int arg2) {
+-            if (mOnInfoListener != null) {
+-                mOnInfoListener.onInfo(mp, arg1, arg2);
+-            }
+-            return true;
+-        }
+-    };
++    MediaPlayer.OnVideoSizeChangedListener mSizeChangedListener;
++
++    @UnsupportedAppUsage
++    MediaPlayer.OnPreparedListener mPreparedListener;
++
++    private MediaPlayer.OnCompletionListener mCompletionListener;
++
++    private MediaPlayer.OnInfoListener mInfoListener;
+@@ -569,58 +571,3 @@
+-    private MediaPlayer.OnErrorListener mErrorListener =
+-        new MediaPlayer.OnErrorListener() {
+-        public boolean onError(MediaPlayer mp, int framework_err, int impl_err) {
+-            Log.d(TAG, "Error: " + framework_err + "," + impl_err);
+-            mCurrentState = STATE_ERROR;
+-            mTargetState = STATE_ERROR;
+-            if (mMediaController != null) {
+-                mMediaController.hide();
+-            }
+-
+-            /* If an error handler has been supplied, use it and finish. */
+-            if (mOnErrorListener != null) {
+-                if (mOnErrorListener.onError(mMediaPlayer, framework_err, impl_err)) {
+-                    return true;
+-                }
+-            }
+-
+-            /* Otherwise, pop up an error dialog so the user knows that
+-             * something bad has happened. Only try and pop up the dialog
+-             * if we're attached to a window. When we're going away and no
+-             * longer have a window, don't bother showing the user an error.
+-             */
+-            if (getWindowToken() != null) {
+-                Resources r = mContext.getResources();
+-                int messageId;
+-
+-                if (framework_err == MediaPlayer.MEDIA_ERROR_NOT_VALID_FOR_PROGRESSIVE_PLAYBACK) {
+-                    messageId = com.android.internal.R.string.VideoView_error_text_invalid_progressive_playback;
+-                } else {
+-                    messageId = com.android.internal.R.string.VideoView_error_text_unknown;
+-                }
+-
+-                new AlertDialog.Builder(mContext)
+-                        .setMessage(messageId)
+-                        .setPositiveButton(com.android.internal.R.string.VideoView_error_button,
+-                                new DialogInterface.OnClickListener() {
+-                                    public void onClick(DialogInterface dialog, int whichButton) {
+-                                        /* If we get here, there is no onError listener, so
+-                                         * at least inform them that the video is over.
+-                                         */
+-                                        if (mOnCompletionListener != null) {
+-                                            mOnCompletionListener.onCompletion(mMediaPlayer);
+-                                        }
+-                                    }
+-                                })
+-                        .setCancelable(false)
+-                        .show();
+-            }
+-            return true;
+-        }
+-    };
+-
+-    private MediaPlayer.OnBufferingUpdateListener mBufferingUpdateListener =
+-        new MediaPlayer.OnBufferingUpdateListener() {
+-        public void onBufferingUpdate(MediaPlayer mp, int percent) {
+-            mCurrentBufferPercentage = percent;
+-        }
+-    };
++    private MediaPlayer.OnErrorListener mErrorListener;
++
++    private MediaPlayer.OnBufferingUpdateListener mBufferingUpdateListener;
+@@ -715 +661,0 @@
+-            mPendingSubtitleTracks.clear();
+@@ -720,2 +666,2 @@
+-            if (mAudioFocusType != AudioManager.AUDIOFOCUS_NONE) {
+-                mAudioManager.abandonAudioFocus(null);
++            if (mAudioFocusType != AUDIOFOCUS_NONE) {
++                abandonAudioFocus();
+@@ -894,97 +840,5 @@
+-    @Override
+-    protected void onAttachedToWindow() {
+-        super.onAttachedToWindow();
+-
+-        if (mSubtitleWidget != null) {
+-            mSubtitleWidget.onAttachedToWindow();
+-        }
+-    }
+-
+-    @Override
+-    protected void onDetachedFromWindow() {
+-        super.onDetachedFromWindow();
+-
+-        if (mSubtitleWidget != null) {
+-            mSubtitleWidget.onDetachedFromWindow();
+-        }
+-    }
+-
+-    @Override
+-    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+-        super.onLayout(changed, left, top, right, bottom);
+-
+-        if (mSubtitleWidget != null) {
+-            measureAndLayoutSubtitleWidget();
+-        }
+-    }
+-
+-    @Override
+-    public void draw(Canvas canvas) {
+-        super.draw(canvas);
+-
+-        if (mSubtitleWidget != null) {
+-            final int saveCount = canvas.save();
+-            canvas.translate(getPaddingLeft(), getPaddingTop());
+-            mSubtitleWidget.draw(canvas);
+-            canvas.restoreToCount(saveCount);
+-        }
+-    }
+-
+-    /**
+-     * Forces a measurement and layout pass for all overlaid views.
+-     *
+-     * @see #setSubtitleWidget(RenderingWidget)
+-     */
+-    private void measureAndLayoutSubtitleWidget() {
+-        final int width = getWidth() - getPaddingLeft() - getPaddingRight();
+-        final int height = getHeight() - getPaddingTop() - getPaddingBottom();
+-
+-        mSubtitleWidget.setSize(width, height);
+-    }
+-
+-    /** @hide */
+-    @Override
+-    public void setSubtitleWidget(RenderingWidget subtitleWidget) {
+-        if (mSubtitleWidget == subtitleWidget) {
+-            return;
+-        }
+-
+-        final boolean attachedToWindow = isAttachedToWindow();
+-        if (mSubtitleWidget != null) {
+-            if (attachedToWindow) {
+-                mSubtitleWidget.onDetachedFromWindow();
+-            }
+-
+-            mSubtitleWidget.setOnChangedListener(null);
+-        }
+-
+-        mSubtitleWidget = subtitleWidget;
+-
+-        if (subtitleWidget != null) {
+-            if (mSubtitlesChangedListener == null) {
+-                mSubtitlesChangedListener = new RenderingWidget.OnChangedListener() {
+-                    @Override
+-                    public void onChanged(RenderingWidget renderingWidget) {
+-                        invalidate();
+-                    }
+-                };
+-            }
+-
+-            setWillNotDraw(false);
+-            subtitleWidget.setOnChangedListener(mSubtitlesChangedListener);
+-
+-            if (attachedToWindow) {
+-                subtitleWidget.onAttachedToWindow();
+-                requestLayout();
+-            }
+-        } else {
+-            setWillNotDraw(true);
+-        }
+-
+-        invalidate();
+-    }
+-
+-    /** @hide */
+-    @Override
+-    public Looper getSubtitleLooper() {
+-        return Looper.getMainLooper();
++    private void abandonAudioFocus() {
++        if (mFocusRequest != null) {
++            mAudioManager.abandonAudioFocusRequest(mFocusRequest);
++            mFocusRequest = null;
++        }

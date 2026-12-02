@@ -1,0 +1,13 @@
+--- a/libcore/ojluni/src/main/java/java/util/Base64.java
++++ b/libcore/ojluni/src/main/java/java/util/Base64.java
+@@ -942 +942 @@
+-            Preconditions.checkFromIndexSize(off, len, b.length, Preconditions.AIOOBE_FORMATTER);
++            Objects.checkFromIndexSize(off, len, b.length);
+--- a/libcore/ojluni/src/main/java/java/util/Scanner.java
++++ b/libcore/ojluni/src/main/java/java/util/Scanner.java
+@@ -703 +703 @@
+-        return Channels.newReader(source, dec, -1);
++        return new InputStreamReader(Channels.newInputStream(source), dec);
+@@ -709 +709 @@
+-        return Channels.newReader(source, charset);
++        return new InputStreamReader(Channels.newInputStream(source), charset);

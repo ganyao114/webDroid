@@ -1,0 +1,9 @@
+--- a/frameworks/base/core/java/android/widget/TextClock.java
++++ b/frameworks/base/core/java/android/widget/TextClock.java
+@@ -33 +32,0 @@
+-import android.icu.text.DateTimePatternGenerator;
+@@ -571,3 +570 @@
+-        DateTimePatternGenerator dtpg = DateTimePatternGenerator.getInstance(
+-                getContext().getResources().getConfiguration().locale);
+-        return dtpg.getBestPattern(skeleton);
++        return ("Hm".equals(skeleton) ? DEFAULT_FORMAT_24_HOUR : DEFAULT_FORMAT_12_HOUR).toString();

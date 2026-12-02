@@ -1,0 +1,27 @@
+--- a/libcore/ojluni/src/main/java/java/nio/HeapByteBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/HeapByteBuffer.java
+@@ -655 +655,3 @@
+-        throw new UnsupportedOperationException("Typed buffer view is unavailable");
++        int pos = position();
++        int size = (limit() - pos) >> 1;
++        return new ByteBufferAsShortBuffer(this, -1, 0, size, size, pos, order());
+@@ -758 +760,3 @@
+-        throw new UnsupportedOperationException("Typed buffer view is unavailable");
++        int pos = position();
++        int size = (limit() - pos) >> 2;
++        return new ByteBufferAsIntBuffer(this, -1, 0, size, size, pos, order());
+@@ -883 +887,3 @@
+-        throw new UnsupportedOperationException("Typed buffer view is unavailable");
++        int pos = position();
++        int size = (limit() - pos) >> 3;
++        return new ByteBufferAsLongBuffer(this, -1, 0, size, size, pos, order());
+@@ -965 +971,3 @@
+-        throw new UnsupportedOperationException("Typed buffer view is unavailable");
++        int pos = position();
++        int size = (limit() - pos) >> 2;
++        return new ByteBufferAsFloatBuffer(this, -1, 0, size, size, pos, order());
+@@ -1047 +1055,3 @@
+-        throw new UnsupportedOperationException("Typed buffer view is unavailable");
++        int pos = position();
++        int size = (limit() - pos) >> 3;
++        return new ByteBufferAsDoubleBuffer(this, -1, 0, size, size, pos, order());

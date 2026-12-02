@@ -1,0 +1,32 @@
+--- a/frameworks/base/graphics/java/android/view/PixelCopy.java
++++ b/frameworks/base/graphics/java/android/view/PixelCopy.java
+@@ -287,13 +287,2 @@
+-        Surface surface = null;
+-        final ViewRootImpl root = source.peekDecorView().getViewRootImpl();
+-        if (root != null) {
+-            surface = root.mSurface;
+-            final Rect surfaceInsets = root.mWindowAttributes.surfaceInsets;
+-            outInsets.set(surfaceInsets.left, surfaceInsets.top,
+-                    root.mWidth + surfaceInsets.left, root.mHeight + surfaceInsets.top);
+-        }
+-        if (surface == null || !surface.isValid()) {
+-            throw new IllegalArgumentException(
+-                    "Window doesn't have a backing surface!");
+-        }
+-        return surface;
++        // The embedded window root renders directly into a canvas.
++        throw new IllegalArgumentException("Window has no backing surface");
+@@ -415,12 +404 @@
+-                final Rect insets = new Rect();
+-                Surface surface = null;
+-                final ViewRootImpl root = source.getViewRootImpl();
+-                if (root != null) {
+-                    surface = root.mSurface;
+-                    insets.set(root.mWindowAttributes.surfaceInsets);
+-                }
+-                if (surface == null || !surface.isValid()) {
+-                    throw new IllegalArgumentException(
+-                            "Window doesn't have a backing surface!");
+-                }
+-                return new Builder(new Request(surface, insets));
++                throw new IllegalArgumentException("Window has no backing surface");

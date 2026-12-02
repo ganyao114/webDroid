@@ -323,6 +323,12 @@ public final class SmokeActivity extends Activity {
         return true;
     }
 
+    public static boolean verifyUpstreamPackages() throws Exception {
+        UpstreamPackagesProbe.verifyLibcore();
+        UpstreamPackagesProbe.verifyFramework(active);
+        return true;
+    }
+
     private boolean inspectResources() {
         Resources res = getResources();
         int density = res.getDisplayMetrics().densityDpi;
