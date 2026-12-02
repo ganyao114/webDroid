@@ -1,4 +1,5 @@
 #include "art_interp.h"
+#include "boot.h"
 #include "jni_bridge.h"
 #include "native_thunk.h"
 
@@ -12,6 +13,10 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 namespace wa::interp::test {
 
@@ -174,13 +179,20 @@ void CheckPartitionedGc() {
     Expect(jni.Read(young_weak[i]) == young[i], "A minor collection traces old slots and JNI globals");
   }
   Expect(jni.Read(local_weak) == jni.Read(local), "A JNI local keeps a nursery object alive");
-  env->DeleteLocalRef(local);
   Expect(weak_holder->weak_referent == jni.Read(weak_target) && weak_holder->dirty_old,
          "An old weak holder stays remembered while its referent survives");
   env->DeleteLocalRef(weak_target);
 
-  // The holder is still young when the store runs. Its next minor promotes it
-  // and must remember the new target, which has survived only once.
+  collect_minor();
+  for (auto* object : young) Expect(runtime.heap.IsYoung(object), "Survivors remain young after two minors");
+  Expect(jni.Read(local_weak) == jni.Read(local), "A JNI local roots a twice-surviving nursery object");
+  Expect(!weak_holder->weak_referent && !weak_holder->dirty_old,
+         "A remembered weak edge does not keep its referent alive through the second minor");
+  Expect(jni.Read(literal_weak) == literal && runtime.heap.IsYoung(literal),
+         "A twice-surviving DEX literal remains a nursery root");
+  env->DeleteLocalRef(local);
+
+  // The next minor promotes the holder and must remember its newer target.
   auto* younger = allocate();
   young[1]->SetField(next.slot, Value::Ref(younger));
   younger->SetField(next.slot, Value::Ref(head));
@@ -190,25 +202,27 @@ void CheckPartitionedGc() {
   auto replacement_weak = jni.Weak(replacement);
   collect_minor();
   for (size_t i = 0; i < young.size(); ++i) {
-    Expect(jni.Read(young_weak[i]) == young[i] && young[i]->heap_index < *runtime.heap.OldEndAddress(),
-           "A minor collection preserves and promotes the previous survivors");
+    Expect(jni.Read(young_weak[i]) == young[i] && !runtime.heap.IsYoung(young[i]),
+           "Survivors promote on the third minor");
   }
   Expect(young[1]->dirty_old && !tail->dirty_old && jni.Read(late_weak) && !queue->dirty_old,
          "The collector remembers newly promoted holders and prunes promoted targets");
-  Expect(!weak_holder->weak_referent && !weak_holder->dirty_old,
-         "A remembered weak edge does not keep its referent alive through the second minor");
+  Expect(!jni.Read(local_weak), "A twice-surviving object can die before promotion");
   env->DeleteGlobalRef(global);
   collect_minor();
-  Expect(!jni.Read(local_weak) && jni.Read(replacement_weak) == replacement &&
-             jni.Read(younger_weak) == younger && !young[1]->dirty_old,
+  Expect(runtime.heap.IsYoung(younger) && young[1]->dirty_old,
+         "A newly promoted holder stays remembered across both survivor batches");
+  collect_minor();
+  Expect(jni.Read(replacement_weak) == replacement && jni.Read(younger_weak) == younger &&
+             !runtime.heap.IsYoung(younger) && !young[1]->dirty_old,
          "Young targets survive until promotion through old arrays and newly promoted fields");
   Expect(jni.Read(old_weak) == old_cycle && jni.Read(literal_weak) == literal,
          "Minor collections retain old cycles and rooted DEX literals");
   Expect(!old_native_resource.expired(), "Minor collections retain native resources owned by old objects");
-  Expect(jni.Read(young_weak[5]) == young[5], "Two minor collections promote the object held by a JNI global");
+  Expect(jni.Read(young_weak[5]) == young[5], "A promoted JNI global survives minors after deletion");
 
   const auto churn = vm.HeapStats();
-  Equal(churn.minor_count - initial.minor_count, 3, "Minor collections through both survivor cycles");
+  Equal(churn.minor_count - initial.minor_count, 5, "Minor collections through both survivor batches");
   Equal(churn.major_count, initial.major_count, "Nursery churn preserves major collection headroom");
   Expect(churn.reclaimed > initial.reclaimed + kInterval && churn.pause_p95_ms > 0 &&
              churn.pause_max_ms >= churn.pause_p95_ms,
@@ -274,10 +288,10 @@ void CheckInterpretedWriteBarriers(Vm& vm) {
     vm.CollectIfNeeded();
     Expect(jni.Read(field_weak) == field_target && jni.Read(array_weak) == array_target &&
                holder->dirty_old == first_minor && array->dirty_old == first_minor,
-           "Interpreted stores keep young objects alive through both minor collections");
+           "Interpreted stores keep nursery targets alive until they promote");
     Expect(jni.Read(static_weak) == static_target && jni.Read(jni_weak) == jni_target &&
                jni.Read(native_weak) == native_target,
-           "DEX, JNI and native static stores preserve their young roots through both minor collections");
+           "DEX, JNI and native static stores preserve their young roots until they promote");
     runtime.heap.VerifyRememberedSet();
     runtime.linker.VerifyYoungRoots();
   }
@@ -425,6 +439,122 @@ std::vector<uint8_t> Read(const char* path) {
   std::ifstream stream(path, std::ios::binary);
   Expect(stream.good(), std::string("Open ") + path);
   return {std::istreambuf_iterator<char>(stream), {}};
+}
+
+#ifdef __EMSCRIPTEN__
+EM_JS_DEPS(reflection_fixture, "$FS,$UTF8ToString");
+EM_JS(bool, StageReflectionFixture, (const char* source, const char* destination), {
+  const fs = process.getBuiltinModule('fs');
+  const path = UTF8ToString(source);
+  if (!fs.existsSync(path)) return false;
+  FS.writeFile(UTF8ToString(destination), fs.readFileSync(path));
+  return true;
+});
+#endif
+
+void CheckBuiltinGenericSignatures(Vm& vm) {
+  auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+  auto& linker = runtime.linker;
+  auto& parameterized_type = linker.Resolve("Ljava/lang/reflect/ParameterizedType;");
+  const std::array concrete_arguments{&linker.Resolve("Ljava/lang/String;"), &linker.Resolve("Ljava/lang/Integer;")};
+  struct Probe {
+    const char* base;
+    const char* signature;
+    std::string_view variables;
+    const char* direct_interface = nullptr;
+  };
+  const std::array probes{
+    Probe{"Ljava/util/ArrayList;", "Ljava/util/ArrayList<Ljava/lang/String;>;", "E", "Ljava/util/List;"},
+    Probe{"Ljava/util/HashMap;", "Ljava/util/HashMap<Ljava/lang/String;Ljava/lang/Integer;>;", "KV", "Ljava/util/Map;"},
+    Probe{"Ljava/util/LinkedHashMap;", "Ljava/util/LinkedHashMap<Ljava/lang/String;Ljava/lang/Integer;>;", "KV",
+          "Ljava/util/Map;"},
+    Probe{"Ljava/util/HashSet;", "Ljava/util/HashSet<Ljava/lang/String;>;", "E", "Ljava/util/Set;"},
+    Probe{"Ljava/util/LinkedHashSet;", "Ljava/util/LinkedHashSet<Ljava/lang/String;>;", "E", "Ljava/util/Set;"},
+    Probe{"Ljava/lang/ref/WeakReference;", "Ljava/lang/ref/WeakReference<Ljava/lang/String;>;", "T"},
+    Probe{"Ljava/lang/ThreadLocal;", "Ljava/lang/ThreadLocal<Ljava/lang/String;>;", "T"},
+    Probe{"Ljava/util/Comparator;", "Ljava/lang/Object;Ljava/util/Comparator<Ljava/lang/String;>;", "T"},
+  };
+  for (size_t i = 0; i < probes.size(); ++i) {
+    const auto& probe = probes[i];
+    auto& base = linker.Resolve(probe.base);
+    const auto name = "Lorg/wasmandroid/interp/GenericSubclass" + std::to_string(i) + ';';
+    auto& subclass = base.IsInterface() ? linker.Define(name, kObject, art::kAccAbstract, {probe.base})
+                                       : linker.Define(name, probe.base, art::kAccAbstract);
+    subclass.builtin_generic_signature = probe.signature;
+    ScopedHandleScope roots(vm);
+    auto* base_class = roots.Hold(runtime.ClassObject(base));
+    auto* subclass_class = roots.Hold(runtime.ClassObject(linker.Resolve(name)));
+    const auto call = [&](Object* receiver, const char* method, const char* signature) {
+      return roots.Hold(vm.CallVirtual(receiver, method, signature).ref());
+    };
+    const auto superclass = [&](Object* type) {
+      return call(type, "getGenericSuperclass", "()Ljava/lang/reflect/Type;");
+    };
+    const auto interfaces = [&](Object* type) {
+      return call(type, "getGenericInterfaces", "()[Ljava/lang/reflect/Type;")->ReferenceArray();
+    };
+    const auto arguments = [&](Object* type, const Class& raw) {
+      Expect(type && linker.IsAssignable(parameterized_type, *type->type), raw.descriptor + " is a ParameterizedType");
+      Expect(call(type, "getRawType", "()Ljava/lang/reflect/Type;")->represented_class == &raw,
+             raw.descriptor + " is the raw type");
+      auto args = call(type, "getActualTypeArguments", "()[Ljava/lang/reflect/Type;")->ReferenceArray();
+      Equal(args.size(), probe.variables.size(), raw.descriptor + " actual type argument count");
+      return args;
+    };
+    const auto parameters = call(base_class, "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;")->ReferenceArray();
+    Equal(parameters.size(), probe.variables.size(), base.descriptor + " formal type parameter count");
+    const auto variable = [&](Object* type, size_t index) {
+      Text(vm, call(type, "getName", kStringResult), probe.variables.substr(index, 1), base.descriptor);
+      Expect(call(type, "getGenericDeclaration", "()Ljava/lang/reflect/GenericDeclaration;") == base_class,
+             base.descriptor + " declares its type variable");
+    };
+    for (size_t j = 0; j < parameters.size(); ++j) variable(parameters[j], j);
+
+    const auto derived_interfaces = interfaces(subclass_class);
+    Equal(derived_interfaces.size(), base.IsInterface() ? 1 : 0, name + " direct interface count");
+    auto* parent = superclass(subclass_class);
+    if (base.IsInterface()) Expect(parent->represented_class->descriptor == kObject, name + " extends Object");
+    const auto concrete = arguments(base.IsInterface() ? derived_interfaces.front() : parent, base);
+    for (size_t j = 0; j < concrete.size(); ++j) {
+      Expect(concrete[j]->represented_class == concrete_arguments[j], base.descriptor + " concrete type argument");
+    }
+
+    const auto base_interfaces = interfaces(base_class);
+    Equal(base_interfaces.size(), base.interfaces.size(), base.descriptor + " direct interface count");
+    if (probe.direct_interface) {
+      const auto args = arguments(base_interfaces.front(), linker.Resolve(probe.direct_interface));
+      for (size_t j = 0; j < args.size(); ++j) variable(args[j], j);
+    }
+    if (!base.IsInterface() && base.super->descriptor != kObject) {
+      const auto args = arguments(superclass(base_class), *base.super);
+      for (size_t j = 0; j < args.size(); ++j) variable(args[j], j);
+    }
+  }
+  std::puts("Builtin generic reflection verified using libcore");
+}
+
+void CheckBuiltinGenericReflection() {
+  // Full builds have the upstream libcore reflection parser. The standalone
+  // interpreter target only builds the PM fixture and has no parser DEX.
+  constexpr auto kFramework = "../../runtime/android_system/upstream-framework/aosp17_upstream_framework.jar";
+  constexpr auto kFallback = "../../runtime/android_system/aosp17-ui/aosp17_framework_core.dex";
+#ifdef __EMSCRIPTEN__
+  constexpr auto path = "/reflection-framework.jar";
+  constexpr auto fallback = "/reflection-fallback.dex";
+  if (!StageReflectionFixture(kFramework, path) || !StageReflectionFixture(kFallback, fallback)) return;
+#else
+  const auto path = kFramework;
+  const auto fallback = kFallback;
+  if (!std::ifstream(path).good() || !std::ifstream(fallback).good()) return;
+#endif
+  Vm vm({.capture_exception_stack = true});
+  try {
+    vm.LoadDexFile(path);
+    vm.LoadFallbackDexFile(fallback);
+    CheckBuiltinGenericSignatures(vm);
+  } catch (const ManagedException&) {
+    throw std::runtime_error("Builtin generic reflection: " + vm.ExceptionSummary());
+  }
 }
 
 void CheckVerifiedLoad(Vm& vm, const char* path) {
@@ -871,6 +1001,7 @@ void CheckAssetManager(Vm& vm, const char* base) {
 }
 
 void Run(Vm& vm, char** argv) {
+  CheckBuiltinGenericReflection();
   CheckPartitionedGc();
   CheckLargeHeapMinorGc();
   CheckSlidingWindowMinorGc();

@@ -177,8 +177,6 @@ static_assert(WA_JIT_HOT_THRESHOLD > 0 && WA_JIT_HOT_THRESHOLD < kRejected);
 constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
 constexpr uint8_t kReactorHot = std::min<unsigned>(16 * kHot, kRejected - 1);
-// Bump when compiled code or its runtime ABI changes.
-constexpr std::string_view kWasmJitCacheAbiVersion = "p34-v2";
 using Dispatcher = uint64_t (*)(GuestCpu*, uint64_t, int32_t);
 
 constexpr uint8_t kUnsharedDispatcher[] = {
@@ -187,6 +185,12 @@ constexpr uint8_t kUnsharedDispatcher[] = {
 constexpr uint8_t kSharedDispatcher[] = {
 #include "wasm_dispatcher_shared.wasm.inc"
 };
+constexpr char kJitImportNames[] = "guest_mem unit_table mmu_read8 mmu_read16 mmu_read32 mmu_read64 mmu_read128 "
+                                   "mmu_write8 mmu_write16 mmu_write32 mmu_write64 mmu_write128";
+constexpr auto kJitHelperSymbols = std::to_array<uint32_t>({
+    uint32_t(JitSymbol::GuestSystemQuery), uint32_t(JitSymbol::Crypto), uint32_t(JitSymbol::X64FusedMultiplyAdd),
+    uint32_t(JitSymbol::ArmLambdaBridge), uint32_t(JitSymbol::ArmFPBinary), uint32_t(JitSymbol::ArmFPValues),
+});
 
 static_assert(offsetof(GuestCpu, run.exit_subcode) == 28 &&
               offsetof(GuestCpu, run.aux_return_hi) == 40 &&
@@ -194,15 +198,18 @@ static_assert(offsetof(GuestCpu, run.exit_subcode) == 28 &&
               offsetof(GuestCpu, run.slice_ticks) == 56);
 static_assert(WA_PAGE_SHIFT == 12 && softmmu::Iotlb::kSlabBits == 10);
 
-uint64_t JitCodeHash(wa_guest_arch_t arch, bool shared_memory, uint64_t pc,
+constexpr uint64_t MixJitHash(uint64_t hash, uint64_t word) noexcept {
+    return std::rotl(hash ^ word, 27) * 0x9e3779b185ebca87ull;
+}
+
+uint64_t JitCodeHash(const wa_dbt& dbt, uint64_t abi, uint64_t pc,
                      const WasmCodeRegion& code) noexcept {
-    uint64_t hash = 0xcbf29ce484222325ull;
-    const auto mix = [&](uint64_t word) {
-        hash = std::rotl(hash ^ word, 27) * 0x9e3779b185ebca87ull;
-    };
-    for (const auto c : kWasmJitCacheAbiVersion) mix(static_cast<uint8_t>(c));
-    mix(arch);
-    mix(shared_memory);
+    uint64_t hash = abi;
+    const auto mix = [&](uint64_t word) { hash = MixJitHash(hash, word); };
+    mix(dbt.arch);
+    mix(dbt.inline_ctype.first_pc);
+    mix(dbt.inline_ctype.isspace_pc);
+    for (const auto operation : dbt.inline_ctype.operations) mix(static_cast<uint8_t>(operation));
     // The Wasm embeds absolute guest PCs for branches, fault locations and resume points.
     mix(pc);
     // Every window is a full page. The decoder can follow branches past the
@@ -227,26 +234,19 @@ EM_JS(int, JitMemoryIsShared, (), {
 
 EM_JS_DEPS(wa_jit_dispatch_table, "$addFunction,$removeFunction");
 
-EM_JS(int, InitJitUnits, (const wa_dbt* owner, const uint8_t* dispatcher,
-                          size_t dispatcher_size), {
+EM_JS(int, InitJitUnits, (const wa_dbt* owner, const uint8_t* dispatcher, size_t dispatcher_size,
+                          const char* import_names, size_t import_names_size,
+                          const uint32_t* helper_ids, size_t helper_count), {
     try {
         const caches = Module['waDbtJit'] || (Module['waDbtJit'] = new Map());
         const table = new WebAssembly.Table({ initial: 512, element: 'anyfunc' });
-        const svm = {
-            guest_mem: wasmMemory,
-            unit_table: table,
-            mmu_read8: _wa_dbt_jit_read8,
-            mmu_read16: _wa_dbt_jit_read16,
-            mmu_read32: _wa_dbt_jit_read32,
-            mmu_read64: _wa_dbt_jit_read64,
-            mmu_read128: _wa_dbt_jit_read128,
-            mmu_write8: _wa_dbt_jit_write8,
-            mmu_write16: _wa_dbt_jit_write16,
-            mmu_write32: _wa_dbt_jit_write32,
-            mmu_write64: _wa_dbt_jit_write64,
-            mmu_write128: _wa_dbt_jit_write128,
-        };
-        for (const id of [4, 19, 53, 68, 70, 71]) {
+        const names = String.fromCharCode(...HEAPU8.subarray(import_names, import_names + import_names_size)).split(' ');
+        const bindings = [wasmMemory, table,
+            _wa_dbt_jit_read8, _wa_dbt_jit_read16, _wa_dbt_jit_read32, _wa_dbt_jit_read64, _wa_dbt_jit_read128,
+            _wa_dbt_jit_write8, _wa_dbt_jit_write16, _wa_dbt_jit_write32, _wa_dbt_jit_write64, _wa_dbt_jit_write128];
+        const svm = Object.fromEntries(names.map((name, index) => [name, bindings[index]]));
+        const helper_start = helper_ids >>> 2;
+        for (const id of HEAPU32.subarray(helper_start, helper_start + helper_count)) {
             svm['sym_' + id] = (state, op, guestPc, a, b, c, d, e, f, g, h) => {
                 const ctx = state - 64;
                 try {
@@ -295,7 +295,7 @@ EM_JS(int, JitCacheCapabilities, (const wa_dbt* owner), {
 });
 
 EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code_hash,
-                                 unsigned slot), {
+                                 uint64_t abi, unsigned slot), {
     try {
         const caches = Module['waDbtJit'];
         const cache = caches.get(owner);
@@ -306,7 +306,7 @@ EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code
         else {
             const snapshot = Module['waDbtNativeBuses']?.get(owner)?.units.get(-1n);
             if (!snapshot) return 0;
-            if (snapshot.tableBuffer) {
+            if (snapshot.abi === BigInt.asUintN(64, abi) && snapshot.tableBuffer) {
                 const keys = snapshot.keys ||= new BigUint64Array(snapshot.tableBuffer);
                 const ranges = snapshot.ranges ||= new Uint32Array(snapshot.tableBuffer);
                 const mask = snapshot.mask;
@@ -389,7 +389,7 @@ EM_JS(int, InstallSharedJitUnit, (const wa_dbt* owner, unsigned slot, uint64_t g
 });
 
 EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc,
-                                    uint64_t code_hash, const uint8_t* bytes, size_t size), {
+                                    uint64_t code_hash, uint64_t abi, const uint8_t* bytes, size_t size), {
     const bus = Module['waDbtNativeBuses']?.get(owner);
     const module = Module['waDbtJit'].get(owner).compiledModule;
     if (!bus || !module) return;
@@ -403,7 +403,7 @@ EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uin
     const pendingOwner = bus.pendingOwner ||= [];
     const start = bytes >>> 0;
     pendingOwner.push(size ? { ...unit, codeHash: BigInt.asUintN(64, code_hash),
-                               bytes: HEAPU8.slice(start, start + size) } : unit);
+                               abi: BigInt.asUintN(64, abi), bytes: HEAPU8.slice(start, start + size) } : unit);
     if (pending.length === 1) queueMicrotask(() => {
         bus.pending = undefined;
         bus.pendingOwner = undefined;
@@ -633,6 +633,65 @@ EMSCRIPTEN_KEEPALIVE uint64_t wa_dbt_jit_helper(GuestCpu* cpu, uint32_t id, uint
 
 } // extern "C"
 
+namespace {
+
+template <class... Imports>
+consteval std::string_view JitImportSignatures() {
+    return __PRETTY_FUNCTION__;
+}
+
+consteval uint64_t BuildJitCacheAbi(bool shared_memory, std::span<const uint8_t> dispatcher) {
+    // Generated units access the run context, guest registers and SoftMMU directly.
+    constexpr auto layout = std::to_array<uint64_t>({
+        WA_ABI_VERSION, WA_PAGE_SHIFT, softmmu::Iotlb::kSlabBits, softmmu::kAddressLimit,
+        WA_HOST_STUB_BASE, WA_HOST_STUB_STRIDE, WA_HOST_STUB_LIMIT,
+        sizeof(GuestCpu::run), offsetof(GuestCpu, run.l1_offset), offsetof(GuestCpu, run.dispatches),
+        offsetof(GuestCpu, run.iotlb_read_offset), offsetof(GuestCpu, run.iotlb_write_offset),
+        offsetof(GuestCpu, run.exit_subcode), offsetof(GuestCpu, run.fault_address),
+        offsetof(GuestCpu, run.aux_return_hi), offsetof(GuestCpu, run.slice_ticks),
+        sizeof(Arm32State), offsetof(Arm32State, r), offsetof(Arm32State, pc), offsetof(Arm32State, fpscr),
+        sizeof(Arm64State), offsetof(Arm64State, gprs), offsetof(Arm64State, pc), offsetof(Arm64State, q),
+        offsetof(Arm64State, packed_flags), offsetof(Arm64State, fpcr), offsetof(Arm64State, fpsr),
+        offsetof(Arm64State, reservation_valid),
+        rt::ExitValue(NativeExit::UnsupportedAtomic), rt::ExitValue(NativeExit::StateService),
+        rt::ExitValue(NativeExit::Syscall), rt::ExitValue(NativeExit::GuestEvents),
+        uint32_t(NativeExit::MemoryFault), uint32_t(NativeExit::FPEnvironment),
+        rt::backend::wasm::abi::ForegroundArm64NumericId, rt::backend::wasm::abi::ForegroundArm64ExclusiveId,
+        uint32_t(OpCode::CallLambda), uint32_t(OpCode::VecAesEnc), uint32_t(OpCode::VecAesEncLast),
+        uint32_t(OpCode::VecAesDec), uint32_t(OpCode::VecAesDecLast), uint32_t(OpCode::VecAesImc),
+        uint32_t(OpCode::VecPclMul), uint32_t(OpCode::VecSha256Msg1), uint32_t(OpCode::VecSha256Msg2),
+        uint32_t(OpCode::VecSha256Rnds2), uint32_t(OpCode::ArmFPBinary), uint32_t(OpCode::ArmFPBitUnary),
+        uint32_t(OpCode::ArmScalarFP), uint32_t(OpCode::ArmScalarFMA), uint32_t(OpCode::ArmFPTernary),
+        uint32_t(OpCode::ArmFPUnary), uint32_t(OpCode::ArmFPConvert), uint32_t(OpCode::ArmFPCompare),
+    });
+    constexpr auto imports = JitImportSignatures<
+        decltype(wa_dbt_jit_read8), decltype(wa_dbt_jit_read16), decltype(wa_dbt_jit_read32),
+        decltype(wa_dbt_jit_read64), decltype(wa_dbt_jit_read128), decltype(wa_dbt_jit_write8),
+        decltype(wa_dbt_jit_write16), decltype(wa_dbt_jit_write32), decltype(wa_dbt_jit_write64),
+        decltype(wa_dbt_jit_write128), decltype(wa_dbt_jit_helper)>();
+    auto hash = MixJitHash(0xcbf29ce484222325ull, shared_memory);
+    for (const auto value : layout) hash = MixJitHash(hash, value);
+    for (const auto value : dispatcher) hash = MixJitHash(hash, value);
+    for (const auto value : kAsciiCtype) hash = MixJitHash(hash, value);
+    for (const auto value : kJitImportNames) hash = MixJitHash(hash, static_cast<uint8_t>(value));
+    for (const auto value : kJitHelperSymbols) hash = MixJitHash(hash, value);
+    for (const auto value : imports) hash = MixJitHash(hash, static_cast<uint8_t>(value));
+    for (const auto value : __clang_version__) hash = MixJitHash(hash, static_cast<uint8_t>(value));
+    return hash;
+}
+
+} // namespace
+
+uint64_t NativeJitCacheAbi(bool shared_memory) noexcept {
+    constexpr auto shared = BuildJitCacheAbi(true, kSharedDispatcher);
+    constexpr auto unshared = BuildJitCacheAbi(false, kUnsharedDispatcher);
+    return shared_memory ? shared : unshared;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE uint64_t wa_dbt_jit_cache_abi() {
+    return NativeJitCacheAbi(JitMemoryIsShared());
+}
+
 struct WasmJit::DispatchCache {
     std::vector<JitDispatchEntry> entries;
     unsigned next = 1;
@@ -734,8 +793,8 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
                 slot = 0;
                 const auto dispatcher = shared_memory_ ? std::span<const uint8_t>(kSharedDispatcher) :
                                                          std::span<const uint8_t>(kUnsharedDispatcher);
-                const auto dispatch_slot = InitJitUnits(&dbt_, dispatcher.data(),
-                                                        dispatcher.size());
+                const auto dispatch_slot = InitJitUnits(&dbt_, dispatcher.data(), dispatcher.size(),
+                    kJitImportNames, sizeof(kJitImportNames) - 1, kJitHelperSymbols.data(), kJitHelperSymbols.size());
                 if (!dispatch_slot) return false;
                 if (dispatch_slot > 0) cache_->dispatch = reinterpret_cast<Dispatcher>(dispatch_slot);
                 cache_->initialized = true;
@@ -774,9 +833,10 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
         const auto generation = can_store ? softmmu::CpuAccess(dbt_.mmu).CodeGeneration() : 0;
         WasmCodeRegion code;
         if (PinForegroundWasmCode(dbt_, pc, code) == WA_OK) {
-            const auto hash = capabilities ? JitCodeHash(dbt_.arch, shared_memory_, pc, code) : 0;
+            const auto abi = NativeJitCacheAbi(shared_memory_);
+            const auto hash = capabilities ? JitCodeHash(dbt_, abi, pc, code) : 0;
             if ((capabilities & LookupCache) && select_slot())
-                installed = LookupCachedJitUnit(&dbt_, pc, hash, slot);
+                installed = LookupCachedJitUnit(&dbt_, pc, hash, abi, slot);
             if (!installed) {
                 const auto emit_start = profile ? Clock::now() : Clock::time_point{};
                 bytes = CompileForegroundWasm(dbt_, pc, code, shared_memory_, scratch_);
@@ -793,7 +853,7 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
                                      generation == softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
                 if (pool) {
                     const auto published = persist && (capabilities & StoreOwnerCache) ? bytes : std::span<const uint8_t>{};
-                    PublishSharedJitUnit(&dbt_, code_generation_, pc, hash, published.data(), published.size());
+                    PublishSharedJitUnit(&dbt_, code_generation_, pc, hash, abi, published.data(), published.size());
                 }
                 if (persist && (capabilities & StoreLocalCache))
                     StoreCachedJitUnit(&dbt_, pc, hash, bytes.data(), bytes.size());

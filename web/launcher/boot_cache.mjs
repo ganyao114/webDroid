@@ -1,7 +1,7 @@
 import { AppDataCache } from './app_data.mjs';
 
 export const CACHE_SCHEMA_VERSION = 1;
-export const JIT_FORMAT_VERSION = 2;
+export const JIT_FORMAT_VERSION = 3;
 export const JAVA_JIT_FORMAT_VERSION = 2;
 
 const sampleBytes = 4096;
@@ -10,7 +10,7 @@ const miB = 1024 * 1024;
 const jitDatabase = 'wa-boot-cache-v1';
 const jitStore = 'jit';
 const jitMagic = 0x54494a57; // WJIT
-const jitHeaderBytes = 8;
+const jitHeaderBytes = 16;
 const jitEntryBytes = 20;
 const jitSlotBytes = 24;
 const dexDirectory = 'wa-dex-cache-v1';
@@ -51,12 +51,13 @@ function jitKey(pc, hash) {
   return (pc << 64n) | hash;
 }
 
-function packJitChunk(entries, size) {
+function packJitChunk(entries, size, abi) {
   const buffer = new ArrayBuffer(size);
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   view.setUint32(0, jitMagic, true);
   view.setUint32(4, JIT_FORMAT_VERSION, true);
+  view.setBigUint64(8, abi, true);
   let offset = jitHeaderBytes;
   for (const [key, wasm] of entries) {
     view.setBigUint64(offset, key >> 64n, true);
@@ -69,12 +70,13 @@ function packJitChunk(entries, size) {
   return buffer;
 }
 
-function inspectJitChunk(buffer) {
+function inspectJitChunk(buffer, abi) {
   if (!(buffer instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) ||
       buffer.byteLength < jitHeaderBytes)
     return null;
   const view = new DataView(buffer);
-  if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION) return null;
+  if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION ||
+      view.getBigUint64(8, true) !== abi) return null;
   let count = 0;
   for (let offset = jitHeaderBytes; offset < buffer.byteLength;) {
     if (buffer.byteLength - offset < jitEntryBytes) return null;
@@ -88,8 +90,8 @@ function inspectJitChunk(buffer) {
   return { view, count };
 }
 
-function unpackJitChunk(buffer) {
-  const chunk = inspectJitChunk(buffer);
+function unpackJitChunk(buffer, abi) {
+  const chunk = inspectJitChunk(buffer, abi);
   if (!chunk) return null;
   const { view } = chunk;
   const entries = new Map();
@@ -113,8 +115,8 @@ function probeJitIndex(keys, ranges, mask, pc, hash) {
   return slot;
 }
 
-function indexJitChunk(buffer, share, local) {
-  const chunk = inspectJitChunk(buffer);
+function indexJitChunk(buffer, abi, share, local) {
+  const chunk = inspectJitChunk(buffer, abi);
   if (!chunk || buffer.byteLength > 0xffffffff) return;
   const { view, count } = chunk;
   let capacity = 1;
@@ -207,6 +209,8 @@ async function accessJitRecord(indexedDB, apkKey, update) {
 class JitCache {
   #entries = new Map();
   #pending = new Map();
+  #abi;
+  #record;
   #index;
   #workerLookups;
   #flush;
@@ -223,18 +227,22 @@ class JitCache {
         jitWorkerCacheMisses: { enumerable: true, get: () => Atomics.load(this.#workerLookups, 1) },
       });
     }
-    this.ready = this.#load();
+    this.preloaded = accessJitRecord(indexedDB, apkKey).then(record => {
+      if (!this.#closed) this.#record = record;
+    }).catch(() => {});
   }
 
-  async #load() {
-    try {
-      const record = await accessJitRecord(this.indexedDB, this.apkKey);
-      if (this.#closed) return;
-      this.#index = indexJitChunk(record, this.#workerLookups, this.#entries);
+  hydrate(module) {
+    if (this.#closed || this.ready) return this.ready;
+    const abi = module._wa_dbt_jit_cache_abi?.();
+    if (typeof abi === 'bigint') this.#abi = BigInt.asUintN(64, abi);
+    return this.ready = this.preloaded.then(() => {
+      const record = this.#record;
+      this.#record = undefined;
+      if (this.#closed || this.#abi === undefined) return;
+      this.#index = indexJitChunk(record, this.#abi, this.#workerLookups, this.#entries);
       if (this.#index) this.stats.jitCacheLoaded += this.#index.loaded;
-    } catch {
-      // Storage can be unavailable even when IndexedDB is exposed.
-    }
+    }).catch(() => {});
   }
 
   get(pc, hash) {
@@ -253,14 +261,14 @@ class JitCache {
   }
 
   put(pc, hash, bytes) {
-    if (this.#closed || !(bytes instanceof Uint8Array) || bytes.byteLength < 8) return;
+    if (this.#closed || this.#abi === undefined || !(bytes instanceof Uint8Array) || bytes.byteLength < 8) return;
     const key = jitKey(BigInt.asUintN(64, pc), BigInt.asUintN(64, hash));
     this.#entries.set(key, bytes);
     this.#pending.set(key, bytes);
   }
 
   connectNativeWorkers(module) {
-    if (!this.#workerLookups) return;
+    if (!this.#workerLookups || this.#abi === undefined) return;
     const cache = this;
     // ConnectWorkers appends each owner port before handing its peer to the worker.
     // Queue the snapshot then, even when the owner stays in synchronous guest boot.
@@ -274,7 +282,7 @@ class JitCache {
             if (!active()) return;
             for (const unit of data) {
               // The bus's onmessage handler has already filtered older generations.
-              if (typeof unit.codeHash === 'bigint' && bus.units.get(unit.pc) === unit)
+              if (unit.abi === cache.#abi && typeof unit.codeHash === 'bigint' && bus.units.get(unit.pc) === unit)
                 cache.put(unit.pc, unit.codeHash, unit.bytes);
             }
           });
@@ -284,7 +292,7 @@ class JitCache {
             try {
               port.postMessage([{
                 // Reserved outside the range of guest PCs. The worker checks the normal PC and hash on lookup.
-                pc: -1n, generation: 0n, tableBuffer: index?.keys.buffer, bytesBuffer: index?.bytesBuffer,
+                pc: -1n, generation: 0n, abi: cache.#abi, tableBuffer: index?.keys.buffer, bytesBuffer: index?.bytesBuffer,
                 mask: index?.mask ?? 0, lookups: cache.#workerLookups,
               }]);
             } catch { /* Cache sharing is best effort. */ }
@@ -311,11 +319,11 @@ class JitCache {
     this.#pending = new Map();
     // Merge inside the transaction so concurrent launches do not replace each other's entries.
     await accessJitRecord(this.indexedDB, this.apkKey, record => {
-      const entries = unpackJitChunk(record) ?? new Map();
+      const entries = unpackJitChunk(record, this.#abi) ?? new Map();
       for (const [key, bytes] of pending) entries.set(key, bytes);
       let size = jitHeaderBytes;
       for (const bytes of entries.values()) size += jitEntryBytes + bytes.byteLength;
-      return packJitChunk(entries, size);
+      return packJitChunk(entries, size, this.#abi);
     });
   }
 
@@ -323,6 +331,7 @@ class JitCache {
     this.#closed = true;
     this.#pending.clear();
     this.#entries.clear();
+    this.#record = undefined;
     this.#index = undefined;
   }
 }
@@ -788,7 +797,7 @@ export function createBootCache(packageName, source, options = {}) {
   const dexStorage = options.dex && storage?.getDirectory ? storage : undefined;
   // DEX bundles contain APK bytes and the full APK class directory. The VM
   // validates their formats and ZIP entries before linking against the active
-  // framework. Native JIT entries also key on the code generator's ABI version.
+  // framework. Native JIT records are validated against the loaded runtime.
   const key = indexedDB || dexStorage
     ? options.apkKey ?? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
     : null;
@@ -806,7 +815,7 @@ export function createBootCache(packageName, source, options = {}) {
   });
   const appData = options.appData && storage?.getDirectory ? new AppDataCache(storage, locks, packageName, stats) : undefined;
   const storageEstimate = appData && storage.estimate?.().catch(() => undefined);
-  const ready = Promise.all([jit?.ready, dex?.ready, dexClasses?.ready, javaJit?.preloaded]).then(() => {
+  const ready = Promise.all([jit?.preloaded, dex?.ready, dexClasses?.ready, javaJit?.preloaded]).then(() => {
     if (key) stats.bootCacheLoadMs = performance.now() - start;
   });
   const flushJavaJit = module => {
@@ -835,8 +844,10 @@ export function createBootCache(packageName, source, options = {}) {
   return { jit, javaJit, dex, dexClasses, stats, ready, flush, flushBoot, flushJavaJit,
     flushAppData: (module, options) => appData?.flush(module, options),
     async hydrate(module, preload) {
+      const nativeReady = jit?.hydrate(module);
       const javaReady = preload ? preload.then(() => javaJit?.hydrate(module)) : javaJit?.hydrate(module);
-      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate, javaReady]);
+      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate, javaReady,
+        preload ? Promise.race([nativeReady, preload]) : nativeReady]);
       module.waStorageEstimate = estimate;
     },
     scheduleFlush(module, isPlaying) {

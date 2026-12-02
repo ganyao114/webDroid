@@ -997,7 +997,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   auto& cl = vm.linker;
   // The upstream reflection interfaces are available with the framework DEX.
   static constexpr std::string_view class_interfaces[]{
-      "Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/reflect/Type;"};
+      "Ljava/lang/reflect/AnnotatedElement;", "Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/reflect/Type;"};
   cls.optional_boot_interfaces = class_interfaces;
   auto& annotation_interface =
       cl.Define("Ljava/lang/annotation/Annotation;", kObject, art::kAccInterface | art::kAccAbstract);
@@ -1142,6 +1142,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
     return Value::Ref(type.super && !type.IsInterface() ? vm.ClassObject(*type.super) : nullptr);
   });
   const auto parse_class_signature = [system_loader](Runtime& vm, Object* self, RootScope& roots) -> Object* {
+    constexpr auto kParser = "Llibcore/reflect/GenericSignatureParser;";
     const auto& type = *self->represented_class;
     std::u16string signature = DecodeUtf8(type.builtin_generic_signature);
     if (signature.empty()) {
@@ -1152,9 +1153,10 @@ void InstallReflection(Runtime& vm, Class& cls) {
           vm.linker.Resolve("[Ljava/lang/String;"), 0));
       for (auto* part : parts.ref()->ReferenceArray()) signature += vm.NonNull(part).text;
     }
+    if (!vm.linker.HasClass(kParser)) return nullptr;
     const auto text = roots.Hold(vm.NewString(std::move(signature)));
     const auto loader = roots.Hold(system_loader(vm, nullptr, {}));
-    auto& parser = vm.linker.Resolve("Llibcore/reflect/GenericSignatureParser;");
+    auto& parser = vm.linker.Resolve(kParser);
     auto& constructor = vm.linker.FindMethod(parser, "<init>", "(Ljava/lang/ClassLoader;)V", false);
     auto* parsed = roots.Hold(vm.NewObject(parser, constructor, std::array{loader}));
     CallVirtual(vm, parsed, "parseForClass", "(Ljava/lang/reflect/GenericDeclaration;Ljava/lang/String;)V",
@@ -1173,6 +1175,8 @@ void InstallReflection(Runtime& vm, Class& cls) {
       [parse_class_signature](Runtime& vm, Object* self, Values) {
         const auto& type = *self->represented_class;
         if (!type.super || type.IsInterface()) return Value{};
+        if (!type.fallback_boot_superclass.empty() && type.super->descriptor != type.superclass_descriptor)
+          return Value::Ref(vm.ClassObject(*type.super));
         RootScope roots(vm);
         auto* parsed = parse_class_signature(vm, self, roots);
         if (!parsed) return Value::Ref(vm.ClassObject(*type.super));
@@ -1358,6 +1362,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   });
   auto& constructor = cl.Define("Ljava/lang/reflect/Constructor;", kExecutable, art::kAccFinal);
   constructor.fallback_boot_superclass = "Ljava/lang/reflect/AccessibleObject;";
+  constructor.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/reflect/Executable;";
   for (bool declared : {false, true}) {
     cl.AddMethod(cls, declared ? "getDeclaredConstructor" : "getConstructor",
         "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", 0,
@@ -1571,6 +1576,8 @@ void InstallObject(Runtime& vm) {
       });
 
   auto& cls = cl.Define("Ljava/lang/Class;", kObject, art::kAccFinal, {"Ljava/io/Serializable;"});
+  cls.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/io/Serializable;"
+      "Ljava/lang/reflect/AnnotatedElement;Ljava/lang/reflect/GenericDeclaration;Ljava/lang/reflect/Type;";
   cl.AddMethod(cls, "getName", "()Ljava/lang/String;", 0,
       [](Runtime& vm, Object* self, Values) { return StringValue(vm, ClassName(*self->represented_class)); });
   cl.AddMethod(cls, "getComponentType", "()Ljava/lang/Class;", 0,
@@ -1600,6 +1607,7 @@ void InstallObject(Runtime& vm) {
   auto& io_close = cl.Define("Ljava/io/Closeable;", kObject, kInterface, {"Ljava/lang/AutoCloseable;"});
   cl.AddMethod(io_close, "close", "()V", art::kAccAbstract);
   auto& comparable = cl.Define("Ljava/lang/Comparable;", kObject, kInterface);
+  comparable.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
   cl.AddMethod(comparable, "compareTo", "(Ljava/lang/Object;)I", art::kAccAbstract);
   auto& seq = cl.Define("Ljava/lang/CharSequence;", kObject, kInterface);
   cl.AddMethod(seq, "length", "()I", art::kAccAbstract);
@@ -2933,11 +2941,15 @@ void InstallStrings(Runtime& vm) {
   auto& cl = vm.linker;
   auto& str = cl.Define(kString, kObject, art::kAccFinal,
                        {"Ljava/lang/CharSequence;", "Ljava/lang/Comparable;", "Ljava/io/Serializable;"});
+  str.builtin_generic_signature = "Ljava/lang/Object;Ljava/lang/CharSequence;"
+                                  "Ljava/lang/Comparable<Ljava/lang/String;>;Ljava/io/Serializable;";
   constexpr auto kComparator = "Ljava/util/Comparator;";
   auto& insensitive_order = cl.AddField(str, "CASE_INSENSITIVE_ORDER", kComparator, true);
   insensitive_order.flags |= art::kAccPublic | art::kAccFinal;
   auto& case_comparator = cl.Define("Ljava/lang/String$CaseInsensitiveComparator;", kObject, art::kAccFinal,
                                    {kComparator, "Ljava/io/Serializable;"});
+  case_comparator.builtin_generic_signature = "Ljava/lang/Object;Ljava/util/Comparator<Ljava/lang/String;>;"
+                                              "Ljava/io/Serializable;";
   auto& serial_version = cl.AddField(case_comparator, "serialVersionUID", "J", true,
                                     Value::Long(8575799808933029326LL));
   serial_version.flags |= art::kAccPrivate | art::kAccFinal;
@@ -3695,18 +3707,32 @@ void InstallNumbers(Runtime& vm) {
     const char* type;
     const char* accessor;
     char primitive;
+    const char* generic_signature;
   };
   std::array<Class*, 128> classes{};
-  for (const auto& box : {Box{"Ljava/lang/Integer;", "intValue", 'I'},
-      Box{"Ljava/lang/Long;", "longValue", 'J'}, Box{"Ljava/lang/Boolean;", "booleanValue", 'Z'},
-      Box{"Ljava/lang/Float;", "floatValue", 'F'}, Box{"Ljava/lang/Double;", "doubleValue", 'D'},
-      Box{"Ljava/lang/Character;", "charValue", 'C'}, Box{"Ljava/lang/Short;", "shortValue", 'S'},
-      Box{"Ljava/lang/Byte;", "byteValue", 'B'}}) {
+  for (const auto& box : {
+      Box{"Ljava/lang/Integer;", "intValue", 'I',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Integer;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Long;", "longValue", 'J',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Long;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Boolean;", "booleanValue", 'Z',
+          "Ljava/lang/Object;Ljava/lang/Comparable<Ljava/lang/Boolean;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Float;", "floatValue", 'F',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Float;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Double;", "doubleValue", 'D',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Double;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Character;", "charValue", 'C',
+          "Ljava/lang/Object;Ljava/lang/Comparable<Ljava/lang/Character;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Short;", "shortValue", 'S',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Short;>;Ljava/io/Serializable;"},
+      Box{"Ljava/lang/Byte;", "byteValue", 'B',
+          "Ljava/lang/Number;Ljava/lang/Comparable<Ljava/lang/Byte;>;Ljava/io/Serializable;"}}) {
     const char type = box.primitive;
     const bool number = type != 'Z' && type != 'C';
     const std::string arg = std::string("(") + type + ")";
     auto& cls = cl.Define(box.type, number ? "Ljava/lang/Number;" : kObject, art::kAccFinal,
                          {"Ljava/lang/Comparable;", "Ljava/io/Serializable;"});
+    cls.builtin_generic_signature = box.generic_signature;
     classes[type] = &cls;
     cl.AddMethod(cls, "<init>", arg + "V", 0, [type](Runtime&, Object* self, Values a) {
       self->payload = Normalize(a[0], type);
@@ -4100,6 +4126,8 @@ void InstallEnumAndReferences(Runtime& vm) {
   auto& cl = vm.linker;
   auto& enumeration = cl.Define("Ljava/lang/Enum;", kObject, art::kAccAbstract,
                                 {"Ljava/lang/Comparable;", "Ljava/io/Serializable;"});
+  enumeration.builtin_generic_signature = "<E:Ljava/lang/Enum<TE;>;>Ljava/lang/Object;"
+                                          "Ljava/lang/Comparable<TE;>;Ljava/io/Serializable;";
   // The UI framework's JNI table registers these private methods on its boot Enum.
   const uint32_t bridge = art::kAccPrivate | art::kAccStatic | art::kAccNative;
   cl.AddMethod(enumeration, "declaringClass", "(Ljava/lang/Class;)Ljava/lang/Class;", bridge);
@@ -4153,9 +4181,11 @@ void InstallEnumAndReferences(Runtime& vm) {
         return reference;
       });
   auto& reference = cl.Define("Ljava/lang/ref/Reference;", kObject, art::kAccAbstract);
+  reference.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
   // Invoke pins its argument until this safepoint returns.
   cl.AddMethod(reference, "reachabilityFence", "(Ljava/lang/Object;)V", art::kAccStatic, Void);
   auto& weak = cl.Define("Ljava/lang/ref/WeakReference;", reference.descriptor);
+  weak.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/ref/Reference<TT;>;";
   const Builtin init = [](Runtime&, Object* self, Values a) {
     self->SetWeakReferent(a[0].ref());
     if (a.size() > 1) self->SetWeakQueue(a[1].ref());
@@ -4182,6 +4212,7 @@ void InstallEnumAndReferences(Runtime& vm) {
 void InstallUnicodeScript(ClassLinker& cl) {
   constexpr auto descriptor = "Ljava/lang/Character$UnicodeScript;";
   auto& script = cl.Define(descriptor, "Ljava/lang/Enum;", art::kAccEnum | art::kAccFinal);
+  script.builtin_generic_signature = "Ljava/lang/Enum<Ljava/lang/Character$UnicodeScript;>;";
   enum Script { Common, Latin, Han, Hiragana, Katakana, Hangul, Unknown };
   for (const auto* name : {"COMMON", "LATIN", "HAN", "HIRAGANA", "KATAKANA", "HANGUL", "UNKNOWN"})
     cl.AddField(script, name, descriptor, true);
@@ -4228,6 +4259,7 @@ void InstallUnicodeScript(ClassLinker& cl) {
 void InstallLocaleCategories(ClassLinker& cl) {
   constexpr auto descriptor = "Ljava/util/Locale$Category;";
   auto& category = cl.Define(descriptor, "Ljava/lang/Enum;", art::kAccEnum | art::kAccFinal);
+  category.builtin_generic_signature = "Ljava/lang/Enum<Ljava/util/Locale$Category;>;";
   auto& display = cl.AddField(category, "DISPLAY", descriptor, true);
   auto& format = cl.AddField(category, "FORMAT", descriptor, true);
   cl.AddMethod(category, "<clinit>", "()V", art::kAccStatic, [&category](Runtime& vm, Object*, Values) {

@@ -165,15 +165,20 @@ Interfaces DeclareInterfaces(ClassLinker& cl) {
       {"getKey", "()Ljava/lang/Object;"}, {"getValue", "()Ljava/lang/Object;"},
       {"setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"}});
   auto& comparator = cl.Define(kComparator, kObject, kInterface);
+  comparator.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
   Abstract(cl, comparator, {{"compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"}});
-  Abstract(cl, cl.Define("Ljava/util/function/Predicate;", kObject, kInterface),
-      {{"test", "(Ljava/lang/Object;)Z"}});
-  Abstract(cl, cl.Define("Ljava/util/function/Supplier;", kObject, kInterface),
-      {{"get", "()Ljava/lang/Object;"}});
-  Abstract(cl, cl.Define("Ljava/util/function/Function;", kObject, kInterface),
-      {{"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"}});
-  Abstract(cl, cl.Define("Ljava/util/function/Consumer;", kObject, kInterface),
-      {{"accept", "(Ljava/lang/Object;)V"}});
+  auto& predicate = cl.Define("Ljava/util/function/Predicate;", kObject, kInterface);
+  predicate.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
+  Abstract(cl, predicate, {{"test", "(Ljava/lang/Object;)Z"}});
+  auto& supplier = cl.Define("Ljava/util/function/Supplier;", kObject, kInterface);
+  supplier.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
+  Abstract(cl, supplier, {{"get", "()Ljava/lang/Object;"}});
+  auto& function = cl.Define("Ljava/util/function/Function;", kObject, kInterface);
+  function.builtin_generic_signature = "<T:Ljava/lang/Object;R:Ljava/lang/Object;>Ljava/lang/Object;";
+  Abstract(cl, function, {{"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"}});
+  auto& consumer = cl.Define("Ljava/util/function/Consumer;", kObject, kInterface);
+  consumer.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
+  Abstract(cl, consumer, {{"accept", "(Ljava/lang/Object;)V"}});
   cl.AddMethod(iterator, "forEachRemaining", "(Ljava/util/function/Consumer;)V", 0,
       [](Runtime& vm, Object* self, Values a) {
         auto* callback = &vm.NonNull(a[0].ref());
@@ -329,6 +334,7 @@ size_t LastReturned(Runtime& vm, Object& cursor) {
 
 void InstallListCursor(ClassLinker& cl) {
   auto& cursor = cl.Define(kListCursor, kObject, art::kAccFinal, {kListIterator});
+  cursor.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/ListIterator<TE;>;";
   cl.AddMethod(cursor, "hasNext", "()Z", 0, [](Runtime&, Object* self, Values) {
     return Value::Int(self->native_values[Position].bits() != ListSize(*self->payload.ref()));
   });
@@ -386,6 +392,9 @@ void InstallList(ClassLinker& cl, Class& iface) {
       {kList, "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
   Class& immutable = cl.Define(kImmutableList, "Ljava/util/AbstractList;", art::kAccFinal,
       {kList, "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
+  array_backed.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/util/AbstractList<TE;>;"
+                                           "Ljava/util/List<TE;>;Ljava/io/Serializable;Ljava/util/RandomAccess;";
+  immutable.builtin_generic_signature = array_backed.builtin_generic_signature;
   list.fallback_boot_superclass = kObject;
   array_backed.fallback_boot_superclass = kObject;
   immutable.fallback_boot_superclass = kObject;
@@ -682,6 +691,7 @@ constexpr std::array kMapViews{"Lwa/runtime/MapKeys;", "Lwa/runtime/MapValues;",
 
 void InstallMapCursor(ClassLinker& cl) {
   auto& cursor = cl.Define(kMapCursor, kObject, art::kAccFinal, {kIterator});
+  cursor.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Iterator<TE;>;";
   cl.AddMethod(cursor, "hasNext", "()Z", 0, [](Runtime&, Object* self, Values) {
     return Value::Int(Snapshot + self->native_values[Position].bits() < self->native_values.size());
   });
@@ -707,6 +717,8 @@ void InstallMapCursor(ClassLinker& cl) {
 
 void InstallMapEntry(ClassLinker& cl) {
   auto& node = cl.Define(kMapEntry, kObject, art::kAccFinal, {kEntry});
+  node.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;"
+                                   "Ljava/util/Map$Entry<TK;TV;>;";
   cl.AddMethod(node, "getKey", "()Ljava/lang/Object;", 0,
       [](Runtime&, Object* self, Values) { return self->native_values[0]; });
   cl.AddMethod(node, "getValue", "()Ljava/lang/Object;", 0,
@@ -743,9 +755,14 @@ Object* ViewMatch(Runtime& vm, Object& map, CursorKind kind, Object* value) {
 }
 
 void InstallMapViews(ClassLinker& cl) {
+  constexpr std::array signatures{
+      "<K:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Set<TK;>;",
+      "<V:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Collection<TV;>;",
+      "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Set<Ljava/util/Map$Entry<TK;TV;>;>;"};
   for (const auto kind : {Keys, MappedValues, Entries}) {
     auto& view = cl.Define(kMapViews[kind - Keys], kObject, art::kAccFinal,
                            {kind == MappedValues ? kCollection : kSet});
+    view.builtin_generic_signature = signatures[kind - Keys];
     const auto add = [&](auto name, auto sig, Builtin fn) { cl.AddMethod(view, name, sig, 0, std::move(fn)); };
     add("size", "()I", MapSize);
     add("isEmpty", "()Z", [](Runtime& vm, Object* self, Values a) { return Value::Int(!MapSize(vm, self, a).i()); });
@@ -805,16 +822,25 @@ void InstallMaps(ClassLinker& cl) {
   InstallMapCursor(cl);
   InstallMapViews(cl);
   auto& map = cl.Define(kHashMap, "Ljava/util/AbstractMap;", 0, {kMap, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"});
+  map.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/util/AbstractMap<TK;TV;>;"
+                                  "Ljava/util/Map<TK;TV;>;Ljava/lang/Cloneable;Ljava/io/Serializable;";
   // The standalone VM profiles can run with only the boot collections installed.
   map.fallback_boot_superclass = kObject;
   cl.AddMethod(map, "tableSizeFor", "(I)I", art::kAccStatic, [](Runtime&, Object*, Values a) {
     const auto capacity = static_cast<uint32_t>(std::clamp(a[0].i(), 1, 1 << 30));
     return Value::Int(std::bit_ceil(capacity));
   });
-  auto& ordered = cl.Define("Ljava/util/LinkedHashMap;", map.descriptor);
+  auto& ordered = cl.Define("Ljava/util/LinkedHashMap;", map.descriptor, 0, {kMap});
+  ordered.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/util/HashMap<TK;TV;>;"
+                                      "Ljava/util/Map<TK;TV;>;";
   auto& set = cl.Define(kHashSet, "Ljava/util/AbstractSet;", 0, {kSet, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"});
+  set.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/util/AbstractSet<TE;>;Ljava/util/Set<TE;>;"
+                                  "Ljava/lang/Cloneable;Ljava/io/Serializable;";
   set.fallback_boot_superclass = kObject;
-  auto& ordered_set = cl.Define("Ljava/util/LinkedHashSet;", set.descriptor);
+  auto& ordered_set = cl.Define("Ljava/util/LinkedHashSet;", set.descriptor, 0,
+      {kSet, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"});
+  ordered_set.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/util/HashSet<TE;>;Ljava/util/Set<TE;>;"
+                                          "Ljava/lang/Cloneable;Ljava/io/Serializable;";
   for (Class* type : {&map, &ordered, &set, &ordered_set}) {
     cl.AddMethod(*type, "<init>", "()V", 0, NoOp);
     const Builtin capacity = [](Runtime& vm, Object* self, Values a) {
@@ -1175,6 +1201,7 @@ void InstallArrays(ClassLinker& cl) {
 
 void InstallUnmodifiableList(ClassLinker& cl) {
   auto& cursor = cl.Define(kReadOnlyCursor, kObject, art::kAccFinal, {kListIterator});
+  cursor.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/ListIterator<TE;>;";
   for (auto [name, sig] : {Declaration{"hasNext", "()Z"}, {"next", "()Ljava/lang/Object;"},
         {"hasPrevious", "()Z"}, {"previous", "()Ljava/lang/Object;"}, {"nextIndex", "()I"}, {"previousIndex", "()I"}}) {
     cl.AddMethod(cursor, name, sig, 0, [name, sig](Runtime& vm, Object* self, Values a) {
@@ -1186,6 +1213,7 @@ void InstallUnmodifiableList(ClassLinker& cl) {
   cl.AddMethod(cursor, "add", "(Ljava/lang/Object;)V", 0, Unsupported);
 
   auto& list = cl.Define(kReadOnlyList, kObject, art::kAccFinal, {kList});
+  list.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/List<TE;>;";
   for (auto [name, sig] : {Declaration{"size", "()I"}, {"isEmpty", "()Z"}, {"get", "(I)Ljava/lang/Object;"},
         {"contains", "(Ljava/lang/Object;)Z"}, {"indexOf", "(Ljava/lang/Object;)I"}, {"lastIndexOf", "(Ljava/lang/Object;)I"},
         {"toArray", "()[Ljava/lang/Object;"}, {"toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;"},
@@ -1232,17 +1260,24 @@ void ForwardReadOnly(ClassLinker& cl, Class& wrapper, std::initializer_list<Decl
 
 void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
   auto& entry = cl.Define(kReadOnlyEntry, kObject, art::kAccFinal, {kEntry});
+  entry.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;"
+                                    "Ljava/util/Map$Entry<TK;TV;>;";
   ForwardReadOnly(cl, entry, {{"getKey", "()Ljava/lang/Object;"}, {"getValue", "()Ljava/lang/Object;"},
                              {"equals", "(Ljava/lang/Object;)Z"}, {"hashCode", "()I"}});
   cl.AddMethod(entry, "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", 0, Unsupported);
   auto& plain_cursor = cl.Define(kReadOnlyCollectionCursor, kObject, 0, {kIterator});
+  plain_cursor.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Iterator<TE;>;";
   ForwardReadOnly(cl, plain_cursor, {{"hasNext", "()Z"}, {"next", "()Ljava/lang/Object;"}});
   auto& cursor = cl.Define(kReadOnlyEntryCursor, kReadOnlyCollectionCursor, art::kAccFinal);
+  cursor.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>"
+      "Lwa/runtime/UnmodifiableCollectionIterator<Ljava/util/Map$Entry<TK;TV;>;>;";
   cl.AddMethod(cursor, "next", "()Ljava/lang/Object;", 0, [](Runtime& vm, Object* self, Values a) {
     return WrapReadOnly(vm, kReadOnlyEntry, CallVirtual(vm, self->payload.ref(), "next", "()Ljava/lang/Object;", a));
   });
 
   auto& map = cl.Define(kReadOnlyMap, kObject, art::kAccFinal, {kMap, "Ljava/io/Serializable;"});
+  map.builtin_generic_signature = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;"
+                                  "Ljava/util/Map<TK;TV;>;Ljava/io/Serializable;";
   ForwardReadOnly(cl, map, {{"size", "()I"}, {"isEmpty", "()Z"}, {"get", "(Ljava/lang/Object;)Ljava/lang/Object;"},
                             {"containsKey", "(Ljava/lang/Object;)Z"}, {"containsValue", "(Ljava/lang/Object;)Z"},
                             {"getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
@@ -1260,12 +1295,15 @@ void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
     cl.AddMethod(map, name, sig, 0, Unsupported);
   }
 
-  for (auto [kind, name, descriptor] :
-       {std::tuple{Keys, "keySet", kReadOnlySet},
-        {MappedValues, "values", "Lwa/runtime/UnmodifiableCollection;"},
-        {Entries, "entrySet", "Lwa/runtime/UnmodifiableEntrySet;"}}) {
+  for (auto [kind, name, descriptor, signature] :
+       {std::tuple{Keys, "keySet", kReadOnlySet, "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Set<TE;>;"},
+        {MappedValues, "values", "Lwa/runtime/UnmodifiableCollection;",
+         "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Collection<TE;>;"},
+        {Entries, "entrySet", "Lwa/runtime/UnmodifiableEntrySet;",
+         "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Set<Ljava/util/Map$Entry<TK;TV;>;>;"}}) {
     const auto iface = kind == MappedValues ? kCollection : kSet;
     auto& view = cl.Define(descriptor, kObject, art::kAccFinal, {iface});
+    view.builtin_generic_signature = signature;
     ForwardReadOnly(cl, view, {{"size", "()I"}, {"isEmpty", "()Z"}, {"contains", "(Ljava/lang/Object;)Z"},
                                {"containsAll", "(Ljava/util/Collection;)Z"}, {"toString", "()Ljava/lang/String;"}});
     if (kind != MappedValues) {
@@ -1306,6 +1344,7 @@ void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
 void InstallQueueAndThreadFactory(ClassLinker& cl) {
   constexpr auto kQueue = "Ljava/util/Queue;";
   auto& queue = cl.Define(kQueue, kObject, kInterface, {kCollection});
+  queue.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Collection<TE;>;";
   Abstract(cl, queue, {{"offer", "(Ljava/lang/Object;)Z"}, {"poll", "()Ljava/lang/Object;"},
                        {"peek", "()Ljava/lang/Object;"}});
   auto& factory = cl.Define("Ljava/util/concurrent/ThreadFactory;", kObject, kInterface);
@@ -1392,8 +1431,11 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   }
   cl.AddMethod(collections, "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;", art::kAccStatic,
       [](Runtime& vm, Object*, Values a) { return WrapReadOnly(vm, kReadOnlySet, a[0]); });
-  auto& map_set = cl.Define("Ljava/util/Collections$SetFromMap;", kObject, art::kAccFinal,
+  auto& map_set = cl.Define("Ljava/util/Collections$SetFromMap;", "Ljava/util/AbstractSet;", art::kAccFinal,
       {kSet, "Ljava/io/Serializable;"});
+  map_set.fallback_boot_superclass = kObject;
+  map_set.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/util/AbstractSet<TE;>;"
+                                      "Ljava/util/Set<TE;>;Ljava/io/Serializable;";
   auto& set_map = cl.AddField(map_set, "m", kMap, false);
   ForwardReadOnly(cl, map_set, {
       {"size", "()I"}, {"isEmpty", "()Z"}, {"clear", "()V"}, {"iterator", "()Ljava/util/Iterator;"},
@@ -1549,6 +1591,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   for (bool reverse : {false, true}) {
     auto& type = cl.Define(reverse ? "Lwa/runtime/ReverseComparator;" : "Lwa/runtime/NaturalComparator;",
                            kObject, art::kAccFinal, {kComparator});
+    type.builtin_generic_signature = "<T::Ljava/lang/Comparable<-TT;>;>Ljava/lang/Object;Ljava/util/Comparator<TT;>;";
     cl.AddMethod(type, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", 0,
         [reverse](Runtime& vm, Object*, Values a) {
           return CallVirtual(vm, a[reverse].ref(), "compareTo", "(Ljava/lang/Object;)I", std::array{a[!reverse]});
@@ -1562,6 +1605,8 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   }
   const char compare_signature[] = "(Ljava/lang/Object;Ljava/lang/Object;)I";
   auto& keys = cl.Define("Lwa/runtime/KeyComparator;", kObject, art::kAccFinal, {kComparator});
+  keys.builtin_generic_signature = "<T:Ljava/lang/Object;U:Ljava/lang/Object;>Ljava/lang/Object;"
+                                   "Ljava/util/Comparator<TT;>;";
   cl.AddMethod(keys, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
     auto* extractor = self->native_values[0].ref();
     RootScope roots(vm);
@@ -1586,6 +1631,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
   cl.AddMethod(interfaces.comparator, "comparing",
       "(Ljava/util/function/Function;Ljava/util/Comparator;)Ljava/util/Comparator;", art::kAccStatic, comparing);
   auto& int_keys = cl.Define("Lwa/runtime/IntKeyComparator;", kObject, art::kAccFinal, {kComparator});
+  int_keys.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Comparator<TT;>;";
   cl.AddMethod(int_keys, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
     auto* extractor = self->native_values[0].ref();
     constexpr auto apply_signature = "(Ljava/lang/Object;)I";
@@ -1601,6 +1647,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
         return Value::Ref(object);
       });
   auto& paired = cl.Define("Lwa/runtime/ChainedComparator;", kObject, art::kAccFinal, {kComparator});
+  paired.builtin_generic_signature = int_keys.builtin_generic_signature;
   cl.AddMethod(paired, "compare", compare_signature, 0, [](Runtime& vm, Object* self, Values a) {
     const auto first = CallVirtual(vm, self->native_values[0].ref(), "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", a);
     return first.i() ? first : CallVirtual(vm, self->native_values[1].ref(), "compare",

@@ -2156,10 +2156,13 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
   constexpr auto kMap = "Ljava/lang/ThreadLocal$ThreadLocalMap;";
   constexpr auto kSupplied = "Ljava/lang/ThreadLocal$SuppliedThreadLocal;";
   auto& local = cl.Define(kLocal, kObject);
+  local.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
   auto& map = cl.Define(kMap, kObject, art::kAccFinal);
   const auto& locals = cl.FindField(*current.owner, "threadLocals", kMap, false);
-  auto& entry = cl.Define("Ljava/lang/ThreadLocal$ThreadLocalMap$Entry;", kObject, art::kAccFinal);
+  auto& entry = cl.Define("Ljava/lang/ThreadLocal$ThreadLocalMap$Entry;", "Ljava/lang/ref/WeakReference;", art::kAccFinal);
+  entry.builtin_generic_signature = "Ljava/lang/ref/WeakReference<Ljava/lang/ThreadLocal<*>;>;";
   auto& supplied = cl.Define(kSupplied, kLocal, art::kAccFinal);
+  supplied.builtin_generic_signature = "<T:Ljava/lang/Object;>Ljava/lang/ThreadLocal<TT;>;";
   auto& supplier = cl.AddField(supplied, "supplier", "Ljava/util/function/Supplier;", false);
   const Builtin nothing = [](Runtime&, Object*, Values) { return Value{}; };
   cl.AddMethod(local, "<init>", "()V", 0, nothing);

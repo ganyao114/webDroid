@@ -20,6 +20,7 @@ namespace wa::interp {
 namespace {
 constexpr double kTargetMinorPauseMs = 5.5;
 constexpr size_t kMinorHeadroomStep = 4 * 1024;
+constexpr size_t kMinTwoIntervalNursery = 4 * 1024;
 
 // A miss rules out the nursery without loading the target's object header.
 class NurseryBlocks {
@@ -163,7 +164,7 @@ RootScope::~RootScope() {
 
 bool GcHeap::ShouldCollect(size_t interval) const {
   const size_t limit = latency_sensitive_ ? playback_minor_headroom_ : minor_headroom_;
-  // Count new allocations so survivors get a full interval before promotion.
+  // Count new allocations so each batch stays young for a full interval.
   const size_t headroom = std::min(old_end_ / 4, limit);
   return interval != 0 && allocated_.size() - survivor_end_ >= std::max(interval, headroom);
 }
@@ -336,9 +337,10 @@ void GcHeap::UpdateRememberedSet(size_t previous_old_end) {
   }
 }
 
-void GcHeap::SweepMinor(Runtime& runtime) {
+void GcHeap::SweepMinor(Runtime& runtime, size_t promotion_limit) {
   size_t write = old_end_;
   size_t promoted_end = old_end_;
+  size_t next_promotion_end = old_end_;
   for (size_t index = old_end_; index < allocated_.size(); ++index) {
     auto* object = allocated_[index];
     if (!IsMarked(index)) {
@@ -350,11 +352,12 @@ void GcHeap::SweepMinor(Runtime& runtime) {
       object->heap_index = write;
     }
     ++write;
-    if (index < survivor_end_) ++promoted_end;
+    promoted_end += index < promotion_limit;
+    next_promotion_end += index < survivor_end_;
   }
   allocated_.resize(write);
   old_end_ = promoted_end;
-  old_literal_end_ = survivor_literal_end_;
+  promotion_end_ = next_promotion_end;
 }
 
 void GcHeap::SweepMajor(Runtime& runtime) {
@@ -375,8 +378,8 @@ void GcHeap::SweepMajor(Runtime& runtime) {
     }
   }
   allocated_.resize(end);
-  old_end_ = last_major_live_ = end;
-  old_literal_end_ = runtime.dex_literals.size();
+  promotion_end_ = old_end_ = last_major_live_ = end;
+  promotion_literal_end_ = old_literal_end_ = runtime.dex_literals.size();
 }
 
 GcStats GcHeap::Collect(Runtime& runtime) {
@@ -394,9 +397,13 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   const size_t trace_begin = major ? 0 : old_end_;
   trace_begin_ = trace_begin;
   const auto traced = live_before - trace_begin;
+  // Retain two age batches at foreground allocation intervals. Embeddings
+  // with very frequent safepoint collections keep the shorter nursery window.
+  const bool retain_second_batch = runtime.options.gc_interval >= kMinTwoIntervalNursery;
+  const auto promotion_limit = retain_second_batch ? promotion_end_ : survivor_end_;
   // Reserve before promotions so barriers in generated code and native
   // unwinding can always append without allocating.
-  const auto capacity_needed = major ? live_before : survivor_end_;
+  const auto capacity_needed = major ? live_before : promotion_limit;
   if (remembered_.capacity() < capacity_needed) {
     remembered_.reserve(std::max(capacity_needed, remembered_.capacity() * 2));
   }
@@ -520,14 +527,16 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     }
   }
   weak_references_.clear();
-  runtime.jni->SweepWeakGlobals(major, survivor_end_);
+  runtime.jni->SweepWeakGlobals(major, promotion_limit);
 
   if (major) {
     for (auto* object : remembered_) object->dirty_old = 0;
     remembered_.clear();
     SweepMajor(runtime);
   } else {
-    SweepMinor(runtime);
+    SweepMinor(runtime, promotion_limit);
+    old_literal_end_ = retain_second_batch ? promotion_literal_end_ : survivor_literal_end_;
+    promotion_literal_end_ = survivor_literal_end_;
     UpdateRememberedSet(trace_begin);
   }
   runtime.linker.PruneYoungRoots();

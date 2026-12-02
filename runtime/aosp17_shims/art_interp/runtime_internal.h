@@ -566,7 +566,7 @@ class GcHeap {
   void Retire(Runtime& runtime, Object* object);
   void ReclaimRetired(std::optional<size_t> reuse_fields = std::nullopt);
   void ReclaimPending();
-  void SweepMinor(Runtime& runtime);
+  void SweepMinor(Runtime& runtime, size_t promotion_limit);
   void SweepMajor(Runtime& runtime);
   void UpdateRememberedSet(size_t previous_old_end);
   bool IsMarked(size_t index) const;
@@ -574,9 +574,10 @@ class GcHeap {
   static constexpr size_t kMaxMinorHeadroom = 64 * 1024;
   static constexpr size_t kPlaybackMinorHeadroom = 96 * 1024;
   std::vector<std::unique_ptr<Object[]>> slabs_;
-  // Old objects, survivors of the previous minor, then new allocations.
+  // Old objects, two batches of survivors (oldest first), then new allocations.
   std::vector<Object*> allocated_;
   size_t old_end_ = 0;
+  size_t promotion_end_ = 0;  // End of the older survivor batch.
   size_t survivor_end_ = 0;
   size_t last_major_live_ = 0;
   size_t last_minor_old_objects_traced_ = 0;
@@ -586,6 +587,7 @@ class GcHeap {
   bool verify_remembered_set_ = std::getenv("WA_GC_VERIFY_REMEMBERED_SET") != nullptr;
   size_t trace_begin_ = 0;
   size_t old_literal_end_ = 0;
+  size_t promotion_literal_end_ = 0;
   size_t survivor_literal_end_ = 0;
   std::vector<uint64_t> marks_;
   std::vector<Object*> worklist_;

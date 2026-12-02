@@ -206,8 +206,37 @@ export function saveAppDataArchive({ root, name, entries, removed, changed }, lo
   });
 }
 
+function protectArchiveContents(streamOps, archives) {
+  const { write, msync } = streamOps;
+  const detach = (node, length, position) => {
+    const bytes = node.contents;
+    // MEMFS reallocates on growth and on truncate. A writable mmap of these
+    // off-heap bytes is copied into Wasm memory and writes back through msync.
+    if (length && node.usedBytes && position + length <= bytes.length && archives.has(bytes.buffer)) {
+      node.contents = bytes.slice();
+    }
+  };
+  const writeCow = streamOps.write = function (stream, buffer, offset, length, position, canOwn) {
+    // A write cannot transfer ownership of another view into an archive.
+    canOwn &&= !archives.has(buffer.buffer);
+    if (!canOwn) detach(stream.node, length, position);
+    return write.call(this, stream, buffer, offset, length, position, canOwn);
+  };
+  function syncCow(stream, buffer, offset, length, flags) {
+    detach(stream.node, length, offset);
+    return msync.call(this, stream, buffer, offset, length, flags);
+  }
+  if (msync) streamOps.msync = syncCow;
+  return () => {
+    if (streamOps.write === writeCow) streamOps.write = write;
+    if (streamOps.msync === syncCow) streamOps.msync = msync;
+  };
+}
+
 function restoreAppData(FS, root, entries, stats) {
   const directories = new Map();
+  const archives = new WeakSet();
+  const unprotect = new Map();
   const memfs = typeof FS.nodePermissions === 'function' && FS.root?.mount?.type;
   const directoryNode = name => {
     const cached = directories.get(name);
@@ -239,8 +268,10 @@ function restoreAppData(FS, root, entries, stats) {
     if (dir && basename !== '__proto__' && !FS.nodePermissions(dir, existing ? 'x' : 'wx') &&
         (!existing || FS.isFile(existing.mode) && !FS.nodePermissions(existing, 'w'))) {
       const file = existing ?? dir.node_ops.mknod(dir, basename, 0o100000 | mode, 0);
-      // The archive bytes are also the baseline for detecting later in-place guest writes.
-      file.contents = data.slice();
+      const streamOps = file.stream_ops;
+      if (!unprotect.has(streamOps)) unprotect.set(streamOps, protectArchiveContents(streamOps, archives));
+      archives.add(data.buffer);
+      file.contents = data;
       file.usedBytes = data.byteLength;
       setMetadata(file, mode, modified);
     } else {
@@ -258,6 +289,7 @@ function restoreAppData(FS, root, entries, stats) {
       FS.utime(path, modified, modified);
     }
   }
+  return () => { for (const undo of unprotect.values()) undo(); };
 }
 
 export class AppDataCache {
@@ -292,7 +324,7 @@ export class AppDataCache {
     this.#load = undefined;
     if (this.#closed || !module.FS) return;
     const { FS } = module;
-    if (entries?.size) restoreAppData(FS, this.#root, entries, this.stats);
+    const unprotect = entries?.size ? restoreAppData(FS, this.#root, entries, this.stats) : undefined;
     this.#local = entries ?? new Map();
     const untrack = trackChanges(FS, (path, recursive) => {
       const relative = path.startsWith(`${this.#root}/`) ? path.slice(this.#root.length + 1) : '';
@@ -304,6 +336,7 @@ export class AppDataCache {
       isPreference(path.slice(this.#root.length + 1));
     this.#untrack = () => {
       untrack();
+      unprotect?.();
       delete module.waAppDataIsPreference;
     };
   }

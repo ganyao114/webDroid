@@ -120,6 +120,7 @@ const ExecutionCounters& Counters(const wa_dbt& dbt) noexcept;
 class WasmJit;
 class NativeWorkers;
 WasmJit* CurrentJit(wa_dbt& dbt) noexcept;
+uint64_t NativeJitCacheAbi(bool shared_memory) noexcept;
 #endif
 
 } // namespace wa::dbt
