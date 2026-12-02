@@ -306,10 +306,29 @@ EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code
         else {
             const snapshot = Module['waDbtNativeBuses']?.get(owner)?.units.get(-1n);
             if (!snapshot) return 0;
-            cached = snapshot.entries?.get(address + ':' + hash);
+            if (snapshot.tableBuffer) {
+                const keys = snapshot.keys ||= new BigUint64Array(snapshot.tableBuffer);
+                const ranges = snapshot.ranges ||= new Uint32Array(snapshot.tableBuffer);
+                const mask = snapshot.mask;
+                // Match probeJitIndex in boot_cache.mjs: two u64 keys followed by offset and length.
+                const mixed = hash ^ (hash >> 32n) ^ (address >> 2n) ^ (address >> 34n);
+                let index = Number(BigInt.asUintN(32, mixed)) & mask;
+                for (;;) {
+                    const length = ranges[index * 6 + 5];
+                    if (!length) break;
+                    if (keys[index * 3] === address && keys[index * 3 + 1] === hash) {
+                        cached = new Uint8Array(snapshot.bytesBuffer, ranges[index * 6 + 4], length);
+                        break;
+                    }
+                    index = (index + 1) & mask;
+                }
+            }
             Atomics.add(snapshot.lookups, cached ? 0 : 1, 1);
         }
         if (caches.get(owner) !== cache) return 0;
+        // Give the compiler private bytes for just the matched unit.
+        if (cached instanceof Uint8Array && typeof SharedArrayBuffer === 'function' &&
+            cached.buffer instanceof SharedArrayBuffer) cached = cached.slice();
         const module = cached instanceof WebAssembly.Module ? cached :
             cached instanceof Uint8Array ? new WebAssembly.Module(cached) : null;
         if (!module || !WebAssembly.Module.imports(module).some(
@@ -818,9 +837,10 @@ JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::
     cpu.jit_fast_calls = 0;
     cpu.jit_inline_host_calls = 0;
     auto* profile = BootProfile::active;
-    cpu.jit_ctype = (CurrentNativeWorker(dbt_) || (profile && profile->collect_hotspots) ||
-                     wa::dbt::CurrentThread(dbt_)->jump_buffer || wa::dbt::CurrentThread(dbt_)->jump_value ||
-                     (caller_wait && caller_wait->ready)) ? nullptr : &dbt_.inline_ctype;
+    const auto& thread = *CurrentThread(dbt_);
+    std::optional<InlineCtypeStubs> ctype_snapshot;
+    cpu.jit_ctype = ((profile && profile->collect_hotspots) || thread.jump_buffer || thread.jump_value ||
+                     (caller_wait && caller_wait->ready)) ? nullptr : &dbt_.InlineCtypeForDispatch(ctype_snapshot);
     cpu.run = {
         .l1_offset = reinterpret_cast<uintptr_t>(cache_->entries.data()),
         .iotlb_read_offset = reinterpret_cast<uintptr_t>(tlb_->ReadDirectory()),
@@ -841,6 +861,7 @@ JitRunResult WasmJit::Run(GuestCpu& cpu, uint64_t pc, uint32_t budget, softmmu::
         // A host callback can fail after a JIT store has committed.
     }
     cpu.jit_access = nullptr;
+    cpu.jit_ctype = nullptr;
 
     const auto elapsed = sample ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0;
     const auto estimated = elapsed * kSamplePeriod;

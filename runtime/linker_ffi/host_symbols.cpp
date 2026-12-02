@@ -267,7 +267,7 @@ int32_t RegisterHost(wa_dbt& dbt, std::string_view soname, std::string_view name
         auto& symbol = dbt.hosts[slot];
         if (symbol.soname == soname) {
 #ifdef __EMSCRIPTEN__
-            dbt.inline_ctype.Set(symbol.address, InlineCtype::None);
+            dbt.DisableInlineCtype(symbol.address);
 #endif
             if (!symbol.function)
                 symbol.address = WA_HOST_STUB_BASE + slot * WA_HOST_STUB_STRIDE;
@@ -320,7 +320,7 @@ int32_t RegisterData(wa_dbt& dbt, std::string_view soname, std::string_view name
         auto& symbol = dbt.hosts[slot];
         if (symbol.soname == soname) {
 #ifdef __EMSCRIPTEN__
-            dbt.inline_ctype.Set(symbol.address, InlineCtype::None);
+            dbt.DisableInlineCtype(symbol.address);
 #endif
             symbol.function = nullptr;
             symbol.user = nullptr;

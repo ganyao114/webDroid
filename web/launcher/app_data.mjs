@@ -206,6 +206,60 @@ export function saveAppDataArchive({ root, name, entries, removed, changed }, lo
   });
 }
 
+function restoreAppData(FS, root, entries, stats) {
+  const directories = new Map();
+  const memfs = typeof FS.nodePermissions === 'function' && FS.root?.mount?.type;
+  const directoryNode = name => {
+    const cached = directories.get(name);
+    if (cached !== undefined) return cached;
+    const path = name ? `${root}/${name}` : root;
+    FS.mkdirTree(path);
+    const node = memfs && FS.lookupPath(path, { follow: true }).node;
+    const directory = node?.mount?.type === memfs && node?.node_ops?.mknod && node.contents &&
+      FS.isDir(node.mode) ? node : null;
+    directories.set(name, directory);
+    return directory;
+  };
+  const setMetadata = (node, mode, modified) => {
+    node.mode = (node.mode & ~0o7777) | mode;
+    node.atime = node.mtime = modified;
+    node.ctime = Date.now();
+  };
+  const deferred = [];
+  for (const [name, { data, mode, modified }] of entries) {
+    if (data === null) {
+      // Creating a child changes its parent's timestamps and needs write permission.
+      deferred.push([name, directoryNode(name), mode, modified]);
+      continue;
+    }
+    const directory = parent(name);
+    const dir = directoryNode(directory);
+    const basename = name.slice(directory ? directory.length + 1 : 0);
+    const existing = dir && Object.hasOwn(dir.contents, basename) ? dir.contents[basename] : undefined;
+    if (dir && basename !== '__proto__' && !FS.nodePermissions(dir, existing ? 'x' : 'wx') &&
+        (!existing || FS.isFile(existing.mode) && !FS.nodePermissions(existing, 'w'))) {
+      const file = existing ?? dir.node_ops.mknod(dir, basename, 0o100000 | mode, 0);
+      // The archive bytes are also the baseline for detecting later in-place guest writes.
+      file.contents = data.slice();
+      file.usedBytes = data.byteLength;
+      setMetadata(file, mode, modified);
+    } else {
+      FS.writeFile(`${root}/${name}`, data);
+      deferred.push([name, null, mode, modified]);
+    }
+    ++stats.appDataRestoredFiles;
+    stats.appDataRestoredBytes += data.byteLength;
+  }
+  for (const [name, node, mode, modified] of deferred) {
+    if (node) setMetadata(node, mode, modified);
+    else {
+      const path = `${root}/${name}`;
+      FS.chmod(path, mode);
+      FS.utime(path, modified, modified);
+    }
+  }
+}
+
 export class AppDataCache {
   #root;
   #name;
@@ -238,23 +292,7 @@ export class AppDataCache {
     this.#load = undefined;
     if (this.#closed || !module.FS) return;
     const { FS } = module;
-    // Directories can appear in any order after concurrent updates.
-    for (const [name, { data }] of entries ?? []) {
-      const path = `${this.#root}/${name}`;
-      if (data === null) FS.mkdirTree(path);
-      else {
-        const directory = parent(name);
-        FS.mkdirTree(directory ? `${this.#root}/${directory}` : this.#root);
-        FS.writeFile(path, data);
-        ++this.stats.appDataRestoredFiles;
-        this.stats.appDataRestoredBytes += data.byteLength;
-      }
-    }
-    for (const [name, { mode, modified }] of entries ?? []) {
-      const path = `${this.#root}/${name}`;
-      FS.chmod(path, mode);
-      FS.utime(path, modified, modified);
-    }
+    if (entries?.size) restoreAppData(FS, this.#root, entries, this.stats);
     this.#local = entries ?? new Map();
     const untrack = trackChanges(FS, (path, recursive) => {
       const relative = path.startsWith(`${this.#root}/`) ? path.slice(this.#root.length + 1) : '';

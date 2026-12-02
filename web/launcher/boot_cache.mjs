@@ -12,6 +12,7 @@ const jitStore = 'jit';
 const jitMagic = 0x54494a57; // WJIT
 const jitHeaderBytes = 8;
 const jitEntryBytes = 20;
+const jitSlotBytes = 24;
 const dexDirectory = 'wa-dex-cache-v1';
 const maxDexBundleBytes = 0xffffffff; // WDEX stores length and offsets as uint32.
 const dexMagic = 0x58454457; // WDEX
@@ -47,7 +48,7 @@ export async function deriveApkKey(packageName, source) {
 
 function jitKey(pc, hash) {
   // Native Wasm units contain absolute guest addresses, including fault and resume PCs.
-  return `${BigInt.asUintN(64, pc)}:${BigInt.asUintN(64, hash)}`;
+  return (pc << 64n) | hash;
 }
 
 function packJitChunk(entries, size) {
@@ -58,9 +59,8 @@ function packJitChunk(entries, size) {
   view.setUint32(4, JIT_FORMAT_VERSION, true);
   let offset = jitHeaderBytes;
   for (const [key, wasm] of entries) {
-    const [pc, hash] = key.split(':');
-    view.setBigUint64(offset, BigInt(pc), true);
-    view.setBigUint64(offset + 8, BigInt(hash), true);
+    view.setBigUint64(offset, key >> 64n, true);
+    view.setBigUint64(offset + 8, key, true);
     view.setUint32(offset + 16, wasm.byteLength, true);
     offset += jitEntryBytes;
     bytes.set(wasm, offset);
@@ -69,24 +69,87 @@ function packJitChunk(entries, size) {
   return buffer;
 }
 
-function unpackJitChunk(buffer) {
+function inspectJitChunk(buffer) {
   if (!(buffer instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) ||
       buffer.byteLength < jitHeaderBytes)
     return null;
   const view = new DataView(buffer);
   if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION) return null;
-  const entries = new Map();
+  let count = 0;
   for (let offset = jitHeaderBytes; offset < buffer.byteLength;) {
     if (buffer.byteLength - offset < jitEntryBytes) return null;
+    const length = view.getUint32(offset + 16, true);
+    offset += jitEntryBytes;
+    if (length < 8 || length > buffer.byteLength - offset ||
+        view.getUint32(offset, true) !== 0x6d736100 || view.getUint32(offset + 4, true) !== 1) return null;
+    ++count;
+    offset += length;
+  }
+  return { view, count };
+}
+
+function unpackJitChunk(buffer) {
+  const chunk = inspectJitChunk(buffer);
+  if (!chunk) return null;
+  const { view } = chunk;
+  const entries = new Map();
+  for (let offset = jitHeaderBytes; offset < buffer.byteLength;) {
     const key = jitKey(view.getBigUint64(offset, true), view.getBigUint64(offset + 8, true));
     const length = view.getUint32(offset + 16, true);
     offset += jitEntryBytes;
-    if (length < 8 || length > buffer.byteLength - offset || entries.has(key) ||
-        view.getUint32(offset, true) !== 0x6d736100 || view.getUint32(offset + 4, true) !== 1) return null;
+    if (entries.has(key)) return null;
     entries.set(key, new Uint8Array(buffer, offset, length));
     offset += length;
   }
   return entries;
+}
+
+function probeJitIndex(keys, ranges, mask, pc, hash) {
+  // Shared with LookupCachedJitUnit in wasm_jit.cpp. A zero length marks an empty slot.
+  const mixed = hash ^ (hash >> 32n) ^ (pc >> 2n) ^ (pc >> 34n);
+  let slot = Number(BigInt.asUintN(32, mixed)) & mask;
+  while (ranges[slot * 6 + 5] && (keys[slot * 3] !== pc || keys[slot * 3 + 1] !== hash))
+    slot = (slot + 1) & mask;
+  return slot;
+}
+
+function indexJitChunk(buffer, share, local) {
+  const chunk = inspectJitChunk(buffer);
+  if (!chunk || buffer.byteLength > 0xffffffff) return;
+  const { view, count } = chunk;
+  let capacity = 1;
+  while (capacity * 2 < count * 3) capacity *= 2;
+  const mask = capacity - 1;
+  let tableBuffer, bytesBuffer = buffer;
+  if (share) {
+    try {
+      const table = new SharedArrayBuffer(capacity * jitSlotBytes);
+      if (buffer instanceof ArrayBuffer) {
+        const bytes = new SharedArrayBuffer(buffer.byteLength);
+        new Uint8Array(bytes).set(new Uint8Array(buffer));
+        bytesBuffer = bytes;
+      }
+      tableBuffer = table;
+    } catch { /* Keep the foreground index if shared storage is unavailable. */ }
+  }
+  tableBuffer ??= new ArrayBuffer(capacity * jitSlotBytes);
+  const keys = new BigUint64Array(tableBuffer);
+  const ranges = new Uint32Array(tableBuffer);
+  let loaded = count;
+  for (let offset = jitHeaderBytes; offset < buffer.byteLength;) {
+    const pc = view.getBigUint64(offset, true), hash = view.getBigUint64(offset + 8, true);
+    const length = view.getUint32(offset + 16, true);
+    offset += jitEntryBytes;
+    const slot = probeJitIndex(keys, ranges, mask, pc, hash);
+    if (ranges[slot * 6 + 5]) return; // Duplicate key.
+    keys[slot * 3] = pc;
+    keys[slot * 3 + 1] = hash;
+    ranges[slot * 6 + 4] = offset;
+    ranges[slot * 6 + 5] = length;
+    if (local.size && local.has(jitKey(pc, hash))) --loaded;
+    offset += length;
+  }
+  return { keys, ranges, bytesBuffer, mask, loaded, shared: !!share && tableBuffer instanceof SharedArrayBuffer };
 }
 
 function openJitDatabase(indexedDB) {
@@ -144,7 +207,7 @@ async function accessJitRecord(indexedDB, apkKey, update) {
 class JitCache {
   #entries = new Map();
   #pending = new Map();
-  #workerEntries;
+  #index;
   #workerLookups;
   #flush;
   #closed = false;
@@ -165,31 +228,25 @@ class JitCache {
 
   async #load() {
     try {
-      let record = await accessJitRecord(this.indexedDB, this.apkKey);
+      const record = await accessJitRecord(this.indexedDB, this.apkKey);
       if (this.#closed) return;
-      if (this.#workerLookups && record instanceof ArrayBuffer) {
-        // Clone the index to each worker and share one backing buffer for the Wasm bytes.
-        try {
-          const shared = new SharedArrayBuffer(record.byteLength);
-          new Uint8Array(shared).set(new Uint8Array(record));
-          record = shared;
-        } catch { /* The foreground can still use the record. */ }
-      }
-      const entries = unpackJitChunk(record);
-      if (!entries || this.#closed) return;
-      if (!(record instanceof ArrayBuffer)) this.#workerEntries = entries;
-      for (const [key, bytes] of entries) {
-        if (this.#entries.has(key)) continue;
-        this.#entries.set(key, bytes);
-        ++this.stats.jitCacheLoaded;
-      }
+      this.#index = indexJitChunk(record, this.#workerLookups, this.#entries);
+      if (this.#index) this.stats.jitCacheLoaded += this.#index.loaded;
     } catch {
       // Storage can be unavailable even when IndexedDB is exposed.
     }
   }
 
   get(pc, hash) {
-    const entry = this.#entries.get(jitKey(pc, hash));
+    pc = BigInt.asUintN(64, pc);
+    hash = BigInt.asUintN(64, hash);
+    let entry = this.#entries.size ? this.#entries.get(jitKey(pc, hash)) : undefined;
+    if (!entry && this.#index) {
+      const { keys, ranges, bytesBuffer, mask } = this.#index;
+      const slot = probeJitIndex(keys, ranges, mask, pc, hash);
+      const length = ranges[slot * 6 + 5];
+      if (length) entry = new Uint8Array(bytesBuffer, ranges[slot * 6 + 4], length);
+    }
     if (entry) ++this.stats.jitCacheHits;
     else ++this.stats.jitCacheMisses;
     return entry;
@@ -197,7 +254,7 @@ class JitCache {
 
   put(pc, hash, bytes) {
     if (this.#closed || !(bytes instanceof Uint8Array) || bytes.byteLength < 8) return;
-    const key = jitKey(pc, hash);
+    const key = jitKey(BigInt.asUintN(64, pc), BigInt.asUintN(64, hash));
     this.#entries.set(key, bytes);
     this.#pending.set(key, bytes);
   }
@@ -223,15 +280,17 @@ class JitCache {
           });
           const send = () => {
             if (!active()) return;
+            const index = cache.#index?.shared ? cache.#index : undefined;
             try {
               port.postMessage([{
                 // Reserved outside the range of guest PCs. The worker checks the normal PC and hash on lookup.
-                pc: -1n, generation: 0n, entries: cache.#workerEntries, lookups: cache.#workerLookups,
+                pc: -1n, generation: 0n, tableBuffer: index?.keys.buffer, bytesBuffer: index?.bytesBuffer,
+                mask: index?.mask ?? 0, lookups: cache.#workerLookups,
               }]);
             } catch { /* Cache sharing is best effort. */ }
           };
           send();
-          if (!cache.#workerEntries) void cache.ready.then(() => { if (cache.#workerEntries) send(); });
+          if (!cache.#index) void cache.ready.then(() => { if (cache.#index?.shared) send(); });
           return push(port);
         };
         return this;
@@ -264,7 +323,7 @@ class JitCache {
     this.#closed = true;
     this.#pending.clear();
     this.#entries.clear();
-    this.#workerEntries = undefined;
+    this.#index = undefined;
   }
 }
 

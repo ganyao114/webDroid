@@ -5,6 +5,10 @@
 #include "wasmandroid/softmmu_linker.h"
 #ifdef __EMSCRIPTEN__
 #include "wasm_dispatcher.h"
+
+#include <atomic>
+#include <bit>
+#include <optional>
 #endif
 
 #include <functional>
@@ -144,8 +148,35 @@ struct wa_dbt {
     std::unique_ptr<wa::dbt::NativeWorkers> native_workers;
     bool native_workers_initialized = false;
     std::unique_ptr<wa::dbt::WasmJit> wasm_jit;
+    // RegisterLocale initializes the table before the DBT can start workers.
     wa::dbt::InlineCtypeStubs inline_ctype;
     bool wasm_jit_unavailable = false;
+
+    void DisableInlineCtype(uint64_t pc) noexcept {
+        if (pc < WA_HOST_STUB_BASE || pc >= WA_HOST_STUB_LIMIT) return;
+        size_t slot;
+        if (pc == inline_ctype.isspace_pc)
+            slot = inline_ctype.operations.size();
+        else if (inline_ctype.Lookup(static_cast<uint32_t>(pc)) != wa::dbt::InlineCtype::None)
+            slot = (pc - inline_ctype.first_pc) / WA_HOST_STUB_STRIDE;
+        else
+            return;
+        disabled_inline_ctype.fetch_or(uint64_t{1} << slot, std::memory_order_release);
+    }
+
+    const wa::dbt::InlineCtypeStubs& InlineCtypeForDispatch(
+        std::optional<wa::dbt::InlineCtypeStubs>& storage) const noexcept {
+        auto disabled = disabled_inline_ctype.load(std::memory_order_acquire);
+        if (!disabled) return inline_ctype;
+        // Each dispatch chain keeps a stable table while symbol replacements proceed.
+        auto& snapshot = storage.emplace(inline_ctype);
+        for (; disabled; disabled &= disabled - 1) {
+            const auto slot = static_cast<size_t>(std::countr_zero(disabled));
+            if (slot == snapshot.operations.size()) snapshot.isspace_pc = 0;
+            else snapshot.operations[slot] = wa::dbt::InlineCtype::None;
+        }
+        return snapshot;
+    }
 #endif
     const uint16_t sync_domain;
     bool defer_callbacks = false;
@@ -153,6 +184,10 @@ struct wa_dbt {
     uint64_t image_loads = 0, image_unloads = 0;
     void (*on_thread_exit)(void*, uint64_t) = nullptr;
     void* thread_exit_context = nullptr;
+#ifdef __EMSCRIPTEN__
+  private:
+    std::atomic<uint64_t> disabled_inline_ctype{0};
+#endif
 };
 
 namespace wa::dbt {

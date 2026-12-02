@@ -346,58 +346,142 @@ test('JIT flush packs one record with uint64 keys and restores synchronous warm 
   warm.close();
 });
 
-test('owner persists accepted worker units and shares the warm cache at their original PCs', async t => {
+function nativeJitUnit(result) {
+  return Uint8Array.of(...wasm,
+    1, 6, 1, 0x60, 1, 0x7f, 1, 0x7e, // (i32) -> i64
+    2, 20, 1, 3, ...Buffer.from('svm'), 10, ...Buffer.from('unit_table'), 1, 0x70, 0, 0,
+    3, 2, 1, 0,
+    7, 7, 1, 3, ...Buffer.from('run'), 0, 0,
+    10, 6, 1, 4, 0, 0x42, result, 0x0b);
+}
+
+function workerJitLookup() {
+  // Execute the actual EM_JS bridge so this test also runs without a Wasm build.
+  const source = fs.readFileSync(new URL('../../runtime/linker_ffi/wasm_jit.cpp', import.meta.url), 'utf8');
+  const [, body] = source.match(/EM_JS\(int, LookupCachedJitUnit, \([\s\S]*?\), \{([\s\S]*?)\n\}\);/);
+  const lookup = new Function('WebAssembly', 'Module', 'owner', 'pc', 'code_hash', 'slot', body);
+  const runtime = { Instance: WebAssembly.Instance,
+    Module: new Proxy(WebAssembly.Module, {
+      construct(target, [bytes], newTarget) {
+        assert(!(bytes.buffer instanceof SharedArrayBuffer), 'Compilation requires a private copy of the unit');
+        assert.equal(bytes.buffer.byteLength, bytes.byteLength, 'Only the matched unit should be copied');
+        return Reflect.construct(target, [bytes], newTarget);
+      },
+    }),
+  };
+  return lookup.bind(null, runtime);
+}
+
+test('native JIT workers share the packed index and probe through collisions and wrap-around', async t => {
   const database = indexedDb();
   installStorage(t, database, undefined);
   const options = { nativeWorkers: true, apkKey: await deriveApkKey(packageName, apk) };
   // The stage key can start the IndexedDB read before the OPFS reader opens.
   const pendingApk = new Promise(() => {});
-  const connect = async cache => {
+  const connect = cache => {
     const module = {};
     cache.jit.connectNativeWorkers(module);
     const bus = { ports: [], units: new Map(), ownerThread: true };
     module.waDbtNativeBuses.set(1, bus);
-    const { port1, port2 } = new MessageChannel();
-    t.after(() => { port1.close(); port2.close(); });
-    // Match the native bus receiver's generation check before the cache listener runs.
-    port1.onmessage = ({ data }) => {
-      for (const unit of data) {
-        const old = bus.units.get(unit.pc);
-        if (!old || old.generation <= unit.generation) bus.units.set(unit.pc, unit);
-      }
+    return () => {
+      const { port1, port2 } = new MessageChannel();
+      t.after(() => { port1.close(); port2.close(); });
+      // Match the native bus receiver's generation check before the cache listener runs.
+      port1.onmessage = ({ data }) => {
+        for (const unit of data) {
+          const old = bus.units.get(unit.pc);
+          if (!old || old.generation <= unit.generation) bus.units.set(unit.pc, unit);
+        }
+      };
+      bus.ports.push(port1);
+      return { port1, port2 };
     };
-    const received = once(port2, 'message');
-    bus.ports.push(port1);
-    const [[snapshot]] = await received;
-    assert.equal(snapshot.pc, -1n);
-    return { port1, port2, snapshot };
   };
+  const snapshotFrom = async port => {
+    const [[snapshot]] = await once(port, 'message');
+    assert.deepEqual(Object.keys(snapshot).sort(), ['bytesBuffer', 'generation', 'lookups', 'mask', 'pc', 'tableBuffer']);
+    assert.equal(snapshot.pc, -1n);
+    assert.equal(snapshot.generation, 0n);
+    return snapshot;
+  };
+  // Four hashes for the same PC all start in slot 7 of the eight-slot table.
+  const firstHash = (hash & ~7n) | ((7n ^ (hash >> 32n) ^ (pc >> 2n) ^ (pc >> 34n)) & 7n);
+  const hashes = Array.from({ length: 4 }, (_, i) => firstHash + 8n * BigInt(i));
+  const units = hashes.map((_, i) => nativeJitUnit(i + 1));
 
   const cold = createBootCache(packageName, pendingApk, options);
   await cold.ready;
-  const { port1, port2, snapshot } = await connect(cold);
-  assert.equal(snapshot.entries, undefined);
-  const received = once(port1, 'message');
+  const { port1, port2 } = connect(cold)();
+  const empty = await snapshotFrom(port2);
+  assert.equal(empty.tableBuffer, undefined);
+  assert.equal(empty.bytesBuffer, undefined);
+  const rejected = once(port1, 'message');
   port2.postMessage([
     { generation: 5n, pc: pc + 1n, module: new WebAssembly.Module(wasm) },
     { generation: 4n, pc: pc + 1n, codeHash: hash, bytes: wasm },
-    { generation: 5n, pc, codeHash: hash, bytes: wasm },
   ]);
-  await received;
+  await rejected;
+  for (const [i, codeHash] of hashes.entries()) {
+    const accepted = once(port1, 'message');
+    port2.postMessage([{ generation: 5n + BigInt(i), pc, codeHash, bytes: units[i] }]);
+    await accepted;
+  }
   await cold.jit.flush();
   cold.close();
 
-  const warm = createBootCache(packageName, pendingApk, options);
+  const { promise: delayedKey, resolve: releaseKey } = Promise.withResolvers();
+  const warm = createBootCache(packageName, pendingApk, { ...options, apkKey: delayedKey });
+  const pending = nativeJitUnit(17);
+  warm.jit.put(pc, hashes[0], pending);
+  warm.jit.put(pc, firstHash + 32n, pending);
+  assert.equal(warm.jit.get(pc, hashes[0]), pending);
+  const addPort = connect(warm);
+  const early = addPort().port2;
+  assert.equal((await snapshotFrom(early)).tableBuffer, undefined);
+  const first = snapshotFrom(early);
+  releaseKey(options.apkKey);
   await warm.ready;
-  assert.equal(warm.stats.jitCacheLoaded, 1);
-  const { snapshot: restored } = await connect(warm);
-  const bytes = restored.entries.get(`${pc}:${hash}`);
+  assert.equal(warm.stats.jitCacheLoaded, 3);
+  const snapshots = await Promise.all([first, ...Array.from({ length: 3 }, () => snapshotFrom(addPort().port2))]);
+  assert.equal(warm.jit.get(pc, hashes[0]), pending);
+  assert.equal(warm.jit.get(pc, firstHash + 32n), pending);
+  const bytes = warm.jit.get(BigInt.asIntN(64, pc), BigInt.asIntN(64, hashes[1]));
+  assert.deepEqual(bytes, units[1]);
   assert(bytes.buffer instanceof SharedArrayBuffer);
-  assert(new WebAssembly.Module(bytes) instanceof WebAssembly.Module);
-  assert.deepEqual(warm.jit.get(pc, hash), bytes);
-  assert.equal(restored.entries.has(`${pc + 1n}:${hash}`), false);
-  assert.equal(restored.entries.has(`${pc}:${hash + 1n}`), false);
   assert.equal(warm.jit.get(pc + 1n, hash), undefined);
+
+  const { tableBuffer, mask } = snapshots[0];
+  assert(tableBuffer instanceof SharedArrayBuffer);
+  assert.equal(mask, 7);
+  assert.equal(tableBuffer.byteLength, (mask + 1) * 24);
+  const keys = new BigUint64Array(tableBuffer);
+  assert.deepEqual([keys[7 * 3 + 1], keys[1], keys[4], keys[7]], hashes);
+  const lookup = workerJitLookup();
+  // Writes to an unused slot and to a unit are visible through all four ports.
+  keys[3 * 3] = pc;
+  bytes[bytes.length - 2] = 23;
+  for (const snapshot of snapshots) {
+    assert(snapshot.tableBuffer instanceof SharedArrayBuffer);
+    assert(snapshot.bytesBuffer instanceof SharedArrayBuffer);
+    assert.equal(new BigUint64Array(snapshot.tableBuffer)[3 * 3], pc);
+    assert.equal(new Uint8Array(snapshot.bytesBuffer)[bytes.byteOffset + bytes.length - 2], 23);
+    const table = new WebAssembly.Table({ element: 'anyfunc', initial: 1 });
+    const jit = { table, svm: { unit_table: table } };
+    const worker = { waDbtJit: new Map([[1, jit]]),
+      waDbtNativeBuses: new Map([[1, { units: new Map([[-1n, snapshot]]) }]]) };
+    assert.equal(lookup(worker, 1, pc, hashes[0], 1), 1);
+    assert.equal(table.get(1)(0), 1n);
+    assert.equal(lookup(worker, 1, BigInt.asIntN(64, pc), BigInt.asIntN(64, hashes[1]), 2), 1);
+    assert.equal(table.get(2)(0), 23n);
+    assert.equal(lookup(worker, 1, pc, hashes[3], 3), 1);
+    assert.equal(table.get(3)(0), 4n);
+    assert.equal(lookup(worker, 1, pc, firstHash + 32n, 4), 0);
+    assert.equal(lookup(worker, 1, pc ^ (1n << 62n), hashes[1], 4), 0);
+  }
+  keys[3 * 3] = 0n;
+  bytes[bytes.length - 2] = 2;
+  assert.equal(warm.stats.jitWorkerCacheHits, 12);
+  assert.equal(warm.stats.jitWorkerCacheMisses, 8);
   warm.close();
 });
 
@@ -421,7 +505,10 @@ test('JIT loads reject stale keys, corrupt headers and truncated records', async
   new DataView(badVersion).setUint32(4, JIT_FORMAT_VERSION + 1, true);
   new DataView(staleVersion).setUint32(4, 1, true);
   new Uint8Array(badWasm)[28] = 1;
-  for (const bad of [badMagic, badVersion, staleVersion, badWasm, valid.slice(0, -1)]) {
+  const duplicate = new Uint8Array(valid.byteLength * 2 - 8);
+  duplicate.set(new Uint8Array(valid));
+  duplicate.set(new Uint8Array(valid, 8), valid.byteLength);
+  for (const bad of [badMagic, badVersion, staleVersion, badWasm, valid.slice(0, -1), duplicate.buffer]) {
     database.records.set(key, bad);
     const cache = createBootCache(packageName, apk);
     await cache.ready;
@@ -707,7 +794,10 @@ test('OPFS app data restores private files and permissions across APK updates', 
 
   const warm = createBootCache(packageName, apk.subarray(0, -1), { appData: true });
   const next = appModule(t);
+  const mkdirTree = t.mock.method(next.FS, 'mkdirTree');
   await warm.hydrate(next);
+  assert.equal(mkdirTree.mock.callCount(), 4);
+  assert.equal(new Set(mkdirTree.mock.calls.map(call => call.arguments[0])).size, 4);
   assert.equal(warm.stats.appDataRestoredFiles, 2);
   assert.equal(new TextDecoder().decode(next.FS.readFile(preference)), payload);
   assert.equal(new TextDecoder().decode(next.FS.readFile(`${path}/files/keva/config`)), 'native bytes');
@@ -729,6 +819,82 @@ test('OPFS app data restores private files and permissions across APK updates', 
   assert.equal(other.stats.appDataRestoredFiles, 0);
   warm.close();
   other.close();
+});
+
+test('MEMFS hydration restores bytes and metadata using one lookup per directory', async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  const root = `/data/user/0/${packageName}`;
+  const modified = 1_700_000_000_000;
+  const files = Array.from({ length: 96 }, (_, i) =>
+    [`files/keva/file-${i}`, Uint8Array.of(i, 255 - i), 0o600 + i % 2, modified + i]);
+  files.push(['files/truncated', new Uint8Array(), 0o400, modified], ['top', Uint8Array.of(48), 0o640, modified]);
+  // A concurrent archive merge can leave the directories after their children.
+  const entries = [...files, ['files/keva', null, 0o500, modified - 1],
+    ['files', null, 0o550, modified - 2], ['files/empty', null, 0o700, modified - 3]];
+  const manifest = new TextEncoder().encode(JSON.stringify(entries.map(([name, data, mode, time]) =>
+    [name, data?.byteLength ?? -1, mode, time])));
+  const header = new Uint8Array(4);
+  new DataView(header.buffer).setUint32(0, manifest.byteLength, true);
+  const directory = await (await storage.navigator.storage.getDirectory())
+    .getDirectoryHandle('wa-app-data-v1', { create: true });
+  const output = await (await directory.getFileHandle(`${packageName}.bin`, { create: true })).createWritable();
+  await output.write(new Blob([header, manifest, ...files.map(([, data]) => data)]));
+  await output.close();
+
+  const mount = { type: {} };
+  const operations = { mknod(dir, name, mode) {
+    assert(!Object.hasOwn(dir.contents, name));
+    assert.equal(FS.nodePermissions(dir, 'wx'), 0);
+    dir.mtime = 0;
+    const node = { mount, node_ops: operations, mode, mtime: 0,
+      contents: FS.isDir(mode) ? {} : new Uint8Array(), usedBytes: 0 };
+    return dir.contents[name] = node;
+  } };
+  const find = path => path.split('/').filter(Boolean).reduce((dir, name) => dir.contents[name], FS.root);
+  const FS = {
+    root: { mount, mode: 0o40777, contents: {} },
+    isDir: mode => (mode & 0o170000) === 0o040000,
+    isFile: mode => (mode & 0o170000) === 0o100000,
+    nodePermissions: (node, perms) => Number(perms.includes('w') && !(node.mode & 0o222) ||
+      perms.includes('x') && !(node.mode & 0o111)),
+    lookupPath: t.mock.fn(path => ({ node: find(path) })),
+    mkdirTree: t.mock.fn(path => {
+      let dir = FS.root;
+      for (const name of path.split('/').filter(Boolean))
+        dir = dir.contents[name] ?? operations.mknod(dir, name, 0o40777);
+    }),
+    writeFile: t.mock.fn(), chmod: t.mock.fn(), utime: t.mock.fn(),
+  };
+  FS.mkdirTree(`${root}/files`);
+  const existing = operations.mknod(find(`${root}/files`), 'truncated', 0o104644);
+  existing.contents = Uint8Array.of(1, 2, 3);
+  existing.usedBytes = existing.contents.byteLength;
+  FS.mkdirTree.mock.resetCalls();
+
+  const cache = createBootCache(packageName, apk, { appData: true });
+  t.after(() => cache.close());
+  await cache.hydrate({ FS });
+  const expectedDirectories = [root, `${root}/files`, `${root}/files/empty`, `${root}/files/keva`].sort();
+  const paths = method => method.mock.calls.map(call => call.arguments[0]).sort();
+  assert.deepEqual(paths(FS.mkdirTree), expectedDirectories);
+  assert.deepEqual(paths(FS.lookupPath), expectedDirectories);
+  for (const method of [FS.writeFile, FS.chmod, FS.utime]) assert.equal(method.mock.callCount(), 0);
+  assert.equal(cache.stats.appDataRestoredFiles, files.length);
+  assert.equal(cache.stats.appDataRestoredBytes, 193);
+  for (const [name, data, mode, time] of entries) {
+    const node = find(`${root}/${name}`);
+    assert.equal(node.mode, (data === null ? 0o040000 : 0o100000) | mode);
+    assert.equal(node.atime, time);
+    assert.equal(node.mtime, time);
+    if (data !== null) {
+      assert.equal(node.usedBytes, data.byteLength);
+      assert.deepEqual(node.contents, data);
+    }
+  }
+  assert.equal(find(`${root}/files/truncated`), existing);
+  assert.deepEqual(Object.keys(find(`${root}/files/empty`).contents), []);
+  assert.notEqual(find(`${root}/files/keva/file-0`).contents.buffer, find(`${root}/files/keva/file-1`).contents.buffer);
 });
 
 test('OPFS app data merges concurrent saves and preserves guest deletions', async t => {
