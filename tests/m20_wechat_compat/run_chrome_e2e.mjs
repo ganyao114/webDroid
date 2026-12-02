@@ -176,11 +176,24 @@ try {
   };
   const snapshot = () => evaluate(`({ phase: globalThis.waLauncher?.phase, launch: globalThis.waLauncher?.activeLaunch,
     state: globalThis.waLauncher?.app, labels: globalThis.waLauncher?.appLabels().map(({ text }) => text) })`);
-  const stagedApks = () => evaluate(`(async () => {
-    let count = 0;
+    const stagedApks = () => evaluate(`(async () => {
+    let legacy = 0;
+    const cached = [];
     const directory = await navigator.storage.getDirectory();
-    for await (const name of directory.keys()) if (name.startsWith('wa-foreground-')) ++count;
-    return count;
+    for await (const name of directory.keys()) if (name.startsWith('wa-foreground-')) ++legacy;
+    try {
+      const stage = await directory.getDirectoryHandle('wa-apk-stage-v1');
+      for await (const [name, handle] of stage.entries()) {
+        if (handle.kind !== 'file') continue;
+        const file = await handle.getFile();
+        cached.push({ name, size: file.size, lastModified: file.lastModified });
+      }
+    } catch (error) {
+      if (error.name !== 'NotFoundError') throw error;
+    }
+    const held = (await navigator.locks?.query?.())?.held ?? [];
+    const activeLocks = held.filter(({ name }) => name?.startsWith('wa-apk-stage-v1/')).length;
+    return { legacy, cached, activeLocks };
   })()`);
   const bootBudget = 600_000;
   const welcomeReady = `waLauncher.phase === "app" && waLauncher.app?.activity === ${JSON.stringify(activity)} &&
@@ -313,13 +326,23 @@ try {
     await screen(password, ['Account', 'Password']);
     await typeText('Enter WeChat ID/QQ/email', accountText, true);
     await wait(`waLauncher.appLabels().some(({ text }) => text === ${JSON.stringify(accountText)})`);
-    assert.equal(await stagedApks(), 1);
+    const coldStaged = await stagedApks();
+    assert.equal(coldStaged.legacy, 0);
+    assert.equal(coldStaged.cached.length, 1);
+    assert(coldStaged.cached[0].size > largeApkThreshold);
+    assert.equal(coldStaged.activeLocks, 1);
     await evaluate('waLauncher.navigate("home")');
     await wait('waLauncher.phase === "launcher"');
     const warmStarted = performance.now();
     const warmDeadline = warmStarted + bootBudget;
-    while (performance.now() < warmDeadline && await stagedApks()) await delay(50);
-    assert.equal(await stagedApks(), 0);
+    let afterHomeStaged = await stagedApks();
+    while (performance.now() < warmDeadline && afterHomeStaged.activeLocks) {
+      await delay(50);
+      afterHomeStaged = await stagedApks();
+    }
+    assert.equal(afterHomeStaged.legacy, 0);
+    assert.equal(afterHomeStaged.activeLocks, 0);
+    assert.deepEqual(afterHomeStaged.cached, coldStaged.cached);
     const persisted = await evaluate(`(async () => {
       const { readAppDataArchive } = await import('/web/launcher/app_data.mjs');
       const root = await navigator.storage.getDirectory();
@@ -340,7 +363,10 @@ try {
     await evaluate('waLauncher.navigate("home")');
     await wait('waLauncher.phase === "launcher"');
     await evaluate('waLauncher.close()');
-    assert.equal(await stagedApks(), 0);
+    const finalStaged = await stagedApks();
+    assert.equal(finalStaged.legacy, 0);
+    assert.equal(finalStaged.activeLocks, 0);
+    assert.deepEqual(finalStaged.cached, coldStaged.cached);
     assert.deepEqual(errors, []);
     report = { chrome, screenshot, signupScreenshot, launchToWelcomeMs, state, labels, pixels, errors,
       welcomeFps, webviewUrl, interactions, opfsWarm, guestDiagnostics: [...guestDiagnostics] };

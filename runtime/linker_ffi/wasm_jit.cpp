@@ -375,27 +375,25 @@ EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uin
     const module = Module['waDbtJit'].get(owner).compiledModule;
     if (!bus || !module) return;
     const unit = { generation, pc, module };
+    if (bus.ownerThread) {
+        for (const port of bus.ports) port.postMessage([unit]);
+        return;
+    }
     const pending = bus.pending ||= [];
     pending.push(unit);
-    const pendingOwner = bus.ownerThread ? null : (bus.pendingOwner ||= []);
-    if (pendingOwner) {
-        const start = bytes >>> 0;
-        pendingOwner.push(size ? { ...unit, codeHash: BigInt.asUintN(64, code_hash),
-                                   bytes: HEAPU8.slice(start, start + size) } : unit);
-    }
+    const pendingOwner = bus.pendingOwner ||= [];
+    const start = bytes >>> 0;
+    pendingOwner.push(size ? { ...unit, codeHash: BigInt.asUintN(64, code_hash),
+                               bytes: HEAPU8.slice(start, start + size) } : unit);
     if (pending.length === 1) queueMicrotask(() => {
         bus.pending = undefined;
         bus.pendingOwner = undefined;
         if (Module['waDbtNativeBuses']?.get(owner) !== bus) return;
-        let firstPeer = 0;
-        if (pendingOwner) {
-            // The first worker port connects to the owner. Peers need only the compiled modules.
-            const transfers = [];
-            for (const unit of pendingOwner) if (unit.bytes) transfers.push(unit.bytes.buffer);
-            bus.ports[0]?.postMessage(pendingOwner, transfers);
-            firstPeer = 1;
-        }
-        for (let i = firstPeer; i < bus.ports.length; ++i) bus.ports[i].postMessage(pending);
+        // The first worker port connects to the owner. Peers need only the compiled modules.
+        const transfers = [];
+        for (const item of pendingOwner) if (item.bytes) transfers.push(item.bytes.buffer);
+        bus.ports[0]?.postMessage(pendingOwner, transfers);
+        for (let i = 1; i < bus.ports.length; ++i) bus.ports[i].postMessage(pending);
     });
 });
 
