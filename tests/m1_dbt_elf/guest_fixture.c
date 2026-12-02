@@ -327,6 +327,37 @@ int wa_native_workers_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)
     if (pthread_create(&thread, NULL, ResidencyThread, &fixture) || pthread_join(thread, &result)) return 7;
     return (int)(uintptr_t)result;
 }
+
+uint64_t wa_native_worker_start(void* (*entry)(void*), void* argument) {
+    pthread_t thread;
+    return pthread_create(&thread, NULL, entry, argument) ? 0 : (uint64_t)thread;
+}
+
+void* wa_native_worker_run(void* argument) {
+    uint64_t (*call)(void) = argument;
+    return (void*)(uintptr_t)call();
+}
+
+void* wa_native_worker_sleep(void* argument) {
+    const unsigned ms = (uintptr_t)argument;
+    const struct timespec delay = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+    return (void*)(uintptr_t)(nanosleep(&delay, NULL) ? errno : 0);
+}
+
+static void* WorkerAccess(void* argument) {
+    int (*on_pool)(void) = argument;
+    if (!on_pool() || access("/system/etc/wa-immutable", R_OK) || !on_pool()) return (void*)1;
+    if (access("/system/etc/wa-immutable", W_OK) != -1 || errno != EACCES || !on_pool()) return (void*)2;
+    if (access("/arm64.so", R_OK)) return (void*)3;
+    return NULL;
+}
+
+int wa_native_workers_access(int (*on_pool)(void)) {
+    pthread_t thread;
+    void* result = NULL;
+    if (pthread_create(&thread, NULL, WorkerAccess, on_pool) || pthread_join(thread, &result)) return 4;
+    return (int)(uintptr_t)result;
+}
 #endif
 
 int32_t wa_neon_dot(const int32_t* a, const int32_t* b) {

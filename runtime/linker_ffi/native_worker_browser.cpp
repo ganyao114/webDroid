@@ -86,9 +86,9 @@ EM_JS(void, StartWorkerLoop, (wa_dbt* owner, NativeWorker* worker, const uint32_
     const turns = new MessageChannel();
     const schedule = () => turns.port2.postMessage(0);
     const run = () => {
-        // Observe the sequence first so a concurrent stop cannot fall
-        // between the stop check and the asynchronous wait.
-        const observed = Atomics.load(HEAP32, word);
+        // Clear the signal before checking the queues and stop state. A
+        // notification after the check either wakes this wait or changes its word.
+        Atomics.store(HEAP32, word, 0);
         if (_wa_dbt_native_worker_stopping(worker)) {
             turns.port1.close();
             turns.port2.close();
@@ -107,8 +107,8 @@ EM_JS(void, StartWorkerLoop, (wa_dbt* owner, NativeWorker* worker, const uint32_
         }
         if (delay === 0) schedule();
         else {
-            const wait = Atomics.waitAsync(HEAP32, word, observed, delay < 0 ? Infinity : delay);
-            if (wait.async) wait.value.then(schedule);
+            const wait = Atomics.waitAsync(HEAP32, word, 0, delay < 0 ? Infinity : delay);
+            if (wait.async) wait.value.then(run);
             else schedule();
         }
     };
@@ -156,7 +156,7 @@ void* WorkerEntry(void* argument) {
     } catch (const std::bad_alloc&) {
         // A worker can still run Tier 0 if a local JIT allocation fails.
     }
-    StartWorkerLoop(&worker.pool.dbt, &worker, worker.pool.WorkSignal());
+    StartWorkerLoop(&worker.pool.dbt, &worker, &worker.work_signal);
     emscripten_exit_with_live_runtime();
 }
 
@@ -184,6 +184,8 @@ class BrowserNativeWorkers final : public NativeWorkers {
             ids.push_back(thread);
         }
         pthread_attr_destroy(&attributes);
+        // Publish the completed vector before any worker can take a turn.
+        std::lock_guard lock(dbt.scheduler_mutex);
         ConnectWorkers(&dbt, ids.data(), ids.size());
         return !ids.empty();
     }

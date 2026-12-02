@@ -12,9 +12,10 @@ const [runtime, arm32, arm64, mode] = process.argv.slice(2);
 assert(runtime && arm32 && arm64 && (!mode || ['--chrome', '--native-pool'].includes(mode)),
   'Expected the shared Emscripten module, ARM32 and ARM64 fixtures, and optionally --chrome or --native-pool');
 
-async function run(create, fixtures, print, nativePool = false) {
+async function run(create, fixtures, print, nativePool = false, timerTest = nativePool) {
+  // The timer test needs a prestarted pthread while the pool's exits are still queued.
   const module = await create({ noInitialRun: true, print, printErr: print,
-    waDbtNativeWorkerCount: nativePool ? 4 : 0 });
+    waDbtNativeWorkerCount: (nativePool ? 4 : 0) + Number(timerTest) });
   if (!(module.wasmMemory.buffer instanceof SharedArrayBuffer)) {
     throw new Error('Expected a shared Wasm dispatcher');
   }
@@ -23,6 +24,7 @@ async function run(create, fixtures, print, nativePool = false) {
   module.FS.writeFile('/arm64.so', fixtures[1]);
   const cases = nativePool ? [['--native-pool', '/arm64.so', '0'], ['--native-pool', '/arm64.so', '4']]
     : [['/arm32.so', '/arm64.so', '/arm32.wasm', '/arm64.wasm']];
+  if (timerTest) cases.push(['--native-timers', '/arm64.so']);
   for (const args of cases) {
     const status = module.callMain(args);
     if (status !== 0) throw new Error(`Dispatcher tests exited with ${status}`);
@@ -31,7 +33,7 @@ async function run(create, fixtures, print, nativePool = false) {
 
 if (!mode) {
   const { default: create } = await import(pathToFileURL(resolve(runtime)));
-  await run(create, await Promise.all([readFile(arm32), readFile(arm64)]), console.log);
+  await run(create, await Promise.all([readFile(arm32), readFile(arm64)]), console.log, false, true);
 } else {
   const root = await mkdtemp(join(process.env.WA_REPORT_DIR ?? tmpdir(), 'dispatcher-chrome-'));
   const moduleName = basename(runtime);
@@ -98,6 +100,8 @@ if (!mode) {
     const nested = nestedLog && JSON.parse(nestedLog.slice('nested '.length));
     const residencyLog = report.logs.find(line => line.startsWith('residency '));
     const residency = residencyLog && JSON.parse(residencyLog.slice('residency '.length));
+    const accessLog = report.logs.find(line => line.startsWith('access '));
+    const access = accessLog && JSON.parse(accessLog.slice('access '.length));
     const speedup = pools.length === 2 ? pools[0].elapsedMs / pools[1].elapsedMs : undefined;
     const workerBalance = pools[1] ? summarizeWorkerBalance(pools[1].workers) : undefined;
     if (relay) {
@@ -111,7 +115,7 @@ if (!mode) {
         assert.deepEqual(exceptions, []);
         assert.equal(pools[1].peakExecuting, 4);
         assert.equal(workerBalance?.activeWorkers, 4);
-        assert(workerBalance.minToMaxBalance >= 0.5,
+        assert(workerBalance.minToMaxBalance >= 0.7,
           `Worker instruction balance was ${(workerBalance.minToMaxBalance * 100).toFixed(1)}%`);
         assert.deepEqual(relay.handoffs, pools[1].handoffs, 'The 12-thread relay should make zero foreground handoffs');
         const callback = 'callback:wa_test_pool_callback';
@@ -119,13 +123,16 @@ if (!mode) {
           'The nested calls should hand off only the foreground callback');
         assert.deepEqual(residency?.handoffs, { ...nested.handoffs, [callback]: nested.handoffs[callback] + 6 },
           'Resident calls and worker-safe probes should execute without handoffs');
+        assert.deepEqual(access?.handoffs, { ...residency.handoffs, 'filesystem:access': 1 },
+          'Only the platform path should hand off for access');
+        assert(report.logs.includes('Native worker timer handoff passed'));
         assert(speedup >= 2.5, `Expected 2.5x speedup, measured ${speedup.toFixed(2)}x`);
       }
     } catch (error) {
       failure = error;
     }
     console.log(JSON.stringify({ chrome: product, hostContention, ...report, ok: !failure, error: failure?.message,
-      exceptions, pools, workerBalance, speedup, relay, nested, residency }, null, 2));
+      exceptions, pools, workerBalance, speedup, relay, nested, residency, access }, null, 2));
     if (failure) throw failure;
   } finally {
     try {

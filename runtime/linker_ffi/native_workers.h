@@ -25,6 +25,8 @@ struct NativeWorker {
     };
     Activity activity;
     StringMap<Activity> threads;
+    alignas(64) uint32_t work_signal = 0;
+    bool idle = false; // Protected by scheduler_mutex.
 
     NativeWorker(NativeWorkers& pool, unsigned index);
     ~NativeWorker();
@@ -59,7 +61,6 @@ class NativeWorkers {
     void WaitForWorkers() noexcept;
     bool Stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
     void WorkerStopped() noexcept;
-    const uint32_t* WorkSignal() const { return &work_signal_; }
     const uint32_t* ForegroundSignal() const { return &foreground_signal_; }
 
     wa_dbt& dbt;
@@ -74,13 +75,18 @@ class NativeWorkers {
     void Move(GuestThread& thread, GuestThread::Queue to);
     void Enqueue(GuestThread& thread, bool priority = false);
     void PushForeground(GuestThread& thread);
+    void ParkThread(GuestThread& thread);
     void Refresh(Deadline now);
     bool RefreshWait(GuestThread& thread, Deadline now, bool foreground);
     void RefreshDeadline();
-    GuestThread* Take();
-    void Complete(GuestThread& thread, int32_t status, bool foreground);
+    size_t ReadyCount() const { return ready_.size() + priority_.size(); }
+    GuestThread* Take(NativeWorker& worker, Deadline end, double& delay);
+    void Complete(GuestThread& thread, int32_t status, NativeWorker* worker = nullptr,
+                  NativeWorker::Activity activity = {});
     uint64_t WakeLocked(WaitKind kind, uint64_t address, bool all);
-    void SignalWork(uint32_t count = 1) noexcept;
+    void SignalWork(size_t count) noexcept; // Caller holds scheduler_mutex.
+    void AssignIdleTimer() noexcept;
+    void UpdateKernelWaiter() noexcept;
     void SignalForeground() noexcept;
     GuestThread* MutexDependencyLocked(const GuestThread& caller) const;
     bool HasForegroundWorkLocked(bool allow_callbacks) const;
@@ -88,16 +94,18 @@ class NativeWorkers {
     Queue ready_, priority_, running_, parked_, foreground_;
     bool ran_priority_ = false;
     unsigned consecutive_urgent_slices_ = 0;
+    NativeWorker* timer_owner_ = nullptr; // Protected by scheduler_mutex.
+    size_t kernel_waits_ = 0;
     Deadline next_deadline_ = kNoDeadline;
     Deadline reactor_until_{};
     uint32_t processed_epoch_ = 0;
     const uint32_t* fd_epoch_ = nullptr;
+    std::atomic<NativeWorker*> kernel_waiter_{nullptr};
     std::atomic<uint32_t> kernel_epoch_{0};
     std::atomic<bool> foreground_waiting_{false};
     std::atomic<bool> stopping_{false};
     uint32_t live_workers_ = 0;
     std::atomic<unsigned> executing_{0}, peak_executing_{0};
-    alignas(64) uint32_t work_signal_ = 0;
     alignas(64) uint32_t foreground_signal_ = 0;
     StringMap<uint64_t> handoffs_;
     wa::FutexMutex jit_mutex_;

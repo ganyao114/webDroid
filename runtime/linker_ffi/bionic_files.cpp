@@ -662,6 +662,14 @@ enum class FilePath {
     Utimes,
     UtimensAt
 };
+
+bool AccessMountedFile(wa_host_call_ctx_t& ctx, std::string_view path, uint64_t mode) {
+    const auto mounted = FindMountedFile(*ctx.dbt, path);
+    if (!mounted) return false;
+    if (mode & (mounted->directory ? W_OK : W_OK | X_OK)) Fail(ctx, EACCES);
+    return true;
+}
+
 template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& ctx) {
     constexpr bool at = op == FilePath::AccessAt || op == FilePath::MkdirAt || op == FilePath::RenameAt ||
         op == FilePath::ReadlinkAt || op == FilePath::UnlinkAt || op == FilePath::ChmodAt || op == FilePath::UtimensAt;
@@ -675,10 +683,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         if (mode & ~(R_OK | W_OK | X_OK)) return Fail(ctx, EINVAL);
         const auto flags = at ? ctx.args[3] : 0;
         if (flags & ~0x300u) return Fail(ctx, EINVAL);
-        if (const auto mounted = FindMountedFile(*ctx.dbt, path)) {
-            if (mode & (mounted->directory ? W_OK : W_OK | X_OK)) return Fail(ctx, EACCES);
-            return;
-        }
+        if (AccessMountedFile(ctx, path, mode)) return;
         if constexpr (at) {
             result = faccessat(fd, p, mode, (flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0) |
                                              (flags & 0x200 ? AT_EACCESS : 0));
@@ -828,6 +833,36 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
     }
     PosixResult(ctx, result);
 }
+
+#ifdef __EMSCRIPTEN__
+bool ImmutableSystemPath(std::string_view path) {
+    return (path == "/system" || path.starts_with("/system/") ||
+            path == "/apex" || path.starts_with("/apex/")) &&
+           path.find("/../") == path.npos && !path.ends_with("/..");
+}
+
+void AccessPath(wa_host_call_ctx_t& ctx) {
+    auto& dbt = *ctx.dbt;
+    if (!CurrentNativeWorker(dbt)) return PathCall<FilePath::Access>(ctx);
+
+    auto path = GuestMemory(ctx).String(ctx.args[0]);
+    if (ImmutableSystemPath(path)) {
+        // The VM mount lookup synchronizes the namespace. System mounts are
+        // immutable. Generated files under /proc can call into the VM.
+        path = MapAppDataPath(ctx, std::move(path));
+        if (ImmutableSystemPath(path)) {
+            const auto mode = ctx.args[1];
+            if (mode & ~(R_OK | W_OK | X_OK)) return Fail(ctx, EINVAL);
+            if (AccessMountedFile(ctx, path, mode)) return;
+        }
+    }
+    // Relative paths use the foreground cwd. Unmounted paths use platform FS.
+    auto& thread = *CurrentThread(dbt);
+    thread.defer_handoff = false;
+    thread.handoff_symbol = "filesystem:access";
+    throw GuestFault{kThreadForeground};
+}
+#endif
 
 void Getcwd(wa_host_call_ctx_t& ctx) {
     auto path = ctx.dbt->bionic->cwd;
@@ -1877,7 +1912,9 @@ void RegisterFiles(wa_dbt& dbt) {
         {"statvfs", Dispatch<Statvfs>},
         {"fstatfs", Dispatch<Statfs<false>>},
         {"statfs", Dispatch<Statfs<true>>},
+#ifndef __EMSCRIPTEN__
         PATH(access, Access),
+#endif
         PATH(faccessat, AccessAt),
         PATH(unlink, Unlink),
         PATH(mkdir, Mkdir),
@@ -1982,6 +2019,10 @@ void RegisterFiles(wa_dbt& dbt) {
 #undef DIR
 #undef PATH
     Register(dbt, "libc.so", c);
+#ifdef __EMSCRIPTEN__
+    CheckGuest(RegisterHost(dbt, "libc.so", "access", Dispatch<AccessPath>, nullptr, true,
+                            nullptr, false, HostAffinity::WorkerSafe));
+#endif
     RegisterMappings(dbt);
 }
 

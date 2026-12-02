@@ -41,6 +41,14 @@ bool IsDescriptorWait(WaitKind kind) {
            kind == WaitKind::EventRead || kind == WaitKind::EventWrite;
 }
 
+bool HasDescriptorWait(const GuestThread& thread) {
+    return IsDescriptorWait(thread.wait.kind) && (thread.fd_wait || !thread.poll_wait.empty());
+}
+
+bool WaitsOnKernel(const GuestThread& thread) {
+    return thread.kern_wait._state || HasDescriptorWait(thread);
+}
+
 bool IsMediaWait(WaitKind kind) {
     return kind == WaitKind::MediaCodecInput || kind == WaitKind::MediaCodecOutput;
 }
@@ -49,8 +57,7 @@ Deadline WaitDeadline(const GuestThread& thread) {
     const auto& wait = thread.wait;
     if (wait.reacquire_mutex) return kNoDeadline;
     // Only the active DNS or descriptor wait owns a probe deadline.
-    if (wait.kind == WaitKind::Dns || (IsDescriptorWait(wait.kind) &&
-        (thread.fd_wait || !thread.poll_wait.empty()))) {
+    if (wait.kind == WaitKind::Dns || HasDescriptorWait(thread)) {
         return std::min(wait.deadline, thread.fd_probe);
     }
     return wait.deadline;
@@ -75,6 +82,12 @@ bool RunnableOnPool(const GuestThread* thread) {
     using Queue = GuestThread::Queue;
     return thread && (thread->queue == Queue::Ready || thread->queue == Queue::HandoffPriority ||
                       (thread->queue == Queue::Running && !thread->foreground_running));
+}
+
+void SignalWorker(NativeWorker& worker) noexcept {
+    // Work, timer updates and kernel events can all target the same worker.
+    if (wa::atomic(worker.work_signal).exchange(1, std::memory_order_release) == 0)
+        wa_futex_wake(&worker.work_signal, 1);
 }
 
 void Add(ExecutionCounters& a, const ExecutionCounters& b) {
@@ -160,9 +173,33 @@ NativeWorkers::~NativeWorkers() {
     if (sync_registry.empty()) wa_kern_set_wake_callback(nullptr);
 }
 
-void NativeWorkers::SignalWork(uint32_t count) noexcept {
-    wa::atomic(work_signal_).fetch_add(1, std::memory_order_release);
-    wa_futex_wake(&work_signal_, count);
+void NativeWorkers::SignalWork(size_t count) noexcept {
+    if (!count) return;
+    for (const auto& worker : workers_) {
+        if (!worker->idle || worker.get() == timer_owner_) continue;
+        worker->idle = false;
+        SignalWorker(*worker);
+        if (--count == 0) return;
+    }
+    if (timer_owner_ && timer_owner_->idle) {
+        timer_owner_->idle = false;
+        SignalWorker(*timer_owner_);
+    }
+}
+
+void NativeWorkers::UpdateKernelWaiter() noexcept {
+    auto* waiter = kernel_waits_ ? timer_owner_ : nullptr;
+    if (kernel_waiter_.load(std::memory_order_relaxed) != waiter) kernel_waiter_.store(waiter);
+}
+
+void NativeWorkers::AssignIdleTimer() noexcept {
+    if (timer_owner_ || (next_deadline_ == kNoDeadline && !kernel_waits_)) return;
+    const auto peer = std::ranges::find_if(workers_, [](const auto& worker) { return worker->idle; });
+    if (peer == workers_.end()) return;
+    timer_owner_ = peer->get();
+    UpdateKernelWaiter();
+    if (next_deadline_ != kNoDeadline || kernel_epoch_.load() != processed_epoch_)
+        SignalWorker(*timer_owner_);
 }
 
 void NativeWorkers::SignalForeground() noexcept {
@@ -173,14 +210,16 @@ void NativeWorkers::SignalForeground() noexcept {
 
 void NativeWorkers::SignalKernelEvent() noexcept {
     // FD producers can call this with their descriptor lock held.
-    kernel_epoch_.fetch_add(1, std::memory_order_release);
-    SignalWork();
-    if (foreground_waiting_.load(std::memory_order_acquire)) SignalForeground();
+    // Publish the event before looking for a waiter. Registering a waiter and
+    // rechecking the epoch in the opposite order closes the race with parking.
+    kernel_epoch_.fetch_add(1);
+    if (auto* waiter = kernel_waiter_.load()) SignalWorker(*waiter);
+    if (foreground_waiting_.load()) SignalForeground();
 }
 
 void NativeWorkers::BeginStop() noexcept {
     stopping_.store(true, std::memory_order_release);
-    SignalWork(UINT32_MAX);
+    for (const auto& worker : workers_) SignalWorker(*worker);
     SignalForeground();
 }
 
@@ -212,7 +251,27 @@ NativeWorkers::Queue& NativeWorkers::GetQueue(GuestThread::Queue state) {
 void NativeWorkers::Move(GuestThread& thread, GuestThread::Queue to) {
     auto& destination = GetQueue(to);
     destination.splice(destination.end(), GetQueue(thread.queue), thread.queue_position);
+    if (thread.queue == GuestThread::Queue::Parked) {
+        if (WaitsOnKernel(thread) && --kernel_waits_ == 0) UpdateKernelWaiter();
+        if (parked_.empty()) next_deadline_ = kNoDeadline;
+    }
     thread.queue = to;
+}
+
+void NativeWorkers::ParkThread(GuestThread& thread) {
+    Move(thread, GuestThread::Queue::Parked);
+    const bool kernel_wait = WaitsOnKernel(thread);
+    if (kernel_wait && ++kernel_waits_ == 1) UpdateKernelWaiter();
+    const auto deadline = WaitDeadline(thread);
+    const bool earlier = deadline < next_deadline_;
+    if (earlier) next_deadline_ = deadline;
+    if (timer_owner_) {
+        if (earlier || (kernel_wait && kernel_epoch_.load() != processed_epoch_))
+            SignalWorker(*timer_owner_);
+    } else if (!CurrentNativeWorker(dbt)) {
+        // A pool worker can arm the wait on its next Take().
+        AssignIdleTimer();
+    }
 }
 
 void NativeWorkers::Publish(GuestThread& thread) {
@@ -224,11 +283,12 @@ void NativeWorkers::Publish(GuestThread& thread) {
             thread.foreground_wait = true;
             thread.fd_probe = Clock::now();
         }
-        Move(thread, GuestThread::Queue::Parked);
-        next_deadline_ = std::min(next_deadline_, WaitDeadline(thread));
-        kernel_epoch_.fetch_add(1, std::memory_order_release);
+        // A wait inherited from before pool startup may already be ready.
+        kernel_epoch_.fetch_add(1);
+        ParkThread(thread);
+    } else {
+        SignalWork(1);
     }
-    SignalWork();
 }
 
 void NativeWorkers::Arm(GuestThread& thread) {
@@ -243,13 +303,15 @@ void NativeWorkers::Arm(GuestThread& thread) {
             reactor_until_ = std::max(reactor_until_, wait.deadline);
             // A socket consumer may be waiting for a verifier that its reactor
             // has already queued. Let that reactor take a priority turn.
+            size_t promoted = 0;
             for (auto it = ready_.begin(); it != ready_.end();) {
                 auto& reactor = **it++;
                 if (!ReactorReady(reactor, now)) continue;
                 reactor.notification_deadline = wait.deadline;
                 Move(reactor, GuestThread::Queue::HandoffPriority);
-                SignalWork();
+                ++promoted;
             }
+            SignalWork(promoted);
             for (auto* reactor : foreground_) {
                 if (ReactorReady(*reactor, now)) reactor->notification_deadline = wait.deadline;
             }
@@ -267,7 +329,9 @@ void NativeWorkers::Disarm(GuestThread& thread) {
 }
 
 void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
-    if (thread.foreground_residency.streak) thread.foreground_residency.ExpireQuiet(Clock::now());
+    // Only resident threads can change queues here. A partial promotion
+    // streak is checked on the next foreground slice before it counts a call.
+    if (thread.foreground_residency.resident) thread.foreground_residency.ExpireQuiet(Clock::now());
     if (thread.foreground_wait || thread.foreground_residency.resident) return PushForeground(thread);
     priority |= thread.audio_queue_worker || thread.nice <= -16;
     if (reactor_until_ != Deadline{}) {
@@ -279,7 +343,6 @@ void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
         }
     }
     Move(thread, priority ? GuestThread::Queue::HandoffPriority : GuestThread::Queue::Ready);
-    SignalWork();
 }
 
 void NativeWorkers::PushForeground(GuestThread& thread) {
@@ -353,16 +416,44 @@ void NativeWorkers::Refresh(Deadline now) {
     RefreshDeadline();
 }
 
-GuestThread* NativeWorkers::Take() {
+GuestThread* NativeWorkers::Take(NativeWorker& worker, Deadline end, double& delay) {
     std::lock_guard lock(dbt.scheduler_mutex);
     if (Stopping()) return nullptr;
-    Refresh(Clock::now());
+    const auto now = Clock::now();
+    Refresh(now);
     auto& queue = !priority_.empty() && (!ran_priority_ || ready_.empty()) ? priority_ : ready_;
-    if (queue.empty()) return nullptr;
-    ran_priority_ = &queue == &priority_;
-    auto* thread = queue.front();
-    thread->foreground_running = false;
-    Move(*thread, GuestThread::Queue::Running);
+    if (queue.empty()) {
+        worker.idle = true;
+        if (!timer_owner_) {
+            timer_owner_ = &worker;
+            UpdateKernelWaiter();
+        }
+        delay = -1;
+        if (timer_owner_ == &worker) {
+            if (kernel_waits_ && kernel_epoch_.load() != processed_epoch_) delay = 0;
+            else if (next_deadline_ != kNoDeadline) delay = std::max(0.0,
+                std::chrono::duration<double, std::milli>(next_deadline_ - Clock::now()).count());
+        }
+        return nullptr;
+    }
+
+    worker.idle = false;
+    GuestThread* thread = nullptr;
+    if (now < end) {
+        ran_priority_ = &queue == &priority_;
+        thread = queue.front();
+        thread->foreground_running = false;
+        Move(*thread, GuestThread::Queue::Running);
+    }
+    // This worker takes one thread now or at the start of its next burst.
+    SignalWork(ReadyCount() - (thread ? 0 : 1));
+    if (timer_owner_ == &worker) {
+        timer_owner_ = nullptr;
+        UpdateKernelWaiter();
+    }
+    // A peer covers pending deadlines while this worker runs. If all workers
+    // are busy, their next slices check the deadline.
+    AssignIdleTimer();
     return thread;
 }
 
@@ -385,11 +476,15 @@ uint64_t NativeWorkers::WakeLocked(WaitKind kind, uint64_t address, bool all) {
 
 uint64_t NativeWorkers::Wake(WaitKind kind, uint64_t address, bool all) {
     std::lock_guard lock(dbt.scheduler_mutex);
-    return WakeLocked(kind, address, all);
+    const size_t before = ReadyCount();
+    const auto woken = WakeLocked(kind, address, all);
+    SignalWork(ReadyCount() - before);
+    return woken;
 }
 
 void NativeWorkers::WakeMediaWaiters(const std::function<bool(WaitKind, uint64_t)>& ready) {
     std::lock_guard lock(dbt.scheduler_mutex);
+    const size_t before = ReadyCount();
     for (auto it = parked_.begin(); it != parked_.end();) {
         auto& thread = **it++;
         const auto& wait = thread.wait;
@@ -398,9 +493,11 @@ void NativeWorkers::WakeMediaWaiters(const std::function<bool(WaitKind, uint64_t
         thread.wait.ready = true;
         Enqueue(thread);
     }
+    SignalWork(ReadyCount() - before);
 }
 
-void NativeWorkers::Complete(GuestThread& thread, int32_t status, bool foreground) {
+void NativeWorkers::Complete(GuestThread& thread, int32_t status, NativeWorker* worker,
+                             NativeWorker::Activity slice) {
     uint64_t waiting_mutex = 0;
     if (status == kThreadParked) {
         const auto& wait = thread.wait;
@@ -409,10 +506,24 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, bool foregroun
     }
     const auto owner_id = waiting_mutex ? wa_kern_mutex_owner(waiting_mutex) : 0;
     std::lock_guard lock(dbt.scheduler_mutex);
+    if (worker) {
+        std::lock_guard telemetry_lock(worker->telemetry_mutex);
+        worker->activity.instructions += slice.instructions;
+        worker->activity.milliseconds += slice.milliseconds;
+        try {
+            auto& activity = worker->threads[thread.name];
+            activity.instructions += slice.instructions;
+            activity.milliseconds += slice.milliseconds;
+        } catch (const std::bad_alloc&) {
+            // The total per-worker counters are independent of the thread breakdown.
+        }
+    }
+    const size_t before = ReadyCount();
+    bool promoted_owner = false;
     if (status == kThreadForeground) {
         thread.foreground_wait = false;
         thread.foreground_call_pending = true;
-        if (!foreground) {
+        if (worker) {
             try {
                 ++handoffs_[thread.handoff_symbol];
             } catch (const std::bad_alloc&) {
@@ -421,24 +532,16 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, bool foregroun
         }
         PushForeground(thread);
     } else if (status == kThreadParked) {
-        thread.foreground_wait &= foreground && !thread.wait.resume_after_call;
+        thread.foreground_wait &= !worker && !thread.wait.resume_after_call;
         if (!thread.foreground_wait) thread.defer_handoff = false;
         if (thread.wait.kind == WaitKind::Dns && !thread.wait.ready && thread.fd_probe == kNoDeadline)
             thread.fd_probe = Clock::now() + 2ms;
-        if (thread.wait.kind != WaitKind::Dns && RefreshWait(thread, Clock::now(), false)) {
-            Enqueue(thread);
-        } else {
-            Move(thread, GuestThread::Queue::Parked);
-            const auto deadline = WaitDeadline(thread);
-            if (deadline < next_deadline_) {
-                next_deadline_ = deadline;
-                SignalWork();
-            }
-        }
+        if (thread.wait.kind != WaitKind::Dns && RefreshWait(thread, Clock::now(), false)) Enqueue(thread);
+        else ParkThread(thread);
         const auto owner = dbt.bionic->threads.find(owner_id);
         if (owner != dbt.bionic->threads.end() && owner->second.queue == GuestThread::Queue::Ready) {
             Move(owner->second, GuestThread::Queue::HandoffPriority);
-            SignalWork();
+            promoted_owner = true;
         }
     } else if (status == kThreadYielded) {
         thread.foreground_wait = false;
@@ -451,14 +554,16 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, bool foregroun
         WakeLocked(WaitKind::Join, thread.id, true);
         if (thread.detached) dbt.bionic->threads.erase(thread.id);
     }
+    // Background workers go straight back to Take(), where one worker can
+    // consume the requeued thread without waking any peers.
+    if (!worker) SignalWork(ReadyCount() - before + promoted_owner);
 }
 
 double NativeWorkers::RunBurst(NativeWorker& worker) {
     const auto end = Clock::now() + 8ms;
+    double delay = 0;
     current_worker = &worker;
-    while (!Stopping() && Clock::now() < end) {
-        auto* thread = Take();
-        if (!thread) break;
+    while (auto* thread = Take(worker, end, delay)) {
         const auto start = Clock::now();
         const auto before = worker.counters.stats.insns_executed;
         const auto active = executing_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -469,31 +574,14 @@ double NativeWorkers::RunBurst(NativeWorker& worker) {
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         const auto insns = worker.counters.stats.insns_executed - before;
         thread->foreground_residency.Charge(insns, {});
-        {
-            std::lock_guard lock(worker.telemetry_mutex);
-            worker.activity.instructions += insns;
-            worker.activity.milliseconds += elapsed;
-        }
-        try {
-            std::lock_guard scheduler_lock(dbt.scheduler_mutex);
-            std::lock_guard telemetry_lock(worker.telemetry_mutex);
-            auto& activity = worker.threads[thread->name];
-            activity.instructions += insns;
-            activity.milliseconds += elapsed;
-        } catch (const std::bad_alloc&) {
-            // The total per-worker counters are independent of the thread breakdown.
-        }
-        Complete(*thread, status, false);
+        Complete(*thread, status, &worker, {insns, elapsed});
     }
     current_worker = nullptr;
     {
         std::lock_guard lock(worker.telemetry_mutex);
         worker.published = worker.counters;
     }
-    std::lock_guard lock(dbt.scheduler_mutex);
-    if (!ready_.empty() || !priority_.empty()) return 0;
-    if (next_deadline_ == kNoDeadline) return -1;
-    return std::max(0.0, std::chrono::duration<double, std::milli>(next_deadline_ - Clock::now()).count());
+    return delay;
 }
 
 GuestThread* NativeWorkers::MutexDependencyLocked(const GuestThread& caller) const {
@@ -524,7 +612,9 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         if (now >= deadline) return false;
         // Socket signaling may have made a resident thread runnable since
         // the last pool turn.
+        const size_t before = ReadyCount();
         Refresh(now);
+        SignalWork(ReadyCount() - before);
         const auto eligible = [allow_callbacks](const GuestThread* entry) {
             return allow_callbacks || !entry->defer_handoff;
         };
@@ -535,7 +625,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         if (RunnableOnPool(owner)) {
             if (owner->queue == GuestThread::Queue::Ready) {
                 Move(*owner, GuestThread::Queue::HandoffPriority);
-                SignalWork();
+                SignalWork(1);
             }
             return false;
         }
@@ -589,7 +679,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         Move(*thread, GuestThread::Queue::Running);
     }
     if (thread->wait.kind == WaitKind::Dns && !RefreshCurrentWait(*thread)) {
-        Complete(*thread, kThreadParked, true);
+        Complete(*thread, kThreadParked);
     } else {
         thread->callback_deferred = false;
         auto status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
@@ -600,7 +690,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
                (caller.wait.kind == WaitKind::None || !RefreshCurrentWait(caller))) {
             status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
         }
-        Complete(*thread, status, true);
+        Complete(*thread, status);
     }
     return true;
 }
@@ -639,11 +729,12 @@ Deadline NativeWorkers::NextForegroundWake(bool allow_callbacks, bool include_na
 bool NativeWorkers::WaitForProgress(GuestThread& caller) {
     struct WaitRegistration {
         std::atomic<bool>& waiting;
-        ~WaitRegistration() { waiting.store(false, std::memory_order_release); }
+        ~WaitRegistration() { waiting.store(false); }
     } registration{foreground_waiting_};
-    foreground_waiting_.store(true, std::memory_order_release);
+    const auto epoch = kernel_epoch_.load();
+    foreground_waiting_.store(true);
     const auto observed = ObserveForegroundSignal();
-    if (RefreshCurrentWait(caller)) return true;
+    if (RefreshCurrentWait(caller) || kernel_epoch_.load() != epoch) return true;
     auto deadline = WaitDeadline(caller);
     {
         std::lock_guard lock(dbt.scheduler_mutex);

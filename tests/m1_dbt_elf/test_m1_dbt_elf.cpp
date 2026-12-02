@@ -29,7 +29,9 @@
 #include "wasm_jit.h"
 #ifdef WA_TEST_NATIVE_WORKERS
 #include "native_workers.h"
+#include <emscripten/threading.h>
 #include <pthread.h>
+#include <thread>
 extern "C" void wa_dbt_configure_native_workers(unsigned count);
 #endif
 #include <emscripten.h>
@@ -1885,6 +1887,114 @@ void TestForegroundJitMemory() {
 #endif
 
 #ifdef WA_TEST_NATIVE_WORKERS
+void TestNativeWorkerTimers(const char* fixture) {
+    using namespace wa::dbt;
+    using namespace std::chrono_literals;
+    wa_kern_set_ui_thread(1);
+    std::ifstream input(fixture, std::ios::binary);
+    CHECK(input.good());
+    BackingFile file{.bytes = {std::istreambuf_iterator<char>(input), {}}, .file_id = 42};
+    Mmu mmu(wa_softmmu_create(BackingFile::Read, &file), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    RoutedSymbol route{WA_ARCH_ARM64, dbt.get(), mmu.get()};
+    OK(wa_dbt_register_symbol(dbt.get(), "libwa_virtual.so", "wa_fixture_route", RoutedSymbol::Call, &route));
+    uint64_t base = 0;
+    OK(wa_dbt_load_elf(dbt.get(), file.file_id, file.bytes.data(), file.bytes.size(), 0x12000000, &base));
+
+    // Drive the first few turns explicitly so worker 0 always claims the
+    // timer. Worker 1 receives the work signal and worker 2 stays idle.
+    struct ManualPool final : NativeWorkers {
+        explicit ManualPool(wa_dbt& dbt) : NativeWorkers(dbt) {
+            for (unsigned i = 0; i < 3; ++i) workers_.push_back(std::make_unique<NativeWorker>(*this, i));
+        }
+        void Shutdown() override { BeginStop(); }
+        NativeWorker& Worker(unsigned i) { return *workers_[i]; }
+        double Turn(unsigned i) {
+            auto& worker = Worker(i);
+            const auto limit = Clock::now() + 5s;
+            do {
+                wa::atomic(worker.work_signal).store(0);
+                if (const auto delay = RunBurst(worker); delay != 0) return delay;
+            } while (Clock::now() < limit);
+            CHECK(false);
+            return 0;
+        }
+    };
+    auto workers = std::make_unique<ManualPool>(*dbt);
+    auto& pool = *workers;
+    dbt->native_workers_initialized = true;
+    dbt->native_workers = std::move(workers);
+    pool.ObserveKernel();
+
+    const auto spawn = Find(dbt.get(), "wa_native_worker_start");
+    const auto sleep = Find(dbt.get(), "wa_native_worker_sleep");
+    CHECK(Call(dbt.get(), spawn, {sleep, 10'000}));
+    CHECK(pool.Turn(0) > 0);
+    CHECK(pool.Turn(1) == -1 && pool.Turn(2) == -1);
+    pool.SignalKernelEvent();
+    CHECK(wa::atomic(pool.Worker(0).work_signal).load() == 0);
+
+    struct Compute {
+        std::atomic<unsigned> worker{UINT32_MAX};
+        std::atomic<bool> release{false};
+        static int32_t Run(wa_host_call_ctx_t* ctx, void* arg) {
+            auto& self = *static_cast<Compute*>(arg);
+            const auto* worker = CurrentNativeWorker(*ctx->dbt);
+            self.worker.store(worker ? worker->index : UINT32_MAX - 1);
+            uint64_t value = 0x913;
+            const auto limit = Clock::now() + 5s;
+            while (!self.release.load() && Clock::now() < limit) {
+                for (unsigned i = 0; i < 4096; ++i) {
+                    value ^= value << 13;
+                    value ^= value >> 7;
+                    value ^= value << 17;
+                }
+            }
+            ctx->ret0 = self.release.load() ? value : 0;
+            return WA_OK;
+        }
+    } compute;
+    uint64_t stub = 0;
+    OK(RegisterHost(*dbt, "", "wa_test_timer_compute", Compute::Run, &compute, false, &stub,
+                    false, HostAffinity::WorkerSafe));
+    const auto run = Find(dbt.get(), "wa_native_worker_run");
+    const auto busy = Call(dbt.get(), spawn, {run, stub});
+    CHECK(busy);
+    std::thread owner([&] { pool.Turn(0); });
+
+    const auto limit = Clock::now() + 5s;
+    while (compute.worker.load() == UINT32_MAX && Clock::now() < limit)
+        emscripten_main_thread_process_queued_calls();
+    CHECK(compute.worker.load() == 0);
+    const auto peer_signal = wa::atomic(pool.Worker(2).work_signal);
+    CHECK(peer_signal.load() == 1);
+    CHECK(pool.Turn(2) > 1000);
+
+    // Worker 1 installs a nearer deadline while the original owner is still
+    // executing. The new owner must rearm and resume the sleeper on time.
+    const auto sleeper = Call(dbt.get(), spawn, {sleep, 200});
+    CHECK(sleeper && pool.Turn(1) == -1);
+    CHECK(peer_signal.load() == 1);
+    const auto delay = pool.Turn(2);
+    CHECK(delay > 0 && delay <= 200);
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(delay));
+    CHECK(pool.Turn(2) == -1);
+    CHECK(pool.Turn(1) > 0);
+    {
+        std::lock_guard lock(dbt->scheduler_mutex);
+        const auto& threads = dbt->bionic->threads;
+        CHECK(threads.at(busy).queue == GuestThread::Queue::Running);
+        CHECK(threads.at(sleeper).exited && threads.at(sleeper).result == 0);
+    }
+    compute.release.store(true);
+    owner.join();
+    CHECK(dbt->bionic->threads.at(busy).result != 0);
+    dbt.reset();
+    wa_kern_set_ui_thread(0);
+    std::cout << "Native worker timer handoff passed\n";
+}
+
 void TestNativeWorkers(const char* fixture, unsigned worker_count) {
     wa_dbt_configure_native_workers(worker_count);
     wa_kern_set_ui_thread(1);
@@ -1957,6 +2067,13 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         if (affinity_status) std::cerr << "Guest residency fixture returned " << affinity_status << '\n';
         CHECK(affinity_status == 0 && callback.calls == 17);
         std::cout << "residency " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
+        dbt->bionic->find_guest_file = [](std::string_view path) -> std::optional<wa::dbt::GuestMountedFile> {
+            if (path == "/system/etc/wa-immutable") return wa::dbt::GuestMountedFile{};
+            return std::nullopt;
+        };
+        CHECK(Call(dbt.get(), Find(dbt.get(), "wa_native_workers_access"), {probe}) == 0);
+        std::cout << "access " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
     }
     dbt.reset();
     wa_kern_set_ui_thread(0);
@@ -1967,6 +2084,10 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
 
 int main(int argc, char** argv) {
 #ifdef WA_TEST_NATIVE_WORKERS
+    if (argc == 3 && std::string_view(argv[1]) == "--native-timers") {
+        TestNativeWorkerTimers(argv[2]);
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--native-pool") {
         TestNativeWorkers(argv[2], static_cast<unsigned>(std::stoul(argv[3])));
         return 0;
