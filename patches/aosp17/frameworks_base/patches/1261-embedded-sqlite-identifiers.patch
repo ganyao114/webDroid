@@ -1,0 +1,278 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -1295,7 +1295,7 @@
+         ContentValues row = new ContentValues(rows.defaults);
+         if (initialValues != null) row.putAll(initialValues);
+         if ((initialValues == null || initialValues.size() == 0) && nullColumnHack != null) {
+-            row.putNull(nullColumnHack);
++            row.putNull(rows.columnName(nullColumnHack));
+         }
+         if (rows.keys.size() == 1 && "_id".equals(rows.keys.get(0)) && row.get("_id") == null) {
+             row.put("_id", rows.nextId);
+@@ -1338,7 +1338,7 @@
+         Table rows = table(table);
+         int removed = 0;
+         for (int i = rows.rows.size() - 1; i >= 0; --i) {
+-            if (matches(rows.rows.get(i), whereClause, whereArgs)) {
++            if (matches(rows, rows.rows.get(i), whereClause, whereArgs)) {
+                 rows.rows.remove(i);
+                 removed++;
+             }
+@@ -1364,8 +1364,9 @@
+             @Nullable String whereClause, @Nullable String[] whereArgs) {
+         checkWritable();
+         int updated = 0;
+-        for (ContentValues row : table(table).rows) {
+-            if (matches(row, whereClause, whereArgs)) {
++        Table target = table(table);
++        for (ContentValues row : target.rows) {
++            if (matches(target, row, whereClause, whereArgs)) {
+                 row.putAll(values);
+                 updated++;
+             }
+@@ -1483,11 +1484,13 @@
+         String name = trimmed.substring(createPrefix, body).trim();
+         boolean optional = name.toUpperCase(Locale.ROOT).startsWith("IF NOT EXISTS ");
+         if (optional) name = name.substring(14).trim();
+-        if (scope.containsKey(name)) {
++        name = unquoteIdentifier(name);
++        String key = identifierKey(name);
++        if (scope.containsKey(key)) {
+             if (optional) return;
+             throw new SQLiteException("Table already exists " + name);
+         }
+-        Table table = new Table();
++        Table table = new Table(name);
+         int start = body + 1, depth = 0;
+         for (int i = start; i <= end; ++i) {
+             char ch = trimmed.charAt(i);
+@@ -1498,7 +1501,7 @@
+             } else if (ch == '(') depth++;
+             else if (ch == ')') depth--;
+         }
+-        scope.put(name, table);
++        scope.put(key, table);
+     }
+ 
+     /**
+@@ -2163,13 +2166,27 @@
+     public @interface DatabaseOpenFlags {}
+ 
+     private static final class Table {
++        final String name;
+         final ArrayList<String> columns = new ArrayList<>();
+         final ArrayList<String> keys = new ArrayList<>();
+         final ArrayList<ContentValues> rows = new ArrayList<>();
+         final ContentValues defaults = new ContentValues();
+         long nextId = 1;
++
++        Table(String name) {
++            this.name = name;
++        }
++
++        String columnName(String identifier) {
++            String name = unquoteIdentifier(identifier);
++            for (String column : columns) {
++                if (column.equalsIgnoreCase(name)) return column;
++            }
++            return name;
++        }
++
+         Table copy() {
+-            Table copy = new Table();
++            Table copy = new Table(name);
+             copy.columns.addAll(columns);
+             copy.keys.addAll(keys);
+             copy.defaults.putAll(defaults);
+@@ -2227,15 +2244,34 @@
+         checkOpen();
+         if (readOnly) throw new SQLiteException("Database is read-only");
+     }
++    private static String unquoteIdentifier(String identifier) {
++        if (identifier.length() > 1) {
++            char end = identifier.charAt(identifier.length() - 1);
++            char start = identifier.charAt(0);
++            if (start == '[' && end == ']') return identifier.substring(1, identifier.length() - 1);
++            if (start == end && (start == '`' || start == '"')) {
++                return identifier.substring(1, identifier.length() - 1)
++                        .replace("" + start + start, String.valueOf(start));
++            }
++        }
++        return identifier;
++    }
++
++    private static String identifierKey(String identifier) {
++        return unquoteIdentifier(identifier).toLowerCase(Locale.ROOT);
++    }
++
+     private Table removeTable(String name) {
+-        Table table = temporary.tables.remove(name);
+-        return table == null ? data.tables.remove(name) : table;
++        String key = identifierKey(name);
++        Table table = temporary.tables.remove(key);
++        return table == null ? data.tables.remove(key) : table;
+     }
+ 
+     private Table table(String name) {
+         checkOpen();
+-        Table table = temporary.tables.get(name);
+-        if (table == null) table = data.tables.get(name);
++        String key = identifierKey(name);
++        Table table = temporary.tables.get(key);
++        if (table == null) table = data.tables.get(key);
+         if (table == null) throw new SQLiteException("No such table " + name);
+         return table;
+     }
+@@ -2246,12 +2282,12 @@
+                 || upper.startsWith("CHECK ") || upper.startsWith("CONSTRAINT ")) return;
+         if (upper.startsWith("PRIMARY KEY")) {
+             String keys = definition.substring(definition.indexOf('(') + 1, definition.lastIndexOf(')'));
+-            for (String key : keys.split(",")) table.keys.add(key.trim());
++            for (String key : keys.split(",")) table.keys.add(table.columnName(key.trim()));
+             return;
+         }
+         int space = definition.indexOf(' ');
+         if (space < 0) throw new SQLiteException("Invalid column " + definition);
+-        String name = definition.substring(0, space);
++        String name = unquoteIdentifier(definition.substring(0, space));
+         table.columns.add(name);
+         if (upper.contains(" PRIMARY KEY")) table.keys.add(name);
+         int defaultAt = upper.indexOf(" DEFAULT ");
+@@ -2353,8 +2389,12 @@
+         }
+     }
+ 
++    private static final String SQL_IDENTIFIER = "(?:\\w+|`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|\\[[^\\]]+\\])";
++    private static final java.util.regex.Pattern PROJECTION = java.util.regex.Pattern.compile(
++            "(?:" + SQL_IDENTIFIER + "\\.)?(" + SQL_IDENTIFIER + ")(?:\\s+AS\\s+("
++            + SQL_IDENTIFIER + "))?", java.util.regex.Pattern.CASE_INSENSITIVE);
+     private static final java.util.regex.Pattern SELECT = java.util.regex.Pattern.compile(
+-            "SELECT\\s+(DISTINCT\\s+)?(.+?)\\s+FROM\\s+([\\w]+)"
++            "SELECT\\s+(DISTINCT\\s+)?(.+?)\\s+FROM\\s+(" + SQL_IDENTIFIER + ")"
+             + "(?:\\s+WHERE\\s+(.+?))?(?:\\s+ORDER\\s+BY\\s+(.+?))?(?:\\s+LIMIT\\s+(\\d+))?",
+             java.util.regex.Pattern.CASE_INSENSITIVE);
+ 
+@@ -2367,8 +2407,8 @@
+         var replace = UPDATE_REPLACE.matcher(sql);
+         if (!replace.matches()) throw new SQLiteException("Unsupported UPDATE " + sql);
+         Table target = table(replace.group(1));
+-        String column = replace.group(2);
+-        String source = replace.group(3);
++        String column = target.columnName(replace.group(2));
++        String source = target.columnName(replace.group(3));
+         if (!target.columns.contains(column) || !target.columns.contains(source)) {
+             throw new SQLiteException("Unknown column in " + sql);
+         }
+@@ -2376,7 +2416,7 @@
+         String newValue = replace.group(5).replace("''", "'");
+         String where = replace.group(6);
+         for (ContentValues row : target.rows) {
+-            if (!matches(row, where, null)) continue;
++            if (!matches(target, row, where, null)) continue;
+             String value = row.getAsString(source);
+             row.put(column, value == null || oldValue.isEmpty() ? value : value.replace(oldValue, newValue));
+         }
+@@ -2396,7 +2436,7 @@
+         if (insert.group(3) != null) {
+             columns = new ArrayList<>();
+             for (String column : insert.group(3).split(",", -1)) {
+-                String identifier = column.trim();
++                String identifier = target.columnName(column.trim());
+                 if (!target.columns.contains(identifier) || columns.contains(identifier)) {
+                     throw new SQLiteException("Invalid INSERT column " + identifier);
+                 }
+@@ -2516,9 +2556,18 @@
+                         String group, String having, String order, String limit, CancellationSignal signal) {
+         if (signal != null) signal.throwIfCanceled();
+         if (group != null || having != null) throw new SQLiteException("Unsupported query clauses");
+-        Table table = "sqlite_master".equals(name) ? schemaTable() : table(name);
+-        String[] projection = columns != null ? columns : table.columns.toArray(new String[0]);
+-        MatrixCursor cursor = new MatrixCursor(projection);
++        Table table = "sqlite_master".equals(identifierKey(name)) ? schemaTable() : table(name);
++        String[] projection = columns != null ? columns.clone() : table.columns.toArray(new String[0]);
++        String[] labels = projection.clone();
++        if (columns != null) {
++            for (int i = 0; i < columns.length; ++i) {
++                var field = PROJECTION.matcher(columns[i].trim());
++                if (!field.matches()) continue;
++                projection[i] = table.columnName(field.group(1));
++                labels[i] = field.group(2) == null ? projection[i] : unquoteIdentifier(field.group(2));
++            }
++        }
++        MatrixCursor cursor = new MatrixCursor(labels);
+         java.util.Set<java.util.List<Object>> seen = distinct ? new java.util.HashSet<>() : null;
+         int maximum = limit == null ? Integer.MAX_VALUE : Integer.parseInt(limit);
+         List<ContentValues> rows = table.rows;
+@@ -2528,12 +2577,13 @@
+             String[][] terms = new String[parts.length][];
+             for (int i = 0; i < parts.length; ++i) {
+                 terms[i] = parts[i].trim().split("\\s+");
++                terms[i][0] = table.columnName(terms[i][0]);
+             }
+             rows.sort((first, second) -> compareRows(first, second, terms));
+         }
+         for (ContentValues row : rows) {
+             if (cursor.getCount() >= maximum) break;
+-            if (!matches(row, selection, args)) continue;
++            if (!matches(table, row, selection, args)) continue;
+             Object[] values = new Object[projection.length];
+             for (int i = 0; i < projection.length; ++i) values[i] = "1".equals(projection[i]) ? 1 : row.get(projection[i]);
+             if (seen == null || seen.add(Arrays.asList(values))) cursor.addRow(values);
+@@ -2560,13 +2610,13 @@
+ 
+     private Table schemaTable() {
+         checkOpen();
+-        Table schema = new Table();
++        Table schema = new Table("sqlite_master");
+         schema.columns.addAll(Arrays.asList("type", "name", "tbl_name"));
+-        for (String tableName : data.tables.keySet()) {
++        for (Table table : data.tables.values()) {
+             ContentValues row = new ContentValues();
+             row.put("type", "table");
+-            row.put("name", tableName);
+-            row.put("tbl_name", tableName);
++            row.put("name", table.name);
++            row.put("tbl_name", table.name);
+             schema.rows.add(row);
+         }
+         return schema;
+@@ -2590,9 +2640,11 @@
+         int where = upper.indexOf(" WHERE ", from);
+         String name = query.substring(from + 6, where < 0 ? query.length() : where).trim();
+         String selection = where < 0 ? null : query.substring(where + 7);
++        Table table = table(name);
++        column = table.columnName(column);
+         Long largest = null;
+-        for (ContentValues row : table(name).rows) {
+-            if (!matches(row, selection, args)) continue;
++        for (ContentValues row : table.rows) {
++            if (!matches(table, row, selection, args)) continue;
+             Long value = row.getAsLong(column);
+             if (value != null && (largest == null || value > largest)) largest = value;
+         }
+@@ -2607,14 +2659,14 @@
+         return stored == null || value == null ? stored == value : stored.toString().equals(value.toString());
+     }
+ 
+-    private static boolean matches(ContentValues row, String selection, Object[] args) {
++    private static boolean matches(Table table, ContentValues row, String selection, Object[] args) {
+         if (selection == null || selection.isEmpty()) return true;
+         int argument = 0;
+         for (String term : selection.split("\\s+[Aa][Nn][Dd]\\s+")) {
+             int in = term.toUpperCase(Locale.ROOT).indexOf(" IN (");
+             if (in > 0 && term.endsWith(")")) {
+                 String key = term.substring(0, in).trim();
+-                Object stored = row.get(key);
++                Object stored = row.get(table.columnName(key));
+                 String candidates = term.substring(in + 5, term.length() - 1).trim();
+                 boolean found = false;
+                 if (candidates.isEmpty()) return false;
+@@ -2645,7 +2697,7 @@
+             } else if (literal.length() >= 2 && literal.charAt(0) == '\'' && literal.endsWith("'")) {
+                 value = literal.substring(1, literal.length() - 1);
+             }
+-            Object stored = row.get(key);
++            Object stored = row.get(table.columnName(key));
+             if (comparison == '<' || comparison == '>') {
+                 if (stored == null || value == null) return false;
+                 long left = Long.parseLong(stored.toString()), right = Long.parseLong(value.toString());

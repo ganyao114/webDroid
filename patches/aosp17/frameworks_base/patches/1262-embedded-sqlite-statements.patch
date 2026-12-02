@@ -1,0 +1,272 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -1335,7 +1335,10 @@
+     public int delete(@NonNull String table, @Nullable String whereClause,
+             @Nullable String[] whereArgs) {
+         checkWritable();
+-        Table rows = table(table);
++        return deleteRows(table(table), whereClause, whereArgs);
++    }
++
++    private static int deleteRows(Table rows, String whereClause, Object[] whereArgs) {
+         int removed = 0;
+         for (int i = rows.rows.size() - 1; i >= 0; --i) {
+             if (matches(rows, rows.rows.get(i), whereClause, whereArgs)) {
+@@ -1363,8 +1366,12 @@
+     public int update(@NonNull String table, @Nullable ContentValues values,
+             @Nullable String whereClause, @Nullable String[] whereArgs) {
+         checkWritable();
++        return updateRows(table(table), values, whereClause, whereArgs);
++    }
++
++    private static int updateRows(Table target, ContentValues values, String whereClause,
++            Object[] whereArgs) {
+         int updated = 0;
+-        Table target = table(table);
+         for (ContentValues row : target.rows) {
+             if (matches(target, row, whereClause, whereArgs)) {
+                 row.putAll(values);
+@@ -1421,8 +1428,7 @@
+      */
+     public void execSQL(String sql) throws SQLException {
+         checkWritable();
+-        String trimmed = sql.trim();
+-        if (trimmed.endsWith(";")) trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
++        String trimmed = trimStatement(sql);
+         String upper = trimmed.toUpperCase(Locale.ROOT);
+         if (upper.startsWith("PRAGMA ")) {
+             try (Cursor ignored = executePragma(upper.substring(7).trim())) {
+@@ -1456,18 +1462,12 @@
+             // This store scans its in-memory rows and has no secondary indexes.
+             return;
+         }
+-        if (upper.startsWith("DELETE FROM ")) {
+-            int where = upper.indexOf(" WHERE ", 12);
+-            String table = trimmed.substring(12, where < 0 ? trimmed.length() : where).trim();
+-            delete(table, where < 0 ? null : trimmed.substring(where + 7), null);
++        if (upper.startsWith("INSERT ")) {
++            insertSql(trimmed, null);
+             return;
+         }
+-        if (upper.startsWith("INSERT ")) {
+-            insertSql(trimmed);
+-            return;
+-        }
+-        if (upper.startsWith("UPDATE ")) {
+-            updateSql(trimmed);
++        if (upper.startsWith("DELETE ") || upper.startsWith("UPDATE ")) {
++            executeUpdateDelete(trimmed, null);
+             return;
+         }
+         int createPrefix = "CREATE TABLE ".length();
+@@ -1556,8 +1556,16 @@
+     public void execSQL(@NonNull String sql, @NonNull Object[] bindArgs)
+             throws SQLException {
+         if (bindArgs == null) throw new IllegalArgumentException("Empty bind arguments");
+-        if (bindArgs.length != 0) throw new SQLiteException("Unsupported SQL bindings: " + sql);
+-        execSQL(sql);
++        if (bindArgs.length == 0) {
++            execSQL(sql);
++            return;
++        }
++        String statement = trimStatement(sql);
++        if (statement.regionMatches(true, 0, "INSERT ", 0, 7)) {
++            executeInsert(statement, bindArgs);
++        } else {
++            executeUpdateDelete(statement, bindArgs);
++        }
+     }
+ 
+     /**
+@@ -2398,14 +2406,49 @@
+             + "(?:\\s+WHERE\\s+(.+?))?(?:\\s+ORDER\\s+BY\\s+(.+?))?(?:\\s+LIMIT\\s+(\\d+))?",
+             java.util.regex.Pattern.CASE_INSENSITIVE);
+ 
++    private static final String SQL_VALUE =
++            "(?:NULL|\\?|'(?:[^']|'')*'|[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[Ee][+-]?\\d+)?)";
++    private static final String SQL_ASSIGNMENT = SQL_IDENTIFIER + "\\s*=\\s*" + SQL_VALUE;
++    private static final java.util.regex.Pattern DELETE = java.util.regex.Pattern.compile(
++            "DELETE\\s+FROM\\s+(" + SQL_IDENTIFIER + ")(?:\\s+WHERE\\s+(.+))?",
++            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
++    private static final java.util.regex.Pattern UPDATE_VALUES = java.util.regex.Pattern.compile(
++            "UPDATE\\s+(" + SQL_IDENTIFIER + ")\\s+SET\\s+(" + SQL_ASSIGNMENT
++            + "(?:\\s*,\\s*" + SQL_ASSIGNMENT + ")*)(?:\\s+WHERE\\s+(.+))?",
++            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+     private static final java.util.regex.Pattern UPDATE_REPLACE = java.util.regex.Pattern.compile(
+             "UPDATE\\s+(\\w+)\\s+SET\\s+(\\w+)\\s*=\\s*REPLACE\\s*\\(\\s*(\\w+)\\s*,"
+             + "\\s*'((?:[^']|'')*)'\\s*,\\s*'((?:[^']|'')*)'\\s*\\)(?:\\s+WHERE\\s+(.+))?",
+             java.util.regex.Pattern.CASE_INSENSITIVE);
+ 
+-    private void updateSql(String sql) {
+-        var replace = UPDATE_REPLACE.matcher(sql);
+-        if (!replace.matches()) throw new SQLiteException("Unsupported UPDATE " + sql);
++    private static String trimStatement(String sql) {
++        String statement = sql.trim();
++        return statement.endsWith(";") ? statement.substring(0, statement.length() - 1).trim() : statement;
++    }
++
++    int executeUpdateDelete(String sql, Object[] args) {
++        checkWritable();
++        String statement = trimStatement(sql);
++        var delete = DELETE.matcher(statement);
++        if (delete.matches()) {
++            return deleteRows(table(delete.group(1)), delete.group(2), args);
++        }
++        var update = UPDATE_VALUES.matcher(statement);
++        if (update.matches()) {
++            Table target = table(update.group(1));
++            ContentValues values = new ContentValues();
++            int argument = 0;
++            for (String assignment : splitSqlValues(update.group(2))) {
++                int equal = assignment.indexOf('=');
++                String column = target.columnName(assignment.substring(0, equal).trim());
++                if (!target.columns.contains(column)) throw new SQLiteException("Unknown column " + column);
++                argument = putSqlValue(values, column, assignment.substring(equal + 1).trim(), args, argument);
++            }
++            Object[] whereArgs = argument == 0 ? args : Arrays.copyOfRange(args, argument, args.length);
++            return updateRows(target, values, update.group(3), whereArgs);
++        }
++        var replace = UPDATE_REPLACE.matcher(statement);
++        if (!replace.matches()) throw new SQLiteException("Unsupported SQL " + sql);
+         Table target = table(replace.group(1));
+         String column = target.columnName(replace.group(2));
+         String source = target.columnName(replace.group(3));
+@@ -2415,19 +2458,27 @@
+         String oldValue = replace.group(4).replace("''", "'");
+         String newValue = replace.group(5).replace("''", "'");
+         String where = replace.group(6);
++        int updated = 0;
+         for (ContentValues row : target.rows) {
+-            if (!matches(target, row, where, null)) continue;
++            if (!matches(target, row, where, args)) continue;
+             String value = row.getAsString(source);
+             row.put(column, value == null || oldValue.isEmpty() ? value : value.replace(oldValue, newValue));
+-        }
++            ++updated;
++        }
++        return updated;
+     }
+ 
+     private static final java.util.regex.Pattern INSERT = java.util.regex.Pattern.compile(
+-            "INSERT\\s+(?:OR\\s+(REPLACE|IGNORE)\\s+)?INTO\\s+([^\\s(]+)\\s*"
++            "INSERT\\s+(?:OR\\s+(REPLACE|IGNORE)\\s+)?INTO\\s+(" + SQL_IDENTIFIER + ")\\s*"
+             + "(?:\\(([^)]*)\\)\\s*)?VALUES\\s*\\((.*)\\)",
+             java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+ 
+-    private void insertSql(String sql) {
++    long executeInsert(String sql, Object[] args) {
++        checkWritable();
++        return insertSql(trimStatement(sql), args);
++    }
++
++    private long insertSql(String sql, Object[] args) {
+         var insert = INSERT.matcher(sql);
+         if (!insert.matches()) throw new SQLiteException("Unsupported INSERT statement");
+         String destination = insert.group(2);
+@@ -2444,28 +2495,54 @@
+             }
+         }
+ 
+-        List<String> values = splitInsertValues(insert.group(4));
++        List<String> values = splitSqlValues(insert.group(4));
+         if (values.size() != columns.size()) throw new SQLiteException("Wrong number of values");
+         ContentValues row = new ContentValues(values.size());
++        int argument = 0;
+         for (int i = 0; i < values.size(); ++i) {
+-            String value = values.get(i).trim();
+-            String column = columns.get(i);
+-            if ("NULL".equalsIgnoreCase(value)) row.putNull(column);
+-            else if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
+-                row.put(column, value.substring(1, value.length() - 1).replace("''", "'"));
+-            } else {
+-                row.put(column, Long.parseLong(value));
+-            }
++            argument = putSqlValue(row, columns.get(i), values.get(i).trim(), args, argument);
+         }
+         String operation = insert.group(1);
+         int conflict = "IGNORE".equalsIgnoreCase(operation) ? CONFLICT_IGNORE
+                 : "REPLACE".equalsIgnoreCase(operation) ? CONFLICT_REPLACE : CONFLICT_NONE;
+-        if (insertWithOnConflict(destination, null, row, conflict) < 0 && conflict != CONFLICT_IGNORE) {
++        long rowId = insertWithOnConflict(destination, null, row, conflict);
++        if (rowId < 0 && conflict != CONFLICT_IGNORE) {
+             throw new SQLiteConstraintException("Duplicate key in " + destination);
+         }
+-    }
+-
+-    private static List<String> splitInsertValues(String values) {
++        return rowId;
++    }
++
++    private static int putSqlValue(ContentValues values, String column, String literal,
++            Object[] args, int argument) {
++        if ("?".equals(literal)) {
++            if (args == null || argument >= args.length) throw new SQLiteException("Missing bind argument");
++            Object value = args[argument++];
++            if (value == null) values.putNull(column);
++            else if (value instanceof String text) values.put(column, text);
++            else if (value instanceof byte[] bytes) values.put(column, bytes);
++            else if (value instanceof Double real) values.put(column, real);
++            else if (value instanceof Float real) values.put(column, real);
++            else if (value instanceof Number integer) values.put(column, integer.longValue());
++            else throw new SQLiteException("Unsupported bind argument type " + value.getClass());
++        } else if ("NULL".equalsIgnoreCase(literal)) {
++            values.putNull(column);
++        } else if (literal.length() >= 2 && literal.startsWith("'") && literal.endsWith("'")) {
++            values.put(column, literal.substring(1, literal.length() - 1).replace("''", "'"));
++        } else {
++            try {
++                values.put(column, Long.parseLong(literal));
++            } catch (NumberFormatException integerError) {
++                try {
++                    values.put(column, Double.parseDouble(literal));
++                } catch (NumberFormatException realError) {
++                    throw new SQLiteException("Unsupported SQL value " + literal);
++                }
++            }
++        }
++        return argument;
++    }
++
++    private static List<String> splitSqlValues(String values) {
+         List<String> result = new ArrayList<>();
+         boolean quoted = false;
+         int start = 0;
+@@ -2477,7 +2554,7 @@
+                 start = i + 1;
+             }
+         }
+-        if (quoted) throw new SQLiteException("Unterminated INSERT value");
++        if (quoted) throw new SQLiteException("Unterminated SQL string");
+         result.add(values.substring(start));
+         return result;
+     }
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteStatement.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteStatement.java
+@@ -60,7 +60,12 @@
+      *         some reason
+      */
+     public int executeUpdateDelete() {
+-        throw new SQLiteException("Use SQLiteDatabase.update or delete for this store");
++        acquireReference();
++        try {
++            return getDatabase().executeUpdateDelete(getSql(), getBindArgs());
++        } finally {
++            releaseReference();
++        }
+     }
+ 
+     /**
+@@ -73,7 +78,12 @@
+      *         some reason
+      */
+     public long executeInsert() {
+-        throw new SQLiteException("Use SQLiteDatabase.insert for this store");
++        acquireReference();
++        try {
++            return getDatabase().executeInsert(getSql(), getBindArgs());
++        } finally {
++            releaseReference();
++        }
+     }
+ 
+     /**

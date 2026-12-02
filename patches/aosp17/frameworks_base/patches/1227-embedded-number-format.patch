@@ -1,13 +1,28 @@
 --- a/libcore/ojluni/src/main/java/java/text/NumberFormat.java
 +++ b/libcore/ojluni/src/main/java/java/text/NumberFormat.java
-@@ -56,3 +55,0 @@
+@@ -53,9 +53,6 @@
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicLong;
+ 
 -import libcore.icu.DecimalFormatData;
 -import libcore.icu.ICU;
 -import libcore.icu.LocaleData;
-@@ -704 +701 @@
+ 
+ // Android-removed: Remove javadoc related to "rg" Locale extension.
+ // The "rg" extension isn't supported until https://unicode-org.atlassian.net/browse/ICU-21831
+@@ -701,7 +698,7 @@
+      */
+     public static Locale[] getAvailableLocales() {
+         // Android-changed: Removed used of NumberFormatProvider. Switched to use ICU.
 -        return ICU.getAvailableLocales();
-+        return Locale.getAvailableLocales();
-@@ -969,31 +966 @@
++        return DecimalFormatSymbols.getAvailableLocales();
+     }
+ 
+     /**
+@@ -966,37 +963,17 @@
+ 
+     private static NumberFormat getInstance(Locale desiredLocale,
+                                             Style formatStyle, int choice) {
 -        // BEGIN Android-changed: Removed use of NumberFormatProvider. Switched to use ICU.
 -        /*
 -        LocaleProviderAdapter adapter;
@@ -26,17 +41,2662 @@
 -        numberPatterns[PERCENTSTYLE] = data.getPercentPattern();
 -
 -        // Note: the following lines are from NumberFormatProviderImpl upstream.
--        DecimalFormatSymbols symbols = DecimalFormatSymbols.getInstance(desiredLocale);
+         DecimalFormatSymbols symbols = DecimalFormatSymbols.getInstance(desiredLocale);
 -        int entry = (choice == INTEGERSTYLE) ? NUMBERSTYLE : choice;
 -        DecimalFormat numberFormat = new DecimalFormat(numberPatterns[entry], symbols);
 -
--        if (choice == INTEGERSTYLE) {
++        int entry = choice == INTEGERSTYLE ? NUMBERSTYLE : choice;
++        DecimalFormat format = new DecimalFormat(DecimalFormatSymbols.numberPatterns(desiredLocale)[entry], symbols);
+         if (choice == INTEGERSTYLE) {
 -            numberFormat.setMaximumFractionDigits(0);
 -            numberFormat.setDecimalSeparatorAlwaysShown(false);
 -            numberFormat.setParseIntegerOnly(true);
--        } else if (choice == CURRENCYSTYLE) {
++            format.setMaximumFractionDigits(0);
++            format.setDecimalSeparatorAlwaysShown(false);
++            format.setParseIntegerOnly(true);
+         } else if (choice == CURRENCYSTYLE) {
 -            numberFormat.adjustForCurrencyDefaultFractionDigits();
--        }
++            format.adjustForCurrencyDefaultFractionDigits();
+         }
 -        // END Android-changed: Removed use of NumberFormatProvider. Switched to use ICU.
 -        return numberFormat;
-+        throw new UnsupportedOperationException("ICU number formatting is unavailable");
++        return format;
+     }
+ 
+     // Android-removed: Removed use of LocaleProviderAdapter. Switched to use ICU.
+--- a/libcore/ojluni/src/main/java/java/text/DecimalFormat.java
++++ b/libcore/ojluni/src/main/java/java/text/DecimalFormat.java
+@@ -1,27 +1,26 @@
+ /*
+- * Copyright (C) 2014 The Android Open Source Project
+  * Copyright (c) 1996, 2022, Oracle and/or its affiliates. All rights reserved.
+- * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+- *
+- * This code is free software; you can redistribute it and/or modify it
+- * under the terms of the GNU General Public License version 2 only, as
+- * published by the Free Software Foundation.  Oracle designates this
+- * particular file as subject to the "Classpath" exception as provided
+- * by Oracle in the LICENSE file that accompanied this code.
+- *
+- * This code is distributed in the hope that it will be useful, but WITHOUT
+- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+- * version 2 for more details (a copy is included in the LICENSE file that
+- * accompanied this code).
+- *
+- * You should have received a copy of the GNU General Public License version
+- * 2 along with this work; if not, write to the Free Software Foundation,
+- * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+- *
+- * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+- * or visit www.oracle.com if you need additional information or have any
+- * questions.
++ * ORACLE PROPRIETARY/CONFIDENTIAL. Use is subject to license terms.
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
++ *
+  */
+ 
+ /*
+@@ -40,22 +39,16 @@
+ package java.text;
+ 
+ import java.io.IOException;
++import java.io.InvalidObjectException;
+ import java.io.ObjectInputStream;
+-import java.io.ObjectOutputStream;
+-import java.io.ObjectStreamField;
+ import java.math.BigDecimal;
+ import java.math.BigInteger;
+ import java.math.RoundingMode;
++import java.util.ArrayList;
+ import java.util.Currency;
+ import java.util.Locale;
+-import java.util.Objects;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicLong;
+-import libcore.icu.DecimalFormatData;
+-import libcore.icu.LocaleData;
+-import android.icu.math.MathContext;
+-
+-import com.android.icu.text.CompatibleDecimalFormatFactory;
+ 
+ /**
+  * {@code DecimalFormat} is a concrete subclass of
+@@ -386,14 +379,6 @@
+  */
+ public class DecimalFormat extends NumberFormat {
+ 
+-    // Android-note: This class is heavily modified from upstream OpenJDK.
+-    // Android's version delegates most of its work to android.icu.text.DecimalFormat. This is done
+-    // to avoid code duplication and to stay compatible with earlier releases that used ICU4C/ICU4J
+-    // to implement DecimalFormat.
+-
+-    // Android-added: ICU DecimalFormat to delegate to.
+-    private transient android.icu.text.DecimalFormat icuDecimalFormat;
+-
+     /**
+      * Creates a DecimalFormat using the default pattern and symbols
+      * for the default {@link java.util.Locale.Category#FORMAT FORMAT} locale.
+@@ -413,22 +398,9 @@
+     public DecimalFormat() {
+         // Get the pattern for the default locale.
+         Locale def = Locale.getDefault(Locale.Category.FORMAT);
+-        // BEGIN Android-changed: Use ICU LocaleData. Remove SPI LocaleProviderAdapter.
+-        /*
+-        LocaleProviderAdapter adapter = LocaleProviderAdapter.getAdapter(NumberFormatProvider.class, def);
+-        if (!(adapter instanceof ResourceBundleBasedAdapter)) {
+-            adapter = LocaleProviderAdapter.getResourceBundleBased();
+-        }
+-        String[] all = adapter.getLocaleResources(def).getNumberPatterns();
+-        */
+-        String pattern = DecimalFormatData.getInstance(def).getNumberPattern();
+-        // END Android-changed: Use ICU LocaleData. Remove SPI LocaleProviderAdapter.
+-
+         // Always applyPattern after the symbols are set
+         this.symbols = DecimalFormatSymbols.getInstance(def);
+-        // Android-changed: initPattern() and conversion methods between ICU and Java values.
+-        // applyPattern(all[0], false);
+-        initPattern(pattern);
++        applyPattern(DecimalFormatSymbols.numberPatterns(def)[0], false);
+     }
+ 
+ 
+@@ -454,9 +426,7 @@
+     public DecimalFormat(String pattern) {
+         // Always applyPattern after the symbols are set
+         this.symbols = DecimalFormatSymbols.getInstance(Locale.getDefault(Locale.Category.FORMAT));
+-        // Android-changed: initPattern() and conversion methods between ICU and Java values.
+-        // applyPattern(pattern, false);
+-        initPattern(pattern);
++        applyPattern(pattern, false);
+     }
+ 
+ 
+@@ -484,125 +454,9 @@
+     public DecimalFormat (String pattern, DecimalFormatSymbols symbols) {
+         // Always applyPattern after the symbols are set
+         this.symbols = (DecimalFormatSymbols)symbols.clone();
+-        // Android-changed: initPattern() and conversion methods between ICU and Java values.
+-        initPattern(pattern);
+-    }
+-
+-    // BEGIN Android-added: initPattern() and conversion methods between ICU and Java values.
+-    /**
+-     * Applies the pattern similarly to {@link #applyPattern(String)}, except it initializes
+-     * {@link #icuDecimalFormat} in the process. This should only be called from constructors.
+-     */
+-    private void initPattern(String pattern) {
+-        // Android-changed: Compatibility mode for j.t.DecimalFormat. http://b/112355520
+-        this.icuDecimalFormat = CompatibleDecimalFormatFactory.create(pattern,
+-                symbols.getIcuDecimalFormatSymbols());
+-        updateFieldsFromIcu();
+-    }
+-
+-    /**
+-     * Update local fields indicating maximum/minimum integer/fraction digit count from the ICU
+-     * DecimalFormat. This needs to be called whenever a new pattern is applied.
+-     */
+-    private void updateFieldsFromIcu() {
+-        // Imitate behaviour of ICU4C NumberFormat that Android used up to M.
+-        // If the pattern doesn't enforce a different value (some exponential
+-        // patterns do), then set the maximum integer digits to 2 billion.
+-        if (icuDecimalFormat.getMaximumIntegerDigits() == DOUBLE_INTEGER_DIGITS) {
+-            icuDecimalFormat.setMaximumIntegerDigits(2000000000);
+-        }
+-        maximumIntegerDigits = icuDecimalFormat.getMaximumIntegerDigits();
+-        minimumIntegerDigits = icuDecimalFormat.getMinimumIntegerDigits();
+-        maximumFractionDigits = icuDecimalFormat.getMaximumFractionDigits();
+-        minimumFractionDigits = icuDecimalFormat.getMinimumFractionDigits();
+-    }
+-
+-    /**
+-     * Converts between field positions used by Java/ICU.
+-     * @param fp The java.text.NumberFormat.Field field position
+-     * @return The android.icu.text.NumberFormat.Field field position
+-     */
+-    private static FieldPosition getIcuFieldPosition(FieldPosition fp) {
+-        Format.Field fieldAttribute = fp.getFieldAttribute();
+-        if (fieldAttribute == null) return fp;
+-
+-        android.icu.text.NumberFormat.Field attribute;
+-        if (fieldAttribute == Field.INTEGER) {
+-            attribute = android.icu.text.NumberFormat.Field.INTEGER;
+-        } else if (fieldAttribute == Field.FRACTION) {
+-            attribute = android.icu.text.NumberFormat.Field.FRACTION;
+-        } else if (fieldAttribute == Field.DECIMAL_SEPARATOR) {
+-            attribute = android.icu.text.NumberFormat.Field.DECIMAL_SEPARATOR;
+-        } else if (fieldAttribute == Field.EXPONENT_SYMBOL) {
+-            attribute = android.icu.text.NumberFormat.Field.EXPONENT_SYMBOL;
+-        } else if (fieldAttribute == Field.EXPONENT_SIGN) {
+-            attribute = android.icu.text.NumberFormat.Field.EXPONENT_SIGN;
+-        } else if (fieldAttribute == Field.EXPONENT) {
+-            attribute = android.icu.text.NumberFormat.Field.EXPONENT;
+-        } else if (fieldAttribute == Field.GROUPING_SEPARATOR) {
+-            attribute = android.icu.text.NumberFormat.Field.GROUPING_SEPARATOR;
+-        } else if (fieldAttribute == Field.CURRENCY) {
+-            attribute = android.icu.text.NumberFormat.Field.CURRENCY;
+-        } else if (fieldAttribute == Field.PERCENT) {
+-            attribute = android.icu.text.NumberFormat.Field.PERCENT;
+-        } else if (fieldAttribute == Field.PERMILLE) {
+-            attribute = android.icu.text.NumberFormat.Field.PERMILLE;
+-        } else if (fieldAttribute == Field.SIGN) {
+-            attribute = android.icu.text.NumberFormat.Field.SIGN;
+-        } else {
+-            throw new IllegalArgumentException("Unexpected field position attribute type.");
+-        }
+-
+-        FieldPosition icuFieldPosition = new FieldPosition(attribute);
+-        icuFieldPosition.setBeginIndex(fp.getBeginIndex());
+-        icuFieldPosition.setEndIndex(fp.getEndIndex());
+-        return icuFieldPosition;
+-    }
+-
+-    /**
+-     * Converts the Attribute that ICU returns in its AttributedCharacterIterator
+-     * responses to the type that java uses.
+-     * @param icuAttribute The AttributedCharacterIterator.Attribute field.
+-     * @return Field converted to a java.text.NumberFormat.Field field.
+-     */
+-    private static Field toJavaFieldAttribute(AttributedCharacterIterator.Attribute icuAttribute) {
+-        String name = icuAttribute.getName();
+-        if (name.equals(Field.INTEGER.getName())) {
+-            return Field.INTEGER;
+-        }
+-        if (name.equals(Field.CURRENCY.getName())) {
+-            return Field.CURRENCY;
+-        }
+-        if (name.equals(Field.DECIMAL_SEPARATOR.getName())) {
+-            return Field.DECIMAL_SEPARATOR;
+-        }
+-        if (name.equals(Field.EXPONENT.getName())) {
+-            return Field.EXPONENT;
+-        }
+-        if (name.equals(Field.EXPONENT_SIGN.getName())) {
+-            return Field.EXPONENT_SIGN;
+-        }
+-        if (name.equals(Field.EXPONENT_SYMBOL.getName())) {
+-            return Field.EXPONENT_SYMBOL;
+-        }
+-        if (name.equals(Field.FRACTION.getName())) {
+-            return Field.FRACTION;
+-        }
+-        if (name.equals(Field.GROUPING_SEPARATOR.getName())) {
+-            return Field.GROUPING_SEPARATOR;
+-        }
+-        if (name.equals(Field.SIGN.getName())) {
+-            return Field.SIGN;
+-        }
+-        if (name.equals(Field.PERCENT.getName())) {
+-            return Field.PERCENT;
+-        }
+-        if (name.equals(Field.PERMILLE.getName())) {
+-            return Field.PERMILLE;
+-        }
+-        throw new IllegalArgumentException("Unrecognized attribute: " + name);
+-    }
+-    // END Android-added: initPattern() and conversion methods between ICU and Java values.
++        applyPattern(pattern, false);
++    }
++
+ 
+     // Overrides
+     /**
+@@ -675,8 +529,6 @@
+     @Override
+     public StringBuffer format(double number, StringBuffer result,
+                                FieldPosition fieldPosition) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         // If fieldPosition is a DontCareFieldPosition instance we can
+         // try to go to fast-path code.
+         boolean tryFastPath = false;
+@@ -697,19 +549,8 @@
+ 
+         // if fast-path could not work, we fallback to standard code.
+         return format(number, result, fieldPosition.getFieldDelegate());
+-        */
+-        FieldPosition icuFieldPosition = getIcuFieldPosition(fieldPosition);
+-        icuDecimalFormat.format(number, result, icuFieldPosition);
+-        fieldPosition.setBeginIndex(icuFieldPosition.getBeginIndex());
+-        fieldPosition.setEndIndex(icuFieldPosition.getEndIndex());
+-        return result;
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: Use ICU.
+-    // Removed unused helper function that was only used from (unused on Android) code
+-    // in format(double, StringBuffer, FieldPosition).
+-    /*
++    }
++
+     /**
+      * Formats a double to produce a string.
+      * @param number    The double to format
+@@ -718,7 +559,7 @@
+      * @throws          ArithmeticException if rounding is needed with rounding
+      *                  mode being set to RoundingMode.UNNECESSARY
+      * @return The formatted number string
+-     *
++     */
+     StringBuffer format(double number, StringBuffer result,
+                                 FieldDelegate delegate) {
+ 
+@@ -736,7 +577,7 @@
+          * ask, does it behave distinctly from +0.0?  Well, 1/(-0.0) ==
+          * -Infinity.  Proper detection of -0.0 is needed to deal with the
+          * issues raised by bugs 4106658, 4106667, and 4147706.  Liu 7/6/98.
+-         *
++         */
+         boolean isNegative = ((number < 0.0) || (number == 0.0 && 1/number < 0.0)) ^ (multiplier < 0);
+ 
+         if (multiplier != 1) {
+@@ -765,7 +606,7 @@
+      * @param result where the text is to be appended
+      * @param delegate notified of locations of sub fields
+      * @return true, if number is a NaN; false otherwise
+-     *
++     */
+     boolean handleNaN(double number, StringBuffer result,
+             FieldDelegate delegate) {
+         if (Double.isNaN(number)
+@@ -790,7 +631,7 @@
+      * @param isNegative whether the given {@code number} is negative
+      * @return true, if number is a {@code Double.NEGATIVE_INFINITY} or
+      *         {@code Double.POSITIVE_INFINITY}; false otherwise
+-     *
++     */
+     boolean handleInfinity(double number, StringBuffer result,
+             FieldDelegate delegate, boolean isNegative) {
+         if (Double.isInfinite(number)) {
+@@ -835,8 +676,6 @@
+                     maxIntDigits, minIntDigits, maxFraDigits, minFraDigits);
+         }
+     }
+-    */
+-    // END Android-removed: Use ICU.
+ 
+     /**
+      * Format a long to produce a string.
+@@ -860,25 +699,12 @@
+     @Override
+     public StringBuffer format(long number, StringBuffer result,
+                                FieldPosition fieldPosition) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         fieldPosition.setBeginIndex(0);
+         fieldPosition.setEndIndex(0);
+ 
+         return format(number, result, fieldPosition.getFieldDelegate());
+-        */
+-        FieldPosition icuFieldPosition = getIcuFieldPosition(fieldPosition);
+-        icuDecimalFormat.format(number, result, icuFieldPosition);
+-        fieldPosition.setBeginIndex(icuFieldPosition.getBeginIndex());
+-        fieldPosition.setEndIndex(icuFieldPosition.getEndIndex());
+-        return result;
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: Use ICU.
+-    // Removed unused helper function that was only used from (unused on Android) code
+-    // in format(long, StringBuffer, FieldDelegate).
+-    /*
++    }
++
+     /**
+      * Format a long to produce a string.
+      * @param number    The long to format
+@@ -888,7 +714,7 @@
+      * @throws           ArithmeticException if rounding is needed with rounding
+      *                   mode being set to RoundingMode.UNNECESSARY
+      * @see java.text.FieldPosition
+-     *
++     */
+     StringBuffer format(long number, StringBuffer result,
+                                FieldDelegate delegate) {
+         boolean isNegative = (number < 0);
+@@ -946,8 +772,6 @@
+                        maxIntDigits, minIntDigits, maxFraDigits, minFraDigits);
+         }
+     }
+-    */
+-    // END Android-removed: Use ICU.
+ 
+     /**
+      * Formats a BigDecimal to produce a string.
+@@ -968,24 +792,11 @@
+      */
+     private StringBuffer format(BigDecimal number, StringBuffer result,
+                                 FieldPosition fieldPosition) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         fieldPosition.setBeginIndex(0);
+         fieldPosition.setEndIndex(0);
+         return format(number, result, fieldPosition.getFieldDelegate());
+-        */
+-        FieldPosition icuFieldPosition = getIcuFieldPosition(fieldPosition);
+-        icuDecimalFormat.format(number, result, icuFieldPosition);
+-        fieldPosition.setBeginIndex(icuFieldPosition.getBeginIndex());
+-        fieldPosition.setEndIndex(icuFieldPosition.getEndIndex());
+-        return result;
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: Use ICU.
+-    // Removed unused helper function that was only used from (unused on Android) code
+-    // in format(BigDecimal, StringBuffer, FieldDelegate).
+-    /*
++    }
++
+     /**
+      * Formats a BigDecimal to produce a string.
+      * @param number    The BigDecimal to format
+@@ -994,7 +805,7 @@
+      * @throws           ArithmeticException if rounding is needed with rounding
+      *                   mode being set to RoundingMode.UNNECESSARY
+      * @return The formatted number string
+-     *
++     */
+     StringBuffer format(BigDecimal number, StringBuffer result,
+                                 FieldDelegate delegate) {
+         if (multiplier != 1) {
+@@ -1020,8 +831,6 @@
+                 maxIntDigits, minIntDigits, maxFraDigits, minFraDigits);
+         }
+     }
+-    */
+-    // END Android-removed: Use ICU.
+ 
+     /**
+      * Format a BigInteger to produce a string.
+@@ -1042,25 +851,12 @@
+      */
+     private StringBuffer format(BigInteger number, StringBuffer result,
+                                FieldPosition fieldPosition) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         fieldPosition.setBeginIndex(0);
+         fieldPosition.setEndIndex(0);
+ 
+         return format(number, result, fieldPosition.getFieldDelegate(), false);
+-        */
+-        FieldPosition icuFieldPosition = getIcuFieldPosition(fieldPosition);
+-        icuDecimalFormat.format(number, result, icuFieldPosition);
+-        fieldPosition.setBeginIndex(icuFieldPosition.getBeginIndex());
+-        fieldPosition.setEndIndex(icuFieldPosition.getEndIndex());
+-        return result;
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: Use ICU.
+-    // Removed unused helper function that was only used from (unused on Android) code
+-    // in format(BigInteger, StringBuffer, FieldDelegate).
+-    /*
++    }
++
+     /**
+      * Format a BigInteger to produce a string.
+      * @param number    The BigInteger to format
+@@ -1070,7 +866,7 @@
+      * @throws           ArithmeticException if rounding is needed with rounding
+      *                   mode being set to RoundingMode.UNNECESSARY
+      * @see java.text.FieldPosition
+-     *
++     */
+     StringBuffer format(BigInteger number, StringBuffer result,
+                                FieldDelegate delegate, boolean formatLong) {
+         if (multiplier != 1) {
+@@ -1107,8 +903,6 @@
+                 maxIntDigits, minIntDigits, maxFraDigits, minFraDigits);
+         }
+     }
+-    */
+-    // END Android-removed: Use ICU.
+ 
+     /**
+      * Formats an Object producing an {@code AttributedCharacterIterator}.
+@@ -1131,8 +925,6 @@
+      */
+     @Override
+     public AttributedCharacterIterator formatToCharacterIterator(Object obj) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         CharacterIteratorFieldDelegate delegate =
+                          new CharacterIteratorFieldDelegate();
+         StringBuffer sb = new StringBuffer();
+@@ -1155,45 +947,8 @@
+                 "Cannot format given Object as a Number");
+         }
+         return delegate.getIterator(sb.toString());
+-        */
+-        if (obj == null) {
+-            throw new NullPointerException("object == null");
+-        }
+-        // Note: formatToCharacterIterator cannot be used directly because it returns attributes
+-        // in terms of its own class: icu.text.NumberFormat instead of java.text.NumberFormat.
+-        // http://bugs.icu-project.org/trac/ticket/11931 Proposes to use the NumberFormat constants.
+-
+-        AttributedCharacterIterator original = icuDecimalFormat.formatToCharacterIterator(obj);
+-
+-        // Extract the text out of the ICU iterator.
+-        StringBuilder textBuilder = new StringBuilder(
+-                original.getEndIndex() - original.getBeginIndex());
+-
+-        for (int i = original.getBeginIndex(); i < original.getEndIndex(); i++) {
+-            textBuilder.append(original.current());
+-            original.next();
+-        }
+-
+-        AttributedString result = new AttributedString(textBuilder.toString());
+-
+-        for (int i = original.getBeginIndex(); i < original.getEndIndex(); i++) {
+-            original.setIndex(i);
+-
+-            for (AttributedCharacterIterator.Attribute attribute
+-                    : original.getAttributes().keySet()) {
+-                    int start = original.getRunStart();
+-                    int end = original.getRunLimit();
+-                    Field javaAttr = toJavaFieldAttribute(attribute);
+-                    result.addAttribute(javaAttr, javaAttr, start, end);
+-            }
+-        }
+-
+-        return result.getIterator();
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: "fast-path formatting logic for double", subformat(), append().
+-    /*
++    }
++
+     // ==== Begin fast-path formatting logic for double =========================
+ 
+     /* Fast-path formatting will be used for format(double ...) methods iff a
+@@ -1257,7 +1012,7 @@
+      * relevant.  Therefore, some of the logic about whether or not to increment
+      * the destination *decimal* value can occur based on tests of *binary*
+      * computations of the binary input number.
+-     *
++     */
+ 
+     /**
+      * Check validity of using fast-path for this instance. If fast-path is valid
+@@ -1283,8 +1038,7 @@
+      *     Currency : min = max = 2.
+      *     Decimal  : min = 0. max = 3.
+      *
+-     *
+-     *
++     */
+     private boolean checkAndSetFastPathStatus() {
+ 
+         boolean fastPathWasOn = isFastPath;
+@@ -1324,7 +1078,7 @@
+          * fastFormat() method to decide whether to call the resetFastPathData
+          * method to reinitialize fast path data or is it already initialized
+          * in this method.
+-         *
++         */
+         return true;
+     }
+ 
+@@ -1436,7 +1190,7 @@
+      * fractional value.
+      *
+      * @return the decision that must be taken regarding half-even rounding.
+-     *
++     */
+     private boolean exactRoundUp(double fractionalPart,
+                                  int scaledFractionalPartAsInt) {
+ 
+@@ -1445,12 +1199,12 @@
+          * scaledFractionalPartAsInt ==
+          *     (int) (fractionalPart * fastPathData.fractionalScaleFactor).
+          * This is ensured by fastDoubleFormat() code.
+-         *
++         */
+ 
+         /* We first calculate roundoff error made by fastDoubleFormat() on
+          * the scaled fractional part. We do this with exact calculation on the
+          * passed fractionalPart. Rounding decision will then be taken from roundoff.
+-         *
++         */
+ 
+         /* ---- TwoProduct(fractionalPart, scale factor (i.e. 1000.0d or 100.0d)).
+          *
+@@ -1474,7 +1228,7 @@
+          * - when 100,  we replace it by (128  - 32 + 4) =  100.
+          * Every multiplication by a power of 2 (1024, 128, 32, 16, 8, 4) is exact.
+          *
+-         *
++         */
+         double approxMax;    // Will always be positive.
+         double approxMedium; // Will always be negative.
+         double approxMin;
+@@ -1543,7 +1297,7 @@
+          * - is zero,  thus scaled fractioanl == 0.5 ==> half-even rounding applies :
+          *    we round-up only if the integral part of the scaled fractional is odd.
+          *
+-         *
++         */
+         if (scaledFractionalRoundoff > 0.0) {
+             return true;
+         } else if (scaledFractionalRoundoff < 0.0) {
+@@ -1569,7 +1323,7 @@
+      * @param backwardIndex the position from which we start storing digits in
+      *  digitsBuffer.
+      *
+-     *
++     */
+     private void collectIntegralDigits(int number,
+                                        char[] digitsBuffer,
+                                        int backwardIndex) {
+@@ -1611,7 +1365,7 @@
+      * @param startIndex the position from which we start storing digits in
+      *  digitsBuffer.
+      *
+-     *
++     */
+     private void collectFractionalDigits(int number,
+                                          char[] digitsBuffer,
+                                          int startIndex) {
+@@ -1652,7 +1406,7 @@
+      * @param prefix     Char sequence to prepend as a prefix.
+      * @param suffix     Char sequence to append as a suffix.
+      *
+-     *
++     */
+     //    private void addAffixes(boolean isNegative, char[] container) {
+     private void addAffixes(char[] container, char[] prefix, char[] suffix) {
+ 
+@@ -1672,7 +1426,7 @@
+      * @param prefix The prefix characters to prepend to result.
+      * @param len The number of chars to prepend.
+      * @param container Char array container which to prepend the prefix
+-     *
++     */
+     private void prependPrefix(char[] prefix,
+                                int len,
+                                char[] container) {
+@@ -1709,7 +1463,7 @@
+      * @param suffix The suffix characters to append to result.
+      * @param len The number of chars to append.
+      * @param container Char array container which to append the suffix
+-     *
++     */
+     private void appendSuffix(char[] suffix,
+                               int len,
+                               char[] container) {
+@@ -1749,7 +1503,7 @@
+      * We loop backward starting from last used index in {@code fastPathData}.
+      *
+      * @param digitsBuffer The char array container where the digits are stored.
+-     *
++     */
+     private void localizeDigits(char[] digitsBuffer) {
+ 
+         // We will localize only the digits, using the groupingSize,
+@@ -1787,7 +1541,7 @@
+      *
+      * @param d the double value to be formatted.
+      * @param negative Flag precising if {@code d} is negative.
+-     *
++     */
+     private void fastDoubleFormat(double d,
+                                   boolean negative) {
+ 
+@@ -1811,7 +1565,7 @@
+          *   parts, also setting the required grouping chars on the fly.
+          * - Then we localize the collected digits if needed, and
+          * - Finally prepend/append prefix/suffix if any is needed.
+-         *
++         */
+ 
+         // Exact integral part of d.
+         int integralPartAsInt = (int) d;
+@@ -1888,7 +1642,7 @@
+      * @param d The double value to be formatted
+      *
+      * @return the formatted result for {@code d} as a string.
+-     *
++     */
+     String fastFormat(double d) {
+         boolean isDataSet = false;
+         // (Re-)Evaluates fast-path status if needed.
+@@ -1925,7 +1679,7 @@
+                  * checkAndSetFastPathStatus() and fulfil the
+                  * fast path conditions then reset the data
+                  * directly through resetFastPathData()
+-                 *
++                 */
+                 resetFastPathData(isFastPath);
+             }
+             fastDoubleFormat(d, negative);
+@@ -1946,7 +1700,7 @@
+      * @param number the number to format
+      * @param isNegative true, if the number is negative; false otherwise
+      * @param maxDigits the max digits
+-     *
++     */
+     void setDigitList(Number number, boolean isNegative, int maxDigits) {
+ 
+         if (number instanceof Double) {
+@@ -1965,7 +1719,7 @@
+     /**
+      * Complete the formatting of a finite number.  On entry, the digitList must
+      * be filled in with the correct digits.
+-     *
++     */
+     private StringBuffer subformat(StringBuffer result, FieldDelegate delegate,
+             boolean isNegative, boolean isInteger,
+             int maxIntDigits, int minIntDigits,
+@@ -2007,7 +1761,7 @@
+      * @param minIntDigits minimum integer digits
+      * @param maxFraDigits maximum fraction digits
+      * @param minFraDigits minimum fraction digits
+-     *
++     */
+     void subformatNumber(StringBuffer result, FieldDelegate delegate,
+             boolean isNegative, boolean isInteger,
+             int maxIntDigits, int minIntDigits,
+@@ -2028,7 +1782,7 @@
+          * relations such as signum(1/x) = signum(x), where x is +Infinity or
+          * -Infinity.  Prior to this fix, we always formatted zero values as if
+          * they were positive.  Liu 7/6/98.
+-         *
++         */
+         if (digitList.isZero()) {
+             digitList.decimalAt = 0; // Normalize
+         }
+@@ -2294,7 +2048,7 @@
+      * attribute as necessary.
+      * <p>
+      * This is used by {@code subformat} to add the prefix/suffix.
+-     *
++     */
+     private void append(StringBuffer result, String string,
+                         FieldDelegate delegate,
+                         FieldPosition[] positions,
+@@ -2317,8 +2071,6 @@
+             }
+         }
+     }
+-    */
+-    // END Android-removed: "fast-path formatting logic for double", subformat(), append().
+ 
+     /**
+      * Parses text from a string to produce a {@code Number}.
+@@ -2378,9 +2130,9 @@
+      */
+     @Override
+     public Number parse(String text, ParsePosition pos) {
+-        // BEGIN Android-changed: Use ICU.
+-        // Return early if the parse position is bogus.
+-        /*
++        if (pos.index < 0 || pos.index >= text.length()) {
++            return null;
++        }
+         // special case NaN
+         if (text.regionMatches(pos.index, symbols.getNaN(), 0, symbols.getNaN().length())) {
+             pos.index = pos.index + symbols.getNaN().length();
+@@ -2484,47 +2236,11 @@
+             // cast inside of ?: because of binary numeric promotion, JLS 15.25
+             return gotDouble ? (Number)doubleResult : (Number)longResult;
+         }
+-        */
+-        if (pos.index < 0 || pos.index >= text.length()) {
+-            return null;
+-        }
+-
+-        // This might return android.icu.math.BigDecimal, java.math.BigInteger or a primitive type.
+-        Number number = icuDecimalFormat.parse(text, pos);
+-        if (number == null) {
+-            return null;
+-        }
+-        if (isParseBigDecimal()) {
+-            if (number instanceof Long) {
+-                return new BigDecimal(number.longValue());
+-            }
+-            if ((number instanceof Double) && !((Double) number).isInfinite()
+-                    && !((Double) number).isNaN()) {
+-                return new BigDecimal(number.toString());
+-            }
+-            if ((number instanceof Double) &&
+-                    (((Double) number).isNaN() || ((Double) number).isInfinite())) {
+-                return number;
+-            }
+-            if (number instanceof android.icu.math.BigDecimal) {
+-                return ((android.icu.math.BigDecimal) number).toBigDecimal();
+-            }
+-        }
+-        if ((number instanceof android.icu.math.BigDecimal) || (number instanceof BigInteger)) {
+-            return number.doubleValue();
+-        }
+-        if (isParseIntegerOnly() && number.equals(new Double(-0.0))) {
+-            return 0L;
+-        }
+-        return number;
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: Unused private helpers.
+-    /*
++    }
++
+     /**
+      * Return a BigInteger multiplier.
+-     *
++     */
+     private BigInteger getBigIntegerMultiplier() {
+         if (bigIntegerMultiplier == null) {
+             bigIntegerMultiplier = BigInteger.valueOf(multiplier);
+@@ -2535,7 +2251,7 @@
+ 
+     /**
+      * Return a BigDecimal multiplier.
+-     *
++     */
+     private BigDecimal getBigDecimalMultiplier() {
+         if (bigDecimalMultiplier == null) {
+             bigDecimalMultiplier = new BigDecimal(multiplier);
+@@ -2559,7 +2275,7 @@
+      * infinite values and integer only.
+      * @param status Upon return contains boolean status flags indicating
+      * whether the value was infinite and whether it was positive.
+-     *
++     */
+     private final boolean subparse(String text, ParsePosition parsePosition,
+                                    String positivePrefix, String negativePrefix,
+                                    DigitList digits, boolean isExponent,
+@@ -2652,7 +2368,7 @@
+      *               positive
+      * @return returns the position of the first unparseable character or
+      *         -1 in case of no valid number parsed
+-     *
++     */
+     int subparseNumber(String text, int position,
+                        DigitList digits, boolean checkExponent,
+                        boolean isExponent, boolean status[]) {
+@@ -2702,7 +2418,7 @@
+                  * this fails, try using the standard Unicode digit ranges by
+                  * calling Character.digit().  If this also fails, digit will
+                  * have a value outside the range 0..9.
+-                 *
++                 */
+                 int digit = ch - zero;
+                 if (digit < 0 || digit > 9) {
+                     digit = Character.digit(ch, 10);
+@@ -2797,8 +2513,6 @@
+         return position;
+ 
+     }
+-    */
+-    // END Android-removed: Unused private helpers.
+ 
+     /**
+      * Returns a copy of the decimal format symbols, which is generally not
+@@ -2807,17 +2521,12 @@
+      * @see java.text.DecimalFormatSymbols
+      */
+     public DecimalFormatSymbols getDecimalFormatSymbols() {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         try {
+             // don't allow multiple references
+             return (DecimalFormatSymbols) symbols.clone();
+         } catch (Exception foo) {
+             return null; // should never happen
+         }
+-        */
+-        return DecimalFormatSymbols.fromIcuInstance(icuDecimalFormat.getDecimalFormatSymbols());
+-        // END Android-changed: Use ICU.
+     }
+ 
+ 
+@@ -2831,13 +2540,8 @@
+         try {
+             // don't allow multiple references
+             symbols = (DecimalFormatSymbols) newSymbols.clone();
+-            // BEGIN Android-changed: Use ICU.
+-            /*
+             expandAffixes();
+             fastPathCheckNeeded = true;
+-            */
+-            icuDecimalFormat.setDecimalFormatSymbols(symbols.getIcuDecimalFormatSymbols());
+-            // END Android-changed: Use ICU.
+         } catch (Exception foo) {
+             // should never happen
+         }
+@@ -2850,9 +2554,7 @@
+      * @return the positive prefix
+      */
+     public String getPositivePrefix () {
+-        // Android-changed: Use ICU.
+-        // return positivePrefix;
+-        return icuDecimalFormat.getPositivePrefix();
++        return positivePrefix;
+     }
+ 
+     /**
+@@ -2862,19 +2564,12 @@
+      * @param newValue the new positive prefix
+      */
+     public void setPositivePrefix (String newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         positivePrefix = newValue;
+         posPrefixPattern = null;
+         positivePrefixFieldPositions = null;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setPositivePrefix(newValue);
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: private helper getPositivePrefixFieldPositions().
+-    /*
++    }
++
+     /**
+      * Returns the FieldPositions of the fields in the prefix used for
+      * positive numbers. This is not used if the user has explicitly set
+@@ -2882,7 +2577,7 @@
+      * lazily created.
+      *
+      * @return FieldPositions in positive prefix
+-     *
++     */
+     private FieldPosition[] getPositivePrefixFieldPositions() {
+         if (positivePrefixFieldPositions == null) {
+             if (posPrefixPattern != null) {
+@@ -2893,8 +2588,6 @@
+         }
+         return positivePrefixFieldPositions;
+     }
+-    */
+-    // END Android-removed: private helper getPositivePrefixFieldPositions().
+ 
+     /**
+      * Get the negative prefix.
+@@ -2903,9 +2596,7 @@
+      * @return the negative prefix
+      */
+     public String getNegativePrefix () {
+-        // Android-changed: Use ICU.
+-        // return negativePrefix;
+-        return icuDecimalFormat.getNegativePrefix();
++        return negativePrefix;
+     }
+ 
+     /**
+@@ -2915,18 +2606,11 @@
+      * @param newValue the new negative prefix
+      */
+     public void setNegativePrefix (String newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         negativePrefix = newValue;
+         negPrefixPattern = null;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setNegativePrefix(newValue);
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: private helper getNegativePrefixFieldPositions().
+-    /*
++    }
++
+     /**
+      * Returns the FieldPositions of the fields in the prefix used for
+      * negative numbers. This is not used if the user has explicitly set
+@@ -2934,7 +2618,7 @@
+      * lazily created.
+      *
+      * @return FieldPositions in positive prefix
+-     *
++     */
+     private FieldPosition[] getNegativePrefixFieldPositions() {
+         if (negativePrefixFieldPositions == null) {
+             if (negPrefixPattern != null) {
+@@ -2945,8 +2629,6 @@
+         }
+         return negativePrefixFieldPositions;
+     }
+-    */
+-    // END Android-removed: private helper getNegativePrefixFieldPositions().
+ 
+     /**
+      * Get the positive suffix.
+@@ -2955,9 +2637,7 @@
+      * @return the positive suffix
+      */
+     public String getPositiveSuffix () {
+-        // Android-changed: Use ICU.
+-        // return positiveSuffix;
+-        return icuDecimalFormat.getPositiveSuffix();
++        return positiveSuffix;
+     }
+ 
+     /**
+@@ -2967,18 +2647,11 @@
+      * @param newValue the new positive suffix
+      */
+     public void setPositiveSuffix (String newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         positiveSuffix = newValue;
+         posSuffixPattern = null;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setPositiveSuffix(newValue);
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: private helper getPositiveSuffixFieldPositions().
+-    /*
++    }
++
+     /**
+      * Returns the FieldPositions of the fields in the suffix used for
+      * positive numbers. This is not used if the user has explicitly set
+@@ -2986,7 +2659,7 @@
+      * lazily created.
+      *
+      * @return FieldPositions in positive prefix
+-     *
++     */
+     private FieldPosition[] getPositiveSuffixFieldPositions() {
+         if (positiveSuffixFieldPositions == null) {
+             if (posSuffixPattern != null) {
+@@ -2997,8 +2670,6 @@
+         }
+         return positiveSuffixFieldPositions;
+     }
+-    */
+-    // END Android-removed: private helper getPositiveSuffixFieldPositions().
+ 
+     /**
+      * Get the negative suffix.
+@@ -3007,9 +2678,7 @@
+      * @return the negative suffix
+      */
+     public String getNegativeSuffix () {
+-        // Android-changed: Use ICU.
+-        // return negativeSuffix;
+-        return icuDecimalFormat.getNegativeSuffix();
++        return negativeSuffix;
+     }
+ 
+     /**
+@@ -3019,18 +2688,11 @@
+      * @param newValue the new negative suffix
+      */
+     public void setNegativeSuffix (String newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         negativeSuffix = newValue;
+         negSuffixPattern = null;
+         fastPathCheckNeeded = true;
+-         */
+-        icuDecimalFormat.setNegativeSuffix(newValue);
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-removed: private helper getNegativeSuffixFieldPositions().
+-    /*
++    }
++
+     /**
+      * Returns the FieldPositions of the fields in the suffix used for
+      * negative numbers. This is not used if the user has explicitly set
+@@ -3038,7 +2700,7 @@
+      * lazily created.
+      *
+      * @return FieldPositions in positive prefix
+-     *
++     */
+     private FieldPosition[] getNegativeSuffixFieldPositions() {
+         if (negativeSuffixFieldPositions == null) {
+             if (negSuffixPattern != null) {
+@@ -3049,8 +2711,6 @@
+         }
+         return negativeSuffixFieldPositions;
+     }
+-    */
+-    // END Android-removed: private helper getNegativeSuffixFieldPositions().
+ 
+     /**
+      * Gets the multiplier for use in percent, per mille, and similar
+@@ -3060,9 +2720,7 @@
+      * @see #setMultiplier(int)
+      */
+     public int getMultiplier () {
+-        // Android-changed: Use ICU.
+-        // return multiplier;
+-        return icuDecimalFormat.getMultiplier();
++        return multiplier;
+     }
+ 
+     /**
+@@ -3080,15 +2738,10 @@
+      * @see #getMultiplier
+      */
+     public void setMultiplier (int newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         multiplier = newValue;
+         bigDecimalMultiplier = null;
+         bigIntegerMultiplier = null;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setMultiplier(newValue);
+-        // END Android-changed: Use ICU.
+     }
+ 
+     /**
+@@ -3096,24 +2749,9 @@
+      */
+     @Override
+     public void setGroupingUsed(boolean newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         super.setGroupingUsed(newValue);
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setGroupingUsed(newValue);
+-        // END Android-changed: Use ICU.
+-    }
+-
+-    // BEGIN Android-added: isGroupingUsed() override delegating to ICU.
+-    /**
+-     * {@inheritDoc}
+-     */
+-    @Override
+-    public boolean isGroupingUsed() {
+-        return icuDecimalFormat.isGroupingUsed();
+-    }
+-    // END Android-added: isGroupingUsed() override delegating to ICU.
++    }
+ 
+     /**
+      * Return the grouping size. Grouping size is the number of digits between
+@@ -3129,9 +2767,7 @@
+      * @see java.text.DecimalFormatSymbols#getGroupingSeparator
+      */
+     public int getGroupingSize () {
+-        // Android-changed: Use ICU.
+-        // return groupingSize;
+-        return icuDecimalFormat.getGroupingSize();
++        return groupingSize;
+     }
+ 
+     /**
+@@ -3157,15 +2793,10 @@
+     public void setGroupingSize (int newValue) {
+         if (newValue < 0 || newValue > Byte.MAX_VALUE) {
+             throw new IllegalArgumentException(
+-                    "newValue is out of valid range. value: " + newValue);
+-        }
+-        // BEGIN Android-changed: Use ICU.
+-        /*
++                "newValue is out of valid range. value: " + newValue);
++        }
+         groupingSize = (byte)newValue;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setGroupingSize(newValue);
+-        // END Android-changed: Use ICU.
+     }
+ 
+     /**
+@@ -3177,9 +2808,7 @@
+      *         {@code false} otherwise
+      */
+     public boolean isDecimalSeparatorAlwaysShown() {
+-        // Android-changed: Use ICU.
+-        // return decimalSeparatorAlwaysShown;
+-        return icuDecimalFormat.isDecimalSeparatorAlwaysShown();
++        return decimalSeparatorAlwaysShown;
+     }
+ 
+     /**
+@@ -3191,13 +2820,8 @@
+      *                 {@code false} otherwise
+      */
+     public void setDecimalSeparatorAlwaysShown(boolean newValue) {
+-        // BEGIN Android-changed: Use ICU.
+-        /*
+         decimalSeparatorAlwaysShown = newValue;
+         fastPathCheckNeeded = true;
+-        */
+-        icuDecimalFormat.setDecimalSeparatorAlwaysShown(newValue);
+-        // END Android-changed: Use ICU.
+     }
+ 
+     /**
+@@ -3210,9 +2834,7 @@
+      * @since 1.5
+      */
+     public boolean isParseBigDecimal() {
+-        // Android-changed: Use ICU.
+-        // return parseBigDecimal;
+-        return icuDecimalFormat.isParseBigDecimal();
++        return parseBigDecimal;
+     }
+ 
+     /**
+@@ -3225,37 +2847,14 @@
+      * @since 1.5
+      */
+     public void setParseBigDecimal(boolean newValue) {
+-        // Android-changed: Use ICU.
+-        // parseBigDecimal = newValue;
+-        icuDecimalFormat.setParseBigDecimal(newValue);
+-    }
+-
+-    // BEGIN Android-added: setParseIntegerOnly()/isParseIntegerOnly() overrides delegating to ICU.
+-    /**
+-     * {@inheritDoc}
+-     */
+-    @Override
+-    public boolean isParseIntegerOnly() {
+-        return icuDecimalFormat.isParseIntegerOnly();
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     */
+-    @Override
+-    public void setParseIntegerOnly(boolean value) {
+-        super.setParseIntegerOnly(value);
+-        icuDecimalFormat.setParseIntegerOnly(value);
+-    }
+-    // END Android-added: setParseIntegerOnly()/isParseIntegerOnly() overrides delegating to ICU.
++        parseBigDecimal = newValue;
++    }
+ 
+     /**
+      * Standard override; no change in semantics.
+      */
+     @Override
+     public Object clone() {
+-        // BEGIN Android-changed: Use ICU, remove fast path related code.
+-        /*
+         DecimalFormat other = (DecimalFormat) super.clone();
+         other.symbols = (DecimalFormatSymbols) symbols.clone();
+         other.digitList = (DigitList) digitList.clone();
+@@ -3274,16 +2873,6 @@
+         other.fastPathData = null;
+ 
+         return other;
+-        */
+-        try {
+-            DecimalFormat other = (DecimalFormat) super.clone();
+-            other.icuDecimalFormat = (android.icu.text.DecimalFormat) icuDecimalFormat.clone();
+-            other.symbols = (DecimalFormatSymbols) symbols.clone();
+-            return other;
+-        } catch (Exception e) {
+-            throw new InternalError();
+-        }
+-        // END Android-changed: Use ICU, remove fast path related code.
+     }
+ 
+     /**
+@@ -3292,8 +2881,6 @@
+     @Override
+     public boolean equals(Object obj)
+     {
+-    // BEGIN Android-changed: re-implement equals() using ICU fields.
+-        /*
+         if (obj == null)
+             return false;
+         if (!super.equals(obj))
+@@ -3328,39 +2915,14 @@
+             && minimumFractionDigits == other.minimumFractionDigits
+             && roundingMode == other.roundingMode
+             && symbols.equals(other.symbols);
+-        */
+-        if (obj == null) {
+-            return false;
+-        }
+-        if (this == obj) {
+-            return true;
+-        }
+-        if (!(obj instanceof DecimalFormat)) {
+-            return false;
+-        }
+-        DecimalFormat other = (DecimalFormat) obj;
+-        return icuDecimalFormat.equals(other.icuDecimalFormat)
+-            && compareIcuRoundingIncrement(other.icuDecimalFormat);
+-    }
+-
+-    private boolean compareIcuRoundingIncrement(android.icu.text.DecimalFormat other) {
+-        BigDecimal increment = this.icuDecimalFormat.getRoundingIncrement();
+-        if (increment != null) {
+-            return (other.getRoundingIncrement() != null)
+-                && increment.equals(other.getRoundingIncrement());
+-        }
+-        return other.getRoundingIncrement() == null;
+-    }
+-    // END Android-changed: re-implement equals() using ICU fields.
++    }
+ 
+     /**
+      * Overrides hashCode
+      */
+     @Override
+     public int hashCode() {
+-        // Android-changed: use getPositivePrefix() instead of positivePrefix field.
+-        // return super.hashCode() * 37 + positivePrefix.hashCode();
+-        return super.hashCode() * 37 + getPositivePrefix().hashCode();
++        return super.hashCode() * 37 + positivePrefix.hashCode();
+         // just enough fields for a reasonable distribution
+     }
+ 
+@@ -3372,9 +2934,7 @@
+      * @see #applyPattern
+      */
+     public String toPattern() {
+-        // Android-changed: use ICU.
+-        // return toPattern( false );
+-        return icuDecimalFormat.toPattern();
++        return toPattern( false );
+     }
+ 
+     /**
+@@ -3385,19 +2945,15 @@
+      * @see #applyPattern
+      */
+     public String toLocalizedPattern() {
+-        // Android-changed: use ICU.
+-        // return toPattern( true );
+-        return icuDecimalFormat.toLocalizedPattern();
+-    }
+-
+-    // BEGIN Android-removed: Unused private helpers.
+-    /*
++        return toPattern( true );
++    }
++
+     /**
+      * Expand the affix pattern strings into the expanded affix strings.  If any
+      * affix pattern string is null, do not expand it.  This method should be
+      * called any time the symbols or the affix patterns change in order to keep
+      * the expanded affix strings up to date.
+-     *
++     */
+     private void expandAffixes() {
+         // Reuse one StringBuffer for better performance
+         StringBuffer buffer = new StringBuffer();
+@@ -3432,7 +2988,7 @@
+      * @param pattern the non-null, possibly empty pattern
+      * @param buffer a scratch StringBuffer; its contents will be lost
+      * @return the expanded equivalent of pattern
+-     *
++     */
+     private String expandAffix(String pattern, StringBuffer buffer) {
+         buffer.setLength(0);
+         for (int i=0; i<pattern.length(); ) {
+@@ -3479,7 +3035,7 @@
+      *
+      * @param pattern the non-null, possibly empty pattern
+      * @return FieldPosition array of the resulting fields.
+-     *
++     */
+     private FieldPosition[] expandAffix(String pattern) {
+         ArrayList<FieldPosition> positions = null;
+         int stringIndex = 0;
+@@ -3548,7 +3104,7 @@
+      * expAffix is appended as a literal affix.
+      * @param localized true if the appended pattern should contain localized
+      * pattern characters; otherwise, non-localized pattern chars are appended
+-     *
++     */
+     private void appendAffix(StringBuffer buffer, String affixPattern,
+                              String expAffix, boolean localized) {
+         if (affixPattern == null) {
+@@ -3597,7 +3153,7 @@
+      * Append an affix to the given StringBuffer, using quotes if
+      * there are special characters.  Single quotes themselves must be
+      * escaped in either case.
+-     *
++     */
+     private void appendAffix(StringBuffer buffer, String affix, boolean localized) {
+         boolean needQuote;
+         if (localized) {
+@@ -3634,7 +3190,7 @@
+     }
+ 
+     /**
+-     * Does the real work of generating a pattern.  *
++     * Does the real work of generating a pattern.  */
+     private String toPattern(boolean localized) {
+         StringBuffer result = new StringBuffer();
+         for (int j = 1; j >= 0; --j) {
+@@ -3695,8 +3251,6 @@
+         }
+         return result.toString();
+     }
+-    */
+-    // END Android-removed: Unused private helpers.
+ 
+     /**
+      * Apply the given pattern to this Format object.  A pattern is a
+@@ -3721,10 +3275,7 @@
+      * @throws    IllegalArgumentException if the given pattern is invalid.
+      */
+     public void applyPattern(String pattern) {
+-        // Android-changed: use ICU.
+-        // applyPattern(pattern, false);
+-        icuDecimalFormat.applyPattern(pattern);
+-        updateFieldsFromIcu();
++        applyPattern(pattern, false);
+     }
+ 
+     /**
+@@ -3751,17 +3302,12 @@
+      * @throws    IllegalArgumentException if the given pattern is invalid.
+      */
+     public void applyLocalizedPattern(String pattern) {
+-        // Android-changed: use ICU.
+-        // applyPattern(pattern, true);
+-        icuDecimalFormat.applyLocalizedPattern(pattern);
+-        updateFieldsFromIcu();
+-    }
+-
+-    // BEGIN Android-removed: applyPattern(String, boolean) as apply[Localized]Pattern calls ICU directly.
+-    /*
++        applyPattern(pattern, true);
++    }
++
+     /**
+      * Does the real work of applying a pattern.
+-     *
++     */
+     private void applyPattern(String pattern, boolean localized) {
+         char zeroDigit         = PATTERN_ZERO_DIGIT;
+         char groupingSeparator = PATTERN_GROUPING_SEPARATOR;
+@@ -4019,7 +3565,7 @@
+              * of zero, which allows proper round-trip patterns.  That is, we
+              * don't want "#" to become "#0" when toPattern() is called (even
+              * though that's what it really is, semantically).
+-             *
++             */
+             if (zeroDigitCount == 0 && digitLeftCount > 0 && decimalPos >= 0) {
+                 // Handle "###.###" and "###." and ".###"
+                 int n = decimalPos;
+@@ -4049,7 +3595,7 @@
+                 /* The effectiveDecimalPos is the position the decimal is at or
+                  * would be at if there is no decimal. Note that if decimalPos<0,
+                  * then digitTotalCount == digitLeftCount + zeroDigitCount.
+-                 *
++                 */
+                 int effectiveDecimalPos = decimalPos >= 0 ?
+                     decimalPos : digitTotalCount;
+                 setMinimumIntegerDigits(effectiveDecimalPos - digitLeftCount);
+@@ -4092,8 +3638,6 @@
+ 
+         expandAffixes();
+     }
+-    */
+-    // END Android-removed: applyPattern(String, boolean) as apply[Localized]Pattern calls ICU directly.
+ 
+     /**
+      * Sets the maximum number of digits allowed in the integer portion of a
+@@ -4113,10 +3657,7 @@
+             super.setMinimumIntegerDigits((minimumIntegerDigits > DOUBLE_INTEGER_DIGITS) ?
+                 DOUBLE_INTEGER_DIGITS : minimumIntegerDigits);
+         }
+-        // Android-added: use ICU.
+-        icuDecimalFormat.setMaximumIntegerDigits(getMaximumIntegerDigits());
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
++        fastPathCheckNeeded = true;
+     }
+ 
+     /**
+@@ -4137,10 +3678,7 @@
+             super.setMaximumIntegerDigits((maximumIntegerDigits > DOUBLE_INTEGER_DIGITS) ?
+                 DOUBLE_INTEGER_DIGITS : maximumIntegerDigits);
+         }
+-        // Android-added: use ICU.
+-        icuDecimalFormat.setMinimumIntegerDigits(getMinimumIntegerDigits());
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
++        fastPathCheckNeeded = true;
+     }
+ 
+     /**
+@@ -4161,10 +3699,7 @@
+             super.setMinimumFractionDigits((minimumFractionDigits > DOUBLE_FRACTION_DIGITS) ?
+                 DOUBLE_FRACTION_DIGITS : minimumFractionDigits);
+         }
+-        // Android-added: use ICU.
+-        icuDecimalFormat.setMaximumFractionDigits(getMaximumFractionDigits());
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
++        fastPathCheckNeeded = true;
+     }
+ 
+     /**
+@@ -4185,10 +3720,7 @@
+             super.setMaximumFractionDigits((maximumFractionDigits > DOUBLE_FRACTION_DIGITS) ?
+                 DOUBLE_FRACTION_DIGITS : maximumFractionDigits);
+         }
+-        // Android-added: use ICU.
+-        icuDecimalFormat.setMinimumFractionDigits(getMinimumFractionDigits());
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
++        fastPathCheckNeeded = true;
+     }
+ 
+     /**
+@@ -4272,29 +3804,13 @@
+      */
+     @Override
+     public void setCurrency(Currency currency) {
+-        // BEGIN Android-changed: use ICU.
+-        // Set the international currency symbol, and currency symbol on the DecimalFormatSymbols
+-        // object and tell ICU to use that.
+-        /*
+         if (currency != symbols.getCurrency()) {
+             symbols.setCurrency(currency);
+             if (isCurrencyFormat) {
+                 expandAffixes();
+             }
+         }
+-        */
+-        if (currency != symbols.getCurrency()
+-            || !currency.getSymbol().equals(symbols.getCurrencySymbol())) {
+-            symbols.setCurrency(currency);
+-            icuDecimalFormat.setDecimalFormatSymbols(symbols.getIcuDecimalFormatSymbols());
+-            // Giving the icuDecimalFormat a new currency will cause the fractional digits to be
+-            // updated. This class is specified to not touch the fraction digits, so we re-set them.
+-            icuDecimalFormat.setMinimumFractionDigits(minimumFractionDigits);
+-            icuDecimalFormat.setMaximumFractionDigits(maximumFractionDigits);
+-        }
+-        // END Android-changed: use ICU.
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
++        fastPathCheckNeeded = true;
+     }
+ 
+     /**
+@@ -4308,30 +3824,6 @@
+     public RoundingMode getRoundingMode() {
+         return roundingMode;
+     }
+-
+-    // BEGIN Android-added: convertRoundingMode() to convert between Java and ICU RoundingMode enums.
+-    private static int convertRoundingMode(RoundingMode rm) {
+-        switch (rm) {
+-        case UP:
+-            return MathContext.ROUND_UP;
+-        case DOWN:
+-            return MathContext.ROUND_DOWN;
+-        case CEILING:
+-            return MathContext.ROUND_CEILING;
+-        case FLOOR:
+-            return MathContext.ROUND_FLOOR;
+-        case HALF_UP:
+-            return MathContext.ROUND_HALF_UP;
+-        case HALF_DOWN:
+-            return MathContext.ROUND_HALF_DOWN;
+-        case HALF_EVEN:
+-            return MathContext.ROUND_HALF_EVEN;
+-        case UNNECESSARY:
+-            return MathContext.ROUND_UNNECESSARY;
+-        }
+-        throw new IllegalArgumentException("Invalid rounding mode specified");
+-    }
+-    // END Android-added: convertRoundingMode() to convert between Java and ICU RoundingMode enums.
+ 
+     /**
+      * Sets the {@link java.math.RoundingMode} used in this DecimalFormat.
+@@ -4347,102 +3839,10 @@
+             throw new NullPointerException();
+         }
+ 
+-        this.roundingMode = roundingMode;
+-        // Android-changed: use ICU.
+-        // digitList.setRoundingMode(roundingMode);
+-        icuDecimalFormat.setRoundingMode(convertRoundingMode(roundingMode));
+-        // Android-removed: fast path related code.
+-        // fastPathCheckNeeded = true;
+-    }
+-
+-    // BEGIN Android-added: Upstream code from OpenJDK 7u40 release.
+-    // This method was removed in OpenJDK 8 in favor of doing equivalent work in the provider. Since
+-    // Android removed support for providers for NumberFormat we keep this method around as an
+-    // "Android addition".
+-    /**
+-     * Adjusts the minimum and maximum fraction digits to values that
+-     * are reasonable for the currency's default fraction digits.
+-     */
+-    void adjustForCurrencyDefaultFractionDigits() {
+-        Currency currency = symbols.getCurrency();
+-        if (currency == null) {
+-            try {
+-                currency = Currency.getInstance(symbols.getInternationalCurrencySymbol());
+-            } catch (IllegalArgumentException e) {
+-            }
+-        }
+-        if (currency != null) {
+-            int digits = currency.getDefaultFractionDigits();
+-            if (digits != -1) {
+-                int oldMinDigits = getMinimumFractionDigits();
+-                // Common patterns are "#.##", "#.00", "#".
+-                // Try to adjust all of them in a reasonable way.
+-                if (oldMinDigits == getMaximumFractionDigits()) {
+-                    setMinimumFractionDigits(digits);
+-                    setMaximumFractionDigits(digits);
+-                } else {
+-                    setMinimumFractionDigits(Math.min(digits, oldMinDigits));
+-                    setMaximumFractionDigits(digits);
+-                }
+-            }
+-        }
+-    }
+-    // END Android-added: Upstream code from OpenJDK 7u40 release.
+-
+-    // BEGIN Android-added: Custom serialization code for compatibility with RI serialization.
+-    // the fields list to be serialized
+-    private static final ObjectStreamField[] serialPersistentFields = {
+-            new ObjectStreamField("positivePrefix", String.class),
+-            new ObjectStreamField("positiveSuffix", String.class),
+-            new ObjectStreamField("negativePrefix", String.class),
+-            new ObjectStreamField("negativeSuffix", String.class),
+-            new ObjectStreamField("posPrefixPattern", String.class),
+-            new ObjectStreamField("posSuffixPattern", String.class),
+-            new ObjectStreamField("negPrefixPattern", String.class),
+-            new ObjectStreamField("negSuffixPattern", String.class),
+-            new ObjectStreamField("multiplier", int.class),
+-            new ObjectStreamField("groupingSize", byte.class),
+-            new ObjectStreamField("groupingUsed", boolean.class),
+-            new ObjectStreamField("decimalSeparatorAlwaysShown", boolean.class),
+-            new ObjectStreamField("parseBigDecimal", boolean.class),
+-            new ObjectStreamField("roundingMode", RoundingMode.class),
+-            new ObjectStreamField("symbols", DecimalFormatSymbols.class),
+-            new ObjectStreamField("useExponentialNotation", boolean.class),
+-            new ObjectStreamField("minExponentDigits", byte.class),
+-            new ObjectStreamField("maximumIntegerDigits", int.class),
+-            new ObjectStreamField("minimumIntegerDigits", int.class),
+-            new ObjectStreamField("maximumFractionDigits", int.class),
+-            new ObjectStreamField("minimumFractionDigits", int.class),
+-            new ObjectStreamField("serialVersionOnStream", int.class),
+-    };
+-
+-    private void writeObject(ObjectOutputStream stream) throws IOException, ClassNotFoundException {
+-        ObjectOutputStream.PutField fields = stream.putFields();
+-        fields.put("positivePrefix", icuDecimalFormat.getPositivePrefix());
+-        fields.put("positiveSuffix", icuDecimalFormat.getPositiveSuffix());
+-        fields.put("negativePrefix", icuDecimalFormat.getNegativePrefix());
+-        fields.put("negativeSuffix", icuDecimalFormat.getNegativeSuffix());
+-        fields.put("posPrefixPattern", (String) null);
+-        fields.put("posSuffixPattern", (String) null);
+-        fields.put("negPrefixPattern", (String) null);
+-        fields.put("negSuffixPattern", (String) null);
+-        fields.put("multiplier", icuDecimalFormat.getMultiplier());
+-        fields.put("groupingSize", (byte) icuDecimalFormat.getGroupingSize());
+-        fields.put("groupingUsed", icuDecimalFormat.isGroupingUsed());
+-        fields.put("decimalSeparatorAlwaysShown", icuDecimalFormat.isDecimalSeparatorAlwaysShown());
+-        fields.put("parseBigDecimal", icuDecimalFormat.isParseBigDecimal());
+-        fields.put("roundingMode", roundingMode);
+-        fields.put("symbols", symbols);
+-        fields.put("useExponentialNotation", false);
+-        fields.put("minExponentDigits", (byte) 0);
+-        fields.put("maximumIntegerDigits", icuDecimalFormat.getMaximumIntegerDigits());
+-        fields.put("minimumIntegerDigits", icuDecimalFormat.getMinimumIntegerDigits());
+-        fields.put("maximumFractionDigits", icuDecimalFormat.getMaximumFractionDigits());
+-        fields.put("minimumFractionDigits", icuDecimalFormat.getMinimumFractionDigits());
+-        fields.put("serialVersionOnStream", currentSerialVersion);
+-        stream.writeFields();
+-    }
+-    // END Android-added: Custom serialization code for compatibility with RI serialization.
++        this.roundingMode = java.util.Objects.requireNonNull(roundingMode);
++        digitList.setRoundingMode(roundingMode);
++        fastPathCheckNeeded = true;
++    }
+ 
+     /**
+      * Reads the default serializable fields from the stream and performs
+@@ -4489,9 +3889,8 @@
+      */
+     @java.io.Serial
+     private void readObject(ObjectInputStream stream)
+-         throws IOException, ClassNotFoundException {
+-        // BEGIN Android-changed: Custom serialization code for compatibility with RI serialization.
+-        /*
++         throws IOException, ClassNotFoundException
++    {
+         stream.defaultReadObject();
+         digitList = new DigitList();
+ 
+@@ -4531,107 +3930,12 @@
+         }
+ 
+         serialVersionOnStream = currentSerialVersion;
+-        */
+-        ObjectInputStream.GetField fields = stream.readFields();
+-        this.symbols = (DecimalFormatSymbols) fields.get("symbols", null);
+-
+-        initPattern("#");
+-
+-        // Calling a setter method on an ICU DecimalFormat object will change the object's internal
+-        // state, even if the value set is the same as the default value (ICU Ticket #13266).
+-        //
+-        // In an attempt to create objects that are equals() to the ones that were serialized, it's
+-        // therefore assumed here that any values that are the same as the default values were the
+-        // default values (ie. no setter was called to explicitly set that value).
+-
+-        String positivePrefix = (String) fields.get("positivePrefix", "");
+-        if (!Objects.equals(positivePrefix, icuDecimalFormat.getPositivePrefix())) {
+-            icuDecimalFormat.setPositivePrefix(positivePrefix);
+-        }
+-
+-        String positiveSuffix = (String) fields.get("positiveSuffix", "");
+-        if (!Objects.equals(positiveSuffix, icuDecimalFormat.getPositiveSuffix())) {
+-            icuDecimalFormat.setPositiveSuffix(positiveSuffix);
+-        }
+-
+-        String negativePrefix = (String) fields.get("negativePrefix", "-");
+-        if (!Objects.equals(negativePrefix, icuDecimalFormat.getNegativePrefix())) {
+-            icuDecimalFormat.setNegativePrefix(negativePrefix);
+-        }
+-
+-        String negativeSuffix = (String) fields.get("negativeSuffix", "");
+-        if (!Objects.equals(negativeSuffix, icuDecimalFormat.getNegativeSuffix())) {
+-            icuDecimalFormat.setNegativeSuffix(negativeSuffix);
+-        }
+-
+-        int multiplier = fields.get("multiplier", 1);
+-        if (multiplier != icuDecimalFormat.getMultiplier()) {
+-            icuDecimalFormat.setMultiplier(multiplier);
+-        }
+-
+-        boolean groupingUsed = fields.get("groupingUsed", true);
+-        if (groupingUsed != icuDecimalFormat.isGroupingUsed()) {
+-            icuDecimalFormat.setGroupingUsed(groupingUsed);
+-        }
+-
+-        int groupingSize = fields.get("groupingSize", (byte) 3);
+-        if (groupingSize != icuDecimalFormat.getGroupingSize()) {
+-            icuDecimalFormat.setGroupingSize(groupingSize);
+-        }
+-
+-        boolean decimalSeparatorAlwaysShown = fields.get("decimalSeparatorAlwaysShown", false);
+-        if (decimalSeparatorAlwaysShown != icuDecimalFormat.isDecimalSeparatorAlwaysShown()) {
+-            icuDecimalFormat.setDecimalSeparatorAlwaysShown(decimalSeparatorAlwaysShown);
+-        }
+-
+-        RoundingMode roundingMode =
+-                (RoundingMode) fields.get("roundingMode", RoundingMode.HALF_EVEN);
+-        if (convertRoundingMode(roundingMode) != icuDecimalFormat.getRoundingMode()) {
+-            setRoundingMode(roundingMode);
+-        }
+-
+-        int maximumIntegerDigits = fields.get("maximumIntegerDigits", 309);
+-        if (maximumIntegerDigits != icuDecimalFormat.getMaximumIntegerDigits()) {
+-            icuDecimalFormat.setMaximumIntegerDigits(maximumIntegerDigits);
+-        }
+-
+-        int minimumIntegerDigits = fields.get("minimumIntegerDigits", 309);
+-        if (minimumIntegerDigits != icuDecimalFormat.getMinimumIntegerDigits()) {
+-            icuDecimalFormat.setMinimumIntegerDigits(minimumIntegerDigits);
+-        }
+-
+-        int maximumFractionDigits = fields.get("maximumFractionDigits", 340);
+-        if (maximumFractionDigits != icuDecimalFormat.getMaximumFractionDigits()) {
+-            icuDecimalFormat.setMaximumFractionDigits(maximumFractionDigits);
+-        }
+-
+-        int minimumFractionDigits = fields.get("minimumFractionDigits", 340);
+-        if (minimumFractionDigits != icuDecimalFormat.getMinimumFractionDigits()) {
+-            icuDecimalFormat.setMinimumFractionDigits(minimumFractionDigits);
+-        }
+-
+-        boolean parseBigDecimal = fields.get("parseBigDecimal", true);
+-        if (parseBigDecimal != icuDecimalFormat.isParseBigDecimal()) {
+-            icuDecimalFormat.setParseBigDecimal(parseBigDecimal);
+-        }
+-
+-        updateFieldsFromIcu();
+-
+-        if (fields.get("serialVersionOnStream", 0) < 3) {
+-            setMaximumIntegerDigits(super.getMaximumIntegerDigits());
+-            setMinimumIntegerDigits(super.getMinimumIntegerDigits());
+-            setMaximumFractionDigits(super.getMaximumFractionDigits());
+-            setMinimumFractionDigits(super.getMinimumFractionDigits());
+-        }
+-        // END Android-changed: Custom serialization code for compatibility with RI serialization.
+     }
+ 
+     //----------------------------------------------------------------------
+     // INSTANCE VARIABLES
+     //----------------------------------------------------------------------
+ 
+-    // BEGIN Android-removed: various fields now stored in icuDecimalFormat.
+-    /*
+     private transient DigitList digitList = new DigitList();
+ 
+     /**
+@@ -4639,7 +3943,7 @@
+      *
+      * @serial
+      * @see #getPositivePrefix
+-     *
++     */
+     private String  positivePrefix = "";
+ 
+     /**
+@@ -4648,7 +3952,7 @@
+      *
+      * @serial
+      * @see #getPositiveSuffix
+-     *
++     */
+     private String  positiveSuffix = "";
+ 
+     /**
+@@ -4656,7 +3960,7 @@
+      *
+      * @serial
+      * @see #getNegativePrefix
+-     *
++     */
+     private String  negativePrefix = "-";
+ 
+     /**
+@@ -4665,7 +3969,7 @@
+      *
+      * @serial
+      * @see #getNegativeSuffix
+-     *
++     */
+     private String  negativeSuffix = "";
+ 
+     /**
+@@ -4682,7 +3986,7 @@
+      *
+      * @serial
+      * @since 1.3
+-     *
++     */
+     private String posPrefixPattern;
+ 
+     /**
+@@ -4693,7 +3997,7 @@
+      *
+      * @serial
+      * @since 1.3
+-     *
++     */
+     private String posSuffixPattern;
+ 
+     /**
+@@ -4704,7 +4008,7 @@
+      *
+      * @serial
+      * @since 1.3
+-     *
++     */
+     private String negPrefixPattern;
+ 
+     /**
+@@ -4715,7 +4019,7 @@
+      *
+      * @serial
+      * @since 1.3
+-     *
++     */
+     private String negSuffixPattern;
+ 
+     /**
+@@ -4723,7 +4027,7 @@
+      *
+      * @serial
+      * @see #getMultiplier
+-     *
++     */
+     private int     multiplier = 1;
+ 
+     /**
+@@ -4735,7 +4039,7 @@
+      * @serial
+      * @see #getGroupingSize
+      * @see java.text.NumberFormat#isGroupingUsed
+-     *
++     */
+     private byte    groupingSize = 3;  // invariant, 0 - 127, if groupingUsed
+ 
+     /**
+@@ -4744,7 +4048,7 @@
+      *
+      * @serial
+      * @see #isDecimalSeparatorAlwaysShown
+-     *
++     */
+     private boolean decimalSeparatorAlwaysShown = false;
+ 
+     /**
+@@ -4753,17 +4057,15 @@
+      * @serial
+      * @see #isParseBigDecimal
+      * @since 1.5
+-     *
++     */
+     private boolean parseBigDecimal = false;
+ 
+ 
+     /**
+      * True if this object represents a currency format.  This determines
+      * whether the monetary decimal/grouping separators are used instead of the normal ones.
+-     *
++     */
+     private transient boolean isCurrencyFormat = false;
+-    */
+-    // END Android-removed: various fields now stored in icuDecimalFormat.
+ 
+     /**
+      * The {@code DecimalFormatSymbols} object used by this format.
+@@ -4776,43 +4078,41 @@
+      */
+     private DecimalFormatSymbols symbols = null; // LIU new DecimalFormatSymbols();
+ 
+-    // BEGIN Android-removed: useExponentialNotation, *FieldPositions, minExponentDigits.
+-    /*
+     /**
+      * True to force the use of exponential (i.e. scientific) notation when formatting
+      * numbers.
+      *
+      * @serial
+      * @since 1.2
+-     *
++     */
+     private boolean useExponentialNotation;  // Newly persistent in the Java 2 platform v.1.2
+ 
+     /**
+      * FieldPositions describing the positive prefix String. This is
+      * lazily created. Use {@code getPositivePrefixFieldPositions}
+      * when needed.
+-     *
++     */
+     private transient FieldPosition[] positivePrefixFieldPositions;
+ 
+     /**
+      * FieldPositions describing the positive suffix String. This is
+      * lazily created. Use {@code getPositiveSuffixFieldPositions}
+      * when needed.
+-     *
++     */
+     private transient FieldPosition[] positiveSuffixFieldPositions;
+ 
+     /**
+      * FieldPositions describing the negative prefix String. This is
+      * lazily created. Use {@code getNegativePrefixFieldPositions}
+      * when needed.
+-     *
++     */
+     private transient FieldPosition[] negativePrefixFieldPositions;
+ 
+     /**
+      * FieldPositions describing the negative suffix String. This is
+      * lazily created. Use {@code getNegativeSuffixFieldPositions}
+      * when needed.
+-     *
++     */
+     private transient FieldPosition[] negativeSuffixFieldPositions;
+ 
+     /**
+@@ -4822,12 +4122,8 @@
+      *
+      * @serial
+      * @since 1.2
+-     *
++     */
+     private byte    minExponentDigits;       // Newly persistent in the Java 2 platform v.1.2
+-
+-
+-    */
+-    // END Android-removed: useExponentialNotation, *FieldPositions, minExponentDigits.
+ 
+     /**
+      * The maximum number of digits allowed in the integer portion of a
+@@ -4839,8 +4135,7 @@
+      * @see #getMaximumIntegerDigits
+      * @since 1.5
+      */
+-    // Android-changed: removed initialization.
+-    private int    maximumIntegerDigits /* = super.getMaximumIntegerDigits() */;
++    private int    maximumIntegerDigits = super.getMaximumIntegerDigits();
+ 
+     /**
+      * The minimum number of digits allowed in the integer portion of a
+@@ -4852,8 +4147,7 @@
+      * @see #getMinimumIntegerDigits
+      * @since 1.5
+      */
+-    // Android-changed: removed initialization.
+-    private int    minimumIntegerDigits /* = super.getMinimumIntegerDigits() */;
++    private int    minimumIntegerDigits = super.getMinimumIntegerDigits();
+ 
+     /**
+      * The maximum number of digits allowed in the fractional portion of a
+@@ -4865,8 +4159,7 @@
+      * @see #getMaximumFractionDigits
+      * @since 1.5
+      */
+-    // Android-changed: removed initialization.
+-    private int    maximumFractionDigits /* = super.getMaximumFractionDigits() */;
++    private int    maximumFractionDigits = super.getMaximumFractionDigits();
+ 
+     /**
+      * The minimum number of digits allowed in the fractional portion of a
+@@ -4878,8 +4171,7 @@
+      * @see #getMinimumFractionDigits
+      * @since 1.5
+      */
+-    // Android-changed: removed initialization.
+-    private int    minimumFractionDigits /* = super.getMinimumFractionDigits() */;
++    private int    minimumFractionDigits = super.getMinimumFractionDigits();
+ 
+     /**
+      * The {@link java.math.RoundingMode} used in this DecimalFormat.
+@@ -4889,8 +4181,6 @@
+      */
+     private RoundingMode roundingMode = RoundingMode.HALF_EVEN;
+ 
+-    // BEGIN Android-removed: FastPathData, isFastPath, fastPathCheckNeeded and fastPathData.
+-    /*
+     // ------ DecimalFormat fields for fast-path for double algorithm  ------
+ 
+     /**
+@@ -4910,40 +4200,40 @@
+      * two fields that are used and modified while inside a call to
+      * {@code fastDoubleFormat}.
+      *
+-     *
++     */
+     private static class FastPathData {
+         // --- Temporary fields used in fast-path, shared by several methods.
+ 
+-        /** The first unused index at the end of the formatted result. *
++        /** The first unused index at the end of the formatted result. */
+         int lastFreeIndex;
+ 
+-        /** The first used index at the beginning of the formatted result *
++        /** The first used index at the beginning of the formatted result */
+         int firstUsedIndex;
+ 
+         // --- State fields related to fast-path status. Changes due to a
+         //     property change only. Set by checkAndSetFastPathStatus() only.
+ 
+-        /** Difference between locale zero and default zero representation. *
++        /** Difference between locale zero and default zero representation. */
+         int  zeroDelta;
+ 
+-        /** Locale char for grouping separator. *
++        /** Locale char for grouping separator. */
+         char groupingChar;
+ 
+-        /**  Fixed index position of last integral digit of formatted result *
++        /**  Fixed index position of last integral digit of formatted result */
+         int integralLastIndex;
+ 
+-        /**  Fixed index position of first fractional digit of formatted result *
++        /**  Fixed index position of first fractional digit of formatted result */
+         int fractionalFirstIndex;
+ 
+-        /** Fractional constants depending on decimal|currency state *
++        /** Fractional constants depending on decimal|currency state */
+         double fractionalScaleFactor;
+         int fractionalMaxIntBound;
+ 
+ 
+-        /** The char array buffer that will contain the formatted result *
++        /** The char array buffer that will contain the formatted result */
+         char[] fastPathContainer;
+ 
+-        /** Suffixes recorded as char array for efficiency. *
++        /** Suffixes recorded as char array for efficiency. */
+         char[] charsPositivePrefix;
+         char[] charsNegativePrefix;
+         char[] charsPositiveSuffix;
+@@ -4952,22 +4242,19 @@
+         boolean negativeAffixesRequired = true;
+     }
+ 
+-    /** The format fast-path status of the instance. Logical state. *
++    /** The format fast-path status of the instance. Logical state. */
+     private transient boolean isFastPath = false;
+ 
+-    /** Flag stating need of check and reinit fast-path status on next format call. *
++    /** Flag stating need of check and reinit fast-path status on next format call. */
+     private transient boolean fastPathCheckNeeded = true;
+ 
+-    /** DecimalFormat reference to its FastPathData *
++    /** DecimalFormat reference to its FastPathData */
+     private transient FastPathData fastPathData;
+-    */
+-    // END Android-removed: FastPathData, isFastPath, fastPathCheckNeeded and fastPathData.
++
+ 
+     //----------------------------------------------------------------------
+ 
+     static final int currentSerialVersion = 4;
+-
+-    // BEGIN Android-removed: serialVersionOnStream.
+ 
+     /**
+      * The internal serial version which says which version was written.
+@@ -4991,26 +4278,22 @@
+      * </ul>
+      * @since 1.2
+      * @serial
+-     *
++     */
+     private int serialVersionOnStream = currentSerialVersion;
+-    */
+-    // END Android-removed: serialVersionOnStream.
+ 
+     //----------------------------------------------------------------------
+     // CONSTANTS
+     //----------------------------------------------------------------------
+ 
+-    // BEGIN Android-removed: Fast-Path for double Constants, various constants.
+-    /*
+     // ------ Fast-Path for double Constants ------
+ 
+-    /** Maximum valid integer value for applying fast-path algorithm *
++    /** Maximum valid integer value for applying fast-path algorithm */
+     private static final double MAX_INT_AS_DOUBLE = (double) Integer.MAX_VALUE;
+ 
+     /**
+      * The digit arrays used in the fast-path methods for collecting digits.
+      * Using 3 constants arrays of chars ensures a very fast collection of digits
+-     *
++     */
+     private static class DigitArrays {
+         static final char[] DigitOnes1000 = new char[1000];
+         static final char[] DigitTens1000 = new char[1000];
+@@ -5069,14 +4352,12 @@
+      * are replaced with the monetary decimal/grouping separators.
+      *
+      * The CURRENCY_SIGN is not localized.
+-     *
++     */
+     private static final char       CURRENCY_SIGN = '\u00A4';
+ 
+     private static final char       QUOTE = '\'';
+ 
+     private static FieldPosition[] EmptyFieldPositionArray = new FieldPosition[0];
+-    */
+-    // END Android-removed: Fast-Path for double Constants, various constants.
+ 
+     // Upper limit on integer and fraction digits for a Java double
+     static final int DOUBLE_INTEGER_DIGITS  = 309;
+@@ -5088,5 +4369,30 @@
+ 
+     // Proclaim JDK 1.1 serial compatibility.
+     @java.io.Serial
++    void adjustForCurrencyDefaultFractionDigits() {
++        Currency currency = symbols.getCurrency();
++        if (currency == null) {
++            try {
++                currency = Currency.getInstance(symbols.getInternationalCurrencySymbol());
++            } catch (IllegalArgumentException e) {
++            }
++        }
++        if (currency != null) {
++            int digits = currency.getDefaultFractionDigits();
++            if (digits != -1) {
++                int oldMinDigits = getMinimumFractionDigits();
++                // Common patterns are "#.##", "#.00", "#".
++                // Try to adjust all of them in a reasonable way.
++                if (oldMinDigits == getMaximumFractionDigits()) {
++                    setMinimumFractionDigits(digits);
++                    setMaximumFractionDigits(digits);
++                } else {
++                    setMinimumFractionDigits(Math.min(digits, oldMinDigits));
++                    setMaximumFractionDigits(digits);
++                }
++            }
++        }
++    }
++
+     static final long serialVersionUID = 864413376551465018L;
+ }
+--- a/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
++++ b/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
+@@ -49,9 +49,6 @@
+ import java.util.Locale;
+ import java.util.Objects;
+ 
+-import libcore.icu.DecimalFormatData;
+-import libcore.icu.ICU;
+-import libcore.icu.LocaleData;
+ 
+ // Android-removed: Remove javadoc related to "rg" Locale extension.
+ // The "rg" extension isn't supported until https://unicode-org.atlassian.net/browse/ICU-21831
+@@ -125,7 +122,12 @@
+      */
+     public static Locale[] getAvailableLocales() {
+         // Android-changed: Removed used of DecimalFormatSymbolsProvider. Switched to use ICU.
+-        return ICU.getAvailableLocales();
++        String[] tags = NumberFormatLocaleData.FORMATS_KEYS;
++        Locale[] locales = new Locale[tags.length];
++        for (int i = 0; i < tags.length; i++) {
++            locales[i] = Locale.forLanguageTag(tags[i]);
++        }
++        return locales;
+     }
+ 
+     // Android-changed: Removed reference to DecimalFormatSymbolsProvider.
+@@ -184,8 +186,6 @@
+     public void setZeroDigit(char zeroDigit) {
+         hashCode = 0;
+         this.zeroDigit = zeroDigit;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -205,8 +205,6 @@
+     public void setGroupingSeparator(char groupingSeparator) {
+         hashCode = 0;
+         this.groupingSeparator = groupingSeparator;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -226,8 +224,6 @@
+     public void setDecimalSeparator(char decimalSeparator) {
+         hashCode = 0;
+         this.decimalSeparator = decimalSeparator;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -248,8 +244,6 @@
+         hashCode = 0;
+         this.perMill = perMill;
+         this.perMillText = Character.toString(perMill);
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -280,8 +274,6 @@
+         hashCode = 0;
+         this.percent = percent;
+         this.percentText = Character.toString(percent);
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -301,8 +293,6 @@
+     public void setDigit(char digit) {
+         hashCode = 0;
+         this.digit = digit;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -324,8 +314,6 @@
+     public void setPatternSeparator(char patternSeparator) {
+         hashCode = 0;
+         this.patternSeparator = patternSeparator;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -347,8 +335,6 @@
+     public void setInfinity(String infinity) {
+         hashCode = 0;
+         this.infinity = infinity;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -370,8 +356,6 @@
+     public void setNaN(String NaN) {
+         hashCode = 0;
+         this.NaN = NaN;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -396,8 +380,6 @@
+         hashCode = 0;
+         this.minusSign = minusSign;
+         this.minusSignText = Character.toString(minusSign);
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -425,8 +407,6 @@
+         initializeCurrency(locale);
+         hashCode = 0;
+         currencySymbol = currency;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -472,8 +452,6 @@
+             } catch (IllegalArgumentException e) {
+             }
+         }
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -510,8 +488,6 @@
+         this.currency = currency;
+         intlCurrencySymbol = currency.getCurrencyCode();
+         currencySymbol = currency.getSymbol(locale);
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+ 
+@@ -536,8 +512,6 @@
+     {
+         hashCode = 0;
+         monetarySeparator = sep;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -569,8 +543,6 @@
+         }
+         hashCode = 0;
+         exponentialSeparator = exp;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -598,8 +570,6 @@
+     {
+         hashCode = 0;
+         this.monetaryGroupingSeparator = monetaryGroupingSeparator;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     //------------------------------------------------------------
+@@ -620,8 +590,6 @@
+     void setExponentialSymbol(char exp)
+     {
+         exponential = exp;
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -657,8 +625,6 @@
+         hashCode = 0;
+         this.perMillText = perMillText;
+         this.perMill = findNonFormatChar(perMillText, '\u2030');
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -694,8 +660,6 @@
+         hashCode = 0;
+         this.percentText = percentText;
+         this.percent = findNonFormatChar(percentText, '%');
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     /**
+@@ -736,8 +700,6 @@
+         hashCode = 0;
+         this.minusSignText = minusSignText;
+         this.minusSign = findNonFormatChar(minusSignText, '-');
+-        // Android-added: reset cachedIcuDFS.
+-        cachedIcuDFS = null;
+     }
+ 
+     //------------------------------------------------------------
+@@ -819,101 +781,45 @@
+         return hashCode;
+     }
+ 
+-    /**
+-     * Initializes the symbols from the FormatData resource bundle.
+-     */
+-    private void initialize( Locale locale ) {
+-        this.locale = locale;
+-
+-        // BEGIN Android-changed: Removed use of DecimalFormatSymbolsProvider. Switched to ICU.
+-        /*
+-        // check for region override
+-        Locale override = locale.getUnicodeLocaleType("nu") == null ?
+-            CalendarDataUtility.findRegionOverride(locale) :
+-            locale;
+-
+-        // get resource bundle data
+-        LocaleProviderAdapter adapter = LocaleProviderAdapter.getAdapter(DecimalFormatSymbolsProvider.class, override);
+-        // Avoid potential recursions
+-        if (!(adapter instanceof ResourceBundleBasedAdapter)) {
+-            adapter = LocaleProviderAdapter.getResourceBundleBased();
+-        }
+-        Object[] data = adapter.getLocaleResources(override).getDecimalFormatSymbolsData();
+-        String[] numberElements = (String[]) data[0];
+-        */
+-        if (locale == null) {
+-            throw new NullPointerException("locale");
+-        }
+-        locale = LocaleData.mapInvalidAndNullLocales(locale);
+-        DecimalFormatData decimalFormatData = DecimalFormatData.getInstance(locale);
+-        String[] values = new String[13];
+-        values[0] = String.valueOf(decimalFormatData.getDecimalSeparator());
+-        values[1] = String.valueOf(decimalFormatData.getGroupingSeparator());
+-        values[2] = String.valueOf(decimalFormatData.getPatternSeparator());
+-        values[3] = decimalFormatData.getPercent();
+-        values[4] = String.valueOf(decimalFormatData.getZeroDigit());
+-        values[5] = "#";
+-        values[6] = decimalFormatData.getMinusSign();
+-        values[7] = decimalFormatData.getExponentSeparator();
+-        values[8] = decimalFormatData.getPerMill();
+-        values[9] = decimalFormatData.getInfinity();
+-        values[10] = decimalFormatData.getNaN();
+-        values[11] = decimalFormatData.getMonetaryDecimalSeparator();
+-        values[12] = decimalFormatData.getMonetaryGroupSeparator();
+-        String[] numberElements = values;
+-        // END Android-changed: Removed use of DecimalFormatSymbolsProvider. Switched to ICU.
+-
+-        decimalSeparator = numberElements[0].charAt(0);
+-        groupingSeparator = numberElements[1].charAt(0);
+-        patternSeparator = numberElements[2].charAt(0);
+-        // Android-changed: For app compat, use single char for  percent, per mill and minus sign.
+-        // TODO: Support 2-char percent, per mill and minus sign.
+-        // percentText = numberElements[3];
+-        // percent = findNonFormatChar(percentText, '%');
+-        percent = findNonFormatChar(numberElements[3], '%');
+-        percentText = Character.toString(percent);
+-        zeroDigit = numberElements[4].charAt(0); //different for Arabic,etc.
+-        digit = numberElements[5].charAt(0);
+-        // minusSignText = numberElements[6];
+-        // minusSign = findNonFormatChar(minusSignText, '-');
+-        minusSign = findNonFormatChar(numberElements[6], '-');
+-        minusSignText = Character.toString(minusSign);
+-        exponential = numberElements[7].charAt(0);
+-        exponentialSeparator = numberElements[7]; //string representation new since 1.6
+-        // perMillText = numberElements[8];
+-        // perMill = findNonFormatChar(perMillText, '\u2030');
+-        perMill = findNonFormatChar(numberElements[8], '\u2030');
+-        perMillText = Character.toString(perMill);
+-        infinity  = numberElements[9];
+-        NaN = numberElements[10];
+-
+-        // monetary decimal/grouping separators may be missing in resource bundles
+-        monetarySeparator = numberElements.length < 12 || numberElements[11].isEmpty() ?
+-            decimalSeparator : numberElements[11].charAt(0);
+-        monetaryGroupingSeparator = numberElements.length < 13 || numberElements[12].isEmpty() ?
+-            groupingSeparator : numberElements[12].charAt(0);
+-
+-        // Android-removed: Removed use of DecimalFormatSymbolsProvider. Switched to ICU.
+-        // Upstream tries to re-use the strings from the cache, but Android doesn't have
+-        // LocaleProviderAdapter to cache the strings.
+-        // maybe filled with previously cached values, or null.
+-        // intlCurrencySymbol = (String) data[1];
+-        // currencySymbol = (String) data[2];
+-    }
+-
+-    /**
+-     * Obtains non-format single character from String
+-     */
+-    private char findNonFormatChar(String src, char defChar) {
+-        // Android-changed: Use maybeStripMarkers for backward compatibility.
+-        // TODO: Consider using the OpenJDK implementation on Android U.
+-        /*
+-        return (char)src.chars()
+-            .filter(c -> Character.getType(c) != Character.FORMAT)
+-            .findFirst()
+-            .orElse(defChar);
+-        */
+-        return maybeStripMarkers(src, defChar);
++    static String[] numberPatterns(Locale locale) {
++        String tag = locale.toLanguageTag();
++        String[] keys = NumberFormatLocaleData.FORMATS_KEYS;
++        for (;;) {
++            int index = java.util.Arrays.binarySearch(keys, tag);
++            if (index >= 0) {
++                return NumberFormatLocaleData.FORMATS[NumberFormatLocaleData.FORMATS_INDEX[index]];
++            }
++            int separator = tag.lastIndexOf('-');
++            tag = separator >= 0 ? tag.substring(0, separator) : "und";
++        }
++    }
++
++    private void initialize(Locale locale) {
++        this.locale = Objects.requireNonNull(locale, "locale");
++
++        String[] data = numberPatterns(locale);
++        String separators = data[3];
++        decimalSeparator = separators.charAt(0);
++        groupingSeparator = separators.charAt(1);
++        monetarySeparator = separators.charAt(2);
++        monetaryGroupingSeparator = separators.charAt(3);
++        zeroDigit = separators.charAt(4);
++        minusSign = separators.charAt(5);
++        percent = separators.charAt(6);
++        perMill = separators.charAt(7);
++        digit = '#';
++        patternSeparator = ';';
++        exponentialSeparator = data[4];
++        exponential = exponentialSeparator.charAt(0);
++        infinity = data[5];
++        NaN = data[6];
++        minusSignText = String.valueOf(minusSign);
++        percentText = String.valueOf(percent);
++        perMillText = String.valueOf(perMill);
++    }
++
++    private static char findNonFormatChar(String text, char fallback) {
++        return maybeStripMarkers(text, fallback);
+     }
+ 
+     /**
+@@ -1008,95 +914,6 @@
+     }
+ 
+     // BEGIN Android-added: getIcuDecimalFormatSymbols() and fromIcuInstance().
+-    /**
+-     * Convert an instance of this class to the ICU version so that it can be used with ICU4J.
+-     * @hide
+-     */
+-    protected android.icu.text.DecimalFormatSymbols getIcuDecimalFormatSymbols() {
+-        if (cachedIcuDFS != null) {
+-            return cachedIcuDFS;
+-        }
+-
+-        initializeCurrency(this.locale);
+-        cachedIcuDFS = new android.icu.text.DecimalFormatSymbols(this.locale);
+-        // Do not localize plus sign. See "Special Pattern Characters" section in DecimalFormat.
+-        // http://b/67034519
+-        cachedIcuDFS.setPlusSign('+');
+-        cachedIcuDFS.setZeroDigit(zeroDigit);
+-        cachedIcuDFS.setDigit(digit);
+-        cachedIcuDFS.setDecimalSeparator(decimalSeparator);
+-        cachedIcuDFS.setGroupingSeparator(groupingSeparator);
+-        cachedIcuDFS.setPatternSeparator(patternSeparator);
+-        cachedIcuDFS.setPercentString(percentText);
+-        cachedIcuDFS.setPerMillString(perMillText);
+-        cachedIcuDFS.setMonetaryDecimalSeparator(monetarySeparator);
+-        cachedIcuDFS.setMinusSignString(minusSignText);
+-        cachedIcuDFS.setInfinity(infinity);
+-        cachedIcuDFS.setNaN(NaN);
+-        cachedIcuDFS.setExponentSeparator(exponentialSeparator);
+-        cachedIcuDFS.setMonetaryGroupingSeparator(monetaryGroupingSeparator);
+-        // j.t.DecimalFormatSymbols doesn't insert whitespace before/after currency by default.
+-        // Override ICU default value to retain historic Android behavior.
+-        // http://b/112127077
+-        cachedIcuDFS.setPatternForCurrencySpacing(
+-            android.icu.text.DecimalFormatSymbols.CURRENCY_SPC_INSERT,
+-            false /* beforeCurrency */, "");
+-        cachedIcuDFS.setPatternForCurrencySpacing(
+-            android.icu.text.DecimalFormatSymbols.CURRENCY_SPC_INSERT,
+-            true /* beforeCurrency */, "");
+-
+-        try {
+-            cachedIcuDFS.setCurrency(
+-                    android.icu.util.Currency.getInstance(getCurrency().getCurrencyCode()));
+-        } catch (NullPointerException e) {
+-            currency = Currency.getInstance("XXX");
+-        }
+-
+-        cachedIcuDFS.setCurrencySymbol(currencySymbol);
+-        cachedIcuDFS.setInternationalCurrencySymbol(intlCurrencySymbol);
+-
+-        return cachedIcuDFS;
+-    }
+-
+-    /**
+-     * Create an instance of DecimalFormatSymbols using the ICU equivalent of this class.
+-     * @hide
+-     */
+-    protected static DecimalFormatSymbols fromIcuInstance(
+-            android.icu.text.DecimalFormatSymbols dfs) {
+-        DecimalFormatSymbols result = new DecimalFormatSymbols(dfs.getLocale());
+-        result.setZeroDigit(dfs.getZeroDigit());
+-        result.setDigit(dfs.getDigit());
+-        result.setDecimalSeparator(dfs.getDecimalSeparator());
+-        result.setGroupingSeparator(dfs.getGroupingSeparator());
+-        result.setPatternSeparator(dfs.getPatternSeparator());
+-        // TODO: Remove findNonFormatChar filter to support 2-char percent, per mill and minus sign.
+-        result.setPercent(result.findNonFormatChar(dfs.getPercentString(), '%'));
+-        result.setPerMill(result.findNonFormatChar(dfs.getPerMillString(), '\u2030'));
+-        result.setMonetaryDecimalSeparator(dfs.getMonetaryDecimalSeparator());
+-        result.setMinusSign(result.findNonFormatChar(dfs.getMinusSignString(), '-'));
+-        result.setInfinity(dfs.getInfinity());
+-        result.setNaN(dfs.getNaN());
+-        result.setExponentSeparator(dfs.getExponentSeparator());
+-        result.setMonetaryGroupingSeparator(dfs.getMonetaryGroupingSeparator());
+-
+-        try {
+-            if (dfs.getCurrency() != null) {
+-                result.setCurrency(Currency.getInstance(dfs.getCurrency().getCurrencyCode()));
+-            } else {
+-                result.setCurrency(Currency.getInstance("XXX"));
+-            }
+-        } catch (IllegalArgumentException e) {
+-            result.setCurrency(Currency.getInstance("XXX"));
+-        }
+-
+-        result.setInternationalCurrencySymbol(dfs.getInternationalCurrencySymbol());
+-        result.setCurrencySymbol(dfs.getCurrencySymbol());
+-        return result;
+-    }
+-    // END Android-added: getIcuDecimalFormatSymbols() and fromIcuInstance().
+-
+-    // BEGIN Android-added: Android specific serialization code.
+     private static final ObjectStreamField[] serialPersistentFields = {
+             new ObjectStreamField("currencySymbol", String.class),
+             new ObjectStreamField("decimalSeparator", char.class),
+@@ -1503,12 +1320,9 @@
+      */
+     private int serialVersionOnStream = currentSerialVersion;
+ 
+-    // BEGIN Android-added: cache for cachedIcuDFS.
+     /**
+      * Lazily created cached instance of an ICU DecimalFormatSymbols that's equivalent to this one.
+      * This field is reset to null whenever any of the relevant fields of this class are modified
+      * and will be re-created by {@link #getIcuDecimalFormatSymbols()} as necessary.
+      */
+-    private transient android.icu.text.DecimalFormatSymbols cachedIcuDFS = null;
+-    // END Android-added: cache for cachedIcuDFS.
+ }

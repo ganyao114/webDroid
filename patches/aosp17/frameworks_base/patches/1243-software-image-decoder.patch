@@ -1,0 +1,726 @@
+--- a/frameworks/base/graphics/java/android/graphics/ImageDecoder.java
++++ b/frameworks/base/graphics/java/android/graphics/ImageDecoder.java
+@@ -16,8 +16,6 @@
+ 
+ package android.graphics;
+ 
+-import static android.system.OsConstants.SEEK_CUR;
+-import static android.system.OsConstants.SEEK_SET;
+ 
+ import static java.lang.annotation.RetentionPolicy.SOURCE;
+ 
+@@ -35,31 +33,21 @@
+ import android.content.res.AssetManager;
+ import android.content.res.AssetManager.AssetInputStream;
+ import android.content.res.Resources;
+-import android.graphics.drawable.AnimatedImageDrawable;
+ import android.graphics.drawable.BitmapDrawable;
+ import android.graphics.drawable.Drawable;
+ import android.graphics.drawable.NinePatchDrawable;
+-import android.media.MediaCodecInfo;
+-import android.media.MediaCodecList;
+-import android.media.MediaFormat;
+ import android.net.Uri;
+ import android.os.Build;
+ import android.os.Trace;
+ import android.ravenwood.annotation.RavenwoodIgnore;
+-import android.system.ErrnoException;
+-import android.system.Os;
+ import android.util.DisplayMetrics;
+ import android.util.Size;
+ import android.util.TypedValue;
+ 
+-import com.android.graphics.hwui.flags.Flags;
+-
+-import dalvik.system.CloseGuard;
+-
+-import libcore.io.IoUtils;
++
++
+ 
+ import java.io.File;
+-import java.io.FileDescriptor;
+ import java.io.FileInputStream;
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
+@@ -69,7 +57,6 @@
+ import java.util.Locale;
+ import java.util.Objects;
+ import java.util.concurrent.Callable;
+-import java.util.concurrent.atomic.AtomicBoolean;
+ 
+ /**
+  *  <p>A class for converting encoded images (like {@code PNG}, {@code JPEG},
+@@ -230,7 +217,7 @@
+ 
+         @Override
+         public ImageDecoder createImageDecoder(boolean preferAnimation) throws IOException {
+-            return nCreate(mData, mOffset, mLength, preferAnimation, this);
++            return createFromBytes(mData, mOffset, mLength, this);
+         }
+ 
+         @Override
+@@ -253,10 +240,12 @@
+             if (!mBuffer.isDirect() && mBuffer.hasArray()) {
+                 int offset = mBuffer.arrayOffset() + mBuffer.position();
+                 int length = mBuffer.limit() - mBuffer.position();
+-                return nCreate(mBuffer.array(), offset, length, preferAnimation, this);
++                return createFromBytes(mBuffer.array(), offset, length, this);
+             }
+             ByteBuffer buffer = mBuffer.slice();
+-            return nCreate(buffer, buffer.position(), buffer.limit(), preferAnimation, this);
++            byte[] bytes = new byte[buffer.remaining()];
++            buffer.get(bytes);
++            return createFromBytes(bytes, 0, bytes.length, this);
+         }
+ 
+         @Override
+@@ -322,76 +311,42 @@
+     @NonNull
+     private static ImageDecoder createFromFile(@NonNull File file,
+             boolean preferAnimation, @NonNull Source source) throws IOException {
+-        FileInputStream stream = new FileInputStream(file);
+-        FileDescriptor fd = stream.getFD();
++        return createFromStream(new FileInputStream(file), true, preferAnimation, source);
++    }
++
++    @NonNull
++    private static ImageDecoder createFromStream(@NonNull InputStream stream,
++            boolean closeInputStream, boolean preferAnimation, Source source) throws IOException {
+         try {
+-            Os.lseek(fd, 0, SEEK_CUR);
+-        } catch (ErrnoException e) {
+-            return createFromStream(stream, true, preferAnimation, source);
+-        }
+-
+-        ImageDecoder decoder = null;
+-        try {
+-            decoder = nCreate(fd, AssetFileDescriptor.UNKNOWN_LENGTH, preferAnimation, source);
++            BitmapFactory.Options options = new BitmapFactory.Options();
++            options.inMutable = true;
++            Rect padding = new Rect();
++            Bitmap bitmap = BitmapFactory.decodeStream(stream, padding, options);
++            return fromBitmap(bitmap, options, padding, source);
+         } finally {
+-            if (decoder == null) {
+-                IoUtils.closeQuietly(stream);
+-            } else {
+-                decoder.mInputStream = stream;
+-                decoder.mOwnsInputStream = true;
+-            }
+-        }
+-        return decoder;
+-    }
+-
+-    @NonNull
+-    private static ImageDecoder createFromStream(@NonNull InputStream is,
+-            boolean closeInputStream, boolean preferAnimation, Source source) throws IOException {
+-        // Arbitrary size matches BitmapFactory.
+-        byte[] storage = new byte[16 * 1024];
+-        ImageDecoder decoder = null;
+-        try {
+-            decoder = nCreate(is, storage, preferAnimation, source);
+-        } finally {
+-            if (decoder == null) {
+-                if (closeInputStream) {
+-                    IoUtils.closeQuietly(is);
+-                }
+-            } else {
+-                decoder.mInputStream = is;
+-                decoder.mOwnsInputStream = closeInputStream;
+-                decoder.mTempStorage = storage;
+-            }
+-        }
+-
+-        return decoder;
++            if (closeInputStream) stream.close();
++        }
+     }
+ 
+     @NonNull
+     private static ImageDecoder createFromAssetFileDescriptor(@NonNull AssetFileDescriptor assetFd,
+             boolean preferAnimation, Source source) throws IOException {
+-        if (assetFd == null) {
+-            throw new FileNotFoundException();
+-        }
+-        final FileDescriptor fd = assetFd.getFileDescriptor();
+-        final long offset = assetFd.getStartOffset();
+-
+-        ImageDecoder decoder = null;
+-        try {
+-            try {
+-                Os.lseek(fd, offset, SEEK_SET);
+-                decoder = nCreate(fd, assetFd.getDeclaredLength(), preferAnimation, source);
+-            } catch (ErrnoException e) {
+-                decoder = createFromStream(new FileInputStream(fd), true, preferAnimation, source);
+-            }
+-        } finally {
+-            if (decoder == null) {
+-                IoUtils.closeQuietly(assetFd);
+-            } else {
+-                decoder.mAssetFd = assetFd;
+-            }
+-        }
+-        return decoder;
++        if (assetFd == null) throw new FileNotFoundException();
++        try (AssetFileDescriptor fd = assetFd) {
++            return createFromStream(fd.createInputStream(), true, preferAnimation, source);
++        }
++    }
++
++    private static ImageDecoder createFromBytes(byte[] bytes, int offset, int length, Source source)
++            throws IOException {
++        return createFromStream(new java.io.ByteArrayInputStream(bytes, offset, length),
++                true, false, source);
++    }
++
++    private static ImageDecoder fromBitmap(Bitmap bitmap, BitmapFactory.Options options,
++            Rect padding, Source source) throws DecodeException {
++        if (bitmap == null) throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, null, source);
++        return new ImageDecoder(bitmap, options.outMimeType, padding);
+     }
+ 
+     /**
+@@ -478,7 +433,7 @@
+                 }
+                 AssetInputStream ais = mAssetInputStream;
+                 mAssetInputStream = null;
+-                return createFromAsset(ais, preferAnimation, this);
++                return createFromStream(ais, true, preferAnimation, this);
+             }
+         }
+ 
+@@ -525,7 +480,7 @@
+                 }
+             }
+ 
+-            return createFromAsset((AssetInputStream) is, preferAnimation, this);
++            return createFromStream(is, true, preferAnimation, this);
+         }
+ 
+         @Override
+@@ -540,26 +495,6 @@
+         }
+     }
+ 
+-    /**
+-     *  ImageDecoder will own the AssetInputStream.
+-     */
+-    private static ImageDecoder createFromAsset(AssetInputStream ais,
+-            boolean preferAnimation, Source source) throws IOException {
+-        ImageDecoder decoder = null;
+-        try {
+-            long asset = ais.getNativeAsset();
+-            decoder = nCreate(asset, preferAnimation, source);
+-        } finally {
+-            if (decoder == null) {
+-                IoUtils.closeQuietly(ais);
+-            } else {
+-                decoder.mInputStream = ais;
+-                decoder.mOwnsInputStream = true;
+-            }
+-        }
+-        return decoder;
+-    }
+-
+     private static class AssetSource extends Source {
+         AssetSource(@NonNull AssetManager assets, @NonNull String fileName) {
+             mAssets = assets;
+@@ -572,7 +507,7 @@
+         @Override
+         public ImageDecoder createImageDecoder(boolean preferAnimation) throws IOException {
+             InputStream is = mAssets.open(mFileName);
+-            return createFromAsset((AssetInputStream) is, preferAnimation, this);
++            return createFromStream(is, true, preferAnimation, this);
+         }
+ 
+         @Override
+@@ -740,7 +675,6 @@
+          * doing this for editing or similar may want to consider warning the user that
+          * data was lost.
+          */
+-        @FlaggedApi(Flags.FLAG_IMAGE_DECODER_GAINMAP_FAIL)
+         public static final int GAINMAP_EXTRACTION_FAILED = 4;
+ 
+         /** @hide **/
+@@ -841,7 +775,6 @@
+     };
+ 
+     // Fields
+-    private long          mNativePtr;
+     private final int     mWidth;
+     private final int     mHeight;
+     private final boolean mAnimated;
+@@ -863,46 +796,20 @@
+     private PostProcessor          mPostProcessor;
+     private OnPartialImageListener mOnPartialImageListener;
+ 
+-    // Objects for interacting with the input.
+-    private InputStream         mInputStream;
+-    private boolean             mOwnsInputStream;
+-    private byte[]              mTempStorage;
+-    private AssetFileDescriptor mAssetFd;
+-    private final AtomicBoolean mClosed = new AtomicBoolean();
+-    private final CloseGuard    mCloseGuard = CloseGuard.get();
+-
+-    /**
+-     * Private constructor called by JNI. {@link #close} must be
+-     * called after decoding to delete native resources.
+-     */
+-    @SuppressWarnings("unused")
+-    private ImageDecoder(long nativePtr, int width, int height,
+-            boolean animated, boolean isNinePatch) {
+-        mNativePtr = nativePtr;
+-        mWidth = width;
+-        mHeight = height;
+-        mDesiredWidth = width;
+-        mDesiredHeight = height;
+-        mAnimated = animated;
+-        mIsNinePatch = isNinePatch;
+-        mCloseGuard.open("close");
+-    }
+-
+-    @Override
+-    protected void finalize() throws Throwable {
+-        try {
+-            if (mCloseGuard != null) {
+-                mCloseGuard.warnIfOpen();
+-            }
+-
+-            // Avoid closing these in finalizer.
+-            mInputStream = null;
+-            mAssetFd = null;
+-
+-            close();
+-        } finally {
+-            super.finalize();
+-        }
++    private Bitmap mBitmap;
++    private final String mMimeType;
++    private final Rect mPadding;
++
++    private ImageDecoder(Bitmap bitmap, String mimeType, Rect padding) {
++        mBitmap = bitmap;
++        mWidth = bitmap.getWidth();
++        mHeight = bitmap.getHeight();
++        mDesiredWidth = mWidth;
++        mDesiredHeight = mHeight;
++        mAnimated = false;
++        mIsNinePatch = bitmap.getNinePatchChunk() != null;
++        mMimeType = mimeType;
++        mPadding = padding;
+     }
+ 
+     /**
+@@ -913,33 +820,10 @@
+      */
+     public static boolean isMimeTypeSupported(@NonNull String mimeType) {
+         Objects.requireNonNull(mimeType);
+-        switch (mimeType.toLowerCase(Locale.US)) {
+-            case "image/png":
+-            case "image/jpeg":
+-            case "image/webp":
+-            case "image/gif":
+-            case "image/bmp":
+-            case "image/x-ico":
+-            case "image/vnd.wap.wbmp":
+-            case "image/x-sony-arw":
+-            case "image/x-canon-cr2":
+-            case "image/x-adobe-dng":
+-            case "image/x-nikon-nef":
+-            case "image/x-nikon-nrw":
+-            case "image/x-olympus-orf":
+-            case "image/x-fuji-raf":
+-            case "image/x-panasonic-rw2":
+-            case "image/x-pentax-pef":
+-            case "image/x-samsung-srw":
+-                return true;
+-            case "image/heif":
+-            case "image/heic":
+-                return isHevcDecoderSupported();
+-            case "image/avif":
+-                return isP010SupportedForAV1();
+-            default:
+-                return false;
+-        }
++        return switch (mimeType.toLowerCase(Locale.US)) {
++            case "image/png", "image/jpeg", "image/webp" -> true;
++            default -> false;
++        };
+     }
+ 
+     /**
+@@ -1165,11 +1049,11 @@
+             throw new IllegalArgumentException("sampleSize must be positive! "
+                     + "provided " + sampleSize);
+         }
+-        if (mNativePtr == 0) {
++        if (mBitmap == null) {
+             throw new IllegalStateException("ImageDecoder is closed!");
+         }
+ 
+-        return nGetSampledSize(mNativePtr, sampleSize);
++        return new Size(Math.max(1, mWidth / sampleSize), Math.max(1, mHeight / sampleSize));
+     }
+ 
+     // Modifiers
+@@ -1349,7 +1233,6 @@
+      * <p>The limit is applied per each image decode. The default limit is 0.5GiB. 0 indicates no
+      * limit.</p>
+      */
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_ALLOCATION_LIMIT)
+     public void setAllocationLimit(long limit) {
+         if (limit < 0) {
+             throw new IllegalArgumentException("allocation limit cannot be negative: " + limit);
+@@ -1360,7 +1243,6 @@
+     /**
+      *  Get the maximum memory limit in bytes for image decoding.
+      */
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_ALLOCATION_LIMIT)
+     public long getAllocationLimit() {
+         return mAllocationLimit;
+     }
+@@ -1644,25 +1526,11 @@
+      */
+     @Override
+     public void close() {
+-        mCloseGuard.close();
+-        if (!mClosed.compareAndSet(false, true)) {
+-            return;
+-        }
+-        nClose(mNativePtr);
+-        mNativePtr = 0;
+-
+-        if (mOwnsInputStream) {
+-            IoUtils.closeQuietly(mInputStream);
+-        }
+-        IoUtils.closeQuietly(mAssetFd);
+-
+-        mInputStream = null;
+-        mAssetFd = null;
+-        mTempStorage = null;
++        mBitmap = null;
+     }
+ 
+     private void checkState(boolean animated) {
+-        if (mNativePtr == 0) {
++        if (mBitmap == null) {
+             throw new IllegalStateException("Cannot use closed ImageDecoder!");
+         }
+ 
+@@ -1697,30 +1565,39 @@
+         }
+     }
+ 
+-    private boolean checkForExtended() {
+-        if (mDesiredColorSpace == null) {
+-            return false;
+-        }
+-        return mDesiredColorSpace == ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
+-                || mDesiredColorSpace == ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB);
+-    }
+-
+-    private long getColorSpacePtr() {
+-        if (mDesiredColorSpace == null) {
+-            return 0;
+-        }
+-        return mDesiredColorSpace.getNativeInstance();
+-    }
+-
+     @WorkerThread
+     @NonNull
+     private Bitmap decodeBitmapInternal() throws IOException {
+         checkState(false);
+-        return nDecodeBitmap(mNativePtr, this, mPostProcessor != null,
+-                mDesiredWidth, mDesiredHeight, mCropRect,
+-                mMutable, mAllocator, mUnpremultipliedRequired,
+-                mConserveMemory, mDecodeAsAlphaMask, getColorSpacePtr(),
+-                checkForExtended(), mAllocationLimit);
++        if (mAllocator == ALLOCATOR_HARDWARE || mUnpremultipliedRequired || mDecodeAsAlphaMask) {
++            throw new IOException("Unsupported software image allocation");
++        }
++        if (mDesiredColorSpace != null && !mDesiredColorSpace.equals(getColorSpace())) {
++            throw new IOException("Unsupported target image color space");
++        }
++        if ((long) mDesiredWidth * mDesiredHeight > mAllocationLimit / 4) {
++            throw new IOException("Image exceeds the allocation limit");
++        }
++        Bitmap bitmap = mBitmap;
++        if (requestedResize()) {
++            bitmap = Bitmap.createScaledBitmap(bitmap, mDesiredWidth, mDesiredHeight, true);
++        }
++        if (mCropRect != null) {
++            bitmap = Bitmap.createBitmap(bitmap, mCropRect.left, mCropRect.top,
++                    mCropRect.width(), mCropRect.height());
++        }
++        if (mPostProcessor != null) {
++            if (!bitmap.isMutable()) bitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true);
++            int format = mPostProcessor.onPostProcess(new Canvas(bitmap));
++            switch (format) {
++                case PixelFormat.OPAQUE -> bitmap.setHasAlpha(false);
++                case PixelFormat.TRANSLUCENT -> bitmap.setHasAlpha(true);
++                case PixelFormat.UNKNOWN -> { }
++                default -> throw new IllegalArgumentException("Unsupported post-processing pixel format");
++            }
++        }
++        if (bitmap.isMutable() != mMutable) bitmap = bitmap.copy(bitmap.getConfig(), mMutable);
++        return bitmap;
+     }
+ 
+     private static OnHeaderDecodedListener sDefaultProcessListener = null;
+@@ -1743,7 +1620,6 @@
+      * {@link #setDefaultProcessListener(OnHeaderDecodedListener)} to be skipped on that thread.
+      * The listener passed to {@link #decodeDrawable} will always run.
+      */
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_DEFAULT_LISTENER)
+     public static void setDefaultThreadListener(@Nullable OnHeaderDecodedListener listener) {
+         sDefaultThreadListener.set(listener);
+     }
+@@ -1752,7 +1628,6 @@
+      * Return the thread-level default {@link OnHeaderDecodedListener}.
+      */
+     @Nullable
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_DEFAULT_LISTENER)
+     public static OnHeaderDecodedListener getDefaultThreadListener() {
+         return sDefaultThreadListener.get();
+     }
+@@ -1771,7 +1646,6 @@
+      * default to be skipped on that thread. The listener passed to {@link #decodeDrawable} will
+      * always run.
+      */
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_DEFAULT_LISTENER)
+     public static void setDefaultProcessListener(@Nullable OnHeaderDecodedListener listener) {
+         synchronized (sListenerLock) {
+             sDefaultProcessListener = listener;
+@@ -1782,7 +1656,6 @@
+      * Return the process-level default {@link OnHeaderDecodedListener}.
+      */
+     @Nullable
+-    @FlaggedApi(Flags.FLAG_IMAGE_DECODER_DEFAULT_LISTENER)
+     public static OnHeaderDecodedListener getDefaultProcessListener() {
+         synchronized (sListenerLock) {
+             return sDefaultProcessListener;
+@@ -1795,7 +1668,7 @@
+         OnHeaderDecodedListener threadListener = null;
+         OnHeaderDecodedListener processListener = null;
+ 
+-        if (Flags.imageDecoderDefaultListener()) {
++        {
+             threadListener = getDefaultThreadListener();
+             processListener = getDefaultProcessListener();
+         }
+@@ -1895,23 +1768,6 @@
+                 // this call potentially manipulates the decoder so it must be performed prior to
+                 // decoding the bitmap and after decode set the density on the resulting bitmap
+                 final int srcDensity = decoder.computeDensity(src);
+-                if (decoder.mAnimated) {
+-                    // AnimatedImageDrawable calls postProcessAndRelease only if
+-                    // mPostProcessor exists.
+-                    ImageDecoder postProcessPtr = decoder.mPostProcessor == null ? null : decoder;
+-                    decoder.checkState(true);
+-                    Drawable d = new AnimatedImageDrawable(decoder.mNativePtr,
+-                            postProcessPtr, decoder.mDesiredWidth,
+-                            decoder.mDesiredHeight, decoder.getColorSpacePtr(),
+-                            decoder.checkForExtended(), srcDensity,
+-                            src.computeDstDensity(), decoder.mCropRect,
+-                            decoder.mInputStream, decoder.mAssetFd);
+-                    // d has taken ownership of these objects.
+-                    decoder.mInputStream = null;
+-                    decoder.mAssetFd = null;
+-                    return d;
+-                }
+-
+                 Bitmap bm = decoder.decodeBitmapInternal();
+                 bm.setDensity(srcDensity);
+ 
+@@ -1924,7 +1780,7 @@
+                     if (padding == null) {
+                         padding = new Rect();
+                     }
+-                    nGetPadding(decoder.mNativePtr, padding);
++                    padding.set(decoder.mPadding);
+                     return new NinePatchDrawable(res, bm, np, padding,
+                             opticalInsets, null);
+                 }
+@@ -1998,7 +1854,7 @@
+                 if (padding != null) {
+                     byte[] np = bm.getNinePatchChunk();
+                     if (np != null && NinePatch.isNinePatchChunk(np)) {
+-                        nGetPadding(decoder.mNativePtr, padding);
++                        padding.set(decoder.mPadding);
+                     }
+                 }
+                 return bm;
+@@ -2084,12 +1940,12 @@
+ 
+     @NonNull
+     private String getMimeType() {
+-        return nGetMimeType(mNativePtr);
++        return mMimeType;
+     }
+ 
+     @Nullable
+     private ColorSpace getColorSpace() {
+-        return nGetColorSpace(mNativePtr);
++        return mBitmap.getColorSpace();
+     }
+ 
+     /**
+@@ -2108,125 +1964,6 @@
+     @NonNull
+     public static Bitmap decodeBitmap(@NonNull Source src) throws IOException {
+         return decodeBitmapImpl(src, null);
+-    }
+-
+-    private static boolean sIsHevcDecoderSupported = false;
+-    private static boolean sIsHevcDecoderSupportedInitialized = false;
+-    private static final Object sIsHevcDecoderSupportedLock = new Object();
+-
+-    /*
+-     * Check if HEVC decoder is supported by the device.
+-     */
+-    @SuppressWarnings("AndroidFrameworkCompatChange")
+-    @RavenwoodIgnore(blockedBy = MediaCodecList.class)
+-    private static boolean isHevcDecoderSupported() {
+-        synchronized (sIsHevcDecoderSupportedLock) {
+-            if (sIsHevcDecoderSupportedInitialized) {
+-                return sIsHevcDecoderSupported;
+-            }
+-            MediaFormat format = new MediaFormat();
+-            format.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC);
+-            MediaCodecList mcl = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+-            sIsHevcDecoderSupported = mcl.findDecoderForFormat(format) != null;
+-            sIsHevcDecoderSupportedInitialized = true;
+-            return sIsHevcDecoderSupported;
+-        }
+-    }
+-
+-    private static boolean sIsP010SupportedForAV1 = false;
+-    private static boolean sIsP010SupportedForHEVC = false;
+-    private static boolean sIsP010SupportedFlagsInitialized = false;
+-    private static final Object sIsP010SupportedLock = new Object();
+-
+-    /**
+-     * Checks if the device supports decoding 10-bit AV1.
+-     */
+-    @SuppressWarnings("AndroidFrameworkCompatChange")  // This is not an app-visible API.
+-    @RavenwoodIgnore(blockedBy = MediaCodecList.class)
+-    private static boolean isP010SupportedForAV1() {
+-        synchronized (sIsP010SupportedLock) {
+-            if (sIsP010SupportedFlagsInitialized) {
+-                return sIsP010SupportedForAV1;
+-            }
+-            checkP010SupportforAV1HEVC();
+-            return sIsP010SupportedForAV1;
+-        }
+-    }
+-
+-    /**
+-     * Checks if the device supports decoding 10-bit HEVC.
+-     * This method is called by JNI.
+-     */
+-    @SuppressWarnings("unused")
+-    @RavenwoodIgnore(blockedBy = MediaCodecList.class)
+-    private static boolean isP010SupportedForHEVC() {
+-        synchronized (sIsP010SupportedLock) {
+-            if (sIsP010SupportedFlagsInitialized) {
+-                return sIsP010SupportedForHEVC;
+-            }
+-            checkP010SupportforAV1HEVC();
+-            return sIsP010SupportedForHEVC;
+-        }
+-    }
+-
+-    /**
+-     * Checks if the device supports decoding 10-bit for the given mime type.
+-     */
+-    private static void checkP010SupportforAV1HEVC() {
+-        MediaCodecList codecList = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+-        for (MediaCodecInfo mediaCodecInfo : codecList.getCodecInfos()) {
+-            if (mediaCodecInfo.isEncoder()) {
+-                continue;
+-            }
+-            for (String mediaType : mediaCodecInfo.getSupportedTypes()) {
+-                if (mediaType.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_AV1)
+-                        || mediaType.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+-                    MediaCodecInfo.CodecCapabilities codecCapabilities =
+-                        mediaCodecInfo.getCapabilitiesForType(mediaType);
+-                    for (int i = 0; i < codecCapabilities.colorFormats.length; ++i) {
+-                        if (codecCapabilities.colorFormats[i]
+-                            == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010) {
+-                            if (mediaType.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_AV1)) {
+-                                sIsP010SupportedForAV1 = true;
+-                            } else {
+-                                sIsP010SupportedForHEVC = true;
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-        sIsP010SupportedFlagsInitialized = true;
+-    }
+-
+-    /**
+-     * Private method called by JNI.
+-     */
+-    @SuppressWarnings("unused")
+-    private int postProcessAndRelease(@NonNull Canvas canvas) {
+-        try {
+-            return mPostProcessor.onPostProcess(canvas);
+-        } finally {
+-            canvas.release();
+-        }
+-    }
+-
+-    /**
+-     * Private method called by JNI.
+-     */
+-    @SuppressWarnings("unused")
+-    private void onPartialImage(@DecodeException.Error int error, @Nullable Throwable cause)
+-            throws DecodeException {
+-        if (error == DecodeException.GAINMAP_EXTRACTION_FAILED) {
+-            if (!Flags.imageDecoderGainmapFail() || Compatibility.getTargetSdkVersion() <= 37) {
+-                return;
+-            }
+-        }
+-        DecodeException exception = new DecodeException(error, cause, mSource);
+-        if (mOnPartialImageListener == null
+-                || !mOnPartialImageListener.onPartialImage(exception)) {
+-            throw exception;
+-        }
+     }
+ 
+     /**
+@@ -2289,31 +2026,4 @@
+         }
+     }
+ 
+-    private static native ImageDecoder nCreate(long asset,
+-            boolean preferAnimation, Source src) throws IOException;
+-    private static native ImageDecoder nCreate(ByteBuffer buffer, int position, int limit,
+-            boolean preferAnimation, Source src) throws IOException;
+-    private static native ImageDecoder nCreate(byte[] data, int offset, int length,
+-            boolean preferAnimation, Source src) throws IOException;
+-    private static native ImageDecoder nCreate(InputStream is, byte[] storage,
+-            boolean preferAnimation, Source src) throws IOException;
+-    // The fd must be seekable.
+-    private static native ImageDecoder nCreate(FileDescriptor fd, long length,
+-            boolean preferAnimation, Source src) throws IOException;
+-    @NonNull
+-    private static native Bitmap nDecodeBitmap(long nativePtr,
+-            @NonNull ImageDecoder decoder,
+-            boolean doPostProcess,
+-            int width, int height,
+-            @Nullable Rect cropRect, boolean mutable,
+-            int allocator, boolean unpremulRequired,
+-            boolean conserveMemory, boolean decodeAsAlphaMask,
+-            long desiredColorSpace, boolean extended, long allocationLimit)
+-        throws IOException;
+-    private static native Size nGetSampledSize(long nativePtr,
+-                                               int sampleSize);
+-    private static native void nGetPadding(long nativePtr, @NonNull Rect outRect);
+-    private static native void nClose(long nativePtr);
+-    private static native String nGetMimeType(long nativePtr);
+-    private static native ColorSpace nGetColorSpace(long nativePtr);
+ }

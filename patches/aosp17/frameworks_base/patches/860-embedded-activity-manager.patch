@@ -1387,7 +1387,7 @@
 -        } catch (RemoteException e) {
 -            throw e.rethrowFromSystemServer();
 -        }
-+        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return Collections.emptyList(); // The embedded process has no exit history.
      }
  
 @@ -4843,9 +4080,5 @@

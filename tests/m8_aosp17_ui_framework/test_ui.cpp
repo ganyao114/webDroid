@@ -80,8 +80,18 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name == "Landroid/net/LocalSocketImpl;";
             const bool ui_bridge = name == "Landroid/content/pm/PackageManager;" ||
                 name == "Landroid/media/AudioTrack;" || name == "Landroid/app/Activity;";
+            const bool local_apis = name.starts_with("Landroid/media/AudioRecord") ||
+                name.starts_with("Landroid/media/ImageReader") ||
+                name.starts_with("Landroid/media/MediaExtractor") ||
+                name.starts_with("Landroid/media/MediaMetadataRetriever") ||
+                name.starts_with("Landroid/media/MediaPlayer") ||
+                name.starts_with("Landroid/media/ExifInterface") ||
+                name.starts_with("Landroid/view/SurfaceControl") ||
+                name.starts_with("Landroid/widget/Magnifier") ||
+                name == "Landroid/media/ThumbnailUtils;" || name == "Landroid/view/FrameMetrics;" ||
+                name == "Ljava/util/zip/Adler32;" || name == "Ljava/text/DecimalFormat;";
             const bool apache = name.starts_with("Lorg/apache/");
-            if (!art_boot && !ui_bridge && !apache && !name.starts_with("Landroid/graphics/") &&
+            if (!art_boot && !ui_bridge && !local_apis && !apache && !name.starts_with("Landroid/graphics/") &&
                 !name.starts_with("Lcom/android/internal/util/") &&
                 name != "Landroid/text/AndroidCharacter;" && name != "Landroid/text/Hyphenator;" &&
                 name != "Landroid/view/MotionEvent;" && name != "Landroid/view/KeyEvent;")
@@ -783,7 +793,6 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadBool(vm, "verifyFrameworkGrid"),
             "Framework widgets resolve for DEX, inflation, and reflection, and absent optional classes can be caught");
     Require(ReadBool(vm, "verifyFrameworkWidgets"), "Inflate the platform widgets identified in compiled APK layouts");
-    Require(ReadBool(vm, "verifyUpstreamPackages"), "Run APIs from the expanded upstream framework packages");
     Require(ReadBool(vm, "packagesVerified") && user_forwarded && queried == 2 && applications >= 1,
             "PackageManager and LauncherApps query the host and load icon resources");
     vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", "verify", "()V");
@@ -805,6 +814,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(samples[0] == .25f && samples[1] == .5f && samples[958] == .25f && samples[959] == .5f &&
             samples[960] == .75f && samples[961] == -.25f && samples[962] == .5f && samples[963] == -.5f,
             "AudioTrack preserves byte/short/direct writes, channel gain and float PCM");
+    Require(ReadBool(vm, "verifyUpstreamPackages"), "Run APIs from the expanded upstream framework packages");
 
     wa_font_metric_t& font =
         wa_sf_font_metrics(sf.get())[WA_FONT_ROBOTO * WA_FONT_WEIGHT_COUNT + 6];

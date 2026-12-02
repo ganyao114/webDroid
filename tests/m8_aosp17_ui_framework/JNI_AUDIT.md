@@ -6,6 +6,11 @@ on its framework superclass from a different shard. The audit covers
 `android.graphics` and its subpackages, `AndroidCharacter`, `Hyphenator`,
 `MotionEvent`, `KeyEvent`, and `com.android.internal.util`.
 
+The audit also checks the local media and compositor APIs, decimal formatting,
+and Adler-32. These Java implementations reuse the registered bitmap, audio,
+and ZIP backends. Capture and platform buffer queues are unavailable and report
+their existing API error states. They introduce no JNI exceptions to the audit.
+
 The expanded graphics sources retain their AOSP native declarations for hardware
 recording canvases, meshes, and additional image decoders, filters, and effects.
 [`unavailable_graphics_natives.inc`](unavailable_graphics_natives.inc) lists the

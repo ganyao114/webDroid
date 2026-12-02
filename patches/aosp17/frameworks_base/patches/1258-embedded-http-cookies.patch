@@ -1,0 +1,31 @@
+--- a/libcore/ojluni/src/main/java/java/net/CookieManager.java
++++ b/libcore/ojluni/src/main/java/java/net/CookieManager.java
+@@ -31,7 +31,6 @@
+ import java.util.Collections;
+ import java.util.Comparator;
+ import java.io.IOException;
+-import sun.util.logging.PlatformLogger;
+ 
+ /**
+  * CookieManager provides a concrete implementation of {@link CookieHandler},
+@@ -273,7 +272,6 @@
+         if (cookieJar == null)
+             return;
+ 
+-    PlatformLogger logger = PlatformLogger.getLogger("java.net.CookieManager");
+         for (String headerKey : responseHeaders.keySet()) {
+             // RFC 2965 3.2.2, key must be 'Set-Cookie2'
+             // we also accept 'Set-Cookie' here for backward compatibility
+@@ -292,11 +290,7 @@
+                     try {
+                         cookies = HttpCookie.parse(headerValue);
+                     } catch (IllegalArgumentException e) {
+-                        // Bogus header, make an empty list and log the error
+-                        cookies = java.util.Collections.emptyList();
+-                        if (logger.isLoggable(PlatformLogger.Level.SEVERE)) {
+-                            logger.severe("Invalid cookie for " + uri + ": " + headerValue);
+-                        }
++                        continue; // Ignore malformed Set-Cookie fields.
+                     }
+                     for (HttpCookie cookie : cookies) {
+                         if (cookie.getPath() == null) {

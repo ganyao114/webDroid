@@ -1495,17 +1495,52 @@ public final class SmokeActivity extends Activity {
             db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)");
             db.execSQL("INSERT INTO items VALUES (1, 'first')");
             db.execSQL("INSERT INTO items VALUES (2, 'second')");
+            db.execSQL("INSERT OR REPLACE INTO items (title, id) VALUES('second, ''updated''', 2)");
+            db.execSQL("INSERT OR IGNORE INTO items (id, title) VALUES(2, 'ignored')");
             String sql = "SELECT title FROM items WHERE id = ?";
             try (Cursor cursor = db.rawQuery(sql, null)) {
                 if (!cursor.moveToFirst() || !"first".equals(cursor.getString(0))) return 0;
             }
             try (Cursor result = db.rawQueryWithFactory(override, sql, null, "items")) {
                 if (!(result instanceof SQLiteCursor cursor) || cursor.getDatabase() != db
-                        || cursor.getPosition() != -1 || !cursor.moveToFirst()
-                        || !"second".equals(cursor.getString(0))) return 0;
+                        || cursor.getPosition() != -1 || cursor.getCount() != 1 || !cursor.moveToFirst()
+                        || !"second, 'updated'".equals(cursor.getString(0))) return 0;
                 cursor.setSelectionArguments(new String[] { "1" });
                 if (!cursor.requery() || !cursor.moveToFirst()
                         || !"first".equals(cursor.getString(0))) return 0;
+            }
+            db.execSQL("PRAGMA foreign_keys = ON");
+            db.execSQL("PRAGMA temp_store = MEMORY");
+            db.execSQL("PRAGMA recursive_triggers = 'ON'");
+            db.execSQL("CREATE TEMP TABLE `Local_Items` (`Id` INTEGER PRIMARY KEY, `Title` TEXT)");
+            db.execSQL("INSERT INTO local_items (`TITLE`, id) VALUES ('retained', 1)");
+            db.beginTransaction();
+            try {
+                db.execSQL("INSERT OR REPLACE INTO local_items VALUES (1, 'temporary')");
+            } finally {
+                db.endTransaction();
+            }
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT `Local_Items`.`title` AS `label` FROM local_items WHERE `ID` = ?", null)) {
+                if (cursor.getColumnIndex("label") != 0 || cursor.getCount() != 1
+                        || !cursor.moveToFirst() || !"retained".equals(cursor.getString(0))) return 0;
+            }
+            try (var update = db.compileStatement("UPDATE Local_Items SET Title = ? WHERE Id = ?")) {
+                update.bindString(1, "changed, 'bound'");
+                update.bindLong(2, 1);
+                if (update.executeUpdateDelete() != 1) return 0;
+            }
+            try (var insert = db.compileStatement("INSERT OR IGNORE INTO local_items VALUES (?, ?)")) {
+                insert.bindLong(1, 1);
+                insert.bindString(2, "duplicate");
+                if (insert.executeInsert() != -1) return 0;
+            }
+            try (Cursor cursor = db.rawQuery("SELECT Title FROM local_items WHERE Id = ?", null)) {
+                if (!cursor.moveToFirst() || !"changed, 'bound'".equals(cursor.getString(0))) return 0;
+            }
+            try (var delete = db.compileStatement("DELETE FROM local_items WHERE Id = ?")) {
+                delete.bindLong(1, 1);
+                if (delete.executeUpdateDelete() != 1 || delete.executeUpdateDelete() != 0) return 0;
             }
             db.execSQL("DELETE FROM items");
             try (Cursor cursor = db.rawQuery("SELECT title FROM items WHERE id = ?", null)) {

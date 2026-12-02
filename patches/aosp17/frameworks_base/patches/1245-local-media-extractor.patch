@@ -1,0 +1,623 @@
+--- a/frameworks/base/media/java/android/media/MediaExtractor.java
++++ b/frameworks/base/media/java/android/media/MediaExtractor.java
+@@ -24,18 +24,22 @@
+ import android.content.res.AssetFileDescriptor;
+ import android.media.metrics.LogSessionId;
+ import android.net.Uri;
+-import android.os.IBinder;
+-import android.os.IHwBinder;
+ import android.os.PersistableBundle;
+ 
+ import com.android.internal.util.Preconditions;
+ 
++import java.io.BufferedInputStream;
++import java.io.DataInputStream;
+ import java.io.FileDescriptor;
++import java.io.FileInputStream;
++import java.io.InputStream;
++import java.io.EOFException;
+ import java.io.IOException;
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
++import java.nio.channels.FileChannel;
+ import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.List;
+@@ -76,7 +80,7 @@
+  */
+ public final class MediaExtractor {
+     public MediaExtractor() {
+-        native_setup();
++
+     }
+ 
+     /**
+@@ -86,8 +90,10 @@
+      *
+      * @throws IllegalArgumentException if dataSource is invalid.
+      */
+-    public native final void setDataSource(@NonNull MediaDataSource dataSource)
+-        throws IOException;
++    public final void setDataSource(@NonNull MediaDataSource dataSource)
++        throws IOException {
++        install(EmbeddedWave.read(dataSource), dataSource);
++    }
+ 
+     /**
+      * Sets the data source as a content Uri.
+@@ -138,7 +144,7 @@
+             }
+         }
+ 
+-        setDataSource(uri.toString(), headers);
++        throw new IOException("Cannot open " + uri);
+     }
+ 
+     /**
+@@ -155,33 +161,11 @@
+      */
+     public final void setDataSource(@NonNull String path, @Nullable Map<String, String> headers)
+         throws IOException {
+-        String[] keys = null;
+-        String[] values = null;
+-
+-        if (headers != null) {
+-            keys = new String[headers.size()];
+-            values = new String[headers.size()];
+-
+-            int i = 0;
+-            for (Map.Entry<String, String> entry: headers.entrySet()) {
+-                keys[i] = entry.getKey();
+-                values[i] = entry.getValue();
+-                ++i;
+-            }
+-        }
+-
+-        nativeSetDataSource(
+-                MediaHTTPService.createHttpServiceBinderIfNecessary(path),
+-                path,
+-                keys,
+-                values);
+-    }
+-
+-    private native final void nativeSetDataSource(
+-            @NonNull IBinder httpServiceBinder,
+-            @NonNull String path,
+-            @Nullable String[] keys,
+-            @Nullable String[] values) throws IOException;
++        try (InputStream input = EmbeddedWave.open(path, headers)) {
++            install(EmbeddedWave.read(input), null);
++        }
++    }
++
+ 
+     /**
+      * Sets the data source (file-path or http URL) to use.
+@@ -199,11 +183,7 @@
+      * {@link android.Manifest.permission#INTERNET} permission is required.
+      */
+     public final void setDataSource(@NonNull String path) throws IOException {
+-        nativeSetDataSource(
+-                MediaHTTPService.createHttpServiceBinderIfNecessary(path),
+-                path,
+-                null,
+-                null);
++        setDataSource(path, null);
+     }
+ 
+     /**
+@@ -245,8 +225,12 @@
+      * @param offset the offset into the file where the data to be extracted starts, in bytes
+      * @param length the length in bytes of the data to be extracted
+      */
+-    public native final void setDataSource(
+-            @NonNull FileDescriptor fd, long offset, long length) throws IOException;
++    public final void setDataSource(
++            @NonNull FileDescriptor fd, long offset, long length) throws IOException {
++        try (InputStream input = EmbeddedWave.open(fd, offset, length)) {
++            install(EmbeddedWave.read(input), null);
++        }
++    }
+ 
+     /**
+      * Sets the MediaCas instance to use. This should be called after a successful setDataSource()
+@@ -261,11 +245,9 @@
+      */
+     @Deprecated
+     public final void setMediaCas(@NonNull MediaCas mediaCas) {
+-        mMediaCas = mediaCas;
+-        nativeSetMediaCas(mediaCas.getBinder());
+-    }
+-
+-    private native final void nativeSetMediaCas(@NonNull IHwBinder casBinder);
++        throw new UnsupportedOperationException("Conditional access is unavailable");
++    }
++
+ 
+     /**
+      * Describes the conditional access system used to scramble a track.
+@@ -332,32 +314,13 @@
+      * @return an {@link CasInfo} object describing the conditional access system.
+      */
+     public CasInfo getCasInfo(int index) {
+-        Map<String, Object> formatMap = getTrackFormatNative(index);
+-        if (formatMap.containsKey(MediaFormat.KEY_CA_SYSTEM_ID)) {
+-            int systemId = ((Integer)formatMap.get(MediaFormat.KEY_CA_SYSTEM_ID)).intValue();
+-            MediaCas.Session session = null;
+-            byte[] privateData = null;
+-            if (formatMap.containsKey(MediaFormat.KEY_CA_PRIVATE_DATA)) {
+-                ByteBuffer buf = (ByteBuffer) formatMap.get(MediaFormat.KEY_CA_PRIVATE_DATA);
+-                buf.rewind();
+-                privateData = new byte[buf.remaining()];
+-                buf.get(privateData);
+-            }
+-            if (mMediaCas != null && formatMap.containsKey(MediaFormat.KEY_CA_SESSION_ID)) {
+-                ByteBuffer buf = (ByteBuffer) formatMap.get(MediaFormat.KEY_CA_SESSION_ID);
+-                buf.rewind();
+-                final byte[] sessionId = new byte[buf.remaining()];
+-                buf.get(sessionId);
+-                session = mMediaCas.createFromSessionId(sessionId);
+-            }
+-            return new CasInfo(systemId, session, privateData);
+-        }
++        requireTrack(index);
+         return null;
+     }
+ 
+     @Override
+     protected void finalize() {
+-        native_finalize();
++        release();
+     }
+ 
+     /**
+@@ -365,12 +328,22 @@
+      * instead of relying on the garbage collector to do this for you at
+      * some point in the future.
+      */
+-    public native final void release();
++    public final void release() {
++        MediaDataSource source = mSource;
++        mSource = null;
++        mWave = null;
++        mSelected = false;
++        mReleased = true;
++        libcore.io.IoUtils.closeQuietly(source);
++    }
+ 
+     /**
+      * Count the number of tracks found in the data source.
+      */
+-    public native final int getTrackCount();
++    public final int getTrackCount() {
++        checkOpen();
++        return mWave == null ? 0 : 1;
++    }
+ 
+     /**
+      * Extract DRM initialization data if it exists
+@@ -459,7 +432,10 @@
+     }
+ 
+     @NonNull
+-    private native List<AudioPresentation> native_getAudioPresentations(int trackIndex);
++    private List<AudioPresentation> native_getAudioPresentations(int trackIndex) {
++        requireTrack(trackIndex);
++        return java.util.Collections.emptyList();
++    }
+ 
+     /**
+      * Get the PSSH info if present.
+@@ -498,7 +474,10 @@
+     }
+ 
+     @NonNull
+-    private native Map<String, Object> getFileFormatNative();
++    private Map<String, Object> getFileFormatNative() {
++        checkOpen();
++        return mWave == null ? null : mWave.format().getMap();
++    }
+ 
+     /**
+      * Get the track format at the specified index.
+@@ -616,7 +595,9 @@
+     }
+ 
+     @NonNull
+-    private native Map<String, Object> getTrackFormatNative(int index);
++    private Map<String, Object> getTrackFormatNative(int index) {
++        return requireTrack(index).format().getMap();
++    }
+ 
+     /**
+      * Subsequent calls to {@link #readSampleData}, {@link #getSampleTrackIndex} and
+@@ -625,14 +606,20 @@
+      * Selecting the same track multiple times has no effect, the track is
+      * only selected once.
+      */
+-    public native void selectTrack(int index);
++    public void selectTrack(int index) {
++        requireTrack(index);
++        mSelected = true;
++    }
+ 
+     /**
+      * Subsequent calls to {@link #readSampleData}, {@link #getSampleTrackIndex} and
+      * {@link #getSampleTime} only retrieve information for the subset of tracks
+      * selected.
+      */
+-    public native void unselectTrack(int index);
++    public void unselectTrack(int index) {
++        requireTrack(index);
++        mSelected = false;
++    }
+ 
+     /**
+      * If possible, seek to a sync sample at or before the specified time
+@@ -660,7 +647,17 @@
+      * All selected tracks seek near the requested time according to the
+      * specified mode.
+      */
+-    public native void seekTo(long timeUs, @SeekMode int mode);
++    public void seekTo(long timeUs, @SeekMode int mode) {
++        checkOpen();
++        if (mode < SEEK_TO_PREVIOUS_SYNC || mode > SEEK_TO_CLOSEST_SYNC) {
++            throw new IllegalArgumentException("Unexpected seek mode " + mode);
++        }
++        if (!mSelected) return;
++        long clamped = Math.max(0L, Math.min(timeUs, mWave.durationUs()));
++        long scaled = clamped * mWave.sampleRate;
++        long offset = mode == SEEK_TO_NEXT_SYNC ? 999999L : mode == SEEK_TO_CLOSEST_SYNC ? 500000L : 0L;
++        mOffset = (int) Math.min(mWave.data.length, (scaled + offset) / 1000000L * mWave.frameSize);
++    }
+ 
+     /**
+      * Advance to the next sample. Returns false if no more sample data
+@@ -671,7 +668,11 @@
+      * writes to the same local file; more specifically, end of stream
+      * could be signalled earlier than expected.
+      */
+-    public native boolean advance();
++    public boolean advance() {
++        if (getSampleSize() < 0) return false;
++        mOffset += sampleSize();
++        return mOffset < mWave.data.length;
++    }
+ 
+     /**
+      * Retrieve the current encoded sample and store it in the byte buffer
+@@ -682,25 +683,44 @@
+      * @param byteBuf the destination byte buffer
+      * @return the sample size (or -1 if no more samples are available).
+      */
+-    public native int readSampleData(@NonNull ByteBuffer byteBuf, int offset);
++    public int readSampleData(@NonNull ByteBuffer byteBuf, int offset) {
++        int size = (int) getSampleSize();
++        if (size < 0) return -1;
++        if (offset < 0 || offset > byteBuf.capacity() - size) {
++            throw new IllegalArgumentException("Insufficient sample buffer");
++        }
++        byteBuf.limit(byteBuf.capacity());
++        byteBuf.position(offset);
++        byteBuf.put(mWave.data, mOffset, size);
++        byteBuf.limit(offset + size);
++        byteBuf.position(offset);
++        return size;
++    }
+ 
+     /**
+      * Returns the track index the current sample originates from (or -1
+      * if no more samples are available)
+      */
+-    public native int getSampleTrackIndex();
++    public int getSampleTrackIndex() {
++        return getSampleSize() < 0 ? -1 : 0;
++    }
+ 
+     /**
+      * Returns the current sample's presentation time in microseconds.
+      * or -1 if no more samples are available.
+      */
+-    public native long getSampleTime();
++    public long getSampleTime() {
++        return getSampleSize() < 0 ? -1 : (mOffset / mWave.frameSize) * 1000000L / mWave.sampleRate;
++    }
+ 
+     /**
+      * @return size of the current sample in bytes or -1 if no more
+      * samples are available.
+      */
+-    public native long getSampleSize();
++    public long getSampleSize() {
++        checkOpen();
++        return mSelected && mOffset < mWave.data.length ? sampleSize() : -1;
++    }
+ 
+     // Keep these in sync with their equivalents in NuMediaExtractor.h
+     /**
+@@ -741,7 +761,9 @@
+      * Returns the current sample's flags.
+      */
+     @SampleFlag
+-    public native int getSampleFlags();
++    public int getSampleFlags() {
++        return getSampleSize() < 0 ? -1 : SAMPLE_FLAG_SYNC;
++    }
+ 
+     /**
+      * If the sample flags indicate that the current sample is at least
+@@ -751,14 +773,20 @@
+      *             to be filled in.
+      * @return true iff the sample flags contain {@link #SAMPLE_FLAG_ENCRYPTED}
+      */
+-    public native boolean getSampleCryptoInfo(@NonNull MediaCodec.CryptoInfo info);
++    public boolean getSampleCryptoInfo(@NonNull MediaCodec.CryptoInfo info) {
++        checkOpen();
++        return false;
++    }
+ 
+     /**
+      * Returns an estimate of how much data is presently cached in memory
+      * expressed in microseconds. Returns -1 if that information is unavailable
+      * or not applicable (no cache).
+      */
+-    public native long getCachedDuration();
++    public long getCachedDuration() {
++        checkOpen();
++        return -1;
++    }
+ 
+     /**
+      * Returns true iff we are caching data and the cache has reached the
+@@ -767,7 +795,10 @@
+      * This API only returns a meaningful result if {@link #getCachedDuration}
+      * indicates the presence of a cache, i.e. does NOT return -1.
+      */
+-    public native boolean hasCacheReachedEndOfStream();
++    public boolean hasCacheReachedEndOfStream() {
++        checkOpen();
++        return false;
++    }
+ 
+     /**
+      * Sets the {@link LogSessionId} for MediaExtractor.
+@@ -802,19 +833,18 @@
+         return bundle;
+     }
+ 
+-    private native void native_setLogSessionId(String logSessionId);
+-    private native PersistableBundle native_getMetrics();
+-
+-    private static native final void native_init();
+-    private native final void native_setup();
+-    private native final void native_finalize();
+-
+-    static {
+-        System.loadLibrary("media_jni");
+-        native_init();
+-    }
+-
+-    private MediaCas mMediaCas;
++    private void native_setLogSessionId(String logSessionId) {
++        checkOpen();
++    }
++    private PersistableBundle native_getMetrics() {
++        checkOpen();
++        PersistableBundle metrics = new PersistableBundle();
++        if (mWave != null) metrics.putInt(MetricsConstants.TRACKS, 1);
++        return metrics;
++    }
++
++
++
+     @NonNull private LogSessionId mLogSessionId = LogSessionId.LOG_SESSION_ID_NONE;
+ 
+     private long mNativeContext;
+@@ -846,4 +876,205 @@
+ 
+     }
+ 
++    private EmbeddedWave mWave;
++    private MediaDataSource mSource;
++    private boolean mReleased;
++    private boolean mSelected;
++    private int mOffset;
++
++    private void checkOpen() {
++        if (mReleased) throw new IllegalStateException("MediaExtractor is released");
++    }
++
++    private EmbeddedWave requireTrack(int index) {
++        checkOpen();
++        if (index != 0 || mWave == null) throw new IllegalArgumentException("Invalid track index " + index);
++        return mWave;
++    }
++
++    private int sampleSize() {
++        return Math.min(1024 * mWave.frameSize, mWave.data.length - mOffset);
++    }
++
++    private void install(EmbeddedWave wave, MediaDataSource source) {
++        checkOpen();
++        if (mSource != source) libcore.io.IoUtils.closeQuietly(mSource);
++        mWave = wave;
++        mSource = source;
++        mOffset = 0;
++        mSelected = false;
++    }
++
++    void resetEmbedded() {
++        checkOpen();
++        libcore.io.IoUtils.closeQuietly(mSource);
++        mSource = null;
++        mWave = null;
++        mOffset = 0;
++        mSelected = false;
++    }
++
++    EmbeddedWave audio() {
++        return requireTrack(0);
++    }
+ }
++
++/** Seekable PCM WAV data shared with the metadata reader and local audio player. */
++final class EmbeddedWave {
++    private static final int MAX_AUDIO_BYTES = 32 * 1024 * 1024;
++    private static final int RIFF = 0x52494646;
++    private static final int WAVE = 0x57415645;
++    private static final int FMT  = 0x666d7420;
++    private static final int DATA = 0x64617461;
++
++    final int sampleRate;
++    final int channels;
++    final int encoding;
++    final int frameSize;
++    final byte[] data;
++
++    private EmbeddedWave(int sampleRate, int channels, int bits, byte[] data) {
++        this.sampleRate = sampleRate;
++        this.channels = channels;
++        encoding = bits == 8 ? AudioFormat.ENCODING_PCM_8BIT : AudioFormat.ENCODING_PCM_16BIT;
++        frameSize = channels * (bits / 8);
++        this.data = data;
++    }
++
++    long durationUs() {
++        return (data.length / frameSize) * 1000000L / sampleRate;
++    }
++
++    MediaFormat format() {
++        MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, sampleRate, channels);
++        format.setLong(MediaFormat.KEY_DURATION, durationUs());
++        format.setInteger(MediaFormat.KEY_PCM_ENCODING, encoding);
++        return format;
++    }
++
++    static InputStream open(String path, Map<String, String> headers) throws IOException {
++        Uri uri = Uri.parse(path);
++        if (uri.getScheme() == null) return new FileInputStream(path);
++        if ("file".equals(uri.getScheme())) return new FileInputStream(uri.getPath());
++        throw new IOException("Unsupported media URI scheme: " + uri.getScheme());
++    }
++
++    static InputStream open(FileDescriptor fd, long offset, long length) throws IOException {
++        if (offset < 0 || length < 0) throw new IllegalArgumentException("Invalid media range");
++        FileInputStream input = new FileInputStream(fd);
++        FileChannel channel = input.getChannel();
++        long originalPosition = channel.position();
++        channel.position(offset);
++        return new InputStream() {
++            private long remaining = length;
++
++            @Override public int read() throws IOException {
++                if (remaining == 0) return -1;
++                int value = input.read();
++                if (value >= 0) remaining--;
++                return value;
++            }
++
++            @Override public int read(byte[] bytes, int offset, int count) throws IOException {
++                if (count == 0) return 0;
++                if (remaining == 0) return -1;
++                int read = input.read(bytes, offset, (int) Math.min(count, remaining));
++                if (read > 0) remaining -= read;
++                return read;
++            }
++
++            @Override public void close() throws IOException {
++                channel.position(originalPosition);
++            }
++        };
++    }
++
++    static InputStream open(MediaDataSource source) {
++        Objects.requireNonNull(source);
++        return new InputStream() {
++            private long position;
++            private final byte[] one = new byte[1];
++
++            @Override public int read() throws IOException {
++                return read(one, 0, 1) == 1 ? one[0] & 255 : -1;
++            }
++
++            @Override public int read(byte[] bytes, int offset, int count) throws IOException {
++                if (count == 0) return 0;
++                int read = source.readAt(position, bytes, offset, count);
++                if (read > 0) position += read;
++                return read == 0 ? -1 : read;
++            }
++        };
++    }
++
++    static EmbeddedWave read(MediaDataSource source) throws IOException {
++        return read(open(source));
++    }
++
++    static boolean isWave(BufferedInputStream input) throws IOException {
++        input.mark(12);
++        try {
++            DataInputStream data = new DataInputStream(input);
++            if (data.readInt() != RIFF) return false;
++            data.readInt(); // RIFF chunk size
++            return data.readInt() == WAVE;
++        } catch (EOFException truncated) {
++            return false;
++        } finally {
++            input.reset();
++        }
++    }
++
++    static EmbeddedWave read(InputStream input) throws IOException {
++        DataInputStream stream = new DataInputStream(input);
++        if (stream.readInt() != RIFF) throw new IOException("Expected a RIFF audio file");
++        long remaining = (intLE(stream) & 0xffffffffL);
++        if (remaining < 4 || stream.readInt() != WAVE) throw new IOException("Expected a WAVE audio file");
++        remaining -= 4;
++        int rate = 0;
++        int channels = 0;
++        int bits = 0;
++        byte[] data = null;
++        while (remaining >= 8 && (rate == 0 || data == null)) {
++            int kind = stream.readInt();
++            long size = (intLE(stream) & 0xffffffffL);
++            long padded = size + (size & 1);
++            remaining -= 8;
++            if (padded > remaining) throw new IOException("Invalid WAV chunk size");
++            if (kind == FMT && rate == 0) {
++                if (size < 16 || shortLE(stream) != 1) throw new IOException("Expected PCM WAV data");
++                channels = shortLE(stream);
++                rate = intLE(stream);
++                stream.readInt(); // byte rate
++                int frameSize = shortLE(stream);
++                bits = shortLE(stream);
++                if (rate <= 0 || rate > 384000 || (channels != 1 && channels != 2)
++                        || (bits != 8 && bits != 16) || frameSize != channels * (bits / 8)) {
++                    throw new IOException("Unsupported WAV format");
++                }
++                stream.skipNBytes(padded - 16);
++            } else if (kind == DATA && data == null) {
++                if (size == 0 || size > MAX_AUDIO_BYTES) throw new IOException("Invalid PCM data length");
++                data = stream.readNBytes((int) size);
++                if (data.length != size) throw new EOFException("Truncated PCM data");
++                stream.skipNBytes(padded - size);
++            } else {
++                stream.skipNBytes(padded);
++            }
++            remaining -= padded;
++        }
++        if (rate == 0 || data == null || data.length % (channels * (bits / 8)) != 0) {
++            throw new IOException("Incomplete WAV audio data");
++        }
++        return new EmbeddedWave(rate, channels, bits, data);
++    }
++
++    private static int intLE(DataInputStream input) throws IOException {
++        return shortLE(input) | (shortLE(input) << 16);
++    }
++
++    private static int shortLE(DataInputStream input) throws IOException {
++        return input.readUnsignedByte() | (input.readUnsignedByte() << 8);
++    }
++}

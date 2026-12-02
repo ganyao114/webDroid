@@ -1,0 +1,267 @@
+--- a/frameworks/base/core/java/android/os/DropBoxManager.java
++++ b/frameworks/base/core/java/android/os/DropBoxManager.java
+@@ -30,9 +30,7 @@
+ import android.annotation.SystemService;
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.content.Context;
+-import android.util.Log;
+-
+-import com.android.internal.os.IDropBoxManagerService;
++
+ 
+ import java.io.BufferedInputStream;
+ import java.io.ByteArrayInputStream;
+@@ -56,12 +54,6 @@
+  */
+ @SystemService(Context.DROPBOX_SERVICE)
+ public class DropBoxManager {
+-    private static final String TAG = "DropBoxManager";
+-
+-    private final Context mContext;
+-    @UnsupportedAppUsage
+-    private final IDropBoxManagerService mService;
+-
+     /** @hide */
+     @IntDef(flag = true, prefix = { "IS_" }, value = { IS_EMPTY, IS_TEXT, IS_GZIPPED })
+     @Retention(RetentionPolicy.SOURCE)
+@@ -200,16 +192,6 @@
+             mData = null;
+             mFileDescriptor = ParcelFileDescriptor.open(data, ParcelFileDescriptor.MODE_READ_ONLY);
+             mFlags = flags;
+-        }
+-
+-        private Entry(@NonNull IDropBoxManagerService.Entry internalEntry) {
+-            if (internalEntry == null) throw new NullPointerException("internalEntry == null");
+-
+-            mTag = internalEntry.tag;
+-            mTimeMillis = internalEntry.timestampMillis;
+-            mData = internalEntry.data;
+-            mFileDescriptor = internalEntry.fd;
+-            mFlags = internalEntry.flags;
+         }
+ 
+         /** Close the input stream associated with this entry. */
+@@ -276,9 +258,13 @@
+         public static final @android.annotation.NonNull Parcelable.Creator<Entry> CREATOR = new Parcelable.Creator() {
+             public Entry[] newArray(int size) { return new Entry[size]; }
+             public Entry createFromParcel(Parcel in) {
+-                IDropBoxManagerService.Entry internalEntry =
+-                        IDropBoxManagerService.Entry.CREATOR.createFromParcel(in);
+-                return internalEntry == null ? null : new Entry(internalEntry);
++                String tag = in.readString();
++                long time = in.readLong();
++                int flags = in.readInt();
++                if ((flags & HAS_BYTE_ARRAY) != 0) {
++                    return new Entry(tag, time, in.createByteArray(), flags & ~HAS_BYTE_ARRAY);
++                }
++                return new Entry(tag, time, in.readTypedObject(ParcelFileDescriptor.CREATOR), flags);
+             }
+         };
+ 
+@@ -287,34 +273,21 @@
+         }
+ 
+         public void writeToParcel(Parcel out, int flags) {
+-            toInternalEntry().writeToParcel(out, flags);
+-        }
+-
+-        private IDropBoxManagerService.Entry toInternalEntry() {
+-            IDropBoxManagerService.Entry internalEntry = new IDropBoxManagerService.Entry();
+-            internalEntry.tag = mTag;
+-            internalEntry.timestampMillis = mTimeMillis;
+-            internalEntry.fd = mFileDescriptor;
+-            internalEntry.flags = mFlags;
+-            internalEntry.data = mData;
+-            return internalEntry;
+-        }
+-    }
+-
+-    /** @hide */
+-    public DropBoxManager(Context context, IDropBoxManagerService service) {
+-        mContext = context;
+-        mService = service;
+-    }
+-
+-    /**
+-     * Create an instance for testing. All methods will fail unless
+-     * overridden with an appropriate mock implementation.  To obtain a
+-     * functional instance, use {@link android.content.Context#getSystemService}.
++            out.writeString(mTag);
++            out.writeLong(mTimeMillis);
++            out.writeInt(mFlags | (mData != null ? HAS_BYTE_ARRAY : 0));
++            if (mData != null) {
++                out.writeByteArray(mData);
++            } else {
++                out.writeTypedObject(mFileDescriptor, flags);
++            }
++        }
++    }
++
++    /**
++     * Creates an instance with all tags disabled. The embedded runtime has no drop box service.
+      */
+     protected DropBoxManager() {
+-        mContext = null;
+-        mService = null;
+     }
+ 
+     /**
+@@ -337,17 +310,8 @@
+      * @param flags describing the data
+      */
+     public void addData(@NonNull String tag, @Nullable byte[] data, @Flags int flags) {
+-        if (data == null) throw new NullPointerException("data == null");
+-        try {
+-            mService.addData(tag, data, flags);
+-        } catch (RemoteException e) {
+-            if (e instanceof TransactionTooLargeException
+-                    && mContext.getApplicationInfo().targetSdkVersion < Build.VERSION_CODES.N) {
+-                Log.e(TAG, "App sent too much data, so it was ignored", e);
+-                return;
+-            }
+-            throw e.rethrowFromSystemServer();
+-        }
++        java.util.Objects.requireNonNull(tag, "tag");
++        java.util.Objects.requireNonNull(data, "data");
+     }
+ 
+     /**
+@@ -361,13 +325,8 @@
+      */
+     public void addFile(@NonNull String tag, @NonNull File file, @Flags int flags)
+             throws IOException {
+-        if (file == null) throw new NullPointerException("file == null");
+-        try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(file,
+-                ParcelFileDescriptor.MODE_READ_ONLY)) {
+-            mService.addFile(tag, pfd, flags);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        java.util.Objects.requireNonNull(tag, "tag");
++        java.util.Objects.requireNonNull(file, "file");
+     }
+ 
+     /**
+@@ -379,11 +338,7 @@
+      * @return whether events with that tag would be accepted
+      */
+     public boolean isTagEnabled(String tag) {
+-        try {
+-            return mService.isTagEnabled(tag);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        return false;
+     }
+ 
+     /**
+@@ -401,11 +356,7 @@
+      * explicit subset of error types that may normally be disabled by default.
+      */
+     public boolean isTagEnabled(String tag, @Nullable String exceptionClassName) {
+-        try {
+-            return mService.isTagEnabledWithException(tag, exceptionClassName);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        return isTagEnabled(tag);
+     }
+ 
+     /**
+@@ -420,20 +371,7 @@
+      */
+     @RequiresPermission(allOf = { READ_DROPBOX_DATA, PACKAGE_USAGE_STATS })
+     public @Nullable Entry getNextEntry(String tag, long msec) {
+-        try {
+-            IDropBoxManagerService.Entry entry = mService.getNextEntryWithAttribution(
+-                    tag, msec, mContext.getOpPackageName(), mContext.getAttributionTag());
+-            return entry == null ? null : new Entry(entry);
+-        } catch (SecurityException e) {
+-            if (mContext.getApplicationInfo().targetSdkVersion >= Build.VERSION_CODES.P) {
+-                throw e;
+-            } else {
+-                Log.w(TAG, e.getMessage());
+-                return null;
+-            }
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        return null;
+     }
+ 
+     // TODO: It may be useful to have some sort of notification mechanism
+--- a/frameworks/base/core/java/android/view/FrameMetrics.java
++++ b/frameworks/base/core/java/android/view/FrameMetrics.java
+@@ -16,14 +16,12 @@
+ 
+ package android.view;
+ 
+-import static android.graphics.FrameInfo.FLAG_WINDOW_VISIBILITY_CHANGED;
+ 
+ import android.annotation.FlaggedApi;
+ import android.annotation.IntDef;
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.os.Build;
+ 
+-import com.android.window.flags.Flags;
+ 
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+@@ -36,6 +34,7 @@
+  * </p>
+  */
+ public final class FrameMetrics {
++    private static final long FLAG_WINDOW_VISIBILITY_CHANGED = 1;
+ 
+     /**
+      * Metric identifier for unknown delay.
+@@ -186,7 +185,6 @@
+      * by HWUI with the timeline data from the compositor.
+      * </p>
+      */
+-    @FlaggedApi(Flags.FLAG_JANK_API)
+     public static final int FRAME_TIMELINE_VSYNC_ID = 14;
+ 
+     /**
+@@ -353,7 +351,7 @@
+      */
+     public long getMetric(@Metric int id) {
+         if (id < UNKNOWN_DELAY_DURATION
+-                || id > (Flags.jankApi() ? FRAME_TIMELINE_VSYNC_ID : DEADLINE)) {
++                || id > FRAME_TIMELINE_VSYNC_ID) {
+             return -1;
+         }
+ 
+--- a/frameworks/base/core/java/android/net/Proxy.java
++++ b/frameworks/base/core/java/android/net/Proxy.java
+@@ -87,6 +87,8 @@
+             URI uri = URI.create(url);
+             ProxySelector proxySelector = ProxySelector.getDefault();
+ 
++            if (proxySelector == null) return java.net.Proxy.NO_PROXY;
++
+             List<java.net.Proxy> proxyList = proxySelector.select(uri);
+ 
+             if (proxyList.size() > 0) {
+@@ -217,6 +219,9 @@
+     /** @hide */
+     public static void setHttpProxyConfiguration(String host, String port, String exclList,
+             Uri pacFileUrl) {
++        if (!Uri.EMPTY.equals(pacFileUrl)) {
++            throw new UnsupportedOperationException("Proxy auto-configuration is unavailable");
++        }
+         if (exclList != null) exclList = exclList.replace(",", "|");
+         if (false) Log.d(TAG, "setHttpProxySystemProperty :"+host+":"+port+" - "+exclList);
+         if (host != null) {
+@@ -240,10 +245,6 @@
+             System.clearProperty("http.nonProxyHosts");
+             System.clearProperty("https.nonProxyHosts");
+         }
+-        if (!Uri.EMPTY.equals(pacFileUrl)) {
+-            ProxySelector.setDefault(new PacProxySelector());
+-        } else {
+-            ProxySelector.setDefault(sDefaultProxySelector);
+-        }
++        ProxySelector.setDefault(sDefaultProxySelector);
+     }
+ }

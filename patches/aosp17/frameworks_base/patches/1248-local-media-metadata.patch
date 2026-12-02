@@ -1,0 +1,392 @@
+--- a/frameworks/base/media/java/android/media/MediaMetadataRetriever.java
++++ b/frameworks/base/media/java/android/media/MediaMetadataRetriever.java
+@@ -28,23 +28,18 @@
+ import android.content.Context;
+ import android.content.res.AssetFileDescriptor;
+ import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
+ import android.net.Uri;
+ import android.os.Build;
+-import android.os.Bundle;
+-import android.os.FileUtils;
+-import android.os.IBinder;
+-import android.os.ParcelFileDescriptor;
+-import android.os.SystemProperties;
+ import android.text.TextUtils;
+ import android.util.Log;
+ 
++import java.io.BufferedInputStream;
++import java.io.InputStream;
+ import java.io.FileDescriptor;
+-import java.io.FileInputStream;
+-import java.io.FileNotFoundException;
+ import java.io.IOException;
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -210,19 +205,41 @@
+             "Synthpop"
+     };
+ 
+-    static {
+-        System.loadLibrary("media_jni");
+-        native_init();
+-    }
+-
+-    // The field below is accessed by native methods
+-    @SuppressWarnings("unused")
+-    private long mNativeContext;
++    private boolean mReleased;
++    private EmbeddedWave mWave;
++    private Bitmap mImage;
++    private String mMimeType;
++    private MediaDataSource mSource;
++
++    private void checkOpen() {
++        if (mReleased) throw new IllegalStateException("MediaMetadataRetriever is released");
++    }
++
++    private void setEmbeddedSource(InputStream stream, MediaDataSource source) throws IOException {
++        checkOpen();
++        BufferedInputStream input = new BufferedInputStream(stream);
++        EmbeddedWave wave = null;
++        Bitmap image = null;
++        String mimeType = null;
++        if (EmbeddedWave.isWave(input)) {
++            wave = EmbeddedWave.read(input);
++        } else {
++            BitmapFactory.Options options = new BitmapFactory.Options();
++            image = BitmapFactory.decodeStream(input, null, options);
++            if (image == null) throw new IOException("Unsupported media format");
++            mimeType = options.outMimeType;
++        }
++        if (mSource != null && mSource != source) mSource.close();
++        mWave = wave;
++        mImage = image;
++        mMimeType = mimeType;
++        mSource = source;
++    }
+ 
+     private static final int EMBEDDED_PICTURE_TYPE_ANY = 0xFFFF;
+ 
+     public MediaMetadataRetriever() {
+-        native_setup();
++
+     }
+ 
+     /**
+@@ -235,26 +252,11 @@
+      * @throws IllegalArgumentException If the path is invalid.
+      */
+     public void setDataSource(String path) throws IllegalArgumentException {
+-        if (path == null) {
+-            throw new IllegalArgumentException("null path");
+-        }
+-
+-        final Uri uri = Uri.parse(path);
+-        final String scheme = uri.getScheme();
+-        if ("file".equals(scheme)) {
+-            path = uri.getPath();
+-        } else if (scheme != null) {
+-            setDataSource(path, new HashMap<String, String>());
+-            return;
+-        }
+-
+-        try (FileInputStream is = new FileInputStream(path)) {
+-            FileDescriptor fd = is.getFD();
+-            setDataSource(fd, 0, 0x7ffffffffffffffL);
+-        } catch (FileNotFoundException fileEx) {
+-            throw new IllegalArgumentException(path + " does not exist");
+-        } catch (IOException ioEx) {
+-            throw new IllegalArgumentException("couldn't open " + path);
++        if (path == null) throw new IllegalArgumentException("null path");
++        try (InputStream input = EmbeddedWave.open(path, null)) {
++            setEmbeddedSource(input, null);
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Could not open " + path, e);
+         }
+     }
+ 
+@@ -269,25 +271,14 @@
+      */
+     public void setDataSource(String uri,  Map<String, String> headers)
+             throws IllegalArgumentException {
+-        int i = 0;
+-        String[] keys = new String[headers.size()];
+-        String[] values = new String[headers.size()];
+-        for (Map.Entry<String, String> entry: headers.entrySet()) {
+-            keys[i] = entry.getKey();
+-            values[i] = entry.getValue();
+-            ++i;
+-        }
+-
+-        _setDataSource(
+-                MediaHTTPService.createHttpServiceBinderIfNecessary(uri),
+-                uri,
+-                keys,
+-                values);
+-    }
+-
+-    private native void _setDataSource(
+-        IBinder httpServiceBinder, String uri, String[] keys, String[] values)
+-        throws IllegalArgumentException;
++        if (uri == null) throw new IllegalArgumentException("null URI");
++        try (InputStream input = EmbeddedWave.open(uri, headers)) {
++            setEmbeddedSource(input, null);
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Could not open " + uri, e);
++        }
++    }
++
+ 
+     /**
+      * Sets the data source (FileDescriptor) to use.  It is the caller's
+@@ -303,21 +294,14 @@
+      * @throws IllegalArgumentException if the arguments are invalid
+      */
+     public void setDataSource(FileDescriptor fd, long offset, long length)
+-            throws IllegalArgumentException  {
+-
+-        try (ParcelFileDescriptor modernFd = FileUtils.convertToModernFd(fd)) {
+-            if (modernFd == null) {
+-                _setDataSource(fd, offset, length);
+-            } else {
+-                _setDataSource(modernFd.getFileDescriptor(), offset, length);
+-            }
++            throws IllegalArgumentException {
++        try (InputStream input = EmbeddedWave.open(fd, offset, length)) {
++            setEmbeddedSource(input, null);
+         } catch (IOException e) {
+-            Log.w(TAG, "Ignoring IO error while setting data source", e);
+-        }
+-    }
+-
+-    private native void _setDataSource(FileDescriptor fd, long offset, long length)
+-            throws IllegalArgumentException;
++            throw new IllegalArgumentException("Could not read media descriptor", e);
++        }
++    }
++
+ 
+     /**
+      * Sets the data source (FileDescriptor) to use. It is the caller's
+@@ -346,55 +330,17 @@
+      */
+     public void setDataSource(Context context, Uri uri)
+         throws IllegalArgumentException, SecurityException {
+-        if (uri == null) {
+-            throw new IllegalArgumentException("null uri");
+-        }
+-
+-        String scheme = uri.getScheme();
+-        if(scheme == null || scheme.equals("file")) {
++        if (uri == null) throw new IllegalArgumentException("null URI");
++        if ("file".equals(uri.getScheme()) || uri.getScheme() == null) {
+             setDataSource(uri.getPath());
+             return;
+         }
+-
+-        AssetFileDescriptor fd = null;
+-        try {
+-            ContentResolver resolver = context.getContentResolver();
+-            try {
+-                boolean optimize =
+-                        SystemProperties.getBoolean("fuse.sys.transcode_retriever_optimize", false);
+-                Bundle opts = new Bundle();
+-                opts.putBoolean("android.provider.extra.ACCEPT_ORIGINAL_MEDIA_FORMAT", true);
+-                fd = optimize ? resolver.openTypedAssetFileDescriptor(uri, "*/*", opts)
+-                        : resolver.openAssetFileDescriptor(uri, "r");
+-            } catch(FileNotFoundException e) {
+-                throw new IllegalArgumentException("could not access " + uri);
+-            }
+-            if (fd == null) {
+-                throw new IllegalArgumentException("got null FileDescriptor for " + uri);
+-            }
+-            FileDescriptor descriptor = fd.getFileDescriptor();
+-            if (!descriptor.valid()) {
+-                throw new IllegalArgumentException("got invalid FileDescriptor for " + uri);
+-            }
+-            // Note: using getDeclaredLength so that our behavior is the same
+-            // as previous versions when the content provider is returning
+-            // a full file.
+-            if (fd.getDeclaredLength() < 0) {
+-                setDataSource(descriptor);
+-            } else {
+-                setDataSource(descriptor, fd.getStartOffset(), fd.getDeclaredLength());
+-            }
+-            return;
+-        } catch (SecurityException ex) {
+-        } finally {
+-            try {
+-                if (fd != null) {
+-                    fd.close();
+-                }
+-            } catch(IOException ioEx) {
+-            }
+-        }
+-        setDataSource(uri.toString());
++        try (InputStream input = context.getContentResolver().openInputStream(uri)) {
++            if (input == null) throw new IOException("Could not open " + uri);
++            setEmbeddedSource(input, null);
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Could not open " + uri, e);
++        }
+     }
+ 
+     /**
+@@ -404,13 +350,40 @@
+      */
+     public void setDataSource(MediaDataSource dataSource)
+             throws IllegalArgumentException {
+-        _setDataSource(dataSource);
+-    }
+-
+-    private native void _setDataSource(MediaDataSource dataSource)
+-          throws IllegalArgumentException;
+-
+-    private native @Nullable String nativeExtractMetadata(int keyCode);
++        try {
++            setEmbeddedSource(EmbeddedWave.open(dataSource), dataSource);
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Could not read media source", e);
++        }
++    }
++
++
++    private @Nullable String nativeExtractMetadata(int keyCode) {
++        checkOpen();
++        if (mWave != null) {
++            return switch (keyCode) {
++                case METADATA_KEY_MIMETYPE -> "audio/wav";
++                case METADATA_KEY_HAS_AUDIO -> "yes";
++                case METADATA_KEY_DURATION -> Long.toString(mWave.durationUs() / 1000);
++                case METADATA_KEY_SAMPLERATE -> Integer.toString(mWave.sampleRate);
++                case METADATA_KEY_NUM_TRACKS -> "1";
++                case METADATA_KEY_BITRATE -> Integer.toString(mWave.sampleRate * mWave.frameSize * 8);
++                default -> null;
++            };
++        }
++        if (mImage != null) {
++            return switch (keyCode) {
++                case METADATA_KEY_MIMETYPE -> mMimeType;
++                case METADATA_KEY_HAS_IMAGE -> "yes";
++                case METADATA_KEY_IMAGE_COUNT -> "1";
++                case METADATA_KEY_IMAGE_PRIMARY, METADATA_KEY_IMAGE_ROTATION -> "0";
++                case METADATA_KEY_IMAGE_WIDTH -> Integer.toString(mImage.getWidth());
++                case METADATA_KEY_IMAGE_HEIGHT -> Integer.toString(mImage.getHeight());
++                default -> null;
++            };
++        }
++        return null;
++    }
+ 
+     /**
+      * Call this method after setDataSource(). This method retrieves the
+@@ -768,8 +741,11 @@
+                 -1, OPTION_CLOSEST_SYNC, -1 /*dst_width*/, -1 /*dst_height*/, null);
+     }
+ 
+-    private native Bitmap _getFrameAtTime(
+-            long timeUs, int option, int width, int height, @Nullable BitmapParams params);
++    private Bitmap _getFrameAtTime(
++            long timeUs, int option, int width, int height, @Nullable BitmapParams params) {
++        checkOpen();
++        return null;
++    }
+ 
+     public static final class BitmapParams {
+         private Bitmap.Config inPreferredConfig = Bitmap.Config.ARGB_8888;
+@@ -941,8 +917,11 @@
+         return _getFrameAtIndex(frameIndex, numFrames, params);
+     }
+ 
+-    private native @NonNull List<Bitmap> _getFrameAtIndex(
+-            int frameIndex, int numFrames, @Nullable BitmapParams params);
++    private @NonNull List<Bitmap> _getFrameAtIndex(
++            int frameIndex, int numFrames, @Nullable BitmapParams params) {
++        checkOpen();
++        return java.util.Collections.emptyList();
++    }
+ 
+     /**
+      * This method retrieves a still image by its index. It should only be called
+@@ -984,8 +963,18 @@
+      *                  should be used.
+      * @return the retrieved thumbnail, or null if no suitable thumbnail is available.
+      */
+-    public native @Nullable Bitmap getThumbnailImageAtIndex(
+-            int imageIndex, @NonNull BitmapParams params, int targetSize, int maxPixels);
++    public @Nullable Bitmap getThumbnailImageAtIndex(
++            int imageIndex, @NonNull BitmapParams params, int targetSize, int maxPixels) {
++        if (targetSize <= 0 || maxPixels <= 0) throw new IllegalArgumentException("Invalid thumbnail size");
++        Bitmap image = getImageAtIndexInternal(imageIndex, params);
++        if (image == null) return null;
++        int width = image.getWidth();
++        int height = image.getHeight();
++        double scale = Math.min(1d, (double) targetSize / Math.max(width, height));
++        scale = Math.min(scale, Math.sqrt((double) maxPixels / ((long) width * height)));
++        return scale == 1d ? image : Bitmap.createScaledBitmap(image,
++                Math.max(1, (int) (width * scale)), Math.max(1, (int) (height * scale)), true);
++    }
+ 
+     /**
+      * This method is similar to {@link #getImageAtIndex(int, BitmapParams)} except that
+@@ -1057,7 +1046,13 @@
+         return _getImageAtIndex(imageIndex, params);
+     }
+ 
+-    private native Bitmap _getImageAtIndex(int imageIndex, @Nullable BitmapParams params);
++    private Bitmap _getImageAtIndex(int imageIndex, @Nullable BitmapParams params) {
++        if (mImage == null) return null;
++        Bitmap.Config config = params == null ? Bitmap.Config.ARGB_8888 : params.getPreferredConfig();
++        Bitmap result = mImage.copy(config, false);
++        if (params != null && result != null) params.outActualConfig = result.getConfig();
++        return result;
++    }
+ 
+     /**
+      * Call this method after setDataSource(). This method finds the optional
+@@ -1071,7 +1066,10 @@
+     }
+ 
+     @UnsupportedAppUsage
+-    private native byte[] getEmbeddedPicture(int pictureType);
++    private byte[] getEmbeddedPicture(int pictureType) {
++        checkOpen();
++        return null;
++    }
+ 
+     /**
+      * Releases any acquired resources. Call it when done with the object.
+@@ -1094,19 +1092,19 @@
+      * since API {@link android.os.Build.VERSION_CODES#TIRAMISU}, but this method can throw in
+      * earlier API versions where the exception is not declared.
+      */
+-    public native void release() throws IOException;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+-    private native void native_setup();
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+-    private static native void native_init();
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+-    private native final void native_finalize();
++    public void release() throws IOException {
++        mReleased = true;
++        MediaDataSource source = mSource;
++        mSource = null;
++        mWave = null;
++        mImage = null;
++        if (source != null) source.close();
++    }
+ 
+     @Override
+     protected void finalize() throws Throwable {
+         try {
+-            native_finalize();
++            release();
+         } finally {
+             super.finalize();
+         }

@@ -1,0 +1,92 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -1451,8 +1451,8 @@
+             delete(table, where < 0 ? null : trimmed.substring(where + 7), null);
+             return;
+         }
+-        if (upper.startsWith("INSERT INTO ")) {
+-            insertSql(trimmed, upper);
++        if (upper.startsWith("INSERT ")) {
++            insertSql(trimmed);
+             return;
+         }
+         if (upper.startsWith("UPDATE ")) {
+@@ -2356,30 +2356,62 @@
+         }
+     }
+ 
+-    private void insertSql(String sql, String upper) {
+-        int values = upper.indexOf(" VALUES ", 12);
+-        int end = sql.length() - 1;
+-        if (values < 0 || sql.charAt(values + 8) != '(' || sql.charAt(end) != ')') {
+-            throw new SQLiteException("Unsupported INSERT statement");
+-        }
+-        String destination = sql.substring(12, values).trim();
+-        Table table = table(destination);
+-        String[] valuesSql = sql.substring(values + 9, end).split(",");
+-        if (valuesSql.length != table.columns.size()) throw new SQLiteException("Wrong number of values");
+-        ContentValues row = new ContentValues(valuesSql.length);
+-        for (int i = 0; i < valuesSql.length; ++i) {
+-            String value = valuesSql[i].trim();
+-            String column = table.columns.get(i);
++    private static final java.util.regex.Pattern INSERT = java.util.regex.Pattern.compile(
++            "INSERT\\s+(OR\\s+REPLACE\\s+)?INTO\\s+([^\\s(]+)\\s*"
++            + "(?:\\(([^)]*)\\)\\s*)?VALUES\\s*\\((.*)\\)",
++            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
++
++    private void insertSql(String sql) {
++        var insert = INSERT.matcher(sql);
++        if (!insert.matches()) throw new SQLiteException("Unsupported INSERT statement");
++        String destination = insert.group(2);
++        Table target = table(destination);
++        List<String> columns = target.columns;
++        if (insert.group(3) != null) {
++            columns = new ArrayList<>();
++            for (String column : insert.group(3).split(",", -1)) {
++                String identifier = column.trim();
++                if (!target.columns.contains(identifier) || columns.contains(identifier)) {
++                    throw new SQLiteException("Invalid INSERT column " + identifier);
++                }
++                columns.add(identifier);
++            }
++        }
++
++        List<String> values = splitInsertValues(insert.group(4));
++        if (values.size() != columns.size()) throw new SQLiteException("Wrong number of values");
++        ContentValues row = new ContentValues(values.size());
++        for (int i = 0; i < values.size(); ++i) {
++            String value = values.get(i).trim();
++            String column = columns.get(i);
+             if ("NULL".equalsIgnoreCase(value)) row.putNull(column);
+-            else if (value.startsWith("'") && value.endsWith("'") && value.length() >= 2) {
++            else if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
+                 row.put(column, value.substring(1, value.length() - 1).replace("''", "'"));
+             } else {
+                 row.put(column, Long.parseLong(value));
+             }
+         }
+-        if (insertWithOnConflict(destination, null, row, CONFLICT_NONE) < 0) {
++        int conflict = insert.group(1) == null ? CONFLICT_NONE : CONFLICT_REPLACE;
++        if (insertWithOnConflict(destination, null, row, conflict) < 0) {
+             throw new SQLiteConstraintException("Duplicate key in " + destination);
+         }
++    }
++
++    private static List<String> splitInsertValues(String values) {
++        List<String> result = new ArrayList<>();
++        boolean quoted = false;
++        int start = 0;
++        for (int i = 0; i < values.length(); ++i) {
++            char ch = values.charAt(i);
++            if (ch == '\'') quoted = !quoted;
++            if (ch == ',' && !quoted) {
++                result.add(values.substring(start, i));
++                start = i + 1;
++            }
++        }
++        if (quoted) throw new SQLiteException("Unterminated INSERT value");
++        result.add(values.substring(start));
++        return result;
+     }
+ 
+     Cursor querySql(String sql, Object[] args) {

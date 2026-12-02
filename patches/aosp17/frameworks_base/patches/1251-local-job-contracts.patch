@@ -1,0 +1,320 @@
+--- a/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobInfo.java
++++ b/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobInfo.java
+@@ -23,7 +23,6 @@
+ import static android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN;
+ import static android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED;
+ import static android.net.NetworkCapabilities.TRANSPORT_CELLULAR;
+-import static android.util.TimeUtils.formatDuration;
+ 
+ import android.annotation.BytesLong;
+ import android.annotation.IntDef;
+@@ -1243,6 +1242,10 @@
+ 
+     /** Builder class for constructing {@link JobInfo} objects. */
+     public static final class Builder {
++        private static String durationMillis(long value) {
++            return value + "ms";
++        }
++
+         private final int mJobId;
+         private final ComponentName mJobService;
+         private PersistableBundle mExtras = PersistableBundle.EMPTY;
+@@ -1858,16 +1861,16 @@
+         public Builder setPeriodic(long intervalMillis, long flexMillis) {
+             final long minPeriod = getMinPeriodMillis();
+             if (intervalMillis < minPeriod) {
+-                Log.w(TAG, "Requested interval " + formatDuration(intervalMillis) + " for job "
+-                        + mJobId + " is too small; raising to " + formatDuration(minPeriod));
++                Log.w(TAG, "Requested interval " + durationMillis(intervalMillis) + " for job "
++                        + mJobId + " is too small; raising to " + durationMillis(minPeriod));
+                 intervalMillis = minPeriod;
+             }
+ 
+             final long percentClamp = 5 * intervalMillis / 100;
+             final long minFlex = Math.max(percentClamp, getMinFlexMillis());
+             if (flexMillis < minFlex) {
+-                Log.w(TAG, "Requested flex " + formatDuration(flexMillis) + " for job " + mJobId
+-                        + " is too small; raising to " + formatDuration(minFlex));
++                Log.w(TAG, "Requested flex " + durationMillis(flexMillis) + " for job " + mJobId
++                        + " is too small; raising to " + durationMillis(minFlex));
+                 flexMillis = minFlex;
+             }
+ 
+@@ -1970,8 +1973,8 @@
+                 @BackoffPolicy int backoffPolicy) {
+             final long minBackoff = getMinBackoffMillis();
+             if (initialBackoffMillis < minBackoff) {
+-                Log.w(TAG, "Requested backoff " + formatDuration(initialBackoffMillis) + " for job "
+-                        + mJobId + " is too small; raising to " + formatDuration(minBackoff));
++                Log.w(TAG, "Requested backoff " + durationMillis(initialBackoffMillis) + " for job "
++                        + mJobId + " is too small; raising to " + durationMillis(minBackoff));
+                 initialBackoffMillis = minBackoff;
+             }
+ 
+@@ -2389,8 +2392,7 @@
+             } else {
+                 final long windowStart = hasEarlyConstraint ? minLatencyMillis : 0;
+                 if (maxExecutionDelayMillis - windowStart < MIN_ALLOWED_TIME_WINDOW_MILLIS) {
+-                    if (enforceMinimumTimeWindows
+-                            && Flags.enforceMinimumTimeWindows()) {
++                    if (enforceMinimumTimeWindows) {
+                         throw new IllegalArgumentException("Time window too short. Constraints"
+                                 + " unlikely to be satisfied. Increase deadline to a reasonable"
+                                 + " duration."
+--- a/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobParameters.java
++++ b/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobParameters.java
+@@ -61,25 +61,25 @@
+ 
+     /** @hide */
+     public static final int INTERNAL_STOP_REASON_CANCELED =
+-            JobProtoEnums.INTERNAL_STOP_REASON_CANCELLED; // 0.
++            0;
+     /** @hide */
+     public static final int INTERNAL_STOP_REASON_CONSTRAINTS_NOT_SATISFIED =
+-            JobProtoEnums.INTERNAL_STOP_REASON_CONSTRAINTS_NOT_SATISFIED; // 1.
++            1;
+     /** @hide */
+     public static final int INTERNAL_STOP_REASON_PREEMPT =
+-            JobProtoEnums.INTERNAL_STOP_REASON_PREEMPT; // 2.
++            2;
+     /**
+      * The job ran for at least its minimum execution limit.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_TIMEOUT =
+-            JobProtoEnums.INTERNAL_STOP_REASON_TIMEOUT; // 3.
++            3;
+     /** @hide */
+     public static final int INTERNAL_STOP_REASON_DEVICE_IDLE =
+-            JobProtoEnums.INTERNAL_STOP_REASON_DEVICE_IDLE; // 4.
++            4;
+     /** @hide */
+     public static final int INTERNAL_STOP_REASON_DEVICE_THERMAL =
+-            JobProtoEnums.INTERNAL_STOP_REASON_DEVICE_THERMAL; // 5.
++            5;
+     /**
+      * The job is in the {@link android.app.usage.UsageStatsManager#STANDBY_BUCKET_RESTRICTED}
+      * bucket.
+@@ -87,43 +87,43 @@
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_RESTRICTED_BUCKET =
+-            JobProtoEnums.INTERNAL_STOP_REASON_RESTRICTED_BUCKET; // 6.
++            6;
+     /**
+      * The app was uninstalled.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_UNINSTALL =
+-            JobProtoEnums.INTERNAL_STOP_REASON_UNINSTALL; // 7.
++            7;
+     /**
+      * The app's data was cleared.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_DATA_CLEARED =
+-            JobProtoEnums.INTERNAL_STOP_REASON_DATA_CLEARED; // 8.
++            8;
+     /**
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_RTC_UPDATED =
+-            JobProtoEnums.INTERNAL_STOP_REASON_RTC_UPDATED; // 9.
++            9;
+     /**
+      * The app called jobFinished() on its own.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_SUCCESSFUL_FINISH =
+-            JobProtoEnums.INTERNAL_STOP_REASON_SUCCESSFUL_FINISH; // 10.
++            10;
+     /**
+      * The user stopped the job via some UI (eg. Task Manager).
+      * @hide
+      */
+     @TestApi
+     public static final int INTERNAL_STOP_REASON_USER_UI_STOP =
+-            JobProtoEnums.INTERNAL_STOP_REASON_USER_UI_STOP; // 11.
++            11;
+     /**
+      * The app didn't respond quickly enough from JobScheduler's perspective.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_ANR =
+-            JobProtoEnums.INTERNAL_STOP_REASON_ANR; // 12.
++            12;
+ 
+     /**
+      * The job ran for at least its minimum execution limit and the app lost the strong reference
+@@ -132,14 +132,14 @@
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_TIMEOUT_ABANDONED =
+-            JobProtoEnums.INTERNAL_STOP_REASON_TIMEOUT_ABANDONED; // 13.
++            13;
+ 
+     /**
+      * The job was stopped because the device entered battery saver mode.
+      * @hide
+      */
+     public static final int INTERNAL_STOP_REASON_DEVICE_STATE_BATTERY_SAVER =
+-            JobProtoEnums.INTERNAL_STOP_REASON_DEVICE_STATE_BATTERY_SAVER; // 14.
++            14;
+ 
+     /**
+      * All the stop reason codes. This should be regarded as an immutable array at runtime.
+@@ -316,7 +316,6 @@
+      * case for this stop reason is to report a probable case of a job being abandoned.
+      * <p>
+      */
+-    @FlaggedApi(Flags.FLAG_HANDLE_ABANDONED_JOBS)
+     public static final int STOP_REASON_TIMEOUT_ABANDONED = 16;
+ 
+     /**
+@@ -324,7 +323,6 @@
+      * <p>
+      * This is a more specific version of {@link #STOP_REASON_DEVICE_STATE}.
+      */
+-    @FlaggedApi(Flags.FLAG_ENHANCED_PENDING_AND_STOP_REASONS_API)
+     public static final int STOP_REASON_DEVICE_STATE_THERMAL = 17;
+ 
+     /**
+@@ -332,7 +330,6 @@
+      * <p>
+      * This is a more specific version of {@link #STOP_REASON_DEVICE_STATE}.
+      */
+-    @FlaggedApi(Flags.FLAG_ENHANCED_PENDING_AND_STOP_REASONS_API)
+     public static final int STOP_REASON_DEVICE_STATE_BATTERY_SAVER = 18;
+ 
+     /** @hide */
+@@ -724,8 +721,7 @@
+      * @hide
+      */
+     public void enableCleaner() {
+-        if (!Flags.handleAbandonedJobs()
+-                || Compatibility.isChangeEnabled(OVERRIDE_HANDLE_ABANDONED_JOBS)) {
++        if (callback == null || Compatibility.isChangeEnabled(OVERRIDE_HANDLE_ABANDONED_JOBS)) {
+             return;
+         }
+         // JobParameters objects are passed by reference in local Binder
+@@ -746,8 +742,7 @@
+      * @hide
+      */
+     public void disableCleaner() {
+-        if (!Flags.handleAbandonedJobs()
+-                || Compatibility.isChangeEnabled(OVERRIDE_HANDLE_ABANDONED_JOBS)) {
++        if (callback == null || Compatibility.isChangeEnabled(OVERRIDE_HANDLE_ABANDONED_JOBS)) {
+             return;
+         }
+         if (mJobCleanupCallback != null) {
+--- a/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java
++++ b/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java
+@@ -258,7 +258,6 @@
+      * <p>
+      * This is a more specific version of {@link #PENDING_JOB_REASON_DEVICE_STATE}.
+      */
+-    @FlaggedApi(Flags.FLAG_ENHANCED_PENDING_AND_STOP_REASONS_API)
+     public static final int PENDING_JOB_REASON_DEVICE_STATE_THERMAL = 17;
+ 
+     /**
+@@ -266,7 +265,6 @@
+      * <p>
+      * This is a more specific version of {@link #PENDING_JOB_REASON_DEVICE_STATE}.
+      */
+-    @FlaggedApi(Flags.FLAG_ENHANCED_PENDING_AND_STOP_REASONS_API)
+     public static final int PENDING_JOB_REASON_DEVICE_STATE_BATTERY_SAVER = 18;
+ 
+     /** @hide */
+@@ -579,7 +577,6 @@
+      * @see #getPendingJobReasons(int)
+      * @see #getPendingJobReasonsHistory(int)
+      */
+-    @FlaggedApi(Flags.FLAG_GET_PENDING_JOB_REASON_STATS_API)
+     @NonNull
+     public Map<Integer, Duration> getPendingJobReasonStats(int jobId) {
+         throw new UnsupportedOperationException("Not implemented by " + getClass());
+--- a/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobServiceEngine.java
++++ b/frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobServiceEngine.java
+@@ -32,7 +32,6 @@
+ import android.os.RemoteException;
+ import android.util.Log;
+ 
+-import com.android.internal.os.DebugStore;
+ import com.android.internal.os.SomeArgs;
+ 
+ import java.lang.ref.WeakReference;
+@@ -80,8 +79,6 @@
+     /** Message that the network to use has changed. */
+     private static final int MSG_INFORM_OF_NETWORK_CHANGE = 8;
+ 
+-    private static final boolean DEBUG_STORE_ENABLED =
+-            com.android.internal.os.Flags.debugStoreEnabled();
+ 
+     private final IJobService mBinder;
+ 
+@@ -129,12 +126,6 @@
+             JobServiceEngine service = mService.get();
+             if (service != null) {
+                 Message m = Message.obtain(service.mHandler, MSG_EXECUTE_JOB, jobParams);
+-                if (DEBUG_STORE_ENABLED) {
+-                    DebugStore.recordScheduleStartJob(
+-                            System.identityHashCode(m.obj),
+-                            jobParams.getJobId(),
+-                            jobParams.getJobNamespace());
+-                }
+                 m.sendToTarget();
+             }
+         }
+@@ -154,12 +145,6 @@
+             JobServiceEngine service = mService.get();
+             if (service != null) {
+                 Message m = Message.obtain(service.mHandler, MSG_STOP_JOB, jobParams);
+-                if (DEBUG_STORE_ENABLED) {
+-                    DebugStore.recordScheduleStopJob(
+-                            System.identityHashCode(m.obj),
+-                            jobParams.getJobId(),
+-                            jobParams.getJobNamespace());
+-                }
+                 m.sendToTarget();
+             }
+         }
+@@ -181,10 +166,6 @@
+                 case MSG_EXECUTE_JOB: {
+                     final JobParameters params = (JobParameters) msg.obj;
+                     long debugStoreId = -1;
+-                    if (DEBUG_STORE_ENABLED) {
+-                            debugStoreId =
+-                                    DebugStore.recordStartJob(System.identityHashCode(params));
+-                    }
+                     try {
+                         params.enableCleaner();
+                         boolean workOngoing = JobServiceEngine.this.onStartJob(params);
+@@ -196,18 +177,12 @@
+                         Log.e(TAG, "Error while executing job: " + params.getJobId());
+                         throw new RuntimeException(e);
+                     } finally {
+-                        if (DEBUG_STORE_ENABLED) {
+-                            DebugStore.recordEventEnd(debugStoreId);
+-                        }
+                     }
+                     break;
+                 }
+                 case MSG_STOP_JOB: {
+                     final JobParameters params = (JobParameters) msg.obj;
+                     long debugStoreId = -1;
+-                    if (DEBUG_STORE_ENABLED) {
+-                        debugStoreId = DebugStore.recordStopJob(System.identityHashCode(params));
+-                    }
+                     try {
+                         boolean ret = JobServiceEngine.this.onStopJob(params);
+                         ackStopMessage(params, ret);
+@@ -215,9 +190,6 @@
+                         Log.e(TAG, "Application unable to handle onStopJob.", e);
+                         throw new RuntimeException(e);
+                     } finally {
+-                        if (DEBUG_STORE_ENABLED) {
+-                            DebugStore.recordEventEnd(debugStoreId);
+-                        }
+                     }
+                     break;
+                 }

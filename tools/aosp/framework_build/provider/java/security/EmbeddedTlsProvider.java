@@ -58,12 +58,38 @@ public final class EmbeddedTlsProvider extends Provider {
                 return new Factory();
             }
         });
+        putService(new Service(this, "KeyFactory", "RSA", EmbeddedRsaKeyFactory.class.getName(),
+                Arrays.asList("1.2.840.113549.1.1.1", "OID.1.2.840.113549.1.1.1"), null) {
+            @Override public Object newInstance(Object parameter) throws NoSuchAlgorithmException {
+                requireNoParameter(parameter);
+                return new EmbeddedRsaKeyFactory();
+            }
+        });
+        putService(new Service(this, "Signature", "SHA256withRSA", EmbeddedRsaVerifier.class.getName(),
+                Arrays.asList("1.2.840.113549.1.1.11", "OID.1.2.840.113549.1.1.11"), null) {
+            @Override public Object newInstance(Object parameter) throws NoSuchAlgorithmException {
+                requireNoParameter(parameter);
+                return new EmbeddedRsaVerifier();
+            }
+        });
+        putMac("HmacMD5", "MD5");
+        putMac("HmacSHA1", "SHA-1");
+        putMac("HmacSHA256", "SHA-256");
         putStore(SYSTEM_STORE, true);
         putStore(MEMORY_STORE, false);
         putService(new Service(this, "Cipher", "AES/GCM/NoPadding", EmbeddedAesGcm.class.getName(), null, null) {
             @Override public Object newInstance(Object parameter) throws NoSuchAlgorithmException {
                 requireNoParameter(parameter);
                 return new EmbeddedAesGcm();
+            }
+        });
+    }
+
+    private void putMac(String algorithm, String digest) {
+        putService(new Service(this, "Mac", algorithm, EmbeddedHmac.class.getName(), null, null) {
+            @Override public Object newInstance(Object parameter) throws NoSuchAlgorithmException {
+                requireNoParameter(parameter);
+                return new EmbeddedHmac(digest);
             }
         });
     }

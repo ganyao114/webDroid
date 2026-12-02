@@ -1,0 +1,101 @@
+--- a/libcore/ojluni/src/main/java/java/net/ServerSocket.java
++++ b/libcore/ojluni/src/main/java/java/net/ServerSocket.java
+@@ -309,7 +309,7 @@
+         } else {
+             // No need to do a checkOldImpl() here, we know it's an up to date
+             // SocketImpl!
+-            impl = new SocksSocketImpl();
++            impl = new EmbeddedSocketImpl();
+         }
+         if (impl != null)
+             impl.setServerSocket(this);
+--- a/libcore/ojluni/src/main/java/java/net/DatagramSocket.java
++++ b/libcore/ojluni/src/main/java/java/net/DatagramSocket.java
+@@ -26,10 +26,7 @@
+ 
+ package java.net;
+ 
+-import static android.system.OsConstants.SOL_SOCKET;
+-import static android.system.OsConstants.SO_BINDTODEVICE;
+-
+-import android.system.ErrnoException;
++
+ import java.io.FileDescriptor;
+ import java.io.IOException;
+ import java.nio.channels.DatagramChannel;
+@@ -37,7 +34,6 @@
+ import java.security.PrivilegedExceptionAction;
+ import java.util.Set;
+ import java.util.Collections;
+-import libcore.io.Libcore;
+ 
+ /**
+  * This class represents a socket for sending and receiving datagram packets.
+@@ -163,8 +159,7 @@
+             // old impls do not support connect/disconnect
+             // Android-changed: Added special handling for AbstractPlainDatagramSocketImpl in
+             // the condition below.
+-            if (oldImpl || (impl instanceof AbstractPlainDatagramSocketImpl &&
+-                    ((AbstractPlainDatagramSocketImpl)impl).nativeConnectDisabled())) {
++            if (oldImpl) {
+                 connectState = ST_CONNECTED_NO_IMPL;
+             } else {
+                 try {
+--- a/libcore/ojluni/src/main/java/java/net/DefaultDatagramSocketImplFactory.java
++++ b/libcore/ojluni/src/main/java/java/net/DefaultDatagramSocketImplFactory.java
+@@ -24,6 +24,7 @@
+  */
+ package java.net;
+ 
++import java.io.IOException;
+ import java.security.AccessController;
+ 
+ /**
+@@ -67,7 +68,46 @@
+                 throw new SocketException("can't instantiate DatagramSocketImpl");
+             }
+         } else {
+-            return new java.net.PlainDatagramSocketImpl();
++            return new EmbeddedDatagramSocketImpl();
++        }
++    }
++    /** Provides the unbound socket state while UDP transport is unavailable. */
++    private static final class EmbeddedDatagramSocketImpl extends DatagramSocketImpl {
++        private static SocketException unavailable() {
++            return new SocketException("UDP transport is unavailable in the embedded runtime");
++        }
++
++        @Override protected void create() { }
++        @Override protected void close() { }
++        @Override protected void bind(int port, InetAddress address) throws SocketException { throw unavailable(); }
++        @Override protected void send(DatagramPacket datagram) throws IOException { throw unavailable(); }
++        @Override protected int peek(InetAddress address) throws IOException { throw unavailable(); }
++        @Override protected int peekData(DatagramPacket datagram) throws IOException { throw unavailable(); }
++        @Override protected void receive(DatagramPacket datagram) throws IOException { throw unavailable(); }
++        @Override protected void setTTL(byte ttl) throws IOException { throw unavailable(); }
++        @Override protected byte getTTL() throws IOException { throw unavailable(); }
++        @Override protected void setTimeToLive(int ttl) throws IOException { throw unavailable(); }
++        @Override protected int getTimeToLive() throws IOException { throw unavailable(); }
++        @Override protected void join(InetAddress address) throws IOException { throw unavailable(); }
++        @Override protected void leave(InetAddress address) throws IOException { throw unavailable(); }
++        @Override protected void joinGroup(SocketAddress address, NetworkInterface network) throws IOException {
++            throw unavailable();
++        }
++        @Override protected void leaveGroup(SocketAddress address, NetworkInterface network) throws IOException {
++            throw unavailable();
++        }
++        private final java.util.HashMap<Integer, Object> options = new java.util.HashMap<>();
++
++        @Override public void setOption(int name, Object value) {
++            options.put(name, value);
++        }
++
++        @Override public Object getOption(int name) {
++            if (options.containsKey(name)) return options.get(name);
++            return switch (name) {
++                case SO_REUSEADDR, SO_BROADCAST, IP_MULTICAST_LOOP -> Boolean.FALSE;
++                default -> Integer.valueOf(0);
++            };
+         }
+     }
+ }

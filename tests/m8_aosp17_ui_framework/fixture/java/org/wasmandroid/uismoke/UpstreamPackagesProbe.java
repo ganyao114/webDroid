@@ -1,18 +1,56 @@
 package org.wasmandroid.uismoke;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.ActivityOptions;
+import android.app.AppOpsManager;
+import android.app.job.JobInfo;
+import android.content.ComponentName;
+import android.content.ContentProvider;
+import android.content.ContentProviderClient;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
+import android.graphics.ImageFormat;
 import android.graphics.ColorMatrix;
 import android.graphics.Rect;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.ExifInterface;
+import android.media.ImageReader;
+import android.media.MediaDataSource;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.DeadObjectException;
+import android.os.DropBoxManager;
+import android.os.Parcel;
+import android.os.PersistableBundle;
+import android.os.RemoteException;
+import android.os.TransactionTooLargeException;
 import android.os.VibrationEffect;
 import android.preference.CheckBoxPreference;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
+import android.provider.ContactsContract;
+import android.provider.DocumentsContract;
 import android.transition.AutoTransition;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.SurfaceControl;
+import android.view.textclassifier.TextSelection;
 import android.webkit.MimeTypeMap;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.SafeBrowsingResponse;
+import android.webkit.WebMessage;
+import android.widget.Magnifier;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserFactory;
@@ -22,6 +60,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.StringReader;
+import java.math.BigDecimal;
+import java.net.CookieManager;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -29,8 +72,34 @@ import java.nio.IntBuffer;
 import java.text.AttributedCharacterIterator;
 import java.text.AttributedString;
 import java.text.ChoiceFormat;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.text.FieldPosition;
+import java.text.NumberFormat;
+import java.text.ParsePosition;
+import java.security.KeyFactory;
+import java.security.Signature;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.RSAPublicKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.BitSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Stack;
+import java.util.zip.Adler32;
+import java.util.zip.CRC32C;
+import java.util.zip.CheckedInputStream;
+import java.util.zip.CheckedOutputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 final class UpstreamPackagesProbe {
     private UpstreamPackagesProbe() {}
@@ -40,6 +109,10 @@ final class UpstreamPackagesProbe {
     }
 
     static void verifyLibcore() throws Exception {
+        verifyDecimalFormats();
+        verifyZip();
+        verifySecurity();
+        verifyNetworking();
         Stack<String> stack = new Stack<>();
         stack.push("first");
         stack.push("second");
@@ -86,6 +159,10 @@ final class UpstreamPackagesProbe {
     }
 
     static void verifyFramework(Activity activity) throws Exception {
+        verifySdkContracts(activity);
+        verifyLocalProvider();
+        verifyImages();
+        verifyLocalMedia();
         ColorMatrix color = new ColorMatrix();
         color.setScale(0.5f, 0.75f, 1f, 1f);
         check(color.getArray()[0] == 0.5f && color.getArray()[6] == 0.75f, "ColorMatrix applies channel scales");
@@ -121,5 +198,348 @@ final class UpstreamPackagesProbe {
                 "javax.microedition.khronos.opengles.GL10"}) {
             check(Class.forName(name, false, activity.getClassLoader()).getName().equals(name), "Link " + name);
         }
+    }
+
+    private static void verifyDecimalFormats() throws Exception {
+        DecimalFormat format = new DecimalFormat("#,##0.0;(#,##0.0)", DecimalFormatSymbols.getInstance(Locale.US));
+        check("1,234.5".equals(format.format(1234.5)), "DecimalFormat formats grouped decimals");
+        check("(1,234.5)".equals(format.format(-1234.5)), "DecimalFormat applies the negative subpattern");
+        FieldPosition field = new FieldPosition(NumberFormat.Field.FRACTION);
+        StringBuffer result = new StringBuffer("x");
+        format.format(1234.5, result, field);
+        check("x1,234.5".equals(result.toString()) && field.getBeginIndex() == 7 && field.getEndIndex() == 8,
+                "DecimalFormat reports the fractional field in the destination");
+        format.setParseBigDecimal(true);
+        ParsePosition parsed = new ParsePosition(1);
+        check(new BigDecimal("-1234.5").equals(format.parse("x(1,234.5)!", parsed))
+                && parsed.getIndex() == 10, "DecimalFormat parses a subpattern and advances the cursor");
+        check("1.234,5".equals(NumberFormat.getNumberInstance(Locale.GERMANY).format(1234.5)),
+                "NumberFormat uses the requested locale's separators");
+        check("1,234".equals(NumberFormat.getIntegerInstance(Locale.US).format(1234.25))
+                && NumberFormat.getIntegerInstance(Locale.US).isParseIntegerOnly(), "Integer number format");
+        check("25%".equals(NumberFormat.getPercentInstance(Locale.US).format(0.25)), "Percent number format");
+        NumberFormat yen = NumberFormat.getCurrencyInstance(Locale.JAPAN);
+        String yenAmount = yen.format(12);
+        check("JPY".equals(yen.getCurrency().getCurrencyCode()) && yen.getMaximumFractionDigits() == 0
+                && "￥12".equals(yenAmount), "Japanese currency format produced " + yenAmount);
+        check("1.25E3".equals(new DecimalFormat("0.00E0", DecimalFormatSymbols.getInstance(Locale.US))
+                .format(1250L)), "DecimalFormat supports exponent patterns");
+    }
+
+    private static void verifyZip() throws Exception {
+        byte[] payload = {1, 3, 3, 7, 9, 11, 17, 4, 0, 127};
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            zip.setComment("embedded ZIP");
+            zip.putNextEntry(new ZipEntry("one/file.bin"));
+            zip.write(payload);
+            zip.closeEntry();
+            ZipEntry empty = new ZipEntry("empty");
+            empty.setMethod(ZipEntry.STORED);
+            empty.setSize(0);
+            empty.setCrc(0);
+            zip.putNextEntry(empty);
+        }
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            check("one/file.bin".equals(zip.getNextEntry().getName())
+                    && Arrays.equals(payload, zip.readAllBytes()), "Read back a deflated ZIP entry");
+            check("empty".equals(zip.getNextEntry().getName()) && zip.read() == -1
+                    && zip.getNextEntry() == null, "Read back a stored ZIP entry and end of archive");
+        }
+        byte[] hello = {'W', 'i', 'k', 'i', 'p', 'e', 'd', 'i', 'a'};
+        ByteArrayOutputStream checked = new ByteArrayOutputStream();
+        try (CheckedOutputStream output = new CheckedOutputStream(checked, new Adler32())) {
+            output.write(hello);
+            check(output.getChecksum().getValue() == 0x11e60398L, "Adler-32 checks writes");
+        }
+        try (CheckedInputStream input = new CheckedInputStream(new ByteArrayInputStream(checked.toByteArray()),
+                new Adler32())) {
+            check(Arrays.equals(hello, input.readAllBytes())
+                    && input.getChecksum().getValue() == 0x11e60398L, "Adler-32 checks reads");
+        }
+        CRC32C crc = new CRC32C();
+        crc.update(ByteBuffer.wrap("123456789".getBytes("UTF-8")).asReadOnlyBuffer());
+        check(crc.getValue() == 0xe3069283L, "CRC-32C handles a read-only buffer");
+    }
+
+    private static void verifySecurity() throws Exception {
+        byte[] key = new byte[20];
+        Arrays.fill(key, (byte) 0x0b);
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(key, "HmacSHA256"));
+        byte[] message = "Hi There".getBytes("UTF-8");
+        byte[] expected = Base64.getDecoder().decode("sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c=");
+        check(hmac.getMacLength() == 32 && Arrays.equals(hmac.doFinal(message), expected)
+                && Arrays.equals(hmac.doFinal(message), expected), "HMAC-SHA256 RFC 4231 and reset");
+
+        byte[] publicDer = Base64.getDecoder().decode(
+                "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCgy4PPZkOMIV8/A2ZkyJNfJy2r6pVxLzCoPFZkvUe95F8PdFcNdm03c1rS" +
+                "vsws08gscVTsNfqkerq1yrtpEJHU7sLk91pachjcXbeN5DMvBLTNzZzNGjrPCkb3bOUHDXIEnh+Z2s6e1HibdnFUlafs5h5U" +
+                "+lKEWpecdWsq4QtzcQIDAQAB");
+        byte[] privateDer = Base64.getDecoder().decode(
+                "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAKDLg89mQ4whXz8DZmTIk18nLavqlXEvMKg8VmS9R73kXw90" +
+                "Vw12bTdzWtK+zCzTyCxxVOw1+qR6urXKu2kQkdTuwuT3WlpyGNxdt43kMy8EtM3NnM0aOs8KRvds5QcNcgSeH5nazp7UeJt2" +
+                "cVSVp+zmHlT6UoRal5x1ayrhC3NxAgMBAAECgYApFNYQXyhS3RPgnZXDmhtM7E2W5tBXop7j3MaV5mY19erzn9296svspuRF" +
+                "g8nWiiVSdYIk94WaEGEzoSBQr5MSVD1MVwkjI1vgimDhz0FmI8MV8DeEAjkFa6ZJwhG81X2nqdCJ0zfvBIONqf2EYHE4aK8k" +
+                "9gKVrgobe6QQ16KjIQJBANXSqJhK8KWhADEKf+b9xFyw7uJI/UDqFiskFmbTdsv0eErp8a1lFsVx4N0WFasbXgc13b+tJ3XR" +
+                "iDwX15LTgJMCQQDAgx/OZzNNCJ5Pordjx56uuTvy0873U8kRWZeheWxuGK8R5EN08CnPYm4RqcubU8rGVIDvbkQN/w2nSpKb" +
+                "WDJrAkBRRabLbACYE+AMw97ln6MZUC8cV33bRJ50e10AbHQFBcELSGyR6ZCEL8q2fgRyaw6MUw8cIeaTw7aykKVhq359AkEA" +
+                "k+7vLRP+xw59YOLAHCvUk52CJLqAy2wWEYAQViRRn1TWi2AmOiEnb9bKkEYzUNwV8UwUfGj2YO8C1fAnMrqWmwJAI1z7HnhM" +
+                "WnGkTKO9TwUuM7mq3TLXPGjbMqtlSmNT5MeTzB0OE6SGJ6+0ENuuUFwPnYle+CrDb1Cit+6+iRSMBQ==");
+        KeyFactory factory = KeyFactory.getInstance("RSA");
+        RSAPublicKey rsa = (RSAPublicKey) factory.generatePublic(new X509EncodedKeySpec(publicDer));
+        RSAPrivateCrtKey privateKey = (RSAPrivateCrtKey) factory.generatePrivate(new PKCS8EncodedKeySpec(privateDer));
+        check("RSA".equals(rsa.getAlgorithm()) && rsa.getPublicExponent().intValue() == 65537
+                && Arrays.equals(publicDer, rsa.getEncoded()) && Arrays.equals(privateDer, privateKey.getEncoded()),
+                "RSA KeyFactory imports and exports X.509 and PKCS#8 encodings");
+        check(factory.getKeySpec(rsa, RSAPublicKeySpec.class).getModulus().equals(privateKey.getModulus()),
+                "RSA KeyFactory exposes key specifications");
+
+        Signature verifier = Signature.getInstance("SHA256withRSA");
+        verifier.initVerify(rsa);
+        byte[] signature = Base64.getDecoder().decode(
+                "kcjsO3n1U1YiSyAWOCbx4KYSVHJY/WwlCAv0kaR7+lyFByRYHpD5D536Tz5Gd5x4eGkKTKa/hMd0FIAJdpuHHxKHsMfH0czu" +
+                "CsUacuNveaPIB8JRQGaupz+q98kQPUuWg4eCYG+FqcAPCzPcbt/lXHRM5D72fln+e+PxK7cOweY=");
+        verifier.update("embedded signature fixture".getBytes("UTF-8"));
+        check(verifier.verify(signature), "SHA256withRSA verifies a known signature");
+        verifier.update("modified signature fixture".getBytes("UTF-8"));
+        check(!verifier.verify(signature), "SHA256withRSA rejects a changed message");
+    }
+
+    private static void verifyNetworking() throws Exception {
+        InetSocketAddress address = InetSocketAddress.createUnresolved("cache.example", 8080);
+        Proxy proxy = new Proxy(Proxy.Type.HTTP, address);
+        check(proxy.address().equals(address) && address.isUnresolved() && address.getPort() == 8080,
+                "Java proxy address holds the supplied host and port");
+        CookieManager cookies = new CookieManager();
+        URI endpoint = URI.create("https://example.test/path/file");
+        cookies.put(endpoint, Map.of("Set-Cookie", List.of("session=ready; Path=/path; Secure")));
+        check(cookies.get(endpoint, Map.of()).get("Cookie").contains("session=ready")
+                && !cookies.get(URI.create("https://example.test/other"), Map.of()).containsKey("Cookie")
+                && !cookies.get(URI.create("http://example.test/path/file"), Map.of()).containsKey("Cookie"),
+                "CookieManager filters cookies by request path");
+        check(FunctionalInterface.class.isAnnotation(), "FunctionalInterface links as an annotation");
+    }
+
+    private static void verifySdkContracts(Activity activity) throws Exception {
+        RemoteException dead = new DeadObjectException("gone");
+        check("gone".equals(dead.getMessage()) && new TransactionTooLargeException() instanceof RemoteException,
+                "Binder exceptions retain their message and base type");
+        ActivityManager manager = (ActivityManager) activity.getSystemService(Activity.ACTIVITY_SERVICE);
+        check(manager.getHistoricalProcessExitReasons(null, 0, 0).isEmpty(),
+                "The embedded activity manager has an empty process-exit history");
+        try (DropBoxManager.Entry entry = new DropBoxManager.Entry("probe", 123L, "report")) {
+            Parcel data = Parcel.obtain();
+            try {
+                entry.writeToParcel(data, 0);
+                data.setDataPosition(0);
+                try (DropBoxManager.Entry decoded = DropBoxManager.Entry.CREATOR.createFromParcel(data)) {
+                    check("probe".equals(decoded.getTag()) && decoded.getTimeMillis() == 123L
+                            && "rep".equals(decoded.getText(3)), "Drop box entry round-trips text and metadata");
+                }
+            } finally {
+                data.recycle();
+            }
+        }
+        RenderProcessGoneDetail gone = new RenderProcessGoneDetail() {
+            @Override public boolean didCrash() { return true; }
+            @Override public int rendererPriorityAtExit() { return 2; }
+        };
+        check(gone.didCrash() && gone.rendererPriorityAtExit() == 2, "WebView render exit callback contract");
+        StringBuilder decision = new StringBuilder();
+        SafeBrowsingResponse response = new SafeBrowsingResponse() {
+            @Override public void showInterstitial(boolean report) { decision.append("show"); }
+            @Override public void proceed(boolean report) { decision.append("proceed"); }
+            @Override public void backToSafety(boolean report) { decision.append("back"); }
+        };
+        response.backToSafety(false);
+        check("back".contentEquals(decision) && "message".equals(new WebMessage("message").getData()),
+                "WebView message and safe browsing response contracts");
+
+        Uri tree = DocumentsContract.buildTreeDocumentUri("docs.example", "dir/a");
+        Uri item = DocumentsContract.buildDocumentUriUsingTree(tree, "child/b");
+        check(DocumentsContract.isTreeUri(item) && "dir/a".equals(DocumentsContract.getTreeDocumentId(item))
+                && "child/b".equals(DocumentsContract.getDocumentId(item)), "Document URI round-trip");
+        check("com.android.contacts".equals(ContactsContract.Contacts.CONTENT_URI.getAuthority())
+                && AppOpsManager.OPSTR_CAMERA.equals(AppOpsManager.permissionToOp("android.permission.CAMERA")),
+                "Contacts URI authority and app-ops permission mapping");
+
+        PersistableBundle extras = new PersistableBundle();
+        extras.putString("task", "local");
+        ComponentName component = new ComponentName(activity, "org.wasmandroid.uismoke.SyncJob");
+        JobInfo job = new JobInfo.Builder(17, component).setRequiresCharging(true).setExtras(extras).build();
+        Parcel data = Parcel.obtain();
+        try {
+            job.writeToParcel(data, 0);
+            data.setDataPosition(0);
+            JobInfo decoded = JobInfo.CREATOR.createFromParcel(data);
+            check(decoded.getId() == 17 && component.equals(decoded.getService())
+                    && decoded.isRequireCharging() && "local".equals(decoded.getExtras().getString("task")),
+                    "JobInfo builder and parcel preserve constraints and extras");
+        } finally {
+            data.recycle();
+        }
+
+        int[] committed = {0};
+        try (SurfaceControl.Transaction first = new SurfaceControl.Transaction();
+             SurfaceControl.Transaction second = new SurfaceControl.Transaction()) {
+            second.addTransactionCommittedListener(Runnable::run, () -> committed[0]++);
+            first.merge(second);
+            second.apply();
+            check(committed[0] == 0, "Surface transaction merge transfers callbacks");
+            first.apply();
+            first.apply();
+            check(committed[0] == 1, "An empty SurfaceControl transaction commits once");
+        }
+        TextSelection selection = new TextSelection.Builder(1, 4).setEntityType("url", 0.8f).build();
+        check(selection.getSelectionStartIndex() == 1 && selection.getSelectionEndIndex() == 4
+                && "url".equals(selection.getEntity(0)), "Text selection retains ranked entity metadata");
+        Magnifier magnifier = new Magnifier.Builder(activity.getWindow().getDecorView())
+                .setSize(96, 48).setInitialZoom(2f).build();
+        check(magnifier.getWidth() == 96 && magnifier.getSourceWidth() == 48 && magnifier.getSourceHeight() == 24,
+                "Magnifier derives source dimensions from zoom");
+        magnifier.dismiss();
+    }
+
+    private static void verifyLocalProvider() throws Exception {
+        ContentProvider provider = new ContentProvider() {
+            @Override public boolean onCreate() { return true; }
+            @Override public Cursor query(Uri uri, String[] projection, String selection,
+                    String[] selectionArgs, String sortOrder) {
+                MatrixCursor cursor = new MatrixCursor(new String[] {"name"});
+                cursor.addRow(new Object[] {"local"});
+                return cursor;
+            }
+            @Override public String getType(Uri uri) { return "vnd.test/item"; }
+            @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+            @Override public int delete(Uri uri, String selection, String[] args) { return 0; }
+            @Override public int update(Uri uri, ContentValues values, String selection, String[] args) { return 0; }
+            @Override public Bundle call(String method, String arg, Bundle extras) {
+                Bundle result = new Bundle();
+                result.putString("reply", method + ":" + arg);
+                return result;
+            }
+        };
+        Uri uri = Uri.parse("content://probe/items/1");
+        ContentProviderClient client = ContentResolver.wrap(provider).acquireContentProviderClient(uri);
+        check(client != null && client.getLocalContentProvider() == provider, "Acquire a local content provider client");
+        try (ContentProviderClient ignored = client;
+             Cursor cursor = client.query(uri, new String[] {"name"}, null, null, null)) {
+            check(cursor.moveToFirst() && "local".equals(cursor.getString(0))
+                    && "vnd.test/item".equals(client.getType(uri)), "ContentProviderClient calls the provider");
+            check("ping:value".equals(client.call("ping", "value", null).getString("reply")), "Local provider RPC");
+        }
+        try {
+            client.getType(uri);
+            throw new AssertionError("Closed content provider client accepted a call");
+        } catch (IllegalStateException expected) {
+            // The previously acquired client no longer permits calls.
+        }
+    }
+
+    private static void verifyImages() throws Exception {
+        byte[] jpegExif = {
+                (byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xe1, 0, 34,
+                'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+                1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+                0, 0, 0, 0, (byte) 0xff, (byte) 0xd9
+        };
+        ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegExif));
+        check(exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, -1) == ExifInterface.ORIENTATION_ROTATE_90,
+                "ExifInterface parses the JPEG orientation tag");
+
+        Bitmap input = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        input.eraseColor(0xff36459a);
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        check(input.compress(Bitmap.CompressFormat.PNG, 100, png), "Encode the image decoder test image");
+        ImageDecoder.Source source = ImageDecoder.createSource(ByteBuffer.wrap(png.toByteArray()));
+        Bitmap decoded = ImageDecoder.decodeBitmap(source, (decoder, info, original) -> {
+            check(info.getSize().getWidth() == 2 && info.getSize().getHeight() == 2
+                    && "image/png".equals(info.getMimeType()), "ImageDecoder supplies dimensions and MIME type");
+            decoder.setTargetSize(4, 4);
+            decoder.setCrop(new Rect(1, 1, 3, 3));
+        });
+        check(decoded.getWidth() == 2 && decoded.getHeight() == 2 && decoded.getPixel(1, 1) == 0xff36459a,
+                "ImageDecoder scales and crops the decoded pixels");
+
+        try (ImageReader reader = ImageReader.newInstance(12, 16, ImageFormat.YUV_420_888, 2)) {
+            check(reader.getWidth() == 12 && reader.getHeight() == 16 && reader.getMaxImages() == 2
+                    && reader.acquireNextImage() == null, "ImageReader tracks dimensions and empty image availability");
+        }
+    }
+
+    private static void verifyLocalMedia() throws Exception {
+        byte[] wav = pcmWave();
+        try (MediaMetadataRetriever metadata = new MediaMetadataRetriever()) {
+            metadata.setDataSource(mediaSource(wav));
+            check("audio/wav".equals(metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE))
+                    && "100".equals(metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION))
+                    && "yes".equals(metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)),
+                    "MediaMetadataRetriever reads the WAV format and duration");
+        }
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(mediaSource(wav));
+            check(extractor.getTrackCount() == 1
+                    && extractor.getTrackFormat(0).getInteger(MediaFormat.KEY_SAMPLE_RATE) == 8000, "PCM audio track");
+            extractor.selectTrack(0);
+            ByteBuffer sample = ByteBuffer.allocate(1600);
+            check(extractor.readSampleData(sample, 0) == 1600 && sample.getShort(0) == 0x3412
+                    && extractor.getSampleTime() == 0 && !extractor.advance(), "MediaExtractor returns the PCM sample");
+        } finally {
+            extractor.release();
+        }
+
+        MediaPlayer player = new MediaPlayer();
+        try {
+            int[] prepared = {0};
+            player.setOnPreparedListener(mp -> prepared[0]++);
+            player.setDataSource(mediaSource(wav));
+            player.prepare();
+            check(prepared[0] == 1 && player.getDuration() == 100
+                    && player.getTrackInfo()[0].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO,
+                    "MediaPlayer prepares a PCM source and exposes track information");
+            player.seekTo(50);
+            check(player.getCurrentPosition() == 50, "MediaPlayer seeks in a local track");
+            player.start();
+            check(player.isPlaying(), "MediaPlayer starts the PCM audio output");
+            player.pause();
+            check(!player.isPlaying(), "MediaPlayer pauses");
+        } finally {
+            player.release();
+        }
+        AudioRecord record = new AudioRecord(1, 8000, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, 320);
+        try {
+            check(record.getState() == AudioRecord.STATE_UNINITIALIZED
+                    && record.read(new byte[16], 0, 16) == AudioRecord.ERROR_INVALID_OPERATION,
+                    "AudioRecord reports unavailable capture through the API state");
+        } finally {
+            record.release();
+        }
+    }
+
+    private static MediaDataSource mediaSource(byte[] bytes) {
+        return new MediaDataSource() {
+            @Override public int readAt(long position, byte[] target, int offset, int length) {
+                if (length == 0) return 0;
+                if (position >= bytes.length) return -1;
+                int count = Math.min(length, bytes.length - (int) position);
+                System.arraycopy(bytes, (int) position, target, offset, count);
+                return count;
+            }
+            @Override public long getSize() { return bytes.length; }
+            @Override public void close() {}
+        };
+    }
+
+    private static byte[] pcmWave() {
+        ByteBuffer wave = ByteBuffer.allocate(44 + 1600).order(ByteOrder.LITTLE_ENDIAN);
+        wave.put(new byte[] {'R', 'I', 'F', 'F'}).putInt(36 + 1600);
+        wave.put(new byte[] {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}).putInt(16);
+        wave.putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000);
+        wave.putShort((short) 2).putShort((short) 16);
+        wave.put(new byte[] {'d', 'a', 't', 'a'}).putInt(1600).putShort((short) 0x1234);
+        return wave.array();
     }
 }

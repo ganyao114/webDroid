@@ -10,7 +10,6 @@
 @exclude frameworks/base/core/java/android/widget/ActivityChooserModel.java
 @exclude frameworks/base/core/java/android/widget/ActivityChooserView.java
 @exclude frameworks/base/core/java/android/widget/Editor.java
-@exclude frameworks/base/core/java/android/widget/Magnifier.java
 @exclude frameworks/base/core/java/android/widget/RemoteViewsAdapter.java
 @exclude frameworks/base/core/java/android/widget/RemoteViewsSerializers.java
 @exclude frameworks/base/core/java/android/widget/RemoteViewsService.java
@@ -32,7 +31,6 @@
 @exclude frameworks/base/graphics/java/android/graphics/GraphicsStatsService.java
 @exclude frameworks/base/graphics/java/android/graphics/HardwareBufferRenderer.java
 @exclude frameworks/base/graphics/java/android/graphics/HardwareRenderer.java
-@exclude frameworks/base/graphics/java/android/graphics/ImageDecoder.java
 @package frameworks/base/libs/hwui/apex/java/android/graphics
 @package frameworks/base/opengl/java/android/opengl
 @exclude frameworks/base/opengl/java/android/opengl/EGLExt.java
@@ -125,6 +123,7 @@ frameworks/base/core/java/android/database/sqlite/SQLiteConstraintException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteCantOpenDatabaseException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDatabaseLockedException.java
+frameworks/base/core/java/android/database/sqlite/SQLiteTableLockedException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteOpenHelper.java
 # Guest connectivity and network value objects
 libcore/luni/src/main/java/libcore/net/InetAddressUtils.java
@@ -617,8 +616,12 @@ frameworks/base/core/java/android/os/PowerSaveState.java
 frameworks/base/core/java/android/os/storage/StorageManager.java
 frameworks/base/core/java/android/os/storage/StorageVolume.java
 frameworks/base/core/java/android/service/notification/StatusBarNotification.java
-frameworks/base/core/java/android/view/textclassifier/EntityConfidence.java
-frameworks/base/core/java/android/view/textclassifier/TextLinks.java
+@package frameworks/base/core/java/android/view/textclassifier
+@exclude frameworks/base/core/java/android/view/textclassifier/SystemTextClassifier.java
+@exclude frameworks/base/core/java/android/view/textclassifier/TextClassificationSession.java
+@exclude frameworks/base/core/java/android/view/textclassifier/SelectionSessionLogger.java
+@exclude frameworks/base/core/java/android/view/textclassifier/TextClassificationManager.java
+@exclude frameworks/base/core/java/android/view/textclassifier/TextClassificationConstants.java
 frameworks/base/media/java/android/media/AudioAttributes.java
 frameworks/base/media/java/android/media/AudioFocusRequest.java
 frameworks/base/media/java/android/media/AudioDeviceCallback.java
@@ -694,6 +697,50 @@ frameworks/base/core/java/com/android/internal/widget/AlertDialogLayout.java
 frameworks/base/core/java/com/android/internal/widget/AutoScrollHelper.java
 frameworks/base/core/java/com/android/internal/widget/ButtonBarLayout.java
 frameworks/base/core/java/com/android/internal/widget/DialogTitle.java
+
+# App-facing platform contracts and local provider clients.
+frameworks/base/core/java/android/os/DeadObjectException.java
+frameworks/base/core/java/android/os/DropBoxManager.java
+frameworks/base/core/java/android/os/TransactionTooLargeException.java
+frameworks/base/core/java/android/webkit/RenderProcessGoneDetail.java
+frameworks/base/core/java/android/webkit/SafeBrowsingResponse.java
+frameworks/base/core/java/android/webkit/WebMessage.java
+frameworks/base/core/java/android/webkit/WebMessagePort.java
+frameworks/base/core/java/android/view/FrameMetrics.java
+frameworks/base/core/java/android/view/SurfaceControl.java
+frameworks/base/core/java/android/content/ContentProviderClient.java
+frameworks/base/core/java/android/provider/DocumentsContract.java
+frameworks/base/core/java/android/provider/ContactsContract.java
+frameworks/base/core/java/android/net/Proxy.java
+frameworks/base/core/java/android/app/AppOpsManager.java
+@package frameworks/base/apex/jobscheduler/framework/java/android/app/job
+@exclude frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobSchedulerFrameworkInitializer.java
+frameworks/base/core/java/android/content/CursorEntityIterator.java
+frameworks/base/core/java/android/content/MimeTypeFilter.java
+frameworks/base/core/java/android/os/ParcelableException.java
+frameworks/base/core/java/android/provider/ContactsInternal.java
+frameworks/base/core/java/com/android/internal/os/SomeArgs.java
+
+# Software media APIs and the app-facing hardware boundaries.
+frameworks/base/core/java/android/media/ImageReader.java
+frameworks/base/media/java/android/media/AudioRecord.java
+frameworks/base/media/java/android/media/AudioRecordingConfiguration.java
+frameworks/base/media/java/android/media/AudioRecordingMonitor.java
+frameworks/base/media/java/android/media/ExifInterface.java
+frameworks/base/media/java/android/media/ExifInterfaceUtils.java
+frameworks/base/media/java/android/media/MediaDataSource.java
+frameworks/base/media/java/android/media/MediaDrmException.java
+frameworks/base/media/java/android/media/MediaExtractor.java
+frameworks/base/media/java/android/media/MediaMetadataRetriever.java
+frameworks/base/media/java/android/media/MediaPlayer.java
+frameworks/base/media/java/android/media/MediaSyncEvent.java
+frameworks/base/media/java/android/media/MediaTimestamp.java
+frameworks/base/media/java/android/media/MicrophoneDirection.java
+frameworks/base/media/java/android/media/SubtitleData.java
+frameworks/base/media/java/android/media/SyncParams.java
+frameworks/base/media/java/android/media/ThumbnailUtils.java
+frameworks/base/media/java/android/media/TimedMetaData.java
+frameworks/base/media/java/android/media/TimedText.java
 
 [sdk-support]
 # The SDK supplies the color appearance model used by ColorStateList lStar.
@@ -781,6 +828,35 @@ org/ccil/cowan/tagsoup/Scanner.java
 org/ccil/cowan/tagsoup/Schema.java
 
 [java-base]
+# Portable public ZIP, JCA/JCE and network APIs. Retain the VM-owned SecureRandom
+# and IDN, and leave out networking and security classes that require platform
+# descriptor, name-service, or class-loading implementations.
+@package libcore/ojluni/src/main/java/java/util/zip
+@package libcore/ojluni/src/main/java/java/security
+@exclude libcore/ojluni/src/main/java/java/security/AccessControlContext.java
+@exclude libcore/ojluni/src/main/java/java/security/CodeSource.java
+@exclude libcore/ojluni/src/main/java/java/security/Policy.java
+@exclude libcore/ojluni/src/main/java/java/security/ProtectionDomain.java
+@exclude libcore/ojluni/src/main/java/java/security/SecureClassLoader.java
+@exclude libcore/ojluni/src/main/java/java/security/SecureRandom.java
+@package libcore/ojluni/src/main/java/java/security/interfaces
+@package libcore/ojluni/src/main/java/java/security/spec
+@package libcore/ojluni/src/main/java/javax/crypto
+@package libcore/ojluni/src/main/java/javax/crypto/interfaces
+@package libcore/ojluni/src/main/java/javax/crypto/spec
+@package libcore/ojluni/src/main/java/java/net
+@exclude libcore/ojluni/src/main/java/java/net/AbstractPlainDatagramSocketImpl.java
+@exclude libcore/ojluni/src/main/java/java/net/AbstractPlainSocketImpl.java
+@exclude libcore/ojluni/src/main/java/java/net/IDN.java
+@exclude libcore/ojluni/src/main/java/java/net/PlainDatagramSocketImpl.java
+@exclude libcore/ojluni/src/main/java/java/net/PlainSocketImpl.java
+@exclude libcore/ojluni/src/main/java/java/net/SocketInputStream.java
+@exclude libcore/ojluni/src/main/java/java/net/SocketOutputStream.java
+@exclude libcore/ojluni/src/main/java/java/net/SocketSecrets.java
+@exclude libcore/ojluni/src/main/java/java/net/SocksSocketImpl.java
+@exclude libcore/ojluni/src/main/java/java/net/URLClassLoader.java
+libcore/ojluni/src/main/java/java/lang/FunctionalInterface.java
+libcore/luni/src/main/java/libcore/net/http/HttpDate.java
 # App-facing libcore packages and boot classes supplied by the interpreter.
 @package libcore/ojluni/src/main/java/java/util
 # VM-owned immutable collections and OpenJDK sequenced views requiring a newer boot ABI.
@@ -844,8 +920,6 @@ org/ccil/cowan/tagsoup/Schema.java
 @exclude libcore/ojluni/src/main/java/java/text/Bidi.java
 @exclude libcore/ojluni/src/main/java/java/text/CollationElementIterator.java
 @exclude libcore/ojluni/src/main/java/java/text/DateFormatSymbols.java
-@exclude libcore/ojluni/src/main/java/java/text/DecimalFormat.java
-@exclude libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
 @exclude libcore/ojluni/src/main/java/java/text/IcuIteratorWrapper.java
 @exclude libcore/ojluni/src/main/java/java/text/RuleBasedCollator.java
 @exclude libcore/ojluni/src/main/java/java/text/Collator.java
@@ -865,26 +939,7 @@ libcore/ojluni/src/main/java/sun/util/calendar/ImmutableGregorianDate.java
 libcore/ojluni/src/main/java/sun/util/calendar/JulianCalendar.java
 libcore/ojluni/src/main/java/sun/util/calendar/LocalGregorianCalendar.java
 libcore/ojluni/src/main/java/java/lang/InternalError.java
-libcore/ojluni/src/main/java/java/util/zip/Checksum.java
-libcore/ojluni/src/main/java/java/util/zip/CheckedInputStream.java
-libcore/ojluni/src/main/java/java/util/zip/ZipException.java
-libcore/ojluni/src/main/java/java/util/zip/CRC32.java
-libcore/ojluni/src/main/java/java/util/zip/Deflater.java
-libcore/ojluni/src/main/java/java/util/zip/DeflaterOutputStream.java
-libcore/ojluni/src/main/java/java/util/zip/DataFormatException.java
-libcore/ojluni/src/main/java/java/util/zip/GZIPInputStream.java
-libcore/ojluni/src/main/java/java/util/zip/GZIPOutputStream.java
-libcore/ojluni/src/main/java/java/util/zip/Inflater.java
-libcore/ojluni/src/main/java/java/util/zip/InflaterInputStream.java
-libcore/ojluni/src/main/java/java/util/zip/ZipCoder.java
-libcore/ojluni/src/main/java/java/util/zip/ZipConstants.java
-libcore/ojluni/src/main/java/java/util/zip/ZipConstants64.java
-libcore/ojluni/src/main/java/java/util/zip/ZipEntry.java
-libcore/ojluni/src/main/java/java/util/zip/ZipFile.java
-libcore/ojluni/src/main/java/java/util/zip/ZipInputStream.java
-libcore/ojluni/src/main/java/java/util/zip/ZipUtils.java
 libcore/ojluni/src/main/java/java/nio/file/attribute/FileTime.java
-libcore/ojluni/src/main/java/java/net/SocketTimeoutException.java
 libcore/ojluni/src/main/java/java/math/BigDecimal.java
 libcore/ojluni/src/main/java/java/math/BigInteger.java
 libcore/ojluni/src/main/java/java/math/BitSieve.java
@@ -909,10 +964,6 @@ libcore/ojluni/src/main/java/java/util/concurrent/CountedCompleter.java
 libcore/ojluni/src/main/java/java/util/concurrent/locks/AbstractQueuedSynchronizer.java
 libcore/ojluni/src/main/java/java/util/concurrent/Semaphore.java
 libcore/ojluni/src/main/java/sun/misc/Unsafe.java
-libcore/ojluni/src/main/java/java/security/AccessController.java
-libcore/ojluni/src/main/java/java/security/PrivilegedAction.java
-libcore/ojluni/src/main/java/java/security/PrivilegedActionException.java
-libcore/ojluni/src/main/java/java/security/PrivilegedExceptionAction.java
 libcore/ojluni/src/main/java/java/lang/reflect/InvocationHandler.java
 libcore/ojluni/src/main/java/java/lang/reflect/Proxy.java
 libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentLinkedQueue.java
@@ -923,7 +974,6 @@ libcore/ojluni/src/main/java/java/sql/Timestamp.java
 libcore/ojluni/src/main/java/java/util/concurrent/SynchronousQueue.java
 libcore/ojluni/src/main/java/java/util/concurrent/LinkedTransferQueue.java
 libcore/ojluni/src/main/java/java/util/concurrent/TransferQueue.java
-libcore/ojluni/src/main/java/java/net/URLDecoder.java
 libcore/ojluni/src/main/java/java/util/concurrent/Helpers.java
 libcore/ojluni/src/main/java/java/util/concurrent/ArrayBlockingQueue.java
 libcore/ojluni/src/main/java/java/util/concurrent/locks/ReentrantLock.java
@@ -955,37 +1005,10 @@ libcore/luni/src/main/java/libcore/reflect/ParameterizedTypeImpl.java
 libcore/luni/src/main/java/libcore/reflect/TypeVariableImpl.java
 libcore/luni/src/main/java/libcore/reflect/Types.java
 libcore/luni/src/main/java/libcore/reflect/WildcardTypeImpl.java
-libcore/ojluni/src/main/java/java/security/DigestException.java
-libcore/ojluni/src/main/java/java/security/GeneralSecurityException.java
-libcore/ojluni/src/main/java/java/security/MessageDigest.java
-libcore/ojluni/src/main/java/java/security/MessageDigestSpi.java
-libcore/ojluni/src/main/java/java/security/NoSuchAlgorithmException.java
-libcore/ojluni/src/main/java/java/security/NoSuchProviderException.java
 libcore/luni/src/main/java/libcore/reflect/AnnotatedElements.java
-libcore/ojluni/src/main/java/java/net/MalformedURLException.java
-libcore/ojluni/src/main/java/java/net/UnknownHostException.java
-libcore/ojluni/src/main/java/java/net/URI.java
-libcore/ojluni/src/main/java/java/net/URISyntaxException.java
-libcore/ojluni/src/main/java/java/net/URL.java
-libcore/ojluni/src/main/java/java/net/URLConnection.java
-libcore/ojluni/src/main/java/java/net/HttpURLConnection.java
-libcore/ojluni/src/main/java/java/net/ContentHandler.java
-libcore/ojluni/src/main/java/java/net/ContentHandlerFactory.java
-libcore/ojluni/src/main/java/java/net/FileNameMap.java
-libcore/ojluni/src/main/java/java/net/NetPermission.java
-libcore/ojluni/src/main/java/java/net/ProtocolException.java
-libcore/ojluni/src/main/java/java/net/UnknownServiceException.java
-libcore/ojluni/src/main/java/java/net/CookieHandler.java
-libcore/ojluni/src/main/java/java/net/ResponseCache.java
-libcore/ojluni/src/main/java/java/net/CacheRequest.java
-libcore/ojluni/src/main/java/java/net/CacheResponse.java
-libcore/ojluni/src/main/java/java/net/SecureCacheResponse.java
 libcore/ojluni/src/main/java/sun/net/www/MessageHeader.java
 libcore/ojluni/src/main/java/sun/security/util/SecurityConstants.java
 libcore/luni/src/main/java/java/net/DefaultFileNameMap.java
-libcore/ojluni/src/main/java/java/net/URLEncoder.java
-libcore/ojluni/src/main/java/java/net/URLStreamHandler.java
-libcore/ojluni/src/main/java/java/net/URLStreamHandlerFactory.java
 libcore/ojluni/src/main/java/java/nio/charset/IllegalCharsetNameException.java
 libcore/ojluni/src/main/java/java/nio/charset/CharacterCodingException.java
 libcore/ojluni/src/main/java/java/nio/charset/CharsetDecoder.java
@@ -1139,29 +1162,6 @@ libcore/ojluni/src/main/java/sun/nio/fs/Globs.java
 libcore/ojluni/src/main/java/sun/nio/fs/UnixFileSystem.java
 libcore/ojluni/src/main/java/sun/nio/fs/UnixPath.java
 libcore/ojluni/src/main/java/sun/nio/fs/Util.java
-libcore/ojluni/src/main/java/java/net/Proxy.java
-libcore/ojluni/src/main/java/java/net/ProxySelector.java
-libcore/ojluni/src/main/java/java/net/InetSocketAddress.java
-libcore/ojluni/src/main/java/java/net/NetworkInterface.java
-libcore/ojluni/src/main/java/java/net/InterfaceAddress.java
-libcore/ojluni/src/main/java/java/net/DefaultInterface.java
-libcore/ojluni/src/main/java/java/net/Socket.java
-libcore/ojluni/src/main/java/java/net/SocketImpl.java
-libcore/ojluni/src/main/java/java/net/SocketImplFactory.java
-libcore/ojluni/src/main/java/java/net/SocketOption.java
-libcore/ojluni/src/main/java/java/net/SocketOptions.java
-libcore/ojluni/src/main/java/java/net/StandardSocketOptions.java
-libcore/ojluni/src/main/java/java/net/SocketAddress.java
-libcore/ojluni/src/main/java/java/net/SocketException.java
-libcore/ojluni/src/main/java/java/net/BindException.java
-libcore/ojluni/src/main/java/java/net/ConnectException.java
-libcore/ojluni/src/main/java/java/net/NoRouteToHostException.java
-libcore/ojluni/src/main/java/java/net/PortUnreachableException.java
-libcore/ojluni/src/main/java/java/net/InetAddress.java
-libcore/ojluni/src/main/java/java/net/Inet4Address.java
-libcore/ojluni/src/main/java/java/net/Inet6Address.java
-libcore/ojluni/src/main/java/java/net/InetAddressImpl.java
-libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
 libcore/luni/src/main/java/java/net/AddressCache.java
 libcore/luni/src/main/java/libcore/util/BasicLruCache.java
 libcore/ojluni/src/main/java/javax/net/SocketFactory.java
@@ -1214,31 +1214,6 @@ libcore/ojluni/src/main/java/java/time/temporal/UnsupportedTemporalTypeException
 libcore/ojluni/src/main/java/java/time/temporal/ValueRange.java
 
 # Java certificate and trust services.
-libcore/ojluni/src/main/java/java/security/AlgorithmConstraints.java
-libcore/ojluni/src/main/java/java/security/AlgorithmParameters.java
-libcore/ojluni/src/main/java/java/security/AlgorithmParametersSpi.java
-libcore/ojluni/src/main/java/java/security/CryptoPrimitive.java
-libcore/ojluni/src/main/java/java/security/Guard.java
-libcore/ojluni/src/main/java/java/security/InvalidAlgorithmParameterException.java
-libcore/ojluni/src/main/java/java/security/InvalidKeyException.java
-libcore/ojluni/src/main/java/java/security/Key.java
-libcore/ojluni/src/main/java/java/security/KeyException.java
-libcore/ojluni/src/main/java/java/security/KeyManagementException.java
-libcore/ojluni/src/main/java/java/security/KeyStore.java
-libcore/ojluni/src/main/java/java/security/KeyStoreException.java
-libcore/ojluni/src/main/java/java/security/KeyStoreSpi.java
-libcore/ojluni/src/main/java/java/security/Permission.java
-libcore/ojluni/src/main/java/java/security/PermissionCollection.java
-libcore/ojluni/src/main/java/java/security/Principal.java
-libcore/ojluni/src/main/java/java/security/PrivateKey.java
-libcore/ojluni/src/main/java/java/security/Provider.java
-libcore/ojluni/src/main/java/java/security/PublicKey.java
-libcore/ojluni/src/main/java/java/security/Security.java
-libcore/ojluni/src/main/java/java/security/SignatureException.java
-libcore/ojluni/src/main/java/java/security/UnrecoverableEntryException.java
-libcore/ojluni/src/main/java/java/security/UnrecoverableKeyException.java
-libcore/ojluni/src/main/java/java/security/spec/KeySpec.java
-libcore/ojluni/src/main/java/java/security/spec/InvalidParameterSpecException.java
 libcore/ojluni/src/main/java/java/security/cert/CRL.java
 libcore/ojluni/src/main/java/java/security/cert/CRLException.java
 libcore/ojluni/src/main/java/java/security/cert/CertPath.java
@@ -1257,6 +1232,7 @@ libcore/ojluni/src/main/java/javax/net/ssl/X509TrustManager.java
 libcore/ojluni/src/main/java/javax/security/auth/x500/X500Principal.java
 libcore/ojluni/src/main/java/sun/security/action/GetPropertyAction.java
 libcore/ojluni/src/main/java/sun/security/jca/GetInstance.java
+libcore/ojluni/src/main/java/sun/security/jca/JCAUtil.java
 libcore/ojluni/src/main/java/sun/security/jca/ProviderConfig.java
 libcore/ojluni/src/main/java/sun/security/jca/ProviderList.java
 libcore/ojluni/src/main/java/sun/security/jca/Providers.java
@@ -1298,32 +1274,6 @@ libcore/ojluni/src/main/java/java/util/concurrent/locks/ReentrantReadWriteLock.j
 libcore/ojluni/src/main/java/sun/nio/cs/StreamEncoder.java
 libcore/ojluni/src/main/java/sun/net/util/IPAddressUtil.java
 
-libcore/ojluni/src/main/java/javax/crypto/AEADBadTagException.java
-libcore/ojluni/src/main/java/javax/crypto/BadPaddingException.java
-libcore/ojluni/src/main/java/javax/crypto/Cipher.java
-libcore/ojluni/src/main/java/javax/crypto/CipherSpi.java
-libcore/ojluni/src/main/java/javax/crypto/CryptoAllPermission.java
-libcore/ojluni/src/main/java/javax/crypto/CryptoPermission.java
-libcore/ojluni/src/main/java/javax/crypto/CryptoPermissions.java
-libcore/ojluni/src/main/java/javax/crypto/CryptoPolicyParser.java
-libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanism.java
-libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanismException.java
-libcore/ojluni/src/main/java/javax/crypto/ExemptionMechanismSpi.java
-libcore/ojluni/src/main/java/javax/crypto/IllegalBlockSizeException.java
-libcore/ojluni/src/main/java/javax/crypto/JarVerifier.java
-libcore/ojluni/src/main/java/javax/crypto/JceSecurity.java
-libcore/ojluni/src/main/java/javax/crypto/NoSuchPaddingException.java
-libcore/ojluni/src/main/java/javax/crypto/NullCipher.java
-libcore/ojluni/src/main/java/javax/crypto/NullCipherSpi.java
-libcore/ojluni/src/main/java/javax/crypto/SecretKey.java
-libcore/ojluni/src/main/java/javax/crypto/ShortBufferException.java
-libcore/ojluni/src/main/java/java/security/spec/AlgorithmParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/GCMParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/IvParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/PBEParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/RC2ParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/RC5ParameterSpec.java
-libcore/ojluni/src/main/java/javax/crypto/spec/SecretKeySpec.java
 libcore/ojluni/src/main/java/javax/security/auth/Destroyable.java
 libcore/ojluni/src/main/java/javax/security/auth/DestroyFailedException.java
 
@@ -1466,6 +1416,10 @@ frameworks/base/core/java/android/view/inputmethod/flags.aconfig
 frameworks/base/core/java/android/widget/flags/flags.aconfig
 
 [aidl]
+frameworks/base/apex/jobscheduler/framework/java/android/app/job/IJobCallback.aidl
+frameworks/base/apex/jobscheduler/framework/java/android/app/job/IJobService.aidl
+frameworks/base/apex/jobscheduler/framework/java/android/app/job/IUserVisibleJobObserver.aidl
+frameworks/base/apex/jobscheduler/framework/java/android/app/job/UserVisibleJobSummary.aidl
 frameworks/base/core/java/android/os/IRemoteCallback.aidl
 frameworks/base/core/java/android/app/IAppTraceRetriever.aidl
 frameworks/base/core/java/android/app/IParcelFileDescriptorRetriever.aidl
@@ -1891,3 +1845,25 @@ patches/1237-nio-buffer-return-types.patch
 patches/1238-object-stream-array-checks.patch
 patches/1239-embedded-mime-tables.patch
 patches/1240-embedded-clock-source.patch
+patches/1241-portable-zip-checksums.patch
+patches/1242-local-content-provider-client.patch
+patches/1243-software-image-decoder.patch
+patches/1244-embedded-platform-contracts.patch
+patches/1245-local-media-extractor.patch
+patches/1246-embedded-app-ops-contract.patch
+patches/1247-embedded-surface-control.patch
+patches/1248-local-media-metadata.patch
+patches/1249-local-media-player.patch
+patches/1250-embedded-provider-contracts.patch
+patches/1251-local-job-contracts.patch
+patches/1252-embedded-image-reader.patch
+patches/1253-software-magnifier.patch
+patches/1254-embedded-audio-record.patch
+patches/1255-embedded-exif-and-thumbnails.patch
+patches/1256-embedded-text-classifier-values.patch
+patches/1257-embedded-datagram-and-server-sockets.patch
+patches/1258-embedded-http-cookies.patch
+patches/1259-embedded-sqlite-insert-replace.patch
+patches/1260-embedded-sqlite-temporary-tables.patch
+patches/1261-embedded-sqlite-identifiers.patch
+patches/1262-embedded-sqlite-statements.patch

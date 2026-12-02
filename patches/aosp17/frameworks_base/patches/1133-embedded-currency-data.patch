@@ -16,28 +16,59 @@
      // END Android-changed: Use ICU.
  
  
-@@ -258,10 +256,16 @@
+@@ -258,9 +256,48 @@
          this.numericCode = numericCode;
      }
      */
 -    private Currency(android.icu.util.Currency icuCurrency) {
 -        this.icuCurrency = icuCurrency;
 -        this.currencyCode = icuCurrency.getCurrencyCode();
--    }
 +    private Currency(String currencyCode) {
 +        this.currencyCode = currencyCode;
 +    }
 +
-+    private static native boolean isHostedCurrencyCode(String code);
-+    private static native String hostedCurrencyForCountry(String country);
-+    private static native String[] hostedCurrencyCodes();
 +    private static native String hostedCurrencyName(String code, String locale, boolean symbol);
-+    private static native int hostedCurrencyDigits(String code);
-+    private static native int hostedCurrencyNumericCode(String code);
++    private static int lookupCurrency(String code) {
++        return Arrays.binarySearch(CurrencyLocaleData.CURRENCIES_KEYS, code);
++    }
++
++    private String[] currencyData() {
++        int index = lookupCurrency(currencyCode);
++        return CurrencyLocaleData.CURRENCIES[CurrencyLocaleData.CURRENCIES_INDEX[index]];
++    }
++
++    private static String lookup(String[] entries, String key) {
++        int first = 0;
++        int last = entries.length / 2;
++        while (first < last) {
++            int middle = (first + last) >>> 1;
++            int comparison = entries[middle * 2].compareTo(key);
++            if (comparison == 0) return entries[middle * 2 + 1];
++            if (comparison < 0) first = middle + 1;
++            else last = middle;
++        }
++        return null;
++    }
++
++    private static String currencyForCountry(String country) {
++        String code = lookup(CurrencyLocaleData.COUNTRIES, country);
++        if (code == null) throw new IllegalArgumentException("Unsupported ISO 3166 country: " + country);
++        return code.isEmpty() ? null : code;
++    }
++
++    private String symbolForLocale(Locale locale) {
++        String tag = locale.toLanguageTag();
++        for (;;) {
++            String value = lookup(CurrencyLocaleData.SYMBOLS, tag);
++            if (value != null && value.startsWith(currencyCode)) return value.substring(3);
++            int separator = tag.lastIndexOf('-');
++            if (separator < 0) return currencyData()[2];
++            tag = tag.substring(0, separator);
++        }
+     }
      // END Android-changed: Use ICU.
  
-     /**
-@@ -280,50 +284,10 @@
+@@ -280,50 +317,10 @@
          if (instance != null) {
              return instance;
          }
@@ -85,14 +116,31 @@
 -        */
 -
 -        Currency currencyVal = new Currency(icuInstance);
-+        if (!isHostedCurrencyCode(currencyCode)) {
++        if (lookupCurrency(currencyCode) < 0) {
 +            throw new IllegalArgumentException("Unsupported ISO 4217 currency: " + currencyCode);
 +        }
 +        Currency currencyVal = new Currency(currencyCode);
          // END Android-changed: Use ICU.
          instance = instances.putIfAbsent(currencyCode, currencyVal);
          return (instance != null ? instance : currencyVal);
-@@ -410,8 +374,6 @@
+@@ -357,16 +354,6 @@
+      * is not a supported ISO 3166 country code.
+      */
+     public static Currency getInstance(Locale locale) {
+-        // check for locale overrides
+-        String override = locale.getUnicodeLocaleType("cu");
+-        if (override != null) {
+-            try {
+-                return getInstance(override.toUpperCase(Locale.ROOT));
+-            } catch (IllegalArgumentException iae) {
+-                // override currency is invalid. Fall through.
+-            }
+-        }
+-
+         // BEGIN Android-changed: Use ICU.
+         /*
+         String country = CalendarDataUtility.findRegionOverride(locale).getCountry();
+@@ -410,8 +397,6 @@
          }
          */
          String country = locale.getCountry();
@@ -101,7 +149,7 @@
          // Unknown historical reason to append variant to country code. The API documentation
          // does not mention the effect of locale variant. The actual effect here is throwing
          // IllegalArgumentException because the code like FR_EURO is not a valid country code.
-@@ -420,16 +382,9 @@
+@@ -420,16 +405,9 @@
                  variant.equals("PREEURO"))) {
              country = country + "_" + variant;
          }
@@ -115,13 +163,13 @@
 -            return null;
 -        }
 -        return getInstance(currencyCode);
-+        String currencyCode = hostedCurrencyForCountry(country);
++        String currencyCode = currencyForCountry(country);
 +        return currencyCode == null || currencyCode.equals("XXX")
 +                ? null : getInstance(currencyCode);
          // END Android-changed: Use ICU.
      }
  
-@@ -490,15 +445,8 @@
+@@ -490,15 +468,8 @@
                  }
                  */
                  available = new HashSet<>();
@@ -134,21 +182,21 @@
 -                        instances.put(currency.currencyCode, currency);
 -                    }
 -                    available.add(currency);
-+                for (String code : hostedCurrencyCodes()) {
++                for (String code : CurrencyLocaleData.CURRENCIES_KEYS) {
 +                    available.add(getInstance(code));
                  }
                  // END Android-changed: Use ICU.
              }
-@@ -568,7 +516,7 @@
+@@ -568,7 +539,7 @@
          if (locale == null) {
              throw new NullPointerException("locale == null");
          }
 -        return icuCurrency.getSymbol(locale);
-+        return hostedCurrencyName(currencyCode, locale.toLanguageTag(), true);
++        return symbolForLocale(locale);
          // END Android-changed: Use ICU.
      }
  
-@@ -586,10 +534,10 @@
+@@ -586,10 +557,10 @@
      public int getDefaultFractionDigits() {
          // BEGIN Android-changed: Use ICU.
          // return defaultFractionDigits;
@@ -157,29 +205,34 @@
              return -1;
          }
 -        return icuCurrency.getDefaultFractionDigits();
-+        return hostedCurrencyDigits(currencyCode);
++        return Integer.parseInt(currencyData()[0]);
          // END Android-changed: Use ICU.
      }
  
-@@ -602,7 +550,7 @@
+@@ -602,7 +573,7 @@
      public int getNumericCode() {
          // Android-changed: Use ICU.
          // return numericCode;
 -        return icuCurrency.getNumericCode();
-+        return hostedCurrencyNumericCode(currencyCode);
++        return Integer.parseInt(currencyData()[1]);
      }
  
      /**
-@@ -678,7 +626,7 @@
+@@ -678,7 +649,12 @@
          // use currency code as symbol of last resort
          return currencyCode;
          */
 -        return icuCurrency.getDisplayName(Objects.requireNonNull(locale));
-+        return hostedCurrencyName(currencyCode, Objects.requireNonNull(locale).toLanguageTag(), false);
++        Objects.requireNonNull(locale);
++        try {
++            return hostedCurrencyName(currencyCode, locale.toLanguageTag(), false);
++        } catch (UnsupportedOperationException unavailable) {
++            return currencyData()[3];
++        }
      }
  
      /**
-@@ -690,7 +638,7 @@
+@@ -690,7 +666,7 @@
      public String toString() {
          // Android-changed: Use ICU.
          // return currencyCode;

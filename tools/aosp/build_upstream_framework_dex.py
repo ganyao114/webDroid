@@ -37,6 +37,7 @@ THREAD_SOURCE = (JAVA_BASE / "java/lang/Thread.java").as_posix()
 SPARSE_LIBCORE_ROOTS = (JAVA_BASE, LIBCORE_LUNI, LIBCORE_JSON, LIBCORE_DALVIK, LIBCORE_XML)
 SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/graphics/java",
                           "frameworks/base/media/java", "frameworks/base/location/java",
+                          "frameworks/base/apex/jobscheduler/framework/java",
                           "frameworks/base/opengl/java", "frameworks/base/libs/hwui/apex/java",
                           "frameworks/base/mime/java")
 CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
@@ -978,15 +979,20 @@ def build(args, stage):
             if not package:
                 raise ValueError(f"{path}: missing AIDL package")
             relative = f"{package[1].decode().replace('.', '/')}/{path.stem}.java"
-            file = aidl_out / relative
+            # An unstructured parcelable is an import of a Java class compiled
+            # from source. Stage its declaration so AIDL can resolve the type.
+            declaration = re.search(rb"^\s*parcelable\s+\w+\s*;", data, re.MULTILINE)
+            file = None if declaration else aidl_out / relative
             source = stage_java(aidl_inputs, Path(relative).with_suffix(".aidl"), data)
             aidl_files[source] = (file, name, data)
         run(args.aidl, "--lang=java", "--min_sdk_version=26", "--omit_invocation",
-            f"--out={aidl_out}", f"-I{aidl_inputs}", f"-p{framework_aidl}", *aidl_files)
+            f"--out={aidl_out}", f"-I{aidl_inputs}", f"-p{framework_aidl}",
+            *(source for source, (file, _, _) in aidl_files.items() if file is not None))
         for file, name, data in aidl_files.values():
-            staged["framework"].append(file)
-            generated.append({"path": file.relative_to(aidl_out).as_posix(), "generator": "aidl",
-                              "inputs": sorted(groups["aidl"]), "sha256": digest(file.read_bytes())})
+            if file is not None:
+                staged["framework"].append(file)
+                generated.append({"path": file.relative_to(aidl_out).as_posix(), "generator": "aidl",
+                                  "inputs": sorted(groups["aidl"]), "sha256": digest(file.read_bytes())})
             records.append({"path": name, "kind": "aidl", "sha256": digest(data)})
 
     annotation_files = list(sdk_annotation_sources(args, groups["annotations"], inputs))
@@ -1030,6 +1036,18 @@ def build(args, stage):
           sourcepath=guest_api, debug_info="none")
     thread_api = "org/wasmandroid/ui/ThreadContext"
     boot_thread_context = stage_java(java_base, thread_api + ".java", thread_context.read_bytes())
+    if (JAVA_BASE / "java/text/DecimalFormat.java").as_posix() in java:
+        number_data = COMPATIBILITY / "GenerateNumberFormatData.java"
+        java_launcher = args.javac.with_name("java")
+        inputs.update((number_data, java_launcher))
+        toolchain["java"] = java_launcher
+        number_sources = java_base
+        run(java_launcher, "-Djava.locale.providers=CLDR", number_data, number_sources)
+        for relative in ("java/text/NumberFormatLocaleData.java", "java/util/CurrencyLocaleData.java"):
+            file = number_sources / relative
+            staged["java-base"].append(file)
+            generated.append({"path": file.relative_to(number_sources).as_posix(),
+                              "generator": "cldr_number_data", "sha256": digest(file.read_bytes())})
     provider_dir = COMPATIBILITY / "provider"
     runtime_sources = []
     for path in sorted(provider_dir.rglob("*.java")):

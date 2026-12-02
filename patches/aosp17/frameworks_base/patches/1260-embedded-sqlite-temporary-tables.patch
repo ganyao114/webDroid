@@ -1,0 +1,201 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -454,6 +454,8 @@
+             transactions.clear();
+             snapshot = null;
+         }
++        temporary.tables.clear();
++        temporarySnapshot = null;
+         open = false;
+     }
+ 
+@@ -513,6 +515,7 @@
+         checkWritable();
+         if (transactions.isEmpty()) {
+             snapshot = data.copy();
++            temporarySnapshot = temporary.copy();
+             transactionFailed = false;
+         } else if (transactions.get(transactions.size() - 1)) {
+             throw new IllegalStateException("Cannot nest a transaction marked successful");
+@@ -556,8 +559,10 @@
+             if (transactionFailed) {
+                 data.version = snapshot.version;
+                 data.tables = snapshot.tables;
++                temporary.tables = temporarySnapshot.tables;
+             }
+             snapshot = null;
++            temporarySnapshot = null;
+         }
+     }
+ 
+@@ -1418,12 +1423,17 @@
+         String trimmed = sql.trim();
+         if (trimmed.endsWith(";")) trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+         String upper = trimmed.toUpperCase(Locale.ROOT);
++        if (upper.startsWith("PRAGMA ")) {
++            try (Cursor ignored = executePragma(upper.substring(7).trim())) {
++                return;
++            }
++        }
+         if (upper.startsWith("DROP TABLE IF EXISTS ")) {
+-            data.tables.remove(trimmed.substring(21).trim());
++            removeTable(trimmed.substring(21).trim());
+             return;
+         }
+         if (upper.startsWith("DROP TABLE ")) {
+-            if (data.tables.remove(trimmed.substring(11).trim()) == null) {
++            if (removeTable(trimmed.substring(11).trim()) == null) {
+                 throw new SQLiteException("No such table " + trimmed.substring(11).trim());
+             }
+             return;
+@@ -1459,14 +1469,21 @@
+             updateSql(trimmed);
+             return;
+         }
+-        if (!upper.startsWith("CREATE TABLE ")) throw new SQLiteException("Unsupported SQL " + sql);
++        int createPrefix = "CREATE TABLE ".length();
++        Map<String, Table> scope = data.tables;
++        if (upper.startsWith("CREATE TEMP TABLE ")) {
++            createPrefix = "CREATE TEMP TABLE ".length();
++            scope = temporary.tables;
++        } else if (!upper.startsWith("CREATE TABLE ")) {
++            throw new SQLiteException("Unsupported SQL " + sql);
++        }
+         int body = trimmed.indexOf('(');
+         int end = trimmed.lastIndexOf(')');
+         if (body < 0 || end < body) throw new SQLiteException("Invalid CREATE TABLE");
+-        String name = trimmed.substring(13, body).trim();
++        String name = trimmed.substring(createPrefix, body).trim();
+         boolean optional = name.toUpperCase(Locale.ROOT).startsWith("IF NOT EXISTS ");
+         if (optional) name = name.substring(14).trim();
+-        if (data.tables.containsKey(name)) {
++        if (scope.containsKey(name)) {
+             if (optional) return;
+             throw new SQLiteException("Table already exists " + name);
+         }
+@@ -1481,7 +1498,7 @@
+             } else if (ch == '(') depth++;
+             else if (ch == ')') depth--;
+         }
+-        data.tables.put(name, table);
++        scope.put(name, table);
+     }
+ 
+     /**
+@@ -2184,6 +2201,9 @@
+     private boolean readOnly;
+     private int busyTimeout;
+     private Data snapshot;
++    private final Data temporary = new Data();
++    private Data temporarySnapshot;
++    private boolean recursiveTriggers;
+     private final ArrayList<Boolean> transactions = new ArrayList<>();
+     private boolean transactionFailed;
+ 
+@@ -2207,9 +2227,15 @@
+         checkOpen();
+         if (readOnly) throw new SQLiteException("Database is read-only");
+     }
++    private Table removeTable(String name) {
++        Table table = temporary.tables.remove(name);
++        return table == null ? data.tables.remove(name) : table;
++    }
++
+     private Table table(String name) {
+         checkOpen();
+-        Table table = data.tables.get(name);
++        Table table = temporary.tables.get(name);
++        if (table == null) table = data.tables.get(name);
+         if (table == null) throw new SQLiteException("No such table " + name);
+         return table;
+     }
+@@ -2357,7 +2383,7 @@
+     }
+ 
+     private static final java.util.regex.Pattern INSERT = java.util.regex.Pattern.compile(
+-            "INSERT\\s+(OR\\s+REPLACE\\s+)?INTO\\s+([^\\s(]+)\\s*"
++            "INSERT\\s+(?:OR\\s+(REPLACE|IGNORE)\\s+)?INTO\\s+([^\\s(]+)\\s*"
+             + "(?:\\(([^)]*)\\)\\s*)?VALUES\\s*\\((.*)\\)",
+             java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+ 
+@@ -2391,8 +2417,10 @@
+                 row.put(column, Long.parseLong(value));
+             }
+         }
+-        int conflict = insert.group(1) == null ? CONFLICT_NONE : CONFLICT_REPLACE;
+-        if (insertWithOnConflict(destination, null, row, conflict) < 0) {
++        String operation = insert.group(1);
++        int conflict = "IGNORE".equalsIgnoreCase(operation) ? CONFLICT_IGNORE
++                : "REPLACE".equalsIgnoreCase(operation) ? CONFLICT_REPLACE : CONFLICT_NONE;
++        if (insertWithOnConflict(destination, null, row, conflict) < 0 && conflict != CONFLICT_IGNORE) {
+             throw new SQLiteConstraintException("Duplicate key in " + destination);
+         }
+     }
+@@ -2414,25 +2442,54 @@
+         return result;
+     }
+ 
++    private Cursor executePragma(String expression) {
++        int assignment = expression.indexOf('=');
++        String key = assignment < 0 ? expression : expression.substring(0, assignment).trim();
++        String value = assignment < 0 ? null : expression.substring(assignment + 1).trim();
++        if (value != null && value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
++            value = value.substring(1, value.length() - 1);
++        }
++        return switch (key) {
++            case "BUSY_TIMEOUT" -> {
++                if (value != null) busyTimeout = Math.max(0, Integer.parseInt(value));
++                yield scalarCursor("timeout", busyTimeout);
++            }
++            case "FOREIGN_KEYS" -> {
++                // Follow the same platform boundary as setForeignKeyConstraintsEnabled.
++                if (value != null && !inTransaction()) setForeignKeyConstraintsEnabled(pragmaBoolean(value));
++                yield scalarCursor("foreign_keys", 0);
++            }
++            case "TEMP_STORE" -> {
++                if (value != null && !List.of("DEFAULT", "0", "MEMORY", "2").contains(value)) {
++                    throw new SQLiteException("The embedded store keeps temporary tables in memory");
++                }
++                yield scalarCursor("temp_store", 2);
++            }
++            case "RECURSIVE_TRIGGERS" -> {
++                if (value != null) recursiveTriggers = pragmaBoolean(value);
++                yield scalarCursor("recursive_triggers", recursiveTriggers ? 1 : 0);
++            }
++            case "PAGE_SIZE" -> scalarCursor("page_size", 4096);
++            case "PAGE_COUNT" -> scalarCursor("page_count", data.tables.size());
++            default -> throw new SQLiteException("Unsupported pragma " + key);
++        };
++    }
++
++    private static boolean pragmaBoolean(String value) {
++        return switch (value) {
++            case "ON", "YES", "TRUE", "1" -> true;
++            case "OFF", "NO", "FALSE", "0" -> false;
++            default -> throw new SQLiteException("Invalid pragma value " + value);
++        };
++    }
++
+     Cursor querySql(String sql, Object[] args) {
+         checkOpen();
+         String query = sql.trim();
+         if (query.endsWith(";")) query = query.substring(0, query.length() - 1).trim();
+         String upper = query.toUpperCase(Locale.ROOT);
+         if (upper.startsWith("PRAGMA ")) {
+-            String pragma = upper.substring(7).trim();
+-            int assignment = pragma.indexOf('=');
+-            String key = assignment < 0 ? pragma : pragma.substring(0, assignment).trim();
+-            return switch (key) {
+-                case "BUSY_TIMEOUT" -> {
+-                    if (assignment >= 0) busyTimeout = Math.max(0,
+-                            Integer.parseInt(pragma.substring(assignment + 1).trim()));
+-                    yield scalarCursor("timeout", busyTimeout);
+-                }
+-                case "PAGE_SIZE" -> scalarCursor("page_size", 4096);
+-                case "PAGE_COUNT" -> scalarCursor("page_count", data.tables.size());
+-                default -> throw new SQLiteException("Unsupported pragma " + key);
+-            };
++            return executePragma(upper.substring(7).trim());
+         }
+         var match = SELECT.matcher(query);
+         if (!match.matches()) throw new SQLiteException("Unsupported query " + sql);

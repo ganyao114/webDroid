@@ -1,0 +1,316 @@
+--- a/frameworks/base/media/java/android/media/ExifInterface.java
++++ b/frameworks/base/media/java/android/media/ExifInterface.java
+@@ -17,7 +17,6 @@
+ package android.media;
+ 
+ import static android.media.ExifInterfaceUtils.byteArrayToHexString;
+-import static android.media.ExifInterfaceUtils.closeFileDescriptor;
+ import static android.media.ExifInterfaceUtils.closeQuietly;
+ import static android.media.ExifInterfaceUtils.convertToLongArray;
+ import static android.media.ExifInterfaceUtils.copy;
+@@ -32,10 +31,6 @@
+ import android.graphics.Bitmap;
+ import android.graphics.BitmapFactory;
+ import android.os.FileUtils;
+-import android.os.ParcelFileDescriptor;
+-import android.system.ErrnoException;
+-import android.system.Os;
+-import android.system.OsConstants;
+ import android.util.Log;
+ import android.util.Pair;
+ 
+@@ -1429,7 +1424,7 @@
+     static {
+         sFormatter = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
+         sFormatter.setTimeZone(TimeZone.getTimeZone("UTC"));
+-        sFormatterTz = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss XXX", Locale.US);
++        sFormatterTz = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss Z", Locale.US);
+         sFormatterTz.setTimeZone(TimeZone.getTimeZone("UTC"));
+ 
+         // Build up the hash tables to look up Exif tags for reading Exif tags.
+@@ -1452,7 +1447,6 @@
+     }
+ 
+     private String mFilename;
+-    private FileDescriptor mSeekableFileDescriptor;
+     private AssetManager.AssetInputStream mAssetInputStream;
+     private boolean mIsInputStream;
+     private int mMimeType;
+@@ -1518,63 +1512,20 @@
+     }
+ 
+     /**
+-     * Reads Exif tags from the specified image file descriptor. Attribute mutation is supported
+-     * for writable and seekable file descriptors only. This constructor will not rewind the offset
+-     * of the given file descriptor. Developers should close the file descriptor after use.
++     * Reads Exif tags from the current position of an open image file descriptor.
++     * Use the file-path constructor to write changes back to a file.
+      *
+      * @param fileDescriptor the file descriptor of the image data
+      * @throws NullPointerException if file descriptor is null
+-     * @throws IOException if an error occurs while duplicating the file descriptor via
+-     *         {@link Os#dup(FileDescriptor)}.
++     * @throws IOException if the image cannot be read
+      */
+     public ExifInterface(@NonNull FileDescriptor fileDescriptor) throws IOException {
+-        if (fileDescriptor == null) {
+-            throw new NullPointerException("fileDescriptor cannot be null");
+-        }
+-        // If a file descriptor has a modern file descriptor, this means that the file can be
+-        // transcoded and not using the modern file descriptor will trigger the transcoding
+-        // operation. Thus, to avoid unnecessary transcoding, need to convert to modern file
+-        // descriptor if it exists. As of Android S, transcoding is not supported for image files,
+-        // so this is for protecting against non-image files sent to ExifInterface, but support may
+-        // be added in the future.
+-        ParcelFileDescriptor modernFd = FileUtils.convertToModernFd(fileDescriptor);
+-        if (modernFd != null) {
+-            fileDescriptor = modernFd.getFileDescriptor();
+-        }
+-
+         mAssetInputStream = null;
+         mFilename = null;
+-
+-        boolean isFdDuped = false;
+-        // Can't save attributes to files with transcoding because apps get a different copy of
+-        // that file when they're not using it through framework libraries like ExifInterface.
+-        if (isSeekableFD(fileDescriptor) && modernFd == null) {
+-            mSeekableFileDescriptor = fileDescriptor;
+-            // Keep the original file descriptor in order to save attributes when it's seekable.
+-            // Otherwise, just close the given file descriptor after reading it because the save
+-            // feature won't be working.
+-            try {
+-                fileDescriptor = Os.dup(fileDescriptor);
+-                isFdDuped = true;
+-            } catch (ErrnoException e) {
+-                throw e.rethrowAsIOException();
+-            }
+-        } else {
+-            mSeekableFileDescriptor = null;
+-        }
+-        mIsInputStream = false;
+-        FileInputStream in = null;
+-        try {
+-            in = new FileInputStream(fileDescriptor);
+-            loadAttributes(in);
+-        } finally {
+-            closeQuietly(in);
+-            if (isFdDuped) {
+-                closeFileDescriptor(fileDescriptor);
+-            }
+-            if (modernFd != null) {
+-                modernFd.close();
+-            }
++        mIsInputStream = true;
++        // A stream created from this descriptor does not own it.
++        try (FileInputStream input = new FileInputStream(fileDescriptor)) {
++            loadAttributes(input);
+         }
+     }
+ 
+@@ -1622,21 +1573,8 @@
+                 return;
+             }
+             mIsExifDataOnly = true;
+-            mAssetInputStream = null;
+-            mSeekableFileDescriptor = null;
+-        } else {
+-            if (inputStream instanceof AssetManager.AssetInputStream) {
+-                mAssetInputStream = (AssetManager.AssetInputStream) inputStream;
+-                mSeekableFileDescriptor = null;
+-            } else if (inputStream instanceof FileInputStream
+-                    && (isSeekableFD(((FileInputStream) inputStream).getFD()))) {
+-                mAssetInputStream = null;
+-                mSeekableFileDescriptor = ((FileInputStream) inputStream).getFD();
+-            } else {
+-                mAssetInputStream = null;
+-                mSeekableFileDescriptor = null;
+-            }
+-        }
++        }
++        mAssetInputStream = inputStream instanceof AssetManager.AssetInputStream asset ? asset : null;
+         loadAttributes(inputStream);
+     }
+ 
+@@ -2047,18 +1985,6 @@
+             if (DEBUG) {
+                 printAttributes();
+             }
+-        }
+-    }
+-
+-    private static boolean isSeekableFD(FileDescriptor fd) {
+-        try {
+-            Os.lseek(fd, 0, OsConstants.SEEK_CUR);
+-            return true;
+-        } catch (ErrnoException e) {
+-            if (DEBUG) {
+-                Log.d(TAG, "The file descriptor for the given input is not seekable");
+-            }
+-            return false;
+         }
+     }
+ 
+@@ -2103,7 +2029,7 @@
+             throw new IOException("ExifInterface only supports saving attributes for JPEG, PNG, "
+                     + "and WebP formats.");
+         }
+-        if (mIsInputStream || (mSeekableFileDescriptor == null && mFilename == null)) {
++        if (mFilename == null) {
+             throw new IOException(
+                     "ExifInterface does not support saving attributes for the current input.");
+         }
+@@ -2125,12 +2051,7 @@
+         try {
+             // Copy the original file to temporary file.
+             tempFile = File.createTempFile("temp", "tmp");
+-            if (mFilename != null) {
+-                in = new FileInputStream(mFilename);
+-            } else if (mSeekableFileDescriptor != null) {
+-                Os.lseek(mSeekableFileDescriptor, 0, OsConstants.SEEK_SET);
+-                in = new FileInputStream(mSeekableFileDescriptor);
+-            }
++            in = new FileInputStream(mFilename);
+             out = new FileOutputStream(tempFile);
+             copy(in, out);
+         } catch (Exception e) {
+@@ -2145,12 +2066,7 @@
+         try {
+             // Save the new file.
+             in = new FileInputStream(tempFile);
+-            if (mFilename != null) {
+-                out = new FileOutputStream(mFilename);
+-            } else if (mSeekableFileDescriptor != null) {
+-                Os.lseek(mSeekableFileDescriptor, 0, OsConstants.SEEK_SET);
+-                out = new FileOutputStream(mSeekableFileDescriptor);
+-            }
++            out = new FileOutputStream(mFilename);
+             try (BufferedInputStream bufferedIn = new BufferedInputStream(in);
+                  BufferedOutputStream bufferedOut = new BufferedOutputStream(out)) {
+                 if (mMimeType == IMAGE_TYPE_JPEG) {
+@@ -2164,18 +2080,7 @@
+         } catch (Exception e) {
+             // Restore original file
+             in = new FileInputStream(tempFile);
+-            if (mFilename != null) {
+-                out = new FileOutputStream(mFilename);
+-            } else if (mSeekableFileDescriptor != null) {
+-                try {
+-                    Os.lseek(mSeekableFileDescriptor, 0, OsConstants.SEEK_SET);
+-                } catch (ErrnoException exception) {
+-                    throw new IOException("Failed to save new file. Original file may be "
+-                            + "corrupted since error occurred while trying to restore it.",
+-                            exception);
+-                }
+-                out = new FileOutputStream(mSeekableFileDescriptor);
+-            }
++            out = new FileOutputStream(mFilename);
+             copy(in, out);
+             closeQuietly(in);
+             closeQuietly(out);
+@@ -2233,7 +2138,6 @@
+ 
+         // Read the thumbnail.
+         InputStream in = null;
+-        FileDescriptor newFileDescriptor = null;
+         try {
+             if (mAssetInputStream != null) {
+                 in = mAssetInputStream;
+@@ -2245,10 +2149,6 @@
+                 }
+             } else if (mFilename != null) {
+                 in = new FileInputStream(mFilename);
+-            } else if (mSeekableFileDescriptor != null) {
+-                newFileDescriptor = Os.dup(mSeekableFileDescriptor);
+-                Os.lseek(newFileDescriptor, 0, OsConstants.SEEK_SET);
+-                in = new FileInputStream(newFileDescriptor);
+             }
+             if (in == null) {
+                 // Should not be reached this.
+@@ -2264,14 +2164,11 @@
+             }
+             mThumbnailBytes = buffer;
+             return buffer;
+-        } catch (IOException | ErrnoException e) {
++        } catch (IOException e) {
+             // Couldn't get a thumbnail image.
+             Log.d(TAG, "Encountered exception while getting thumbnail", e);
+         } finally {
+             closeQuietly(in);
+-            if (newFileDescriptor != null) {
+-                closeFileDescriptor(newFileDescriptor);
+-            }
+         }
+         return null;
+     }
+@@ -2481,7 +2378,9 @@
+             }
+ 
+             if (offsetString != null) {
+-                dateTimeString = dateTimeString + " " + offsetString;
++                // EXIF uses an ISO offset with a colon. The embedded date parser accepts RFC 822 offsets.
++                String offset = "Z".equals(offsetString) ? "+0000" : offsetString.replace(":", "");
++                dateTimeString = dateTimeString + " " + offset;
+                 ParsePosition position = new ParsePosition(0);
+                 synchronized (sFormatterTz) {
+                     datetime = sFormatterTz.parse(dateTimeString, position);
+@@ -2566,27 +2465,11 @@
+     }
+ 
+     private void initForFilename(String filename) throws IOException {
+-        FileInputStream in = null;
+-        ParcelFileDescriptor modernFd = null;
+         mAssetInputStream = null;
+         mFilename = filename;
+         mIsInputStream = false;
+-        try {
+-            in = new FileInputStream(filename);
+-            modernFd = FileUtils.convertToModernFd(in.getFD());
+-            if (modernFd != null) {
+-                closeQuietly(in);
+-                in = new FileInputStream(modernFd.getFileDescriptor());
+-                mSeekableFileDescriptor = null;
+-            } else if (isSeekableFD(in.getFD())) {
+-                mSeekableFileDescriptor = in.getFD();
+-            }
+-            loadAttributes(in);
+-        } finally {
+-            closeQuietly(in);
+-            if (modernFd != null) {
+-                modernFd.close();
+-            }
++        try (FileInputStream input = new FileInputStream(filename)) {
++            loadAttributes(input);
+         }
+     }
+ 
+@@ -4359,8 +4242,7 @@
+                 mThumbnailLength = thumbnailLength;
+                 mThumbnailCompression = DATA_JPEG;
+ 
+-                if (mFilename == null && mAssetInputStream == null
+-                        && mSeekableFileDescriptor == null) {
++                if (mFilename == null && mAssetInputStream == null) {
+                     // TODO: Need to handle potential OutOfMemoryError
+                     // Save the thumbnail in memory if the input doesn't support reading again.
+                     byte[] thumbnailBytes = new byte[mThumbnailLength];
+--- a/frameworks/base/media/java/android/media/ThumbnailUtils.java
++++ b/frameworks/base/media/java/android/media/ThumbnailUtils.java
+@@ -248,13 +248,16 @@
+         if (signal != null) signal.throwIfCanceled();
+ 
+         final Resizer resizer = new Resizer(size, signal);
+-        final String mimeType = MediaFile.getMimeTypeForFile(file.getName());
++        final String name = file.getName();
++        final int separator = name.lastIndexOf('.');
++        final String mimeType = separator < 0 ? null : android.webkit.MimeTypeMap.getSingleton()
++                .getMimeTypeFromExtension(name.substring(separator + 1).toLowerCase(java.util.Locale.ROOT));
+         Bitmap bitmap = null;
+         ExifInterface exif = null;
+         int orientation = 0;
+ 
+         // get orientation
+-        if (MediaFile.isExifMimeType(mimeType)) {
++        if (mimeType != null && ExifInterface.isSupportedMimeType(mimeType)) {
+             exif = new ExifInterface(file);
+             switch (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)) {
+                 case ExifInterface.ORIENTATION_ROTATE_90:
