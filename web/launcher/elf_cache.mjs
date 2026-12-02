@@ -260,7 +260,6 @@ async function writeRecord(handle, file, apk, { offset, compressedSize, size, cr
     if (buffered) writeBlock();
     if (position !== size || checksum !== crc) throw new Error('ELF ZIP size or CRC mismatch');
     write(checksums, headerBytes + size);
-    access.flush();
     const header = new Uint8Array(headerBytes);
     const view = new DataView(header.buffer);
     view.setUint32(0, magic, true);

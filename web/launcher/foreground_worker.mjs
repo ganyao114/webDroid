@@ -12,7 +12,7 @@ import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 
 let preparing, module, abi, access, bootCache, elfCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
-let input, compositorSignals, releaseFonts, refreshState;
+let input, compositorSignals, releaseFonts, refreshState, elfFlushTimer;
 let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
 let pumping = false, guestWork, pendingTick = false;
 let workerPumpChannel, yieldChannel, resumeGuest;
@@ -190,13 +190,31 @@ async function watchNetwork(bridge) {
   }
 }
 
-function flushElfCache() {
+function flushElfCache(force = false) {
   // The compositor signals before drawing. Its second turn follows
-  // presentation of the boot scene.
-  if (compositorSignals && Atomics.load(compositorSignals, Vsync) > 1) return elfCache?.flush();
+  // presentation of the boot scene. Defer background ELF writes during active
+  // video playback and debounce idle flushes so cold-boot I/O stays quiet.
+  if (!compositorSignals || Atomics.load(compositorSignals, Vsync) <= 1) return;
+  if (force) {
+    clearTimeout(elfFlushTimer);
+    elfFlushTimer = undefined;
+    return elfCache?.flush();
+  }
+  if (frameInfo?.videoActive) {
+    clearTimeout(elfFlushTimer);
+    elfFlushTimer = undefined;
+    return;
+  }
+  if (elfFlushTimer !== undefined) return;
+  elfFlushTimer = setTimeout(() => {
+    elfFlushTimer = undefined;
+    if (!frameInfo?.videoActive) void elfCache?.flush();
+  }, 5_000);
 }
 
 function dispose() {
+  clearTimeout(elfFlushTimer);
+  elfFlushTimer = undefined;
   stopWorkerPump();
   bootCache?.close();
   elfCache?.close();
@@ -273,11 +291,13 @@ serveWorker({
       module._wa_kern_set_ui_thread(1);
       module.waNetBridge = netBridge;
       // Give any remaining storage reads time to finish before synchronous guest boot.
+      // Decouple Java JIT hydration from ELF cache preloading so slow OPFS handle scans
+      // never delay cache.hydrate().
       let cacheTimer;
-      const preload = Promise.race([Promise.all([cache.ready.catch(() => {}), elves.ready]), new Promise(resolve => {
-        cacheTimer = setTimeout(resolve, 250);
-      })]);
-      const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, preload)])
+      const preloadBudget = new Promise(resolve => { cacheTimer = setTimeout(resolve, 250); });
+      const cachePreload = Promise.race([cache.ready.catch(() => {}), preloadBudget]);
+      const elfPreload = Promise.race([elves.ready, preloadBudget]);
+      const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, cachePreload), elfPreload])
         .finally(() => clearTimeout(cacheTimer));
       module.waDbtApkHandle = handle;
       module.waApkInflateCache = elves;
@@ -361,7 +381,7 @@ serveWorker({
   hold() { stopWorkerPump(); },
   flushAppData() {
     if (abi && bootCache) return Promise.all([bootCache.flushAppData(abi.module), bootCache.flushJavaJit(abi.module),
-      bootCache.jit?.flush(), flushElfCache()]);
+      bootCache.jit?.flush(), flushElfCache(true)]);
   },
   async prepareShutdown() {
     stopWorkerPump();
@@ -375,7 +395,7 @@ serveWorker({
       try {
         const appData = bootCache.flushAppData(abi.module, { required: true })
           ?.then(() => { appDataSaved = true; });
-        const artifacts = Promise.resolve().then(() => Promise.all([bootCache.flushBoot(abi.module), flushElfCache()]));
+        const artifacts = Promise.resolve().then(() => Promise.all([bootCache.flushBoot(abi.module), flushElfCache(true)]));
         await Promise.race([Promise.allSettled([appData, artifacts]), new Promise(resolve => {
           timeout = setTimeout(resolve, 7000);
         })]);
