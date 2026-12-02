@@ -1,4 +1,4 @@
-#include "dbt_internal.h"
+#include "bionic_internal.h"
 #include "softmmu_internal.h"
 
 #include <array>
@@ -45,6 +45,9 @@ int main() {
                       0x77, 0, WA_PAGE_SIZE, false, false) == WA_OK);
     const auto shared_key = wa::dbt::SyncKey(dbt, kResident);
     CHECK(wa_kern_mutex_trylock(shared_key, 1, WA_KERN_MUTEX_NORMAL) == WA_OK);
+    const auto fds = dbt.bionic->fds.get();
+    const auto event = wa_kern_fd_table_eventfd(fds, 0, WA_O_NONBLOCK);
+    CHECK(event >= 0);
 
     std::barrier readers(static_cast<ptrdiff_t>(kWorkers));
     std::array<std::thread, kWorkers> threads;
@@ -93,6 +96,14 @@ int main() {
                 CHECK(dbt.heap.UsableSize(replacement) >= bigger);
                 CHECK(wa_softmmu_read(mmu.get(), replacement, &value, 1) == WA_OK && value == marker);
                 CHECK(dbt.heap.Free(dbt, replacement, true));
+
+                const auto copy = wa_kern_fd_table_fcntl(fds, event, WA_F_DUPFD_CLOEXEC, 100);
+                CHECK(copy >= 100 && wa_kern_fd_table_fcntl(fds, copy, WA_F_GETFD, 0) == WA_FD_CLOEXEC);
+                const auto descriptor = wa::fd::get(fds, copy);
+                CHECK(wa::fd::set_status_flags(descriptor, WA_O_NONBLOCK) == WA_OK);
+                const uint64_t one = 1;
+                CHECK(wa_kern_fd_table_write(fds, copy, &one, sizeof(one)) == sizeof(one));
+                CHECK(wa::fd::close(fds, copy, descriptor) == WA_OK);
             }
 
             uint64_t key;
@@ -108,10 +119,13 @@ int main() {
         });
     }
     for (auto& thread : threads) thread.join();
+    uint64_t total = 0;
+    CHECK(wa_kern_fd_table_read(fds, event, &total, sizeof(total)) == sizeof(total) && total == kWorkers * kRounds);
+    CHECK(wa_kern_fd_table_close(fds, event) == WA_OK);
     wa_softmmu_stats_t stats{};
     wa_softmmu_get_stats(mmu.get(), &stats);
     CHECK(stats.cow_faults == 1 && stats.demand_file_faults == 2 && stats.shared_pages_mapped == 1);
     CHECK(dbt.heap.GetPageStats().heap_allocated == 0);
     CHECK(wa_kern_mutex_unlock(shared_key, 1) == WA_OK);
-    std::puts("PASS eight concurrent SoftMMU and guest heap workers with isolated sync namespaces");
+    std::puts("PASS eight concurrent SoftMMU, guest heap, and descriptor table workers");
 }

@@ -19,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <sys/stat.h>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -1902,8 +1903,7 @@ void TestNativeWorkerTimers(const char* fixture) {
     uint64_t base = 0;
     OK(wa_dbt_load_elf(dbt.get(), file.file_id, file.bytes.data(), file.bytes.size(), 0x12000000, &base));
 
-    // Drive the first few turns explicitly so worker 0 always claims the
-    // timer. Worker 1 receives the work signal and worker 2 stays idle.
+    // Drive the turns explicitly so worker 0 initially owns the timer.
     struct ManualPool final : NativeWorkers {
         explicit ManualPool(wa_dbt& dbt) : NativeWorkers(dbt) {
             for (unsigned i = 0; i < 3; ++i) workers_.push_back(std::make_unique<NativeWorker>(*this, i));
@@ -1959,6 +1959,12 @@ void TestNativeWorkerTimers(const char* fixture) {
     OK(RegisterHost(*dbt, "", "wa_test_timer_compute", Compute::Run, &compute, false, &stub,
                     false, HostAffinity::WorkerSafe));
     const auto run = Find(dbt.get(), "wa_native_worker_run");
+    for (unsigned peer : {1, 2}) {
+        const auto quick = Call(dbt.get(), spawn, {run, Find(dbt.get(), "wa_get_data")});
+        CHECK(quick && wa::atomic(pool.Worker(peer).work_signal).load());
+        if (peer == 1) CHECK(pool.Turn(2) == -1 && !dbt->bionic->threads.at(quick).exited);
+        CHECK(pool.Turn(peer) == -1 && dbt->bionic->threads.at(quick).result == 19);
+    }
     const auto busy = Call(dbt.get(), spawn, {run, stub});
     CHECK(busy);
     std::thread owner([&] { pool.Turn(0); });
@@ -1967,20 +1973,20 @@ void TestNativeWorkerTimers(const char* fixture) {
     while (compute.worker.load() == UINT32_MAX && Clock::now() < limit)
         emscripten_main_thread_process_queued_calls();
     CHECK(compute.worker.load() == 0);
-    const auto peer_signal = wa::atomic(pool.Worker(2).work_signal);
+    const auto peer_signal = wa::atomic(pool.Worker(1).work_signal);
     CHECK(peer_signal.load() == 1);
-    CHECK(pool.Turn(2) > 1000);
+    CHECK(pool.Turn(1) > 1000);
 
-    // Worker 1 installs a nearer deadline while the original owner is still
+    // Worker 2 installs a nearer deadline while the original owner is still
     // executing. The new owner must rearm and resume the sleeper on time.
     const auto sleeper = Call(dbt.get(), spawn, {sleep, 200});
-    CHECK(sleeper && pool.Turn(1) == -1);
+    CHECK(sleeper && pool.Turn(2) == -1);
     CHECK(peer_signal.load() == 1);
-    const auto delay = pool.Turn(2);
+    const auto delay = pool.Turn(1);
     CHECK(delay > 0 && delay <= 200);
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(delay));
-    CHECK(pool.Turn(2) == -1);
-    CHECK(pool.Turn(1) > 0);
+    CHECK(pool.Turn(1) == -1);
+    CHECK(pool.Turn(2) > 0);
     {
         std::lock_guard lock(dbt->scheduler_mutex);
         const auto& threads = dbt->bionic->threads;
@@ -2057,7 +2063,8 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
 
         uint64_t probe = 0;
         const auto on_pool = +[](wa_host_call_ctx_t* ctx, void*) -> int32_t {
-            ctx->ret0 = wa::dbt::CurrentNativeWorker(*ctx->dbt) != nullptr;
+            const auto* worker = wa::dbt::CurrentNativeWorker(*ctx->dbt);
+            ctx->ret0 = worker ? worker->index + 1 : 0;
             return WA_OK;
         };
         OK(wa::dbt::RegisterHost(*dbt, "", "wa_test_pool_location", on_pool, nullptr, false, &probe,
@@ -2068,12 +2075,52 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         CHECK(affinity_status == 0 && callback.calls == 17);
         std::cout << "residency " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
 
-        dbt->bionic->find_guest_file = [](std::string_view path) -> std::optional<wa::dbt::GuestMountedFile> {
-            if (path == "/system/etc/wa-immutable") return wa::dbt::GuestMountedFile{};
+        dbt->bionic->find_guest_file = [dbt = dbt.get()](std::string_view path)
+            -> std::optional<wa::dbt::GuestMountedFile> {
+            if (path.starts_with("/proc/") && path.ends_with("/maps")) {
+                CHECK(!wa::dbt::CurrentNativeWorker(*dbt));
+                return wa::dbt::GuestMountedFile{};
+            }
+            if (path == "/system/etc") return wa::dbt::GuestMountedFile{.directory = true};
+            if (path.ends_with("/wa-immutable") || path == "/data/app/example/base.apk" ||
+                path == "/sys/devices/system/cpu/online" || path == "/proc/cpuinfo" || path == "/proc/self/status")
+                return wa::dbt::GuestMountedFile{.size = 8};
             return std::nullopt;
         };
-        CHECK(Call(dbt.get(), Find(dbt.get(), "wa_native_workers_access"), {probe}) == 0);
-        std::cout << "access " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        const wa_kern_fd_backend_t mounted{
+            .ops = {.pread = [](void*, void* bytes, size_t count, int64_t offset) -> int64_t {
+                constexpr uint64_t data = 0x123456789abcdef0;
+                if (offset >= sizeof(data)) return 0;
+                const auto length = std::min(count, sizeof(data) - static_cast<size_t>(offset));
+                std::memcpy(bytes, reinterpret_cast<const uint8_t*>(&data) + offset, length);
+                return length;
+            }},
+            .stat = [](void*, wa_stat_t* info) -> int32_t {
+                *info = {.size = 8, .mode = S_IFREG | 0444};
+                return WA_OK;
+            },
+            .regular_file = 1,
+        };
+        const auto immutable = wa_kern_fd_table_register_external(dbt->bionic->fds.get(), &mounted, nullptr, WA_O_RDONLY);
+        CHECK(immutable >= 0);
+        dbt->bionic->media_playing = true;
+        const auto io_status = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_file_io"), {uint64_t(immutable)});
+        if (io_status) std::cerr << "Guest worker file I/O fixture returned " << io_status << '\n';
+        CHECK(io_status == 0);
+        OK(wa_kern_fd_table_close(dbt->bionic->fds.get(), immutable));
+        std::cout << "file-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
+        const auto platform_status = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_platform_io"));
+        if (platform_status) std::cerr << "Guest platform file fixture returned " << platform_status << '\n';
+        CHECK(platform_status == 0);
+        std::cout << "platform-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
+        const auto bursts = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_bursts"), {probe});
+        std::array<unsigned, 4> turns;
+        for (unsigned i = 0; i < turns.size(); ++i) turns[i] = (bursts >> (i * 8)) & 0xff;
+        std::cout << "bursts [" << turns[0] << ',' << turns[1] << ',' << turns[2] << ',' << turns[3] << "]\n";
+        const auto [min, max] = std::ranges::minmax(turns);
+        CHECK(turns[0] + turns[1] + turns[2] + turns[3] == 72 && min * 4 >= max * 3);
     }
     dbt.reset();
     wa_kern_set_ui_thread(0);

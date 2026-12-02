@@ -531,23 +531,30 @@ extern "C" int32_t wa_kern_fd_table_dup3(wa_kern_fd_table_t* table, int32_t fd, 
     return dup_to(table, fd, target, flags, false);
 }
 
+int32_t wa::fd::set_status_flags(const DescriptorPtr& descriptor, uint32_t argument, uint32_t mask) try {
+    if (!descriptor) return WA_ERR_BADF;
+    std::lock_guard lock(descriptor->mutex);
+    const auto old = descriptor->flags.load(std::memory_order_relaxed);
+    mask &= kStatusFlags;
+    const auto flags = (old & ~mask) | (argument & mask);
+    if (const auto& external = descriptor->external; external && external->backend.set_status_flags) {
+        const auto result = external->backend.set_status_flags(external->context, flags);
+        if (result < 0) return result;
+    }
+    descriptor->flags.store(flags, std::memory_order_release);
+    descriptor->epoch.signal();
+    return WA_OK;
+} catch (const std::bad_alloc&) {
+    return WA_ERR_NOMEM;
+}
+
 extern "C" int32_t wa_kern_fd_table_fcntl(wa_kern_fd_table_t* table, int32_t fd, int32_t command,
                                           int32_t argument) try {
     if (!table) return WA_ERR_BADF;
-    if (command == WA_F_GETFL || command == WA_F_SETFL) {
+    if (command == WA_F_SETFL) return set_status_flags(get(table, fd), argument);
+    if (command == WA_F_GETFL) {
         const auto descriptor = get(table, fd);
-        if (!descriptor) return WA_ERR_BADF;
-        if (command == WA_F_GETFL) return descriptor->flags.load(std::memory_order_acquire);
-        std::lock_guard lock(descriptor->mutex);
-        const auto old = descriptor->flags.load(std::memory_order_relaxed);
-        const auto flags = (old & ~kStatusFlags) | (argument & kStatusFlags);
-        if (const auto& external = descriptor->external; external && external->backend.set_status_flags) {
-            const auto result = external->backend.set_status_flags(external->context, flags);
-            if (result < 0) return result;
-        }
-        descriptor->flags.store(flags, std::memory_order_release);
-        descriptor->epoch.signal();
-        return WA_OK;
+        return descriptor ? static_cast<int32_t>(descriptor->flags.load(std::memory_order_acquire)) : WA_ERR_BADF;
     }
     int32_t duplicate;
     {

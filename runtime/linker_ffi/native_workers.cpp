@@ -173,17 +173,28 @@ NativeWorkers::~NativeWorkers() {
     if (sync_registry.empty()) wa_kern_set_wake_callback(nullptr);
 }
 
+NativeWorker* NativeWorkers::NextIdleWorker() noexcept {
+    const auto size = workers_.size();
+    for (size_t step = 0; step < size; ++step) {
+        const auto index = (wake_cursor_ + step) % size;
+        if (!workers_[index]->idle) continue;
+        wake_cursor_ = (index + 1) % size;
+        return workers_[index].get();
+    }
+    return nullptr;
+}
+
 void NativeWorkers::SignalWork(size_t count) noexcept {
     if (!count) return;
-    for (const auto& worker : workers_) {
-        if (!worker->idle || worker.get() == timer_owner_) continue;
+    const auto ready = ReadyCount();
+    const auto available = ready - std::min(ready, notified_workers_);
+    for (auto remaining = std::min(count, available); remaining; --remaining) {
+        auto* worker = NextIdleWorker();
+        if (!worker) break;
         worker->idle = false;
+        worker->notified = true;
+        ++notified_workers_;
         SignalWorker(*worker);
-        if (--count == 0) return;
-    }
-    if (timer_owner_ && timer_owner_->idle) {
-        timer_owner_->idle = false;
-        SignalWorker(*timer_owner_);
     }
 }
 
@@ -192,13 +203,12 @@ void NativeWorkers::UpdateKernelWaiter() noexcept {
     if (kernel_waiter_.load(std::memory_order_relaxed) != waiter) kernel_waiter_.store(waiter);
 }
 
-void NativeWorkers::AssignIdleTimer() noexcept {
+void NativeWorkers::AssignIdleTimer(const NativeWorker* active) noexcept {
     if (timer_owner_ || (next_deadline_ == kNoDeadline && !kernel_waits_)) return;
-    const auto peer = std::ranges::find_if(workers_, [](const auto& worker) { return worker->idle; });
-    if (peer == workers_.end()) return;
-    timer_owner_ = peer->get();
+    timer_owner_ = NextIdleWorker();
+    if (!timer_owner_) return;
     UpdateKernelWaiter();
-    if (next_deadline_ != kNoDeadline || kernel_epoch_.load() != processed_epoch_)
+    if (timer_owner_ != active && (next_deadline_ != kNoDeadline || kernel_epoch_.load() != processed_epoch_))
         SignalWorker(*timer_owner_);
 }
 
@@ -235,6 +245,8 @@ void NativeWorkers::WaitForWorkers() noexcept {
         emscripten_main_thread_process_queued_calls();
         if (BrowserEventLoopTurn::Active()) WaitOnNativeProgress(&live_workers_, remaining, 1);
     }
+    // A departing worker may have queued disposal of its last POSIX pin.
+    emscripten_main_thread_process_queued_calls();
 }
 
 NativeWorkers::Queue& NativeWorkers::GetQueue(GuestThread::Queue state) {
@@ -419,15 +431,18 @@ void NativeWorkers::Refresh(Deadline now) {
 GuestThread* NativeWorkers::Take(NativeWorker& worker, Deadline end, double& delay) {
     std::lock_guard lock(dbt.scheduler_mutex);
     if (Stopping()) return nullptr;
+    if (std::exchange(worker.notified, false)) --notified_workers_;
     const auto now = Clock::now();
     Refresh(now);
-    auto& queue = !priority_.empty() && (!ran_priority_ || ready_.empty()) ? priority_ : ready_;
-    if (queue.empty()) {
+    // Leave enough work for peers already signaled. A running producer can
+    // otherwise take the whole burst before those workers leave their waits.
+    if (ReadyCount() <= notified_workers_) {
         worker.idle = true;
-        if (!timer_owner_) {
-            timer_owner_ = &worker;
+        if (timer_owner_ == &worker && next_deadline_ == kNoDeadline && !kernel_waits_) {
+            timer_owner_ = nullptr;
             UpdateKernelWaiter();
         }
+        AssignIdleTimer(&worker);
         delay = -1;
         if (timer_owner_ == &worker) {
             if (kernel_waits_ && kernel_epoch_.load() != processed_epoch_) delay = 0;
@@ -440,13 +455,14 @@ GuestThread* NativeWorkers::Take(NativeWorker& worker, Deadline end, double& del
     worker.idle = false;
     GuestThread* thread = nullptr;
     if (now < end) {
+        auto& queue = !priority_.empty() && (!ran_priority_ || ready_.empty()) ? priority_ : ready_;
         ran_priority_ = &queue == &priority_;
         thread = queue.front();
         thread->foreground_running = false;
         Move(*thread, GuestThread::Queue::Running);
     }
     // This worker takes one thread now or at the start of its next burst.
-    SignalWork(ReadyCount() - (thread ? 0 : 1));
+    SignalWork(ReadyCount() - notified_workers_ - (thread ? 0 : 1));
     if (timer_owner_ == &worker) {
         timer_owner_ = nullptr;
         UpdateKernelWaiter();

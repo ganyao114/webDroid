@@ -883,7 +883,7 @@ bool IsResidencyCall(std::string_view reason) {
 }
 
 std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_view library,
-                                  std::string_view name, const wa_host_call_ctx_t& call) {
+                                  std::string_view name, const wa_host_call_ctx_t& call, bool on_pool) {
     if (library == "libdl.so") return "loader";
     if (library.starts_with("libEGL") || library.starts_with("libGLES") ||
         library == "libmediandk.so" || name.starts_with("ANativeWindow_")) return "graphics/media";
@@ -898,9 +898,7 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
     if (std::ranges::find(network, name) != std::end(network)) return "network";
 
     constexpr std::string_view paths[] = {
-        "open", "open64", "creat", "creat64", "__open_2", "openat", "openat64", "__openat_2",
-        "access", "faccessat", "faccessat2", "stat", "stat64", "lstat", "lstat64", "fstatat",
-        "fstatat64", "statfs", "statvfs", "opendir", "fdopendir", "closedir", "readdir", "readdir64",
+        "statfs", "statvfs", "opendir", "fdopendir", "closedir", "readdir", "readdir64",
         "rewinddir", "seekdir", "telldir", "getdents64", "mkdir", "mkdirat", "rmdir", "link",
         "linkat", "unlink", "unlinkat", "remove", "rename", "renameat", "renameat2", "readlink",
         "readlinkat", "__readlink_chk", "realpath", "truncate", "truncate64", "chmod", "fchmodat",
@@ -908,11 +906,30 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
         "mkstemp64", "mkstemps", "mkdtemp", "nftw", "scandir", "scandir64", "scandirat", "scandirat64",
         "fts_open", "fts_read", "fts_set", "fts_close", "tempnam", "tmpnam", "ttyname_r",
         "fopen", "fopen64", "freopen", "freopen64", "fdopen", "fclose", "tmpfile", "tmpfile64",
-        "setmntent", "getmntent_r", "endmntent", "fsync", "fdatasync", "futimens", "fchmod",
+        "setmntent", "getmntent_r", "endmntent", "futimens", "fchmod",
         "fchown", "chown", "lchown", "fallocate", "fallocate64", "posix_fallocate", "posix_fallocate64",
         "sendfile", "sendfile64",
     };
     if (std::ranges::find(paths, name) != std::end(paths)) return "filesystem";
+    if (!on_pool) {
+        // These thunks check the mounted namespace or a pinned descriptor
+        // before handing off. Account for their calls on a foreground slice.
+        constexpr std::string_view file_paths[] = {
+            "open", "open64", "creat", "creat64", "__open_2", "openat", "openat64", "__openat_2",
+            "access", "faccessat", "faccessat2", "stat", "stat64", "lstat", "lstat64", "fstatat", "fstatat64",
+        };
+        if (std::ranges::find(file_paths, name) != std::end(file_paths)) return "filesystem";
+        constexpr std::string_view files[] = {
+            "read", "write", "readv", "writev", "__read_chk", "__write_chk", "pread", "pread64", "pwrite", "pwrite64",
+            "__pread_chk", "__pread64_chk", "__pwrite_chk", "__pwrite64_chk", "lseek", "lseek64", "ftruncate",
+            "ftruncate64", "fstat", "fstat64", "ioctl", "fsync", "fdatasync",
+        };
+        if (std::ranges::find(files, name) != std::end(files) ||
+            ((name == "fcntl" || name == "fcntl64") && static_cast<int32_t>(call.args[1]) == WA_F_SETFL)) {
+            const auto& wait = CurrentThread(dbt)->fd_wait;
+            return DescriptorHandoffReason(wait ? wait : wa::fd::get(dbt.bionic->fds.get(), call.args[0]));
+        }
+    }
     if ((name == "mmap" || name == "mmap64") && !(call.args[3] & 0x20)) return "filesystem";
     if (name == "msync" || name == "munmap") {
         const auto start = call.args[0], length = call.args[1];
@@ -921,23 +938,9 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
         for (auto page = pages.lower_bound(start); page != pages.end() && page->first - start < length; ++page)
             if (page->second.shared) return "filesystem";
     }
-    constexpr std::string_view descriptor_calls[] = {
-        "close", "read", "write", "readv", "writev", "__read_chk", "__write_chk",
-        "pread", "pread64", "pwrite", "pwrite64", "__pread_chk", "__pread64_chk", "__pwrite_chk",
-        "__pwrite64_chk", "lseek", "lseek64", "ftruncate", "ftruncate64", "fstat", "fstat64",
-        "fstatfs", "ioctl", "isatty", "tcgetattr", "tcsetattr", "flock",
-    };
-    const auto descriptor_reason = [&](uint64_t fd) -> std::string_view {
-        const auto descriptor = wa::fd::get(dbt.bionic->fds.get(), static_cast<int32_t>(fd));
-        if (const auto* host = wa::fd::posix_fd(descriptor))
-            return host->detach ? "network" : "platform-fd";
-        return {};
-    };
-    if (std::ranges::find(descriptor_calls, name) != std::end(descriptor_calls) ||
-        ((name == "fcntl" || name == "fcntl64") && FcntlUsesPlatform(call.args[1])))
-        return descriptor_reason(call.args[0]);
-    if ((name == "dup2" || name == "dup3") && call.args[0] != call.args[1])
-        return descriptor_reason(call.args[1]);
+    constexpr std::string_view descriptor_calls[] = {"fstatfs", "isatty", "tcgetattr", "tcsetattr", "flock"};
+    if (std::ranges::find(descriptor_calls, name) != std::end(descriptor_calls))
+        return DescriptorHandoffReason(wa::fd::get(dbt.bionic->fds.get(), call.args[0]));
     if (name == "raise" || name == "kill" || name == "sigsuspend" ||
         name == "__system_property_foreach" || name == "__system_property_read_callback")
         return "nested-callback";
@@ -1006,7 +1009,7 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
     const bool on_pool = CurrentNativeWorker(dbt) != nullptr;
     const bool requires_callbacks = !builtin && defer && !worker_safe;
     const auto reason = !worker_safe && (on_pool || slice)
-        ? ForegroundReason(dbt, builtin, library, name, context) : std::string_view{};
+        ? ForegroundReason(dbt, builtin, library, name, context, on_pool) : std::string_view{};
     if (!reason.empty() && (on_pool || (slice && !slice->allow_callbacks && requires_callbacks))) {
         thread.defer_handoff = requires_callbacks;
         thread.handoff_symbol = std::string(reason) + ':' + std::string(name);
@@ -1042,6 +1045,13 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
         // calls Park again. Remove the registration for the previous wait.
         if (dbt.native_workers && thread.wait.kind == WaitKind::None && thread.wake_kind != WaitKind::None)
             dbt.native_workers->Disarm(thread);
+#endif
+#ifdef __EMSCRIPTEN__
+    } catch (const FileHandoff& handoff) {
+        thread.defer_handoff = false;
+        thread.handoff_symbol = std::string(handoff.reason) + ':' + std::string(name);
+        if (handoff.syscall) thread.handoff_symbol += '(' + std::to_string(handoff.syscall) + ')';
+        return kThreadForeground;
 #endif
     } catch (const GuestFault& fault) {
         status = fault.status;
@@ -1433,6 +1443,10 @@ int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc, ForegroundSlic
     using Call = std::pair<uint64_t, std::string_view>;
     constexpr Call calls[] = {
         {57, "close"}, {62, "lseek"}, {63, "read"}, {64, "write"}, {80, "fstat"},
+#ifdef __EMSCRIPTEN__
+        {24, "dup3"}, {25, "fcntl"}, {29, "ioctl"}, {48, "faccessat"}, {56, "openat"},
+        {65, "readv"}, {66, "writev"}, {67, "pread64"}, {68, "pwrite64"}, {79, "fstatat"}, {439, "faccessat2"},
+#endif
         {85, "timerfd_create"}, {86, "timerfd_settime"}, {87, "timerfd_gettime"}, {113, "clock_gettime"},
         {132, "sigaltstack"}, {167, "prctl"}, {172, "getpid"}, {174, "getuid"}, {178, "gettid"},
         {215, "munmap"}, {216, "mremap"}, {222, "mmap"}, {226, "mprotect"},
@@ -1450,6 +1464,9 @@ int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc, ForegroundSlic
 
     wa_host_call_ctx_t context{.dbt = &dbt, .mmu = dbt.mmu, .arch = WA_ARCH_ARM64};
     std::copy_n(std::begin(state.gprs), 6, context.args);
+#ifdef __EMSCRIPTEN__
+    if (call->first == 48) context.args[3] = 0;
+#endif
     const GuestMemory memory(context);
     const auto errno_address = CurrentThread(dbt)->errno_address;
     const int previous_errno = errno_address ? memory.Read<int32_t>(errno_address) : 0;

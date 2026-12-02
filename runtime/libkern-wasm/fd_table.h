@@ -98,6 +98,7 @@ DescriptorPtr make(wa_kern_fd_table_t* table, Kind kind, uint32_t flags);
 int32_t close(wa_kern_fd_table_t* table, int32_t fd, const DescriptorPtr& expected = {});
 int64_t seek(const DescriptorPtr& descriptor, int64_t offset, int32_t whence);
 int32_t stat(const DescriptorPtr& descriptor, wa_stat_t* out);
+int32_t set_status_flags(const DescriptorPtr& descriptor, uint32_t argument, uint32_t mask = UINT32_MAX);
 int32_t truncate(const DescriptorPtr& descriptor, int64_t length);
 int32_t sync(const DescriptorPtr& descriptor);
 int32_t insert(wa_kern_fd_table_t* table, const DescriptorPtr& descriptor, uint32_t flags);

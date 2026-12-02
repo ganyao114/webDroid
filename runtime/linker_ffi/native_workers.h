@@ -27,6 +27,7 @@ struct NativeWorker {
     StringMap<Activity> threads;
     alignas(64) uint32_t work_signal = 0;
     bool idle = false; // Protected by scheduler_mutex.
+    bool notified = false; // A ready turn is reserved for this worker.
 
     NativeWorker(NativeWorkers& pool, unsigned index);
     ~NativeWorker();
@@ -84,8 +85,9 @@ class NativeWorkers {
     void Complete(GuestThread& thread, int32_t status, NativeWorker* worker = nullptr,
                   NativeWorker::Activity activity = {});
     uint64_t WakeLocked(WaitKind kind, uint64_t address, bool all);
+    NativeWorker* NextIdleWorker() noexcept;
     void SignalWork(size_t count) noexcept; // Caller holds scheduler_mutex.
-    void AssignIdleTimer() noexcept;
+    void AssignIdleTimer(const NativeWorker* active = nullptr) noexcept;
     void UpdateKernelWaiter() noexcept;
     void SignalForeground() noexcept;
     GuestThread* MutexDependencyLocked(const GuestThread& caller) const;
@@ -94,6 +96,8 @@ class NativeWorkers {
     Queue ready_, priority_, running_, parked_, foreground_;
     bool ran_priority_ = false;
     unsigned consecutive_urgent_slices_ = 0;
+    size_t wake_cursor_ = 0;
+    size_t notified_workers_ = 0;
     NativeWorker* timer_owner_ = nullptr; // Protected by scheduler_mutex.
     size_t kernel_waits_ = 0;
     Deadline next_deadline_ = kNoDeadline;

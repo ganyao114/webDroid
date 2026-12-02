@@ -22,12 +22,20 @@ async function run(create, fixtures, print, nativePool = false, timerTest = nati
   module.waAppDataIsPreference = path => path.startsWith('/tmp/wa-shared-mapping-') && path.endsWith('.blk');
   module.FS.writeFile('/arm32.so', fixtures[0]);
   module.FS.writeFile('/arm64.so', fixtures[1]);
+  module.FS.mkdir('/system');
+  module.FS.writeFile('/system/wa-platform', 'MEMF');
   const cases = nativePool ? [['--native-pool', '/arm64.so', '0'], ['--native-pool', '/arm64.so', '4']]
     : [['/arm32.so', '/arm64.so', '/arm32.wasm', '/arm64.wasm']];
   if (timerTest) cases.push(['--native-timers', '/arm64.so']);
   for (const args of cases) {
     const status = module.callMain(args);
     if (status !== 0) throw new Error(`Dispatcher tests exited with ${status}`);
+  }
+  if (nativePool && module.FS.readFile('/system/wa-platform', { encoding: 'utf8' }) !== 'MEoe') {
+    throw new Error('MEMFS writes made by guest workers were not visible to the owner');
+  }
+  if (nativePool && module.FS.streams.some(stream => stream?.path === '/system/wa-platform')) {
+    throw new Error('A guest close left a MEMFS stream open');
   }
 }
 
@@ -100,8 +108,12 @@ if (!mode) {
     const nested = nestedLog && JSON.parse(nestedLog.slice('nested '.length));
     const residencyLog = report.logs.find(line => line.startsWith('residency '));
     const residency = residencyLog && JSON.parse(residencyLog.slice('residency '.length));
-    const accessLog = report.logs.find(line => line.startsWith('access '));
-    const access = accessLog && JSON.parse(accessLog.slice('access '.length));
+    const fileIoLog = report.logs.find(line => line.startsWith('file-io '));
+    const fileIo = fileIoLog && JSON.parse(fileIoLog.slice('file-io '.length));
+    const platformIoLog = report.logs.find(line => line.startsWith('platform-io '));
+    const platformIo = platformIoLog && JSON.parse(platformIoLog.slice('platform-io '.length));
+    const burstLog = report.logs.find(line => line.startsWith('bursts '));
+    const burstTurns = burstLog && JSON.parse(burstLog.slice('bursts '.length));
     const speedup = pools.length === 2 ? pools[0].elapsedMs / pools[1].elapsedMs : undefined;
     const workerBalance = pools[1] ? summarizeWorkerBalance(pools[1].workers) : undefined;
     if (relay) {
@@ -115,7 +127,7 @@ if (!mode) {
         assert.deepEqual(exceptions, []);
         assert.equal(pools[1].peakExecuting, 4);
         assert.equal(workerBalance?.activeWorkers, 4);
-        assert(workerBalance.minToMaxBalance >= 0.7,
+        assert(workerBalance.minToMaxBalance > 0.90,
           `Worker instruction balance was ${(workerBalance.minToMaxBalance * 100).toFixed(1)}%`);
         assert.deepEqual(relay.handoffs, pools[1].handoffs, 'The 12-thread relay should make zero foreground handoffs');
         const callback = 'callback:wa_test_pool_callback';
@@ -123,16 +135,21 @@ if (!mode) {
           'The nested calls should hand off only the foreground callback');
         assert.deepEqual(residency?.handoffs, { ...nested.handoffs, [callback]: nested.handoffs[callback] + 6 },
           'Resident calls and worker-safe probes should execute without handoffs');
-        assert.deepEqual(access?.handoffs, { ...residency.handoffs, 'filesystem:access': 1 },
-          'Only the platform path should hand off for access');
+        assert.deepEqual(fileIo?.handoffs, residency.handoffs,
+          'Virtual FD and mounted VFS operations should make zero foreground handoffs');
+        assert.deepEqual(platformIo?.handoffs, {
+          ...fileIo.handoffs, 'filesystem:access': 2, 'filesystem:stat': 1, 'filesystem:open': 1,
+          'platform-fd:fstat': 1, 'platform-fd:lseek64': 1, 'platform-fd:read': 1, 'platform-fd:fcntl': 1,
+          'platform-fd:write': 1, 'platform-fd:pwrite64': 1, 'platform-fd:pread64': 1,
+        }, 'Only MEMFS I/O and the generated proc probe should hand off');
         assert(report.logs.includes('Native worker timer handoff passed'));
-        assert(speedup >= 2.5, `Expected 2.5x speedup, measured ${speedup.toFixed(2)}x`);
+        assert(speedup >= 3.85, `Expected 3.85x speedup, measured ${speedup.toFixed(2)}x`);
       }
     } catch (error) {
       failure = error;
     }
     console.log(JSON.stringify({ chrome: product, hostContention, ...report, ok: !failure, error: failure?.message,
-      exceptions, pools, workerBalance, speedup, relay, nested, residency, access }, null, 2));
+      exceptions, pools, workerBalance, speedup, relay, nested, residency, fileIo, platformIo, burstTurns }, null, 2));
     if (failure) throw failure;
   } finally {
     try {

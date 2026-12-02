@@ -8,6 +8,7 @@ struct PosixFd {
     int fd;
     bool owned;
     bool socket;
+    const bool publishes_readiness;
     bool force_nonblock;
     std::weak_ptr<Descriptor> descriptor;
     void (*detach)(int, void*) = nullptr;

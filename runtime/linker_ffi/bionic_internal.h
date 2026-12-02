@@ -338,6 +338,7 @@ struct BionicState {
     uint64_t tm = 0, ctime = 0, passwd = 0, servent = 0, tmpnam = 0;
     std::string abort_message;
     std::string log_tag;
+    wa::FutexMutex cwd_mutex;
     std::string cwd;
     std::atomic<bool> finalizing_process{false};
     int log_mask = 0xff;
@@ -433,15 +434,18 @@ struct HostFdRef {
     operator int() const { return raw; }
 };
 HostFdRef HostFd(const wa_dbt& dbt, uint64_t descriptor);
-constexpr bool FcntlUsesPlatform(uint64_t command) {
-    switch (command) {
-    case WA_F_GETFD: case WA_F_SETFD: case WA_F_GETFL:
-    case WA_F_DUPFD: case WA_F_DUPFD_CLOEXEC:
-        return false;
-    default:
-        return true;
-    }
+#ifdef __EMSCRIPTEN__
+struct FileHandoff {
+    std::string_view reason;
+    uint64_t syscall = 0;
+};
+
+inline std::string_view DescriptorHandoffReason(const fd::DescriptorPtr& descriptor) {
+    if (const auto* host = fd::posix_fd(descriptor))
+        return host->publishes_readiness ? "network" : "platform-fd";
+    return {};
 }
+#endif
 int64_t NativeFdResult(int64_t result);
 void KernelResult(wa_host_call_ctx_t& ctx, int64_t result);
 Deadline FdDeadline(int64_t ns);

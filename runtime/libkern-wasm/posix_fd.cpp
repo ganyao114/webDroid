@@ -10,6 +10,8 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include <emscripten/proxying.h>
+#include <emscripten/threading.h>
 
 EM_JS_DEPS(wa_posix_fds, "$FS");
 EM_JS(void, wa_enable_dynamic_posix_fds, (), {
@@ -45,6 +47,22 @@ template <typename T> T result(T value) {
 }
 
 PosixFd& file(void* c) { return *static_cast<PosixFd*>(c); }
+
+void destroy_file(void* context) {
+    const auto destroy = +[](void* data) { delete &file(data); };
+#ifdef __EMSCRIPTEN__
+    // A worker can release the final pin after close or dup2. Keep the
+    // notifier context alive until the MEMFS owner detaches and closes it.
+    if ((file(context).owned || file(context).publishes_readiness) && !emscripten_is_main_runtime_thread()) {
+        const auto queue = emscripten_proxy_get_system_queue();
+        const auto owner = emscripten_main_runtime_thread_id();
+        if (emscripten_proxy_async(queue, owner, destroy, context)) return;
+        if (emscripten_proxy_sync(queue, owner, destroy, context)) return;
+        std::terminate();
+    }
+#endif
+    destroy(context);
+}
 
 uint32_t readiness(void* c) {
     const auto& fd = file(c);
@@ -94,7 +112,7 @@ const wa_kern_fd_backend_t kPosixBackend{
             return result(::pwrite(file(c).fd, data, count, offset));
         },
         .poll_mask = readiness,
-        .close = [](void* c) { delete &file(c); },
+        .close = destroy_file,
     },
     .set_status_flags = [](void* c, uint32_t flags) -> int32_t {
         const auto& fd = file(c);
@@ -165,7 +183,7 @@ PosixFd* posix_fd(const DescriptorPtr& descriptor) {
 int32_t adopt_posix(wa_kern_fd_table_t* table, int raw, uint32_t flags, bool owned,
                     int32_t replace, bool publishes_readiness, DescriptorPtr* installed) {
     if (raw < 0) return -linux_errno(errno);
-    PosixFd pending{raw, owned, false, false, {}};
+    PosixFd pending{raw, owned, false, false, false, {}};
     struct stat st{};
     const bool has_stat = ::fstat(raw, &st) == 0;
     const bool socket = (has_stat && S_ISSOCK(st.st_mode)) || publishes_readiness;
@@ -176,7 +194,7 @@ int32_t adopt_posix(wa_kern_fd_table_t* table, int raw, uint32_t flags, bool own
     const bool force = owned && !publishes_readiness && has_stat && (socket || S_ISFIFO(st.st_mode));
     if (force && ::fcntl(raw, F_SETFL, native_open_flags(flags) | O_NONBLOCK) < 0)
         return -linux_errno(errno);
-    auto file = std::unique_ptr<PosixFd>(new (std::nothrow) PosixFd{raw, owned, socket, force, {}});
+    auto file = std::unique_ptr<PosixFd>(new (std::nothrow) PosixFd{raw, owned, socket, publishes_readiness, force, {}});
     if (!file) return WA_ERR_NOMEM;
     pending.owned = false;
     auto backend = kPosixBackend;

@@ -20,6 +20,10 @@
 #include <unistd.h>
 #include <utility>
 
+#ifdef __EMSCRIPTEN__
+#include <wasi/api.h>
+#endif
+
 #if !defined(__EMSCRIPTEN__)
 #include <fts.h>
 #endif
@@ -117,6 +121,40 @@ HostFdRef AtFd(const wa_host_call_ctx_t& ctx, uint64_t fd) {
     return static_cast<int32_t>(fd) == kAtCwd ? HostFdRef{{}, AT_FDCWD} : HostFd(*ctx.dbt, fd);
 }
 
+bool OnNativeWorker([[maybe_unused]] const wa_host_call_ctx_t& ctx) {
+#ifdef __EMSCRIPTEN__
+    return CurrentNativeWorker(*ctx.dbt) != nullptr;
+#else
+    return false;
+#endif
+}
+
+void RequireFileOwner([[maybe_unused]] const wa_host_call_ctx_t& ctx) {
+#ifdef __EMSCRIPTEN__
+    if (OnNativeWorker(ctx)) throw FileHandoff{"filesystem"};
+#endif
+}
+
+void RequireDescriptorOwner([[maybe_unused]] const wa_host_call_ctx_t& ctx,
+                            [[maybe_unused]] const fd::DescriptorPtr& descriptor) {
+#ifdef __EMSCRIPTEN__
+    if (OnNativeWorker(ctx)) {
+        if (const auto reason = DescriptorHandoffReason(descriptor); !reason.empty())
+            throw FileHandoff{reason};
+    }
+#endif
+}
+
+std::string GuestCwd(BionicState& state) {
+    std::lock_guard lock(state.cwd_mutex);
+    return state.cwd;
+}
+
+void SetGuestCwd(BionicState& state, std::string path) {
+    std::lock_guard lock(state.cwd_mutex);
+    state.cwd = std::move(path);
+}
+
 std::string MapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std::string path) {
     const auto& map = ctx.dbt->bionic->map_app_data_path;
     if (map) return map(path);
@@ -131,15 +169,39 @@ std::string UnmapAppDataPath([[maybe_unused]] const wa_host_call_ctx_t& ctx, std
 
 std::string Path(const wa_host_call_ctx_t& ctx, uint64_t address, int directory = AT_FDCWD) {
     auto path = GuestMemory(ctx).String(address);
-    if (!path.empty() && path.front() != '/' && directory == AT_FDCWD &&
-        !ctx.dbt->bionic->cwd.empty()) {
-        path = ctx.dbt->bionic->cwd + "/" + path;
+    if (!path.empty() && path.front() != '/' && directory == AT_FDCWD) {
+        if (const auto cwd = GuestCwd(*ctx.dbt->bionic); !cwd.empty()) path = cwd + "/" + path;
     }
     return MapAppDataPath(ctx, std::move(path));
 }
 
+bool WorkerMountedPath(std::string_view path) {
+    if (path.ends_with("/..") || path.find("/../") != path.npos) return false;
+    if (path.starts_with('/') && path.ends_with(".apk")) return true;
+    for (const auto root : {"/system", "/apex", "/vendor", "/sys", "/data/app"}) {
+        const std::string_view prefix(root);
+        if (path == prefix || (path.starts_with(prefix) && path[prefix.size()] == '/')) return true;
+    }
+    // The proc maps generator walks the live VM. Look up only paths whose
+    // metadata is available without that callback.
+    if (path == "/proc" || path == "/proc/cpuinfo" || path == "/proc/meminfo") return true;
+    for (const auto root : {"/proc/self", "/proc/1"}) {
+        const std::string_view prefix(root);
+        if (path == prefix) return true;
+        if (!path.starts_with(prefix)) continue;
+        const auto file = path.substr(prefix.size());
+        if (file == "/cmdline" || file == "/cgroup" || file == "/stat" || file == "/status") return true;
+    }
+    return false;
+}
+
+std::optional<GuestMountedFile> FindFileForMetadata(const wa_host_call_ctx_t& ctx, std::string_view path) {
+    if (OnNativeWorker(ctx) && !WorkerMountedPath(path)) return std::nullopt;
+    return FindMountedFile(*ctx.dbt, path);
+}
+
 bool StatMountedFile(const wa_host_call_ctx_t& ctx, std::string_view path, struct stat& result) {
-    const auto data = FindMountedFile(*ctx.dbt, path);
+    const auto data = FindFileForMetadata(ctx, path);
     if (!data) return false;
     result.st_mode = data->directory ? S_IFDIR | 0555 : S_IFREG | 0444;
     result.st_nlink = 1;
@@ -148,6 +210,81 @@ bool StatMountedFile(const wa_host_call_ctx_t& ctx, std::string_view path, struc
     result.st_blocks = (data->size + 511) / 512;
     return true;
 }
+
+#ifdef __EMSCRIPTEN__
+enum class Device : unsigned { Null = 3, Random = 8, Urandom = 9 };
+
+std::optional<Device> VirtualDevice(std::string_view path) {
+    if (path == "/dev/null") return Device::Null;
+    if (path == "/dev/random") return Device::Random;
+    if (path == "/dev/urandom") return Device::Urandom;
+    return std::nullopt;
+}
+
+struct OpenDevice {
+    Device device;
+    int mode;
+};
+
+int64_t ReadDevice(void* context, void* output, size_t count, int64_t) {
+    const auto& device = *static_cast<const OpenDevice*>(context);
+    if (device.mode == O_WRONLY) return WA_ERR_BADF;
+    if (device.device == Device::Null) return 0;
+    auto* bytes = static_cast<uint8_t*>(output);
+    for (size_t offset = 0; offset < count;) {
+        const auto size = std::min<size_t>(count - offset, 65536);
+        // WASI random_get uses this worker's crypto provider, independently of FS.
+        if (__wasi_random_get(bytes + offset, size)) return offset ? int64_t(offset) : -EIO;
+        offset += size;
+    }
+    return count;
+}
+
+int64_t WriteDevice(void* context, const void*, size_t count, int64_t) {
+    return static_cast<const OpenDevice*>(context)->mode == O_RDONLY ? WA_ERR_BADF : int64_t(count);
+}
+
+constexpr uint32_t kDeviceMode = S_IFCHR | 0666;
+const wa_kern_fd_backend_t kDeviceBackend{
+    .ops = {
+        .read = [](void* c, void* bytes, size_t count) { return ReadDevice(c, bytes, count, 0); },
+        .write = [](void* c, const void* bytes, size_t count) { return WriteDevice(c, bytes, count, 0); },
+        .pread = ReadDevice,
+        .pwrite = WriteDevice,
+        .poll_mask = [](void*) -> uint32_t { return WA_EPOLLIN | WA_EPOLLOUT | 0x40 | 0x100; },
+        .close = [](void* c) { delete static_cast<OpenDevice*>(c); },
+    },
+    .seek = [](void*, int64_t, int32_t whence) -> int64_t {
+        return whence >= SEEK_SET && whence <= SEEK_END ? 0 : WA_ERR_INVALID;
+    },
+    .stat = [](void*, wa_stat_t* out) -> int32_t {
+        *out = {.mode = kDeviceMode};
+        return WA_OK;
+    },
+};
+
+void WriteDeviceStat(Device device, struct stat& result) {
+    result.st_mode = kDeviceMode;
+    result.st_nlink = 1;
+    result.st_rdev = 0x100 | static_cast<unsigned>(device);
+    result.st_ino = result.st_rdev;
+    result.st_blksize = WA_PAGE_SIZE;
+}
+
+void OpenVirtualDevice(wa_host_call_ctx_t& ctx, Device device, int host_flags) {
+    if (host_flags & O_DIRECTORY) return Fail(ctx, ENOTDIR);
+    if ((host_flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return Fail(ctx, EEXIST);
+    const auto mode = host_flags & O_ACCMODE;
+    if (mode == O_ACCMODE) return Fail(ctx, EINVAL);
+    auto context = std::unique_ptr<OpenDevice>(new (std::nothrow) OpenDevice{device, mode});
+    if (!context) return KernelResult(ctx, WA_ERR_NOMEM);
+    const auto flags = fd::linux_open_flags(host_flags & ~(O_CREAT | O_TRUNC | O_EXCL | O_NOCTTY));
+    const auto result = fd::register_external(ctx.dbt->bionic->fds.get(), kDeviceBackend, context.get(),
+                                               flags, &kDeviceBackend);
+    if (result >= 0) context.release();
+    KernelResult(ctx, result);
+}
+#endif
 
 enum class Open { Plain, Checked, At, AtChecked, Create };
 template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
@@ -163,6 +300,10 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
     const auto path = Path(ctx, ctx.args[at ? 1 : 0], fd);
     const auto mode = checked ? 0 : static_cast<mode_t>(ctx.args[create ? 1 : at ? 3 : 2]);
     const auto host_flags = create ? O_WRONLY | O_CREAT | O_TRUNC : fd::native_open_flags(flags);
+#ifdef __EMSCRIPTEN__
+    if (const auto device = VirtualDevice(path)) return OpenVirtualDevice(ctx, *device, host_flags);
+#endif
+    RequireFileOwner(ctx);
     const auto mounted = FindMountedFile(*ctx.dbt, path);
     const auto result = mounted ? OpenMountedFile(*mounted, host_flags) :
         openat(fd, path.c_str(), host_flags, mode);
@@ -214,6 +355,7 @@ template <Io op, bool Checked = false, bool FromSyscall = false> void Transfer(w
     CallReader args(ctx);
     const auto descriptor = TransferDescriptor(*ctx.dbt, args.Next());
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
+    RequireDescriptorOwner(ctx, descriptor);
     const auto address = args.Next(), count = args.Next();
     int64_t offset = -1;
     if constexpr (positioned) {
@@ -248,6 +390,7 @@ template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) try {
     if (count < 0 || count > int(kIovLimit)) return KernelResult(ctx, WA_ERR_INVALID);
     const auto descriptor = TransferDescriptor(*ctx.dbt, ctx.args[0]);
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
+    RequireDescriptorOwner(ctx, descriptor);
     struct Slice { uint64_t address; size_t size; };
     std::vector<Slice> vectors;
     vectors.reserve(count);
@@ -301,14 +444,14 @@ template <auto Function> void FdCall(wa_host_call_ctx_t& ctx) {
 template <bool Wide, bool Truncate> void OffsetCall(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto fd = args.Next();
-    const auto table = ctx.dbt->bionic->fds.get();
+    const auto descriptor = fd::get(ctx.dbt->bionic->fds.get(), args.Next());
+    RequireDescriptorOwner(ctx, descriptor);
     const auto offset =
         Wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
     if constexpr (Truncate) {
-        KernelResult(ctx, wa_kern_fd_table_truncate(table, fd, offset));
+        KernelResult(ctx, fd::truncate(descriptor, offset));
     } else {
-        const auto result = wa_kern_fd_table_seek(table, fd, offset, args.Next());
+        const auto result = fd::seek(descriptor, offset, args.Next());
         if (!Wide && mem.width() == 4 && result > INT32_MAX)
             return Fail(ctx, EOVERFLOW);
         KernelResult(ctx, result);
@@ -533,8 +676,8 @@ void WalkFiles(wa_host_call_ctx_t& ctx) {
         return Fail(ctx, ENOTSUP);
     const auto path = Path(ctx, ctx.args[0]);
     const auto requested = GuestMemory(ctx).String(ctx.args[0]);
-    const auto prefix = !requested.empty() && requested.front() != '/' && !ctx.dbt->bionic->cwd.empty()
-        ? ctx.dbt->bionic->cwd.size() + 1 : 0;
+    const auto cwd = GuestCwd(*ctx.dbt->bionic);
+    const auto prefix = !requested.empty() && requested.front() != '/' && !cwd.empty() ? cwd.size() + 1 : 0;
     FileTreeWalk walk{ctx, prefix, {}};
     const auto previous = std::exchange(current_walk, &walk);
     const auto result = nftw(path.c_str(), VisitFile, static_cast<int32_t>(ctx.args[2]),
@@ -547,39 +690,77 @@ void WalkFiles(wa_host_call_ctx_t& ctx) {
 }
 
 enum class Stat { File, Link, Descriptor, At };
+
+int StatDescriptor(const wa_host_call_ctx_t& ctx, uint64_t number, struct stat& result) {
+    const auto descriptor = fd::get(ctx.dbt->bionic->fds.get(), number);
+    RequireDescriptorOwner(ctx, descriptor);
+    if (const auto* host = fd::posix_fd(descriptor)) return fstat(host->fd, &result);
+    wa_stat_t info{};
+    const auto status = fd::stat(descriptor, &info);
+    if (status < 0) return NativeFdResult(status);
+#ifdef __EMSCRIPTEN__
+    if (descriptor->external && descriptor->external->type == &kDeviceBackend) {
+        WriteDeviceStat(static_cast<const OpenDevice*>(descriptor->external->context)->device, result);
+        return 0;
+    }
+#endif
+    result.st_mode = info.mode;
+    result.st_nlink = 1;
+    result.st_blksize = WA_PAGE_SIZE;
+    result.st_ino = reinterpret_cast<uintptr_t>(descriptor.get());
+#ifdef __EMSCRIPTEN__
+    if (info.size > INT64_MAX) return NativeFdResult(WA_ERR_OVERFLOW);
+    result.st_size = info.size;
+    result.st_blocks = (info.size + 511) / 512;
+    const auto remainder = info.mtime_ns % wa::kNsPerSecond;
+    const timespec modified{static_cast<time_t>(info.mtime_ns / wa::kNsPerSecond - (remainder < 0)),
+                            static_cast<long>((remainder + wa::kNsPerSecond) % wa::kNsPerSecond)};
+    result.st_mtim = modified;
+#endif
+    return 0;
+}
+
+bool StatVirtualPath(const wa_host_call_ctx_t& ctx, std::string_view path, struct stat& result) {
+#ifdef __EMSCRIPTEN__
+    if (const auto device = VirtualDevice(path)) {
+        WriteDeviceStat(*device, result);
+        return true;
+    }
+#endif
+    return StatMountedFile(ctx, path, result);
+}
+
 template <Stat op> void StatCall(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     struct stat result{};
     int status;
     if constexpr (op == Stat::Descriptor) {
-        const auto host = HostFd(*ctx.dbt, ctx.args[0]);
-        if (host >= 0) {
-            status = fstat(host, &result);
-        } else {
-            wa_stat_t info{};
-            const auto entry = fd::get(ctx.dbt->bionic->fds.get(), ctx.args[0]);
-            const auto value = wa_kern_fd_table_stat(ctx.dbt->bionic->fds.get(), ctx.args[0], &info);
-            if (value < 0) return KernelResult(ctx, value);
-            result.st_mode = info.mode;
-            result.st_nlink = 1;
-            result.st_blksize = WA_PAGE_SIZE;
-            result.st_ino = reinterpret_cast<uintptr_t>(entry.get());
-            status = 0;
-        }
+        status = StatDescriptor(ctx, ctx.args[0], result);
     } else if constexpr (op == Stat::At) {
-        const auto fd = AtFd(ctx, ctx.args[0]);
-        const auto path = Path(ctx, ctx.args[1], fd);
+        const auto is_cwd = static_cast<int32_t>(ctx.args[0]) == kAtCwd;
+        const auto path = Path(ctx, ctx.args[1], is_cwd ? AT_FDCWD : -1);
         const auto flags = ctx.args[3];
-        if ((flags & 0x1000) && path.empty())
-            status = fstat(fd, &result);
-        else if (StatMountedFile(ctx, path, result))
+        if ((flags & 0x1000) && path.empty()) {
+#ifdef __EMSCRIPTEN__
+            if (is_cwd) return Fail(ctx, EBADF);
+            status = StatDescriptor(ctx, ctx.args[0], result);
+#else
+            status = fstat(AtFd(ctx, ctx.args[0]), &result);
+#endif
+        } else if (StatVirtualPath(ctx, path, result)) {
             status = 0;
-        else
-            status = fstatat(fd, path.c_str(), &result, flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0);
+        } else {
+            RequireFileOwner(ctx);
+            status = fstatat(AtFd(ctx, ctx.args[0]), path.c_str(), &result, flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0);
+        }
     } else {
         const auto path = Path(ctx, ctx.args[0]);
-        status = StatMountedFile(ctx, path, result) ? 0 :
-            op == Stat::Link ? lstat(path.c_str(), &result) : stat(path.c_str(), &result);
+        if (StatVirtualPath(ctx, path, result)) {
+            status = 0;
+        } else {
+            RequireFileOwner(ctx);
+            status = op == Stat::Link ? lstat(path.c_str(), &result) : stat(path.c_str(), &result);
+        }
     }
     PosixResult(ctx, status);
     if (!status)
@@ -664,7 +845,13 @@ enum class FilePath {
 };
 
 bool AccessMountedFile(wa_host_call_ctx_t& ctx, std::string_view path, uint64_t mode) {
-    const auto mounted = FindMountedFile(*ctx.dbt, path);
+#ifdef __EMSCRIPTEN__
+    if (VirtualDevice(path)) {
+        if (mode & X_OK) Fail(ctx, EACCES);
+        return true;
+    }
+#endif
+    const auto mounted = FindFileForMetadata(ctx, path);
     if (!mounted) return false;
     if (mode & (mounted->directory ? W_OK : W_OK | X_OK)) Fail(ctx, EACCES);
     return true;
@@ -684,6 +871,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         const auto flags = at ? ctx.args[3] : 0;
         if (flags & ~0x300u) return Fail(ctx, EINVAL);
         if (AccessMountedFile(ctx, path, mode)) return;
+        RequireFileOwner(ctx);
         if constexpr (at) {
             result = faccessat(fd, p, mode, (flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0) |
                                              (flags & 0x200 ? AT_EACCESS : 0));
@@ -772,7 +960,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         if (const auto mounted = FindMountedFile(*ctx.dbt, path)) {
             if constexpr (op == FilePath::Chdir) {
                 if (!mounted->directory) return Fail(ctx, ENOTDIR);
-                ctx.dbt->bionic->cwd = path;
+                SetGuestCwd(*ctx.dbt->bionic, path);
             } else if (ctx.args[1]) {
                 mem.Write(ctx.args[1], path.c_str(), path.size() + 1);
                 ctx.ret0 = ctx.args[1];
@@ -794,7 +982,7 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
                 return PosixResult(ctx, -1);
             if (!S_ISDIR(st.st_mode))
                 return Fail(ctx, ENOTDIR);
-            ctx.dbt->bionic->cwd = UnmapAppDataPath(ctx, resolved.get());
+            SetGuestCwd(*ctx.dbt->bionic, UnmapAppDataPath(ctx, resolved.get()));
         } else if (ctx.args[1]) {
             const auto guest = UnmapAppDataPath(ctx, resolved.get());
             mem.Write(ctx.args[1], guest.c_str(), guest.size() + 1);
@@ -834,38 +1022,8 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
     PosixResult(ctx, result);
 }
 
-#ifdef __EMSCRIPTEN__
-bool ImmutableSystemPath(std::string_view path) {
-    return (path == "/system" || path.starts_with("/system/") ||
-            path == "/apex" || path.starts_with("/apex/")) &&
-           path.find("/../") == path.npos && !path.ends_with("/..");
-}
-
-void AccessPath(wa_host_call_ctx_t& ctx) {
-    auto& dbt = *ctx.dbt;
-    if (!CurrentNativeWorker(dbt)) return PathCall<FilePath::Access>(ctx);
-
-    auto path = GuestMemory(ctx).String(ctx.args[0]);
-    if (ImmutableSystemPath(path)) {
-        // The VM mount lookup synchronizes the namespace. System mounts are
-        // immutable. Generated files under /proc can call into the VM.
-        path = MapAppDataPath(ctx, std::move(path));
-        if (ImmutableSystemPath(path)) {
-            const auto mode = ctx.args[1];
-            if (mode & ~(R_OK | W_OK | X_OK)) return Fail(ctx, EINVAL);
-            if (AccessMountedFile(ctx, path, mode)) return;
-        }
-    }
-    // Relative paths use the foreground cwd. Unmounted paths use platform FS.
-    auto& thread = *CurrentThread(dbt);
-    thread.defer_handoff = false;
-    thread.handoff_symbol = "filesystem:access";
-    throw GuestFault{kThreadForeground};
-}
-#endif
-
 void Getcwd(wa_host_call_ctx_t& ctx) {
-    auto path = ctx.dbt->bionic->cwd;
+    auto path = GuestCwd(*ctx.dbt->bionic);
     if (path.empty()) {
         std::unique_ptr<char, decltype(&std::free)> host(getcwd(nullptr, 0), std::free);
         if (!host) {
@@ -1113,24 +1271,48 @@ template <bool At> void ScanDirectory(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = entries.size();
 }
 
+template <typename Operation>
+std::optional<int32_t> ChangeUnwatchedFd(const wa_host_call_ctx_t& ctx, Operation operation) {
+    if (!OnNativeWorker(ctx)) return std::nullopt;
+    auto& dbt = *ctx.dbt;
+    // Serialize with ALooper_addFd while a slot becomes available for reuse.
+    std::lock_guard lock(dbt.runtime_meta_mutex);
+    if (!dbt.bionic->loopers.empty()) return std::nullopt;
+    return operation();
+}
+
 void Close(wa_host_call_ctx_t& ctx) {
-    PosixResult(ctx, CloseFd(*ctx.dbt, static_cast<int32_t>(ctx.args[0])));
+    auto& dbt = *ctx.dbt;
+    const auto number = static_cast<int32_t>(ctx.args[0]);
+    const auto table = dbt.bionic->fds.get();
+    if (const auto result = ChangeUnwatchedFd(ctx, [=] { return wa_kern_fd_table_close(table, number); }))
+        return KernelResult(ctx, *result);
+    if (OnNativeWorker(ctx)) RequireDescriptorOwner(ctx, fd::get(table, number));
+    PosixResult(ctx, CloseFd(dbt, number));
 }
 
 template <int Arguments> void Dup(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const auto table = dbt.bionic->fds.get();
     const int32_t source = ctx.args[0], target = ctx.args[1];
-    const auto result = Arguments == 1 ? wa_kern_fd_table_dup(table, source) :
-        Arguments == 2 ? wa_kern_fd_table_dup2(table, source, target) :
-                         wa_kern_fd_table_dup3(table, source, target, ctx.args[2]);
-    if constexpr (Arguments != 1) {
+    if constexpr (Arguments == 1) {
+        KernelResult(ctx, wa_kern_fd_table_dup(table, source));
+    } else {
+        const auto duplicate = [&] {
+            return Arguments == 2 ? wa_kern_fd_table_dup2(table, source, target) :
+                                    wa_kern_fd_table_dup3(table, source, target, ctx.args[2]);
+        };
+        if (source != target) {
+            if (const auto result = ChangeUnwatchedFd(ctx, duplicate)) return KernelResult(ctx, *result);
+            if (OnNativeWorker(ctx)) RequireDescriptorOwner(ctx, fd::get(table, target));
+        }
+        const auto result = duplicate();
         if (result >= 0 && source != target) DropDescriptorFromLoopers(dbt, target);
+        KernelResult(ctx, result);
     }
-    KernelResult(ctx, result);
 }
 
-void FcntlLock(wa_host_call_ctx_t& ctx, int fd, int operation, bool wide) {
+void FcntlLock(wa_host_call_ctx_t& ctx, [[maybe_unused]] int fd, int operation, bool wide) {
     const GuestMemory mem(ctx);
     const auto pointer = ctx.args[2];
     wide = wide || mem.width() == 8;
@@ -1149,7 +1331,13 @@ void FcntlLock(wa_host_call_ctx_t& ctx, int fd, int operation, bool wide) {
     lock.l_whence = whence;
     lock.l_start = read(start);
     lock.l_len = read(start + length);
+#ifdef __EMSCRIPTEN__
+    // Emscripten has one process and implements record locking as a no-op.
+    // Answer the same query for a valid descriptor without entering JS FS.
+    lock.l_type = F_UNLCK;
+#else
     PosixResult(ctx, fcntl(fd, operation, &lock));
+#endif
     if (!ctx.ret0 && operation == F_GETLK) {
         const auto result_type = lock.l_type == F_RDLCK ? 0 : lock.l_type == F_WRLCK ? 1 : 2;
         mem.Write<int16_t>(pointer, result_type);
@@ -1171,6 +1359,7 @@ void FcntlLock(wa_host_call_ctx_t& ctx, int fd, int operation, bool wide) {
 
 void Fcntl(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
+    const auto table = dbt.bionic->fds.get();
     const auto command = static_cast<int32_t>(ctx.args[1]);
     switch (command) {
     case WA_F_DUPFD:
@@ -1178,9 +1367,12 @@ void Fcntl(wa_host_call_ctx_t& ctx) {
     case WA_F_GETFD:
     case WA_F_SETFD:
     case WA_F_GETFL:
-    case WA_F_SETFL:
-        return KernelResult(ctx, wa_kern_fd_table_fcntl(dbt.bionic->fds.get(), ctx.args[0], command,
-                                                       ctx.args[2]));
+        return KernelResult(ctx, wa_kern_fd_table_fcntl(table, ctx.args[0], command, ctx.args[2]));
+    case WA_F_SETFL: {
+        const auto descriptor = fd::get(table, ctx.args[0]);
+        RequireDescriptorOwner(ctx, descriptor);
+        return KernelResult(ctx, fd::set_status_flags(descriptor, ctx.args[2]));
+    }
     default:
         break;
     }
@@ -1208,6 +1400,7 @@ void Ioctl(wa_host_call_ctx_t& ctx) {
     case 0x541b: { // FIONREAD
         int value = 0;
         const auto host = HostFd(*ctx.dbt, ctx.args[0]);
+        RequireDescriptorOwner(ctx, host.descriptor);
         if (host >= 0) {
             if (ioctl(host, FIONREAD, &value)) return PosixResult(ctx, -1);
         } else {
@@ -1220,13 +1413,13 @@ void Ioctl(wa_host_call_ctx_t& ctx) {
     }
     case 0x5421: { // FIONBIO
         const auto value = mem.Read<int32_t>(ctx.args[2]);
-        const auto flags = wa_kern_fd_table_fcntl(table, ctx.args[0], WA_F_GETFL, 0);
-        if (flags < 0) return KernelResult(ctx, flags);
-        return KernelResult(ctx, wa_kern_fd_table_fcntl(table, ctx.args[0], WA_F_SETFL,
-                                  (flags & ~WA_O_NONBLOCK) | (value ? WA_O_NONBLOCK : 0)));
+        const auto descriptor = fd::get(table, ctx.args[0]);
+        RequireDescriptorOwner(ctx, descriptor);
+        return KernelResult(ctx, fd::set_status_flags(descriptor, value ? WA_O_NONBLOCK : 0, WA_O_NONBLOCK));
     }
     case 0x5413: { // TIOCGWINSZ
         const auto host = HostFd(*ctx.dbt, ctx.args[0]);
+        RequireDescriptorOwner(ctx, host.descriptor);
         winsize size{};
         if (ioctl(host, TIOCGWINSZ, &size)) return PosixResult(ctx, -1);
         const uint16_t layout[]{size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel};
@@ -1551,8 +1744,17 @@ void TtyName(wa_host_call_ctx_t& ctx) {
 }
 
 template <bool DataOnly> void SyncFile(wa_host_call_ctx_t& ctx) {
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
-    if (fd < 0) return PosixResult(ctx, -1);
+    const auto descriptor = fd::get(ctx.dbt->bionic->fds.get(), ctx.args[0]);
+    RequireDescriptorOwner(ctx, descriptor);
+    const auto* host = fd::posix_fd(descriptor);
+    if (!host) {
+#ifdef __EMSCRIPTEN__
+        return KernelResult(ctx, fd::sync(descriptor));
+#else
+        return Fail(ctx, EBADF);
+#endif
+    }
+    const auto fd = host->fd;
     // MAP_SHARED pages live in guest memory until they are copied back.
     // Resolve aliases by inode so a separately opened fd syncs them too.
     if (const auto error = ctx.dbt->bionic->FlushSharedFile(fd)) return Fail(ctx, error);
@@ -1790,6 +1992,13 @@ bool HandleFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
         {66, 146, 3, VectorTransfer<false>},
         {67, 180, 4, Transfer<Io::Pread64, false, true>},
         {68, 181, 4, Transfer<Io::Pwrite64, false, true>},
+#ifdef __EMSCRIPTEN__
+        {48, 334, 3, PathCall<FilePath::AccessAt>},
+        {439, 439, 4, PathCall<FilePath::AccessAt>},
+        {62, 19, 3, OffsetCall<false, false>},
+        {79, 327, 4, StatCall<Stat::At>},
+        {80, 197, 2, StatCall<Stat::Descriptor>},
+#endif
         {56, 322, 4, OpenFile<Open::At>},
         {57, 6, 1, Close},
         {59, 359, 2, Pipe<true>},
@@ -1832,23 +2041,16 @@ bool HandleFdSyscall(wa_host_call_ctx_t& ctx, uint64_t number) {
             for (size_t i = 0; i < call.argc; ++i) ctx.args[i] = arguments.Next();
         }
 #ifdef __EMSCRIPTEN__
-        if (auto* worker = CurrentNativeWorker(*ctx.dbt)) {
-            auto* table = ctx.dbt->bionic->fds.get();
-            const auto backed = [table](uint64_t fd) { return fd::posix_fd(fd::get(table, fd)); };
-            bool needs_platform = number == call.arm64 && number == 56;
-            if ((number >= 63 && number <= 68) || number == 57 || number == 29 ||
-                (number == 25 && FcntlUsesPlatform(ctx.args[1])))
-                needs_platform = backed(ctx.args[0]);
-            if (number == 24) needs_platform = ctx.args[0] != ctx.args[1] && backed(ctx.args[1]);
-            if (needs_platform) {
-                auto& thread = *CurrentThread(worker->pool.dbt);
-                thread.defer_handoff = false;
-                thread.handoff_symbol = "platform-fd:syscall(" + std::to_string(number) + ')';
-                throw GuestFault{kThreadForeground};
-            }
+        if (call.arm64 == 48) ctx.args[3] = 0; // Linux faccessat has no flags argument.
+        try {
+            call.operation(ctx);
+        } catch (FileHandoff& handoff) {
+            handoff.syscall = number;
+            throw;
         }
-#endif
+#else
         call.operation(ctx);
+#endif
         return true;
     }
     return false;
@@ -1912,10 +2114,11 @@ void RegisterFiles(wa_dbt& dbt) {
         {"statvfs", Dispatch<Statvfs>},
         {"fstatfs", Dispatch<Statfs<false>>},
         {"statfs", Dispatch<Statfs<true>>},
-#ifndef __EMSCRIPTEN__
         PATH(access, Access),
-#endif
         PATH(faccessat, AccessAt),
+#ifdef __EMSCRIPTEN__
+        PATH(faccessat2, AccessAt),
+#endif
         PATH(unlink, Unlink),
         PATH(mkdir, Mkdir),
         PATH(mkdirat, MkdirAt),
@@ -1972,6 +2175,9 @@ void RegisterFiles(wa_dbt& dbt) {
         DIR(rewinddir, Rewind),
         DIR(dirfd, Descriptor),
         {"fcntl", Dispatch<Fcntl>},
+#ifdef __EMSCRIPTEN__
+        {"fcntl64", Dispatch<Fcntl>},
+#endif
         {"ioctl", Dispatch<Ioctl>},
         {"pipe", Dispatch<Pipe<false>>},
         {"pipe2", Dispatch<Pipe<true>>},
@@ -2019,10 +2225,6 @@ void RegisterFiles(wa_dbt& dbt) {
 #undef DIR
 #undef PATH
     Register(dbt, "libc.so", c);
-#ifdef __EMSCRIPTEN__
-    CheckGuest(RegisterHost(dbt, "libc.so", "access", Dispatch<AccessPath>, nullptr, true,
-                            nullptr, false, HostAffinity::WorkerSafe));
-#endif
     RegisterMappings(dbt);
 }
 

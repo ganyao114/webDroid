@@ -1,5 +1,6 @@
 #include <arm_neon.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <malloc.h>
 #include <math.h>
@@ -8,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -304,7 +307,7 @@ static void* ResidencyThread(void* arg) {
     if (!fixture->on_pool()) return (void*)1;
     for (unsigned phase = 0; phase < 2; ++phase) {
         for (uint64_t call = 0; call < 6; ++call) {
-            if (fixture->foreground(call) != (call ^ 0x4827) || fixture->on_pool() != (call < 2))
+            if (fixture->foreground(call) != (call ^ 0x4827) || (fixture->on_pool() != 0) != (call < 2))
                 return (void*)2;
         }
         const struct timespec brief_wait = {.tv_nsec = 1000000};
@@ -344,19 +347,121 @@ void* wa_native_worker_sleep(void* argument) {
     return (void*)(uintptr_t)(nanosleep(&delay, NULL) ? errno : 0);
 }
 
-static void* WorkerAccess(void* argument) {
-    int (*on_pool)(void) = argument;
-    if (!on_pool() || access("/system/etc/wa-immutable", R_OK) || !on_pool()) return (void*)1;
-    if (access("/system/etc/wa-immutable", W_OK) != -1 || errno != EACCES || !on_pool()) return (void*)2;
-    if (access("/arm64.so", R_OK)) return (void*)3;
+static int CheckWorkerMetadata(void) {
+    const char* paths[] = {"wa-immutable", "/system/etc/wa-immutable", "/apex/wa-immutable",
+        "/vendor/etc/wa-immutable", "/data/app/example/base.apk", "/sys/devices/system/cpu/online",
+        "/proc/cpuinfo", "/proc/self/status"};
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        struct stat info;
+        if (access(paths[i], R_OK) || access(paths[i], W_OK) != -1 || errno != EACCES) return 1;
+        if (faccessat(AT_FDCWD, paths[i], F_OK, 0) || stat(paths[i], &info) || info.st_size != 8 ||
+            !S_ISREG(info.st_mode) || lstat(paths[i], &info) || info.st_mode != (S_IFREG | 0444)) return 2;
+    }
+    return 0;
+}
+
+static void* WorkerFileIo(void* argument) {
+    const int immutable = *(int*)argument;
+    const int metadata = CheckWorkerMetadata();
+    if (metadata) return (void*)(uintptr_t)metadata;
+    struct stat mounted;
+    if (syscall(__NR_newfstatat, AT_FDCWD, "/proc/cpuinfo", &mounted, AT_SYMLINK_NOFOLLOW) || mounted.st_size != 8)
+        return (void*)3;
+
+    for (unsigned i = 0; i < 32; ++i) {
+        uint64_t data = 0;
+        struct stat64 info;
+        if (fstat64(immutable, &info) || info.st_size != 8 || !S_ISREG(info.st_mode) ||
+            pread64(immutable, &data, sizeof(data), 0) != sizeof(data) || data != UINT64_C(0x123456789abcdef0))
+            return (void*)4;
+        const int fd = openat(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC);
+        if (fd < 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(fd, F_SETFD, 0) || fcntl(fd, F_GETFD))
+            return (void*)5;
+        const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+        if (copy < 100 || fcntl(copy, F_GETFD) != FD_CLOEXEC || fcntl(fd, F_SETFL, O_NONBLOCK) ||
+            (fcntl(copy, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) != (O_RDWR | O_NONBLOCK) || close(fd))
+            return (void*)6;
+        if (fstat64(copy, &info) || !S_ISCHR(info.st_mode) || info.st_size ||
+            lseek64(copy, INT64_C(1) << 34, SEEK_SET) ||
+            write(copy, &data, sizeof(data)) != sizeof(data) || read(copy, &data, sizeof(data)) ||
+            pwrite64(copy, &data, sizeof(data), 0) != sizeof(data) || pread64(copy, &data, sizeof(data), 0) ||
+            syscall(__NR_close, copy)) return (void*)7;
+
+        int ends[2];
+        if (syscall(__NR_pipe2, ends, O_NONBLOCK) || write(ends[1], &data, sizeof(data)) != sizeof(data)) return (void*)8;
+        data = 0;
+        if (read(ends[0], &data, sizeof(data)) != sizeof(data) || data != UINT64_C(0x123456789abcdef0) ||
+            fstat64(ends[0], &info) || !S_ISFIFO(info.st_mode) || close(ends[0]) || close(ends[1])) return (void*)9;
+        const int event = eventfd(1, EFD_NONBLOCK);
+        if (event < 0 || read(event, &data, sizeof(data)) != sizeof(data) || data != 1 ||
+            lseek64(event, 0, SEEK_SET) != -1 || errno != ESPIPE || close(event)) return (void*)10;
+    }
+    uint64_t entropy[2] = {0, 0};
+    const int random = open("/dev/urandom", O_RDONLY);
+    if (random < 0 || read(random, entropy, sizeof(entropy)) != sizeof(entropy) ||
+        (!entropy[0] && !entropy[1]) || close(random)) return (void*)11;
     return NULL;
 }
 
-int wa_native_workers_access(int (*on_pool)(void)) {
+int wa_native_workers_file_io(int immutable) {
+    pthread_t threads[8];
+    if (chdir("/system/etc")) return 12;
+    int status = 0;
+    unsigned started = 0;
+    for (; started < sizeof(threads) / sizeof(threads[0]); ++started) {
+        if (!pthread_create(&threads[started], NULL, WorkerFileIo, &immutable)) continue;
+        status = 13;
+        break;
+    }
+    for (unsigned i = 0; i < started; ++i) {
+        void* result = NULL;
+        const int joined = pthread_join(threads[i], &result);
+        if (!status) status = joined ? 14 : (int)(uintptr_t)result;
+    }
+    return status;
+}
+
+static void* WorkerPlatformIo(void* unused) {
+    (void)unused;
+    struct stat info;
+    unsigned char header = 0;
+    // This miss uses an existing MEMFS file under an immutable VFS prefix.
+    if (access("/system/wa-platform", R_OK) || stat("/system/wa-platform", &info) || info.st_size != 4)
+        return (void*)1;
+    if (access("/proc/self/../self/maps", F_OK)) return (void*)2;
+    const int fd = open("/system/wa-platform", O_RDWR);
+    if (fd < 0 || fstat(fd, &info) || lseek64(fd, 1, SEEK_SET) != 1 || read(fd, &header, 1) != 1 || header != 'E')
+        return (void*)3;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fcntl(fd, F_GETLK, &lock) || lock.l_type != F_UNLCK || fcntl(fd, F_SETFL, O_NONBLOCK)) return (void*)4;
+    if (write(fd, "o", 1) != 1 || pwrite64(fd, "e", 1, 3) != 1 ||
+        pread64(fd, &header, 1, 3) != 1 || header != 'e' || close(fd)) return (void*)5;
+    return NULL;
+}
+
+int wa_native_workers_platform_io(void) {
     pthread_t thread;
     void* result = NULL;
-    if (pthread_create(&thread, NULL, WorkerAccess, on_pool) || pthread_join(thread, &result)) return 4;
+    if (pthread_create(&thread, NULL, WorkerPlatformIo, NULL) || pthread_join(thread, &result)) return 6;
     return (int)(uintptr_t)result;
+}
+
+uint64_t wa_native_workers_bursts(uint64_t (*on_pool)(void)) {
+    unsigned counts[4] = {0, 0, 0, 0};
+    for (unsigned round = 0; round < 48; ++round) {
+        pthread_t threads[2];
+        const unsigned count = 1 + round % 2;
+        for (unsigned i = 0; i < count; ++i)
+            if (pthread_create(&threads[i], NULL, wa_native_worker_run, on_pool)) return 0;
+        for (unsigned i = 0; i < count; ++i) {
+            void* worker = NULL;
+            if (pthread_join(threads[i], &worker) || (uintptr_t)worker - 1 >= 4) return 0;
+            ++counts[(uintptr_t)worker - 1];
+        }
+        const struct timespec pause = {.tv_nsec = 1000000};
+        nanosleep(&pause, NULL);
+    }
+    return counts[0] | (counts[1] << 8) | (counts[2] << 16) | ((uint64_t)counts[3] << 24);
 }
 #endif
 
