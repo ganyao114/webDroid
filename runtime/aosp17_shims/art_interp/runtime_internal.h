@@ -571,6 +571,8 @@ class GcHeap {
   void UpdateRememberedSet(size_t previous_old_end);
   bool IsMarked(size_t index) const;
   static constexpr size_t kSlabSize = 256;
+  static constexpr size_t kMaxMinorHeadroom = 64 * 1024;
+  static constexpr size_t kPlaybackMinorHeadroom = 96 * 1024;
   std::vector<std::unique_ptr<Object[]>> slabs_;
   // Old objects, survivors of the previous minor, then new allocations.
   std::vector<Object*> allocated_;
@@ -578,6 +580,8 @@ class GcHeap {
   size_t survivor_end_ = 0;
   size_t last_major_live_ = 0;
   size_t last_minor_old_objects_traced_ = 0;
+  size_t minor_headroom_ = kMaxMinorHeadroom;
+  size_t playback_minor_headroom_ = kMaxMinorHeadroom;
   bool latency_sensitive_ = false;
   bool verify_remembered_set_ = std::getenv("WA_GC_VERIFY_REMEMBERED_SET") != nullptr;
   size_t trace_begin_ = 0;

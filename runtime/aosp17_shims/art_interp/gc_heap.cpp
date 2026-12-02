@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -17,17 +18,19 @@ EM_JS(void, RecordGcPause, (double milliseconds, bool major, bool immediate), {
 namespace wa::interp {
 
 namespace {
-// Amortize root visitation while keeping the nursery bounded on large heaps.
-constexpr size_t kMaxMinorHeadroom = 16 * 1024;
-constexpr size_t kPlaybackMinorHeadroom = 12 * 1024;
+constexpr double kTargetMinorPauseMs = 5.5;
+constexpr size_t kMinorHeadroomStep = 4 * 1024;
 
 // A miss rules out the nursery without loading the target's object header.
 class NurseryBlocks {
  public:
   explicit NurseryBlocks(std::span<Object* const> nursery) {
+    size_t previous = kBuckets;
     for (auto* object : nursery) {
       const auto bucket = BucketFor(object);
+      if (bucket == previous) continue;
       words_[bucket / 64] |= uint64_t{1} << (bucket % 64);
+      previous = bucket;
     }
   }
 
@@ -37,9 +40,12 @@ class NurseryBlocks {
   }
 
  private:
-  static constexpr size_t kBuckets = 1 << 15;
+  static constexpr size_t kBucketBits = 18;
+  static constexpr size_t kBuckets = 1 << kBucketBits;
   static size_t BucketFor(const Object* object) {
-    return (reinterpret_cast<uintptr_t>(object) >> 12) & (kBuckets - 1);
+    // Small blocks distinguish old neighbors from reused nursery slots.
+    const auto block = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object) >> 8);
+    return (block * uint32_t{0x9e3779b9}) >> (32 - kBucketBits);
   }
   std::array<uint64_t, kBuckets / 64> words_{};
 };
@@ -156,7 +162,9 @@ RootScope::~RootScope() {
 }
 
 bool GcHeap::ShouldCollect(size_t interval) const {
-  const size_t headroom = std::min(old_end_ / 4, latency_sensitive_ ? kPlaybackMinorHeadroom : kMaxMinorHeadroom);
+  const size_t limit = latency_sensitive_ ? playback_minor_headroom_ : minor_headroom_;
+  // Count new allocations so survivors get a full interval before promotion.
+  const size_t headroom = std::min(old_end_ / 4, limit);
   return interval != 0 && allocated_.size() - survivor_end_ >= std::max(interval, headroom);
 }
 
@@ -494,8 +502,9 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   }
   const auto literal_begin = major ? 0 : old_literal_end_;
   for (auto* string : std::span(runtime.dex_literals).subspan(literal_begin)) mark(string);
-  runtime.linker.VisitRoots(mark, major);
-  runtime.jni->VisitRoots(mark);
+  const std::function<void(Object*)> mark_root = std::cref(mark);
+  runtime.linker.VisitRoots(mark_root, major);
+  runtime.jni->VisitRoots(mark_root);
   mark(runtime.exception);
   mark(runtime.uncaught_exception);
   while (!worklist_.empty()) {
@@ -531,6 +540,16 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   else ++stats_.minor_count;
 
   const double pause = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  if (!major) {
+    auto& headroom = latency_sensitive_ ? playback_minor_headroom_ : minor_headroom_;
+    if (trace_begin / 4 >= headroom && runtime.options.gc_interval < headroom) {
+      // Adapt when the limit controls collection frequency and leave enough
+      // headroom for short-lived objects to expire between minor collections.
+      const size_t cap = latency_sensitive_ ? kPlaybackMinorHeadroom : kMaxMinorHeadroom;
+      if (pause > kTargetMinorPauseMs) headroom = std::max(cap / 2, headroom - kMinorHeadroomStep);
+      else if (pause < kTargetMinorPauseMs - 1.0) headroom = std::min(cap, headroom + kMinorHeadroomStep);
+    }
+  }
   stats_.pause_max_ms = std::max(stats_.pause_max_ms, pause);
   try {
     pause_ms_.push_back(pause);

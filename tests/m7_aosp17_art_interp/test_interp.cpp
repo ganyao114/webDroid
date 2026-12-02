@@ -291,7 +291,7 @@ void CheckInterpretedWriteBarriers(Vm& vm) {
 void CheckLargeHeapMinorGc() {
   constexpr size_t kOld = 1'000'000;
   constexpr size_t kDirty = 100;
-  constexpr size_t kNursery = 50'000;
+  constexpr size_t kNursery = 64 * 1024;
   constexpr size_t kSamples = 24;
   Vm vm({.gc_interval = kNursery});
   auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
@@ -319,6 +319,72 @@ void CheckLargeHeapMinorGc() {
   Equal(after.minor_count - before.minor_count, kSamples, "Minor collections run throughout large heap churn");
   std::printf("GC stress %zu old objects, %zu dirty holders, %zu nursery allocations per minor, p95 %.3f ms\n",
               kOld, kDirty, kNursery, after.minor_pause_p95_ms);
+  Expect(after.minor_pause_p95_ms < 5.0, "Minor p95 stays below 5 ms with one million old objects");
+}
+
+void CheckSlidingWindowMinorGc() {
+  constexpr size_t kInterval = 4096;
+  constexpr size_t kOld = 384 * 1024;
+  constexpr size_t kAllocationsPerSecond = 173'000;
+  constexpr size_t kAllocations = 15 * kAllocationsPerSecond;
+  constexpr size_t kAllocationsPerGroup = 4;
+  Vm vm({.gc_interval = kInterval});
+  auto& jni = JniBridge::From(vm.JniEnv());
+  auto& runtime = jni.Vm();
+  ScopedHandleScope roots(vm);
+  auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+  auto& array = runtime.linker.Resolve("[Ljava/lang/Object;");
+  const auto allocate = [&] { return runtime.heap.Allocate(runtime, plain); };
+
+  vm.SetGcPaused(true);
+  auto* old = roots.Hold(runtime.NewArray(array, kOld));
+  for (size_t i = 0; i < kOld; ++i) {
+    auto* object = allocate();
+    old->SetReferenceElement(i, object);
+    // Distribute persistent JNI roots across the old generation.
+    if (i % 64 == 0) jni.Global(object);
+  }
+  // Model 100 and 200 ms of reachability in allocation units, with one
+  // object per window and two unrooted allocations in each group.
+  const std::array windows{
+      roots.Hold(runtime.NewArray(array, kAllocationsPerSecond / (10 * kAllocationsPerGroup))),
+      roots.Hold(runtime.NewArray(array, kAllocationsPerSecond / (5 * kAllocationsPerGroup)))};
+  const auto before = vm.Collect();
+  const size_t old_end = *runtime.heap.OldEndAddress();
+  vm.SetGcLatencySensitive(true);
+  vm.SetGcPaused(false);
+  const auto permanent = jni.Global(allocate());
+
+  for (size_t i = 0; i < kAllocations; ++i) {
+    if (runtime.heap.ShouldCollect(kInterval)) {
+      runtime.heap.VerifyRememberedSet();
+      vm.CollectIfNeeded();
+      runtime.heap.VerifyRememberedSet();
+    }
+    auto* object = allocate();
+    const size_t window = i % kAllocationsPerGroup;
+    if (window < windows.size()) {
+      auto* holder = windows[window];
+      object->payload = Value::Ref(old->ReferenceArray()[i % kOld]);
+      holder->SetReferenceElement((i / kAllocationsPerGroup) % holder->ArrayLength(), object);
+    }
+  }
+  runtime.heap.VerifyRememberedSet();
+
+  const auto after = vm.HeapStats();
+  const auto minors = after.minor_count - before.minor_count;
+  const auto majors = after.major_count - before.major_count;
+  const auto promoted = *runtime.heap.OldEndAddress() - old_end;
+  std::printf("GC sliding window %zu allocations, %zu minors, %zu majors, %zu promoted, "
+              "live %zu to %zu, minor p95 %.3f ms\n",
+              kAllocations, minors, majors, promoted, before.live, after.live, after.minor_pause_p95_ms);
+  Equal(majors, 0, "Sliding-window churn defers major collections");
+  Expect(minors >= 2 && minors <= 60, "Sliding-window churn amortizes minor root scans");
+  Equal(promoted, 1, "Only the permanent root is promoted during sliding-window churn");
+  const auto* retained = jni.Read(permanent);
+  Expect(retained && retained->type == &plain && !runtime.heap.IsYoung(retained),
+         "The global root survives and promotes");
+  Expect(after.minor_pause_p95_ms < 6.0, "Sliding-window minor p95 stays below 6 ms");
 }
 
 void CheckMajorDeferral() {
@@ -807,6 +873,7 @@ void CheckAssetManager(Vm& vm, const char* base) {
 void Run(Vm& vm, char** argv) {
   CheckPartitionedGc();
   CheckLargeHeapMinorGc();
+  CheckSlidingWindowMinorGc();
   CheckMajorDeferral();
   CheckParkPermit(vm);
   CheckVerifiedLoad(vm, argv[1]);
