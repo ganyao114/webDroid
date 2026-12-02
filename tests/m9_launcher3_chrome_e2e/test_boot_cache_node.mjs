@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -281,7 +282,7 @@ function opfs() {
   return state;
 }
 
-test('APK keys agree for memory and seekable sources and sample only three 4 KiB ranges', async () => {
+test('APK keys agree for Blobs, memory and seekable sources and sample only three 4 KiB ranges', async () => {
   const key = await deriveApkKey(packageName, apk);
   const reads = [];
   const seekable = { size: apk.byteLength, read(target, offset) {
@@ -291,6 +292,18 @@ test('APK keys agree for memory and seekable sources and sample only three 4 KiB
   } };
   assert.equal(await deriveApkKey(packageName, seekable), key);
   assert.deepEqual(reads, [[0, 4096], [14336, 4096], [28672, 4096]]);
+  const slices = [];
+  const blob = new class extends Blob {
+    arrayBuffer() { assert.fail('APK fingerprint read the entire Blob'); }
+    slice(start, end) {
+      slices.push([start, end - start]);
+      return super.slice(start, end);
+    }
+  }([apk]);
+  assert.equal(await deriveApkKey(packageName, blob), key);
+  assert.deepEqual(slices, reads);
+  assert.equal(await deriveApkKey(packageName, new Blob([apk.subarray(0, 2)])),
+    await deriveApkKey(packageName, apk.subarray(0, 2)));
   for (const [offset] of reads) {
     const changed = apk.slice();
     changed[offset] = 42;
@@ -330,6 +343,61 @@ test('JIT flush packs one record with uint64 keys and restores synchronous warm 
   assert.equal(warm.jit.get(pc, hash - 1n), undefined);
   assert.equal(warm.stats.jitCacheHits, 2);
   assert.equal(warm.stats.jitCacheMisses, 1);
+  warm.close();
+});
+
+test('owner persists accepted worker units and shares the warm cache at their original PCs', async t => {
+  const database = indexedDb();
+  installStorage(t, database, undefined);
+  const options = { nativeWorkers: true, apkKey: await deriveApkKey(packageName, apk) };
+  // The stage key can start the IndexedDB read before the OPFS reader opens.
+  const pendingApk = new Promise(() => {});
+  const connect = async cache => {
+    const module = {};
+    cache.jit.connectNativeWorkers(module);
+    const bus = { ports: [], units: new Map(), ownerThread: true };
+    module.waDbtNativeBuses.set(1, bus);
+    const { port1, port2 } = new MessageChannel();
+    t.after(() => { port1.close(); port2.close(); });
+    // Match the native bus receiver's generation check before the cache listener runs.
+    port1.onmessage = ({ data }) => {
+      for (const unit of data) {
+        const old = bus.units.get(unit.pc);
+        if (!old || old.generation <= unit.generation) bus.units.set(unit.pc, unit);
+      }
+    };
+    const received = once(port2, 'message');
+    bus.ports.push(port1);
+    const [[snapshot]] = await received;
+    assert.equal(snapshot.pc, -1n);
+    return { port1, port2, snapshot };
+  };
+
+  const cold = createBootCache(packageName, pendingApk, options);
+  await cold.ready;
+  const { port1, port2, snapshot } = await connect(cold);
+  assert.equal(snapshot.entries, undefined);
+  const received = once(port1, 'message');
+  port2.postMessage([
+    { generation: 5n, pc: pc + 1n, module: new WebAssembly.Module(wasm) },
+    { generation: 4n, pc: pc + 1n, codeHash: hash, bytes: wasm },
+    { generation: 5n, pc, codeHash: hash, bytes: wasm },
+  ]);
+  await received;
+  await cold.jit.flush();
+  cold.close();
+
+  const warm = createBootCache(packageName, pendingApk, options);
+  await warm.ready;
+  assert.equal(warm.stats.jitCacheLoaded, 1);
+  const { snapshot: restored } = await connect(warm);
+  const bytes = restored.entries.get(`${pc}:${hash}`);
+  assert(bytes.buffer instanceof SharedArrayBuffer);
+  assert(new WebAssembly.Module(bytes) instanceof WebAssembly.Module);
+  assert.deepEqual(warm.jit.get(pc, hash), bytes);
+  assert.equal(restored.entries.has(`${pc + 1n}:${hash}`), false);
+  assert.equal(restored.entries.has(`${pc}:${hash + 1n}`), false);
+  assert.equal(warm.jit.get(pc + 1n, hash), undefined);
   warm.close();
 });
 

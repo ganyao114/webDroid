@@ -10,7 +10,7 @@ import { bootForegroundActivity, foregroundViewport } from './foreground_java_ap
 import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 
-let module, abi, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
+let preparing, module, abi, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
 let input, compositorSignals, releaseFonts, refreshState;
 let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
 let pumping = false, guestWork, pendingTick = false;
@@ -207,38 +207,39 @@ function dispose() {
       }
       workerPumpChannel = yieldChannel = resumeGuest = undefined;
       input = compositorSignals = releaseFonts = refreshState = undefined;
-      module = abi = access = netBridge = state = frameInfo = tickGuest = undefined;
+      preparing = module = abi = access = netBridge = state = frameInfo = tickGuest = undefined;
     }
   }
 }
 
 serveWorker({
-  async prepare({ initialMemory }) {
+  prepare({ initialMemory }) {
     try {
       startWorkerChannels();
-      netBridge = createNetBridge();
-      [module] = await Promise.all([
+      const bridge = netBridge = createNetBridge();
+      preparing = Promise.all([
         loadAndroidSystem({
           largeApk: true,
           initialMemory,
           yieldForeground,
           wakeNativeWorkers,
-          waitForNetwork: (...args) => netBridge.waitForClientSignalAsync(...args),
+          waitForNetwork: (...args) => bridge.waitForClientSignalAsync(...args),
           printErr: message => console.warn(`Android stderr: ${message}`),
         }),
         loadAospRoboto({ fonts: self.fonts, defaultView: self }),
-        netBridge.ready(),
-      ]);
-      module._wa_kern_set_ui_thread(1);
-      module.waNetBridge = netBridge;
+        bridge.ready(),
+      ]).then(([runtime]) => runtime);
+      // Open awaits preparation after starting the storage reads.
+      void preparing.catch(() => {});
     } catch (error) {
       dispose();
       throw error;
     }
   },
-  async open({ handle, size, assets, packages, launch, locale, fonts, signals }) {
+  async open({ handle, apkKey, size, assets, packages, launch, locale, fonts, signals }) {
     let failed = false;
     try {
+      const readyModule = preparing;
       releaseFonts = shareSurfaceFonts(fonts);
       const apk = handle.createSyncAccessHandle({ mode: 'read-only' }).then(opened => {
         if (failed) {
@@ -248,11 +249,19 @@ serveWorker({
         access = opened;
         return { size: opened.getSize(), read: (target, offset) => opened.read(target, { at: offset }) };
       });
-      // Warm launches hydrate before synchronous boot blocks the worker event loop.
-      const cache = bootCache = createBootCache(launch.package, apk, { dex: true, appData: true, javaJit: {
-        abi: () => javaJitCacheAbi(module),
-        classpath: [assets.frameworkDex, assets.fallbackDex].filter(Boolean),
-      } });
+      const cache = bootCache = createBootCache(launch.package, apk, {
+        apkKey, dex: true, appData: true, nativeWorkers: globalThis.crossOriginIsolated,
+        javaJit: {
+          abi: () => readyModule.then(javaJitCacheAbi),
+          classpath: [assets.frameworkDex, assets.fallbackDex].filter(Boolean),
+        },
+      });
+      void apk.catch(() => {});
+      module = await readyModule;
+      preparing = undefined;
+      module._wa_kern_set_ui_thread(1);
+      module.waNetBridge = netBridge;
+      // Give any remaining storage reads time to finish before synchronous guest boot.
       let cacheTimer;
       const preload = Promise.race([cache.ready.catch(() => {}), new Promise(resolve => {
         cacheTimer = setTimeout(resolve, 250);
@@ -260,6 +269,7 @@ serveWorker({
       const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, preload)])
         .finally(() => clearTimeout(cacheTimer));
       module.waDbtApkHandle = handle;
+      if (module.waDbtNativeWake) cache.jit?.connectNativeWorkers(module);
       const source = { ...measureApkReads(apkSize, read), workerReadable: true };
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
@@ -337,7 +347,8 @@ serveWorker({
   readWebViewFile({ id, url }) { return abi.readWebViewFile(id, url); },
   hold() { stopWorkerPump(); },
   flushAppData() {
-    if (abi && bootCache) return Promise.all([bootCache.flushAppData(abi.module), bootCache.flushJavaJit(abi.module)]);
+    if (abi && bootCache) return Promise.all([bootCache.flushAppData(abi.module), bootCache.flushJavaJit(abi.module),
+      bootCache.jit?.flush()]);
   },
   async prepareShutdown() {
     stopWorkerPump();
@@ -372,15 +383,14 @@ serveWorker({
     try {
       if (abi) {
         const { module } = abi;
-        await bootCache?.flushJavaJit(module);
+        await Promise.all([bootCache?.flushJavaJit(module), bootCache?.jit?.flush()]);
         delete module.waJavaJitCache;
-        bootCache?.closeBootArtifacts();
         try {
           await abi.disposeAsync();
         } finally {
           abi = undefined;
           // Java shutdown hooks and native unmaps can write private files.
-          await bootCache?.flushAppData(module, { required: true });
+          await Promise.all([bootCache?.flushAppData(module, { required: true }), bootCache?.jit?.flush()]);
         }
       }
     } finally {

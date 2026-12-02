@@ -34,23 +34,19 @@ export async function deriveApkKey(packageName, source) {
   const metadata = encoder.encode(JSON.stringify([CACHE_SCHEMA_VERSION, packageName, size]));
   const sample = new Uint8Array(metadata.byteLength + Math.min(size, 3 * sampleBytes));
   sample.set(metadata);
-  const read = (target, offset) => {
+  const offsets = size <= 3 * sampleBytes ? [0] : [0, Math.floor((size - sampleBytes) / 2), size - sampleBytes];
+  await Promise.all(offsets.map(async (offset, index) => {
+    const start = metadata.byteLength + index * sampleBytes;
+    const target = sample.subarray(start, offsets.length === 1 ? undefined : start + sampleBytes);
     if (inMemory) target.set(source.subarray(offset, offset + target.byteLength));
+    else if (source instanceof Blob) target.set(new Uint8Array(await source.slice(offset, offset + target.byteLength).arrayBuffer()));
     else if (source.read(target, offset) !== target.byteLength) throw new Error('Short APK sample read');
-  };
-  if (size <= 3 * sampleBytes) {
-    read(sample.subarray(metadata.byteLength), 0);
-  } else {
-    const offsets = [0, Math.floor((size - sampleBytes) / 2), size - sampleBytes];
-    for (const [index, offset] of offsets.entries()) {
-      const start = metadata.byteLength + index * sampleBytes;
-      read(sample.subarray(start, start + sampleBytes), offset);
-    }
-  }
+  }));
   return sha256(sample);
 }
 
 function jitKey(pc, hash) {
+  // Native Wasm units contain absolute guest addresses, including fault and resume PCs.
   return `${BigInt.asUintN(64, pc)}:${BigInt.asUintN(64, hash)}`;
 }
 
@@ -74,7 +70,8 @@ function packJitChunk(entries, size) {
 }
 
 function unpackJitChunk(buffer) {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < jitHeaderBytes)
+  if (!(buffer instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) ||
+      buffer.byteLength < jitHeaderBytes)
     return null;
   const view = new DataView(buffer);
   if (view.getUint32(0, true) !== jitMagic || view.getUint32(4, true) !== JIT_FORMAT_VERSION) return null;
@@ -147,20 +144,40 @@ async function accessJitRecord(indexedDB, apkKey, update) {
 class JitCache {
   #entries = new Map();
   #pending = new Map();
+  #workerEntries;
+  #workerLookups;
   #flush;
   #closed = false;
 
-  constructor(indexedDB, apkKey, stats) {
+  constructor(indexedDB, apkKey, stats, shareWithWorkers) {
     this.indexedDB = indexedDB;
     this.apkKey = apkKey;
     this.stats = stats;
+    if (shareWithWorkers && typeof SharedArrayBuffer === 'function') {
+      this.#workerLookups = new Int32Array(new SharedArrayBuffer(8));
+      Object.defineProperties(stats, {
+        jitWorkerCacheHits: { enumerable: true, get: () => Atomics.load(this.#workerLookups, 0) },
+        jitWorkerCacheMisses: { enumerable: true, get: () => Atomics.load(this.#workerLookups, 1) },
+      });
+    }
     this.ready = this.#load();
   }
 
   async #load() {
     try {
-      const entries = unpackJitChunk(await accessJitRecord(this.indexedDB, this.apkKey));
+      let record = await accessJitRecord(this.indexedDB, this.apkKey);
+      if (this.#closed) return;
+      if (this.#workerLookups && record instanceof ArrayBuffer) {
+        // Clone the index to each worker and share one backing buffer for the Wasm bytes.
+        try {
+          const shared = new SharedArrayBuffer(record.byteLength);
+          new Uint8Array(shared).set(new Uint8Array(record));
+          record = shared;
+        } catch { /* The foreground can still use the record. */ }
+      }
+      const entries = unpackJitChunk(record);
       if (!entries || this.#closed) return;
+      if (!(record instanceof ArrayBuffer)) this.#workerEntries = entries;
       for (const [key, bytes] of entries) {
         if (this.#entries.has(key)) continue;
         this.#entries.set(key, bytes);
@@ -185,9 +202,47 @@ class JitCache {
     this.#pending.set(key, bytes);
   }
 
+  connectNativeWorkers(module) {
+    if (!this.#workerLookups) return;
+    const cache = this;
+    // ConnectWorkers appends each owner port before handing its peer to the worker.
+    // Queue the snapshot then, even when the owner stays in synchronous guest boot.
+    module.waDbtNativeBuses ??= new class extends Map {
+      set(owner, bus) {
+        super.set(owner, bus);
+        const push = bus.ports.push.bind(bus.ports);
+        const active = () => this.get(owner) === bus && !cache.#closed;
+        bus.ports.push = port => {
+          port.addEventListener('message', ({ data }) => {
+            if (!active()) return;
+            for (const unit of data) {
+              // The bus's onmessage handler has already filtered older generations.
+              if (typeof unit.codeHash === 'bigint' && bus.units.get(unit.pc) === unit)
+                cache.put(unit.pc, unit.codeHash, unit.bytes);
+            }
+          });
+          const send = () => {
+            if (!active()) return;
+            try {
+              port.postMessage([{
+                // Reserved outside the range of guest PCs. The worker checks the normal PC and hash on lookup.
+                pc: -1n, generation: 0n, entries: cache.#workerEntries, lookups: cache.#workerLookups,
+              }]);
+            } catch { /* Cache sharing is best effort. */ }
+          };
+          send();
+          if (!cache.#workerEntries) void cache.ready.then(() => { if (cache.#workerEntries) send(); });
+          return push(port);
+        };
+        return this;
+      }
+    }();
+  }
+
   flush() {
     if (this.#closed || !this.#pending.size) return this.#flush;
-    return this.#flush ??= this.#save().catch(() => {}).finally(() => { this.#flush = undefined; });
+    if (this.#flush) return this.#flush.then(() => this.flush());
+    return this.#flush = this.#save().catch(() => {}).finally(() => { this.#flush = undefined; });
   }
 
   async #save() {
@@ -209,13 +264,13 @@ class JitCache {
     this.#closed = true;
     this.#pending.clear();
     this.#entries.clear();
+    this.#workerEntries = undefined;
   }
 }
 
 async function javaApkKey(packageName, apkKey, source) {
   const apk = await (typeof source === 'function' ? source() : source);
-  // Foreground launches stage a new OPFS file each time. Use the ZIP index
-  // (including the CRC and size of every DEX), which survives restaging.
+  // File-backed launches also key on the ZIP index, including every DEX's CRC and size.
   const identity = typeof apk?.read === 'function' || Number.isSafeInteger(apk?.lastModified)
     ? [await apkKey, await javaZipIndexDigest(apk)]
     : [await sha256(apk instanceof Blob ? await apk.arrayBuffer() : apk)];
@@ -676,9 +731,9 @@ export function createBootCache(packageName, source, options = {}) {
   // validates their formats and ZIP entries before linking against the active
   // framework. Native JIT entries also key on the code generator's ABI version.
   const key = indexedDB || dexStorage
-    ? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
+    ? options.apkKey ?? Promise.resolve(source).then(bytes => deriveApkKey(packageName, bytes)).catch(() => null)
     : null;
-  const jit = indexedDB ? new JitCache(indexedDB, key, stats) : undefined;
+  const jit = indexedDB ? new JitCache(indexedDB, key, stats, options.nativeWorkers) : undefined;
   let javaJit;
   if (indexedDB && options.javaJit) {
     stats.javaTier1CacheLoaded = 0;

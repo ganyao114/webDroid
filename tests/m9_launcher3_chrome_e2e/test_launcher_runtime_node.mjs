@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LauncherAbi, frameTimeNs } from '../../web/launcher/abi_helpers.mjs';
 import { cubeName, fallbackDexName, frameworkDexName, launcherName, loadAndroidSystem, loadLauncherAssets, settingsName,
   systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
+import { stageApk } from '../../web/launcher/foreground_worker_apk.mjs';
 import { LauncherHost } from '../../web/launcher/launcher_host.mjs';
 import { mountLauncherPlayground } from '../../web/shell/launcher_playground.mjs';
 import { Action, encoder, Flag, HEADER_SIZE, Input, INPUT_CAPACITY, INPUT_SIZE, LAYER_SIZE, Memory, Op,
@@ -39,6 +40,110 @@ function node(args, options = {}) {
   assert.equal(status, 0, stderr);
   return stdout;
 }
+
+const stagingLocks = globalThis.navigator?.locks;
+
+function stagingStorage(t, locks) {
+  const state = { files: new Map(), written: 0, truncated: false };
+  const directory = {
+    async *entries() { yield* state.files; },
+    async removeEntry(name) { state.files.delete(name); },
+    async getFileHandle(name, { create }) {
+      if (create && !state.files.has(name)) {
+        let stored = new Blob();
+        state.files.set(name, {
+          kind: 'file', name,
+          async getFile() { return stored; },
+          async createWritable() {
+            let pending;
+            return {
+              async write(blob) {
+                assert(blob instanceof Blob);
+                state.written += blob.size;
+                pending = blob;
+              },
+              async close() { stored = state.truncated ? pending.slice(0, 1) : pending; },
+              async abort() { pending = undefined; },
+            };
+          },
+        });
+      }
+      return state.files.get(name);
+    },
+  };
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks, storage: {
+    getDirectory: async () => ({ async getDirectoryHandle(name, { create }) {
+      assert.equal(name, 'wa-apk-stage-v1');
+      assert(create);
+      return directory;
+    } }),
+  } } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'navigator', original);
+    else delete globalThis.navigator;
+  });
+  return state;
+}
+
+test('APK staging writes once and reuses the OPFS entry after close', async t => {
+  const storage = stagingStorage(t, stagingLocks);
+  const apk = new Blob(['staged APK']);
+  const signal = new AbortController().signal;
+  const cold = await stageApk('test.launcher', apk, signal);
+  assert.equal(storage.written, apk.size);
+  assert.equal(cold.handle.name, `test.launcher-${cold.apkKey}.apk`);
+  await cold.remove();
+  assert.equal(storage.files.get(cold.handle.name), cold.handle);
+
+  const warm = await stageApk('test.launcher', new Blob([apk]), signal);
+  assert.equal(warm.handle, cold.handle);
+  assert.equal(storage.written, apk.size);
+  await warm.remove();
+  assert.equal(storage.files.get(warm.handle.name), warm.handle);
+});
+
+test('APK staging serializes writers and evicts only idle versions of the same package',
+  { skip: !stagingLocks }, async t => {
+    const storage = stagingStorage(t, stagingLocks);
+    const original = new Blob(['old APK']), update = new Blob(['new APK']);
+    const signal = new AbortController().signal;
+    const [first, second] = await Promise.all([
+      stageApk('test.launcher', original, signal), stageApk('test.launcher', original, signal),
+    ]);
+    t.after(() => Promise.all([first.remove(), second.remove()]));
+    assert.equal(first.handle, second.handle);
+    assert.equal(storage.written, original.size);
+    await first.remove();
+
+    const other = await stageApk('test.launcher.other', original, signal);
+    await other.remove();
+    const updated = await stageApk('test.launcher', update, signal);
+    const waitForEviction = () => stagingLocks.request('wa-apk-stage-v1/package/test.launcher-', () => {});
+    await updated.remove();
+    await waitForEviction();
+    assert(storage.files.has(first.handle.name), 'The second reader still holds the old version');
+
+    await second.remove();
+    const warm = await stageApk('test.launcher', update, signal);
+    await warm.remove();
+    await waitForEviction();
+    assert.deepEqual([...storage.files.keys()], [other.handle.name, updated.handle.name]);
+    assert.equal(storage.written, 2 * original.size + update.size);
+  });
+
+test('APK staging repairs an incomplete write without move or Web Locks', async t => {
+  const storage = stagingStorage(t);
+  const apk = new Blob(['staged APK']);
+  const signal = new AbortController().signal;
+  storage.truncated = true;
+  await assert.rejects(stageApk('test.launcher', apk, signal), /Incomplete staged APK/);
+  storage.truncated = false;
+  const staged = await stageApk('test.launcher', apk, signal);
+  assert.equal((await staged.handle.getFile()).size, apk.size);
+  assert.equal(storage.written, 2 * apk.size);
+  await staged.remove();
+});
 
 test('all owned JavaScript and HTML modules parse, and Chrome help exits without a browser', async () => {
   for (const folder of ['web/launcher', 'web/shell', 'web/surfaceflinger', 'tests/m9_launcher3_chrome_e2e']) {

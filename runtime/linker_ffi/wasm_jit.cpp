@@ -203,6 +203,7 @@ uint64_t JitCodeHash(wa_guest_arch_t arch, bool shared_memory, uint64_t pc,
     for (const auto c : kWasmJitCacheAbiVersion) mix(static_cast<uint8_t>(c));
     mix(arch);
     mix(shared_memory);
+    // The Wasm embeds absolute guest PCs for branches, fault locations and resume points.
     mix(pc);
     // Every window is a full page. The decoder can follow branches past the
     // entry's first 32 bytes, so fingerprint all pinned code it can consume.
@@ -279,11 +280,15 @@ EM_JS(int, InitJitUnits, (const wa_dbt* owner, const uint8_t* dispatcher,
 });
 
 // The optional embedding hooks take unsigned BigInts. get is synchronous.
-EM_JS(int, JitCacheCapabilities, (), {
+enum JitCacheCapability { LookupCache = 1, StoreLocalCache = 2, StoreOwnerCache = 4 };
+
+EM_JS(int, JitCacheCapabilities, (const wa_dbt* owner), {
     try {
         const hook = Module['waJitCache'];
-        return (typeof hook?.get === 'function' ? 1 : 0) |
-               (typeof hook?.put === 'function' ? 2 : 0);
+        const bus = Module['waDbtNativeBuses']?.get(owner);
+        const workerCache = bus && !bus.ownerThread && bus.units.has(-1n);
+        return (typeof hook?.get === 'function' || workerCache ? 1 : 0) |
+               (typeof hook?.put === 'function' ? 2 : workerCache ? 4 : 0);
     } catch {
         return 0;
     }
@@ -292,11 +297,18 @@ EM_JS(int, JitCacheCapabilities, (), {
 EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code_hash,
                                  unsigned slot), {
     try {
-        const hook = Module['waJitCache'];
-        if (typeof hook?.get !== 'function') return 0;
         const caches = Module['waDbtJit'];
         const cache = caches.get(owner);
-        const cached = hook.get(BigInt.asUintN(64, pc), BigInt.asUintN(64, code_hash));
+        const address = BigInt.asUintN(64, pc), hash = BigInt.asUintN(64, code_hash);
+        const hook = Module['waJitCache'];
+        let cached;
+        if (typeof hook?.get === 'function') cached = hook.get(address, hash);
+        else {
+            const snapshot = Module['waDbtNativeBuses']?.get(owner)?.units.get(-1n);
+            if (!snapshot) return 0;
+            cached = snapshot.entries?.get(address + ':' + hash);
+            Atomics.add(snapshot.lookups, cached ? 0 : 1, 1);
+        }
         if (caches.get(owner) !== cache) return 0;
         const module = cached instanceof WebAssembly.Module ? cached :
             cached instanceof Uint8Array ? new WebAssembly.Module(cached) : null;
@@ -357,21 +369,33 @@ EM_JS(int, InstallSharedJitUnit, (const wa_dbt* owner, unsigned slot, uint64_t g
     }
 });
 
-EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc), {
+EM_JS(void, PublishSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc,
+                                    uint64_t code_hash, const uint8_t* bytes, size_t size), {
     const bus = Module['waDbtNativeBuses']?.get(owner);
     const module = Module['waDbtJit'].get(owner).compiledModule;
     if (!bus || !module) return;
-    if (bus.ownerThread) {
-        for (const port of bus.ports) port.postMessage([{ generation, pc, module }]);
-        return;
-    }
+    const unit = { generation, pc, module };
     const pending = bus.pending ||= [];
-    pending.push({ generation, pc, module });
+    pending.push(unit);
+    const pendingOwner = bus.ownerThread ? null : (bus.pendingOwner ||= []);
+    if (pendingOwner) {
+        const start = bytes >>> 0;
+        pendingOwner.push(size ? { ...unit, codeHash: BigInt.asUintN(64, code_hash),
+                                   bytes: HEAPU8.slice(start, start + size) } : unit);
+    }
     if (pending.length === 1) queueMicrotask(() => {
-        if (Module['waDbtNativeBuses']?.get(owner) === bus) {
-            for (const port of bus.ports) port.postMessage(pending);
+        bus.pending = undefined;
+        bus.pendingOwner = undefined;
+        if (Module['waDbtNativeBuses']?.get(owner) !== bus) return;
+        let firstPeer = 0;
+        if (pendingOwner) {
+            // The first worker port connects to the owner. Peers need only the compiled modules.
+            const transfers = [];
+            for (const unit of pendingOwner) if (unit.bytes) transfers.push(unit.bytes.buffer);
+            bus.ports[0]?.postMessage(pendingOwner, transfers);
+            firstPeer = 1;
         }
-        bus.pending = [];
+        for (let i = firstPeer; i < bus.ports.length; ++i) bus.ports[i].postMessage(pending);
     });
 });
 
@@ -728,31 +752,34 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
                 if (pool) pool->FinishJit(pc, generation, installed);
             }
         } claim{pool, pc, code_generation_, installed};
-        const auto capabilities = JitCacheCapabilities();
-        const bool can_store = capabilities & 2;
+        const auto capabilities = JitCacheCapabilities(&dbt_);
+        const bool can_store = capabilities & (StoreLocalCache | StoreOwnerCache);
         const auto generation = can_store ? softmmu::CpuAccess(dbt_.mmu).CodeGeneration() : 0;
         WasmCodeRegion code;
         if (PinForegroundWasmCode(dbt_, pc, code) == WA_OK) {
             const auto hash = capabilities ? JitCodeHash(dbt_.arch, shared_memory_, pc, code) : 0;
-            if ((capabilities & 1) && select_slot())
+            if ((capabilities & LookupCache) && select_slot())
                 installed = LookupCachedJitUnit(&dbt_, pc, hash, slot);
-            bool persist = false;
             if (!installed) {
                 const auto emit_start = profile ? Clock::now() : Clock::time_point{};
                 bytes = CompileForegroundWasm(dbt_, pc, code, shared_memory_, scratch_);
                 if (profile) emit_time = Clock::now() - emit_start;
-                if (!bytes.empty() && select_slot()) {
-                    persist = can_store && generation == softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
-                    installed = InstallJitUnit(&dbt_, slot, bytes.data(), bytes.size(), persist);
-                }
+                if (!bytes.empty() && select_slot())
+                    installed = InstallJitUnit(&dbt_, slot, bytes.data(), bytes.size(), can_store);
             }
             if (installed) {
                 FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
                 ++cache_->next;
                 ++Counters(dbt_).jit_units_installed;
                 *entry = {};
-                if (pool) PublishSharedJitUnit(&dbt_, code_generation_, pc);
-                if (persist) StoreCachedJitUnit(&dbt_, pc, hash, bytes.data(), bytes.size());
+                const bool persist = can_store && !bytes.empty() && generation == code_generation_ &&
+                                     generation == softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
+                if (pool) {
+                    const auto published = persist && (capabilities & StoreOwnerCache) ? bytes : std::span<const uint8_t>{};
+                    PublishSharedJitUnit(&dbt_, code_generation_, pc, hash, published.data(), published.size());
+                }
+                if (persist && (capabilities & StoreLocalCache))
+                    StoreCachedJitUnit(&dbt_, pc, hash, bytes.data(), bytes.size());
             }
         }
     } catch (const std::bad_alloc&) {

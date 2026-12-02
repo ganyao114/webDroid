@@ -4,48 +4,89 @@ import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
+import { deriveApkKey } from './boot_cache.mjs';
 import { centerForegroundSurface, createForegroundSurface, foregroundViewport } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
+const stagingDirectory = 'wa-apk-stage-v1';
 
-async function stageApk(blob, signal) {
-  const directory = await navigator.storage.getDirectory();
+async function openStagedApk(directory, name, blob, signal) {
   signal.throwIfAborted();
-  const name = `wa-foreground-${crypto.randomUUID()}.apk`;
   const handle = await directory.getFileHandle(name, { create: true });
-  const remove = async () => {
-    // A terminated worker's OPFS lock can outlive Worker.terminate().
-    const deadline = performance.now() + 3000;
-    for (;;) {
-      try {
-        await directory.removeEntry(name);
-        return;
-      } catch (error) {
-        if (error.name === 'NotFoundError') return;
-        if (error.name !== 'NoModificationAllowedError' || performance.now() >= deadline) throw error;
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-    }
-  };
+  if ((await handle.getFile()).size === blob.size) return handle;
+  signal.throwIfAborted();
   let writable;
   const abort = () => { void writable.abort(signal.reason).catch(() => {}); };
   try {
     writable = await handle.createWritable();
     signal.throwIfAborted();
     signal.addEventListener('abort', abort, { once: true });
-    // Let OPFS write the Blob directly instead of copying each chunk through JavaScript.
+    // createWritable commits the replacement on close, including on browsers without move().
     await writable.write(blob);
     signal.throwIfAborted();
     await writable.close();
-    return { handle, remove };
   } catch (error) {
     await writable?.abort(error).catch(() => {});
-    await remove();
     throw error;
   } finally {
     signal.removeEventListener('abort', abort);
   }
+  if ((await handle.getFile()).size !== blob.size) throw new Error('Incomplete staged APK');
+  return handle;
+}
+
+const apkLockName = name => `${stagingDirectory}/file/${name}`;
+
+async function holdStagedApk(locks, name, signal) {
+  const acquired = Promise.withResolvers();
+  const lease = Promise.withResolvers();
+  const held = locks.request(apkLockName(name), { mode: 'shared', signal }, () => {
+    acquired.resolve();
+    return lease.promise;
+  });
+  void held.catch(acquired.reject);
+  await acquired.promise;
+  return () => {
+    lease.resolve();
+    return held;
+  };
+}
+
+async function evictStagedApks(directory, prefix, name, locks) {
+  for await (const [entry, handle] of directory.entries()) {
+    if (entry === name || handle.kind !== 'file' || !entry.startsWith(prefix) ||
+        !/^[0-9a-f]{64}\.apk$/.test(entry.slice(prefix.length))) continue;
+    await locks.request(apkLockName(entry), { ifAvailable: true }, async lock => {
+      if (lock) await directory.removeEntry(entry).catch(() => {});
+    });
+  }
+}
+
+export async function stageApk(packageName, blob, signal) {
+  signal.throwIfAborted();
+  const [root, apkKey] = await Promise.all([navigator.storage.getDirectory(), deriveApkKey(packageName, blob)]);
+  signal.throwIfAborted();
+  const directory = await root.getDirectoryHandle(stagingDirectory, { create: true });
+  const prefix = `${encodeURIComponent(packageName)}-`;
+  const name = `${prefix}${apkKey}.apk`;
+  const locks = navigator.locks;
+  if (!locks) {
+    // Without a cross-tab lease, a handle may still be on its way to a reader.
+    const handle = await openStagedApk(directory, name, blob, signal);
+    signal.throwIfAborted();
+    return { handle, apkKey, remove() {} };
+  }
+
+  const staged = Promise.withResolvers();
+  void locks.request(`${stagingDirectory}/package/${prefix}`, { signal }, async () => {
+    const handle = await openStagedApk(directory, name, blob, signal);
+    // Keep the file pinned until the worker closes, including before it opens its OPFS handle.
+    const release = await holdStagedApk(locks, name, signal);
+    staged.resolve({ handle, apkKey, remove: release });
+    await evictStagedApks(directory, prefix, name, locks);
+  }).catch(staged.reject);
+  return staged.promise;
 }
 
 export class ForegroundWorkerApk {
@@ -84,7 +125,7 @@ export class ForegroundWorkerApk {
     const { surface, assets, packages, launch, locale, backend, viewport, initialMemory } = this.options;
     const { signal } = this.#abort;
     if (signal.aborted) return;
-    this.#staging = stageApk(blob, signal);
+    this.#staging = stageApk(launch.package, blob, signal);
     const { host, canvas } = createForegroundSurface(surface, launch);
     this.#host = host;
     const worker = this.#worker = new WorkerClient(workerUrl, `foreground-${launch.package}`);
@@ -112,10 +153,10 @@ export class ForegroundWorkerApk {
     let opened;
     try {
       // GPU setup, Wasm compilation and OPFS staging can all run before guest boot.
-      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })]).then(([{ handle }]) => {
+      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })]).then(([{ handle, apkKey }]) => {
         if (signal.aborted) return;
         return worker.request('open', {
-          handle, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
+          handle, apkKey, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
           packages: catalog, launch, locale, fonts: port1, signals,
         }, [port1]);
       });
