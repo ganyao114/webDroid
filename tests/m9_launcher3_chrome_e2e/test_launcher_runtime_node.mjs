@@ -44,7 +44,7 @@ function node(args, options = {}) {
 const stagingLocks = globalThis.navigator?.locks;
 
 function stagingStorage(t, locks) {
-  const state = { files: new Map(), written: 0, truncated: false };
+  const state = { files: new Map(), written: 0, truncated: false, quota: Infinity };
   const directory = {
     async *entries() { yield* state.files; },
     async removeEntry(name) { state.files.delete(name); },
@@ -59,6 +59,9 @@ function stagingStorage(t, locks) {
             return {
               async write(blob) {
                 assert(blob instanceof Blob);
+                const files = await Promise.all([...state.files.values()].map(file => file.getFile()));
+                if (files.reduce((sum, file) => sum + file.size, blob.size) > state.quota)
+                  throw new DOMException('Test storage is full', 'QuotaExceededError');
                 state.written += blob.size;
                 pending = blob;
               },
@@ -144,6 +147,24 @@ test('APK staging repairs an incomplete write without move or Web Locks', async 
   assert.equal(storage.written, 2 * apk.size);
   await staged.remove();
 });
+
+test('APK staging reclaims an idle version when the replacement would exceed quota',
+  { skip: !stagingLocks }, async t => {
+    const storage = stagingStorage(t, stagingLocks);
+    const first = new Blob(['old APK']), second = new Blob(['new APK']);
+    storage.quota = first.size;
+    const signal = new AbortController().signal;
+    const old = await stageApk('test.launcher', first, signal);
+    t.after(() => old.remove());
+    await assert.rejects(stageApk('test.launcher', second, signal), { name: 'QuotaExceededError' });
+    assert.equal(storage.files.get(old.handle.name), old.handle);
+
+    await old.remove();
+    const staged = await stageApk('test.launcher', second, signal);
+    t.after(() => staged.remove());
+    assert.equal(await (await staged.handle.getFile()).text(), 'new APK');
+    assert.deepEqual([...storage.files.keys()], [staged.handle.name]);
+  });
 
 test('all owned JavaScript and HTML modules parse, and Chrome help exits without a browser', async () => {
   for (const folder of ['web/launcher', 'web/shell', 'web/surfaceflinger', 'tests/m9_launcher3_chrome_e2e']) {

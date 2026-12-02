@@ -4,12 +4,21 @@ import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
+import { apkStagingDirectory } from './assets.mjs';
 import { deriveApkKey } from './boot_cache.mjs';
-import { centerForegroundSurface, createForegroundSurface, foregroundViewport } from './foreground_java_apk.mjs';
+import { centerForegroundSurface, createForegroundSurface, foregroundViewport,
+  waitForForegroundViewport } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
-const stagingDirectory = 'wa-apk-stage-v1';
+
+async function apkStorageRoot() {
+  try {
+    return await navigator.storage.getDirectory();
+  } catch (cause) {
+    throw new Error('Browser file storage (OPFS) is unavailable for the APK.', { cause });
+  }
+}
 
 async function openStagedApk(directory, name, blob, signal) {
   signal.throwIfAborted();
@@ -36,7 +45,7 @@ async function openStagedApk(directory, name, blob, signal) {
   return handle;
 }
 
-const apkLockName = name => `${stagingDirectory}/file/${name}`;
+const apkLockName = name => `${apkStagingDirectory}/file/${name}`;
 
 async function holdStagedApk(locks, name, signal) {
   const acquired = Promise.withResolvers();
@@ -65,9 +74,9 @@ async function evictStagedApks(directory, prefix, name, locks) {
 
 export async function stageApk(packageName, blob, signal) {
   signal.throwIfAborted();
-  const [root, apkKey] = await Promise.all([navigator.storage.getDirectory(), deriveApkKey(packageName, blob)]);
+  const [root, apkKey] = await Promise.all([apkStorageRoot(), deriveApkKey(packageName, blob)]);
   signal.throwIfAborted();
-  const directory = await root.getDirectoryHandle(stagingDirectory, { create: true });
+  const directory = await root.getDirectoryHandle(apkStagingDirectory, { create: true });
   const prefix = `${encodeURIComponent(packageName)}-`;
   const name = `${prefix}${apkKey}.apk`;
   const locks = navigator.locks;
@@ -79,8 +88,15 @@ export async function stageApk(packageName, blob, signal) {
   }
 
   const staged = Promise.withResolvers();
-  void locks.request(`${stagingDirectory}/package/${prefix}`, { signal }, async () => {
-    const handle = await openStagedApk(directory, name, blob, signal);
+  void locks.request(`${apkStagingDirectory}/package/${prefix}`, { signal }, async () => {
+    let handle;
+    try {
+      handle = await openStagedApk(directory, name, blob, signal);
+    } catch (error) {
+      if (error.name !== 'QuotaExceededError') throw error;
+      await evictStagedApks(directory, prefix, name, locks);
+      handle = await openStagedApk(directory, name, blob, signal);
+    }
     // Keep the file pinned until the worker closes, including before it opens its OPFS handle.
     const release = await holdStagedApk(locks, name, signal);
     staged.resolve({ handle, apkKey, remove: release });
@@ -147,19 +163,20 @@ export class ForegroundWorkerApk {
     }, { signal });
     const { frameworkDex, fallbackDex, resources } = assets;
     const catalog = [...(packages ?? [])].filter(([name]) => name !== launch.apkName);
-    this.#size = viewport();
     const { port1, port2 } = new MessageChannel();
     const signals = new Int32Array(new SharedArrayBuffer(8));
     let opened;
     try {
       // GPU setup, Wasm compilation and OPFS staging can all run before guest boot.
-      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })]).then(([{ handle, apkKey }]) => {
-        if (signal.aborted) return;
-        return worker.request('open', {
-          handle, apkKey, size: this.#size, assets: { frameworkDex, fallbackDex, resources },
-          packages: catalog, launch, locale, fonts: port1, signals,
-        }, [port1]);
-      });
+      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })])
+        .then(async ([{ handle, apkKey }]) => {
+          const size = await waitForForegroundViewport(surface, viewport, signal);
+          if (signal.aborted) return;
+          return worker.request('open', {
+            stagedName: handle.name, apkKey, size, assets: { frameworkDex, fallbackDex, resources },
+            packages: catalog, launch, locale, fonts: port1, signals,
+          }, [port1]);
+        });
       [opened] = await Promise.all([foreground, compositor.prepare(backend, port2)]);
       if (signal.aborted) return;
       await compositor.open({ scene: opened.compositorScene, size: opened.display, signals });
@@ -201,6 +218,7 @@ export class ForegroundWorkerApk {
     this.#input.editor.setAttribute('aria-label', 'Android text input');
     this.#observer = new ResizeObserver(() => {
       const available = viewport();
+      if (!available.width || !available.height) return;
       centerForegroundSurface(host, available, this.#size);
       void worker.request('resize', { size: available }).catch(onError);
       void compositor.resize(foregroundViewport(available, this.#state?.orientation)).catch(onError);
@@ -226,10 +244,13 @@ export class ForegroundWorkerApk {
     const orientation = this.#state?.orientation;
     this.#state = { ...this.#state, ...snapshot, ...state };
     if (state.orientation !== orientation) {
-      const size = foregroundViewport(this.options.viewport(), state.orientation);
-      void this.#compositor.resize(size).catch(error => {
-        if (!this.#abort.signal.aborted) this.options.onError(error);
-      });
+      const available = this.options.viewport();
+      if (available.width && available.height) {
+        const size = foregroundViewport(available, state.orientation);
+        void this.#compositor.resize(size).catch(error => {
+          if (!this.#abort.signal.aborted) this.options.onError(error);
+        });
+      }
     }
     this.#syncInput(canvas);
   }

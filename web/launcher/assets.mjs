@@ -8,6 +8,7 @@ export const frameworkArchiveName = 'aosp17_upstream_framework.jar';
 export const fallbackDexName = 'aosp17_framework_core.dex';
 export const resourcesName = 'framework-res.apk';
 export const manifestName = 'launcher-assets.json';
+export const apkStagingDirectory = 'wa-apk-stage-v1';
 export const systemAppNames = [settingsName, 'DeskClock-upstream.apk', 'Browser2-upstream.apk',
   'Gallery2-upstream.apk', 'Music-upstream.apk'];
 

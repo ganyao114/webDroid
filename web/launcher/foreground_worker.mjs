@@ -4,7 +4,7 @@ import { AndroidInputWriter } from '../surfaceflinger/input_ime.mjs';
 import { CodecProgress, shareSurfaceFlingerScene, signalCompositorProgress, Vsync } from '../surfaceflinger/shared_scene.mjs';
 import { serveWorker } from '../workers/worker_rpc.mjs';
 import { javaJitCacheAbi, measureApkReads } from './abi_helpers.mjs';
-import { loadAndroidSystem } from './assets.mjs';
+import { apkStagingDirectory, loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
 import { ElfCache } from './elf_cache.mjs';
 import { bootForegroundActivity, foregroundViewport } from './foreground_java_apk.mjs';
@@ -264,11 +264,15 @@ serveWorker({
       throw error;
     }
   },
-  async open({ handle, apkKey, size, assets, packages, launch, locale, fonts, signals }) {
+  async open({ stagedName, apkKey, size, assets, packages, launch, locale, fonts, signals }) {
     let failed = false;
     try {
       const readyModule = preparing;
       releaseFonts = shareSurfaceFonts(fonts);
+      // Some browsers can open OPFS handles in a worker but cannot clone them from the page.
+      const root = await navigator.storage.getDirectory();
+      const staging = await root.getDirectoryHandle(apkStagingDirectory);
+      const handle = await staging.getFileHandle(stagedName);
       const apk = handle.createSyncAccessHandle({ mode: 'read-only' }).then(opened => {
         if (failed) {
           opened.close();

@@ -6,13 +6,26 @@
 <style>
   body { margin: 0; background: #000; }
   #surface { position: relative; width: 100vw; height: 100dvh; }
+  #launch-error {
+    position: fixed;
+    z-index: 2147483647;
+    top: 16px;
+    left: 16px;
+    right: 16px;
+    max-width: 48rem;
+    margin: auto;
+    padding: 12px 16px;
+    border: 1px solid #ff9a9a;
+    border-radius: 6px;
+    background: #301a1a;
+    color: #fff;
+    font: 1rem/1.5 system-ui, sans-serif;
+    overflow-wrap: anywhere;
+  }
 </style>
 <div id="surface"></div>
+<div id="launch-error" role="alert" hidden></div>
 <script type="module">
-  import { buildUrl, fallbackDexName, frameworkArchiveName, resourcesName } from '/web/launcher/assets.mjs';
-  import { readAppDataArchive } from '/web/launcher/app_data.mjs';
-  import { ForegroundWorkerApk } from '/web/launcher/foreground_worker_apk.mjs';
-
   const apkName = 'douyin_arm64.apk';
   const packageName = 'com.ss.android.ugc.aweme';
   const surface = document.querySelector('#surface');
@@ -26,6 +39,7 @@
       const handle = await data.getFileHandle(`${packageName}.bin`);
       const file = await handle.getFile();
       if (!file.size) return null;
+      const { readAppDataArchive } = await import('/web/launcher/app_data.mjs');
       const entries = await readAppDataArchive(file);
       let latest, latestWithDecoder;
       function consider(response, name, modified, storage, record = 0) {
@@ -100,14 +114,25 @@
       bytevc1: Object.hasOwn(flags, 'bytevc1_decode_type') ? flags.bytevc1_decode_type : -1,
     } : null };
   }
-  const onError = error => test.errors.push(error.stack ?? error.message);
-  async function read(name, blob = false) {
-    const response = await fetch(new URL(name, buildUrl));
-    if (!response.ok) throw new Error(`Could not fetch ${name} (HTTP ${response.status})`);
-    return blob ? response.blob() : new Uint8Array(await response.arrayBuffer());
-  }
+  const banner = document.querySelector('#launch-error');
+  const onError = error => {
+    const message = error?.message ?? String(error);
+    test.errors.push(error?.stack || message);
+    console.error(`Douyin failed while ${test.phase}`, error);
+    if (!banner.hidden) return;
+    const description = test.firstFrameMs === undefined ? 'Douyin could not start.' : 'Douyin stopped.';
+    banner.textContent = `${description} ${message.split('\n', 1)[0]}`;
+    banner.hidden = false;
+  };
 
   try {
+    const [{ buildUrl, fallbackDexName, frameworkArchiveName, resourcesName }, { ForegroundWorkerApk }] =
+      await Promise.all([import('/web/launcher/assets.mjs'), import('/web/launcher/foreground_worker_apk.mjs')]);
+    async function read(name, blob = false) {
+      const response = await fetch(new URL(name, buildUrl));
+      if (!response.ok) throw new Error(`Could not fetch ${name} (HTTP ${response.status})`);
+      return blob ? response.blob() : new Uint8Array(await response.arrayBuffer());
+    }
     const [frameworkDex, fallbackDex, resources, apk] = await Promise.all([
       read(frameworkArchiveName), read(fallbackDexName), read(resourcesName), read(apkName, true),
     ]);

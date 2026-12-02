@@ -127,6 +127,24 @@ void VerifyManifest(Vm& vm) {
     std::cout << "Manifest verified for Douyin 41.3.0 (410301) and its launcher alias\n";
 }
 
+void VerifyRouteMonitorConfig(Vm& vm) {
+    ScopedHandleScope roots(vm);
+    auto* name = roots.Hold(vm.NewString("com.ss.android.ugc.route_monitor.impl.route_in.config.RouteInMonitorConfig"));
+    auto* type = roots.Hold(vm.CallStatic("Ljava/lang/Class;", "forName",
+        "(Ljava/lang/String;)Ljava/lang/Class;", std::array{Value::Ref(name)}).ref());
+    auto* gson = roots.Hold(vm.NewObject("Lcom/google/gson/Gson;"));
+    // A returning user's cached route configuration can contain a nonempty list.
+    auto* json = roots.Hold(vm.NewString("[{}]"));
+    auto* config = roots.Hold(vm.CallVirtual(gson, "fromJson",
+        "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",
+        std::array{Value::Ref(json), Value::Ref(type)}).ref());
+    Require(config && vm.CallVirtual(config, "size", "()I").i() == 1, "Read the cached route configuration");
+    auto* entry = vm.CallVirtual(config, "get", "(I)Ljava/lang/Object;", std::array{Value::Int(0)}).ref();
+    Require(entry && entry->type->descriptor ==
+        "Lcom/ss/android/ugc/route_monitor/impl/route_in/config/SingleRouteInMonitorConfig;",
+        "Gson must restore typed entries in Douyin's cached route configuration");
+}
+
 class ScopedWorkingDirectory {
   public:
     ScopedWorkingDirectory() : previous_(std::filesystem::current_path()) {
@@ -400,6 +418,7 @@ int main(int argc, char** argv) try {
         return 1;
     }
     Check(wa::system::RunForegroundVmProbe(VerifyManifest), "Verify manifest");
+    Check(wa::system::RunForegroundVmProbe(VerifyRouteMonitorConfig), "Deserialize cached route configuration");
     Require(Metric(state, "attachBaseContextReturns") == 1 && Metric(state, "providersCreated") > 0 &&
             Metric(state, "applicationCreateReturns") == 1 && Metric(state, "onCreateCalls") == 1 &&
             Metric(state, "onStartCalls") == 1 && Metric(state, "onResumeCalls") == 1,

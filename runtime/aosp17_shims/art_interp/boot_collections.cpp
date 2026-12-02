@@ -379,6 +379,9 @@ void InstallList(ClassLinker& cl, Class& iface) {
   InstallListCursor(cl);
   Class& list = cl.Define(kArrayList, "Ljava/util/AbstractList;", 0,
       {kList, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
+  // Generic reflection follows List<E> when resolving an ArrayList subclass's element type.
+  list.builtin_generic_signature = "<E:Ljava/lang/Object;>Ljava/util/AbstractList<TE;>;Ljava/util/List<TE;>;"
+                                   "Ljava/lang/Cloneable;Ljava/io/Serializable;Ljava/util/RandomAccess;";
   Class& array_backed = cl.Define(kArrayBackedList, "Ljava/util/AbstractList;", art::kAccFinal,
       {kList, "Ljava/io/Serializable;", "Ljava/util/RandomAccess;"});
   Class& immutable = cl.Define(kImmutableList, "Ljava/util/AbstractList;", art::kAccFinal,

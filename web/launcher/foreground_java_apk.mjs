@@ -314,6 +314,27 @@ export function foregroundViewport(size, orientation) {
   return size;
 }
 
+export async function waitForForegroundViewport(surface, viewport, signal) {
+  if (signal.aborted) return;
+  const size = viewport();
+  if (size.width && size.height) return size;
+  return new Promise(resolve => {
+    const observer = new ResizeObserver(() => {
+      const size = viewport();
+      if (!size.width || !size.height) return;
+      observer.disconnect();
+      signal.removeEventListener('abort', abort);
+      resolve(size);
+    });
+    const abort = () => {
+      observer.disconnect();
+      resolve();
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    observer.observe(surface);
+  });
+}
+
 export function centerForegroundSurface(host, viewport, size) {
   if (!viewport.width || !viewport.height) return;
   const x = Math.max(0, 50 * (1 - size.width / viewport.width));
@@ -328,7 +349,7 @@ export class ForegroundJavaApk {
   #compositor;
   #input;
   #audio;
-  #activation;
+  #activation = new AbortController();
   #documents;
   #documentError;
   #host;
@@ -352,7 +373,8 @@ export class ForegroundJavaApk {
     await cache.hydrate(module);
     if (this.#closed) return;
     if (module === launcherModule) throw new Error('The foreground Activity requires an isolated android_system instance');
-    this.#size = viewport();
+    this.#size = await waitForForegroundViewport(surface, viewport, this.#activation.signal);
+    if (this.#closed) return;
     const { abi, state } = bootForegroundActivity(module, {
       assets, packages, size: this.#size, locale, launch, source: bytes, cache,
     });
@@ -364,7 +386,6 @@ export class ForegroundJavaApk {
     centerForegroundSurface(host, viewport(), this.#size);
     this.#host = host;
     this.#audio = new PcmAudioOutput(module);
-    this.#activation = new AbortController();
     for (const event of ['pointerdown', 'pointerup', 'keydown']) {
       host.addEventListener(event, () => this.#audio.unlock(), { signal: this.#activation.signal });
     }
