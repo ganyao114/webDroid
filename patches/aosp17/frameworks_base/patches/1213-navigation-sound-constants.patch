@@ -1,0 +1,33 @@
+--- a/frameworks/base/media/java/android/media/AudioManager.java
++++ b/frameworks/base/media/java/android/media/AudioManager.java
+@@ -39,0 +40,30 @@
++    /** @hide */ public static final int FX_FOCUS_NAVIGATION_REPEAT_1 = 12;
++    /** @hide */ public static final int FX_FOCUS_NAVIGATION_REPEAT_2 = 13;
++    /** @hide */ public static final int FX_FOCUS_NAVIGATION_REPEAT_3 = 14;
++    /** @hide */ public static final int FX_FOCUS_NAVIGATION_REPEAT_4 = 15;
++
++    /**
++     * @hide Number of FX_FOCUS_NAVIGATION_REPEAT_* sound effects
++     */
++    public static final int NUM_NAVIGATION_REPEAT_SOUND_EFFECTS = 4;
++
++    /**
++     * @hide
++     * @param n a value in [0, {@link #NUM_NAVIGATION_REPEAT_SOUND_EFFECTS}[
++     * @return The id of a navigation repeat sound effect or -1 if out of bounds
++     */
++    public static int getNthNavigationRepeatSoundEffect(int n) {
++        switch (n) {
++            case 0:
++                return FX_FOCUS_NAVIGATION_REPEAT_1;
++            case 1:
++                return FX_FOCUS_NAVIGATION_REPEAT_2;
++            case 2:
++                return FX_FOCUS_NAVIGATION_REPEAT_3;
++            case 3:
++                return FX_FOCUS_NAVIGATION_REPEAT_4;
++            default:
++                return -1;
++        }
++    }
++

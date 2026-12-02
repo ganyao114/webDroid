@@ -39,6 +39,20 @@ _wa_art_static(aosp17_art_interp "${_interp}"
     class_linker.cpp gc_heap.cpp interpreter.cpp runtime.cpp boot.cpp boot_collections.cpp
     boot_platform.cpp boot_files.cpp certificates.cpp deflater.cpp jni.cpp tier1.cpp vm_runtime.cpp dex_wasm_cache.cpp)
 if(EMSCRIPTEN)
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(wa_libunibreak
+        URL https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz
+        URL_HASH SHA256=ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b)
+    FetchContent_MakeAvailable(wa_libunibreak)
+    set(_linebreak "${wa_libunibreak_SOURCE_DIR}/src")
+    add_library(wa_unicode_linebreak STATIC "${_linebreak}/linebreak.c" "${_linebreak}/linebreakdata.c"
+        "${_linebreak}/linebreakdef.c" "${_linebreak}/eastasianwidthdef.c" "${_linebreak}/unibreakdef.c")
+    target_include_directories(wa_unicode_linebreak PUBLIC "${_linebreak}")
+    target_link_libraries(aosp17_art_interp PRIVATE wa_unicode_linebreak)
+
     target_sources(aosp17_art_interp PRIVATE "${_interp}/dex_wasm_jit.cpp")
     target_link_options(aosp17_art_interp INTERFACE -sALLOW_TABLE_GROWTH=1)
     # Generated method bodies contain native layout offsets and helper indices.

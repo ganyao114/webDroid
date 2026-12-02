@@ -36,6 +36,7 @@
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
+#include <linebreak.h>
 #elif defined(__APPLE__)
 #include <ifaddrs.h>
 #include <mach/mach.h>
@@ -916,11 +917,25 @@ Function HostIcuApi(Runtime& vm, const char* name) {
 }
 
 #ifdef __EMSCRIPTEN__
+std::vector<int32_t> LineBoundaries(std::u16string_view text, const char* locale) {
+  std::vector<int32_t> boundaries{0};
+  if (text.empty()) return boundaries;
+  const std::vector<utf16_t> units(text.begin(), text.end());
+  std::vector<char> breaks(units.size());
+  set_linebreaks_utf16(units.data(), units.size(), locale, breaks.data());
+  for (size_t i = 0; i + 1 < breaks.size(); ++i) {
+    if (breaks[i] == LINEBREAK_ALLOWBREAK || breaks[i] == LINEBREAK_MUSTBREAK) {
+      boundaries.push_back(static_cast<int32_t>(i + 1));
+    }
+  }
+  boundaries.push_back(static_cast<int32_t>(units.size()));
+  return boundaries;
+}
+
 EM_JS_DEPS(wa_break_iterator, "$UTF8ToString");
 EM_JS(int, SegmentBoundaries, (const char16_t* input, int length, const char* locale, int type, int32_t* boundaries), {
   if (typeof Intl.Segmenter !== 'function') return -1;
   const granularity = ['grapheme', 'word', null, 'sentence'][type];
-  if (granularity === null) return -2;
   const start = input >>> 1;
   let text = "";
   for (let offset = 0; offset < length; offset += 4096) {
@@ -953,11 +968,16 @@ void InstallBreakIterator(ClassLinker& cl) {
         const auto type = args[2].i();
         std::vector<int32_t> boundaries;
 #ifdef __EMSCRIPTEN__
-        boundaries.resize(text.size() + 1);
-        const auto count = SegmentBoundaries(text.data(), text.size(), locale.c_str(), type, boundaries.data());
-        if (count == -2) vm.Fail("Ljava/lang/UnsupportedOperationException;", "Line break iteration requires ICU");
-        if (count < 0) vm.Fail("Ljava/lang/UnsupportedOperationException;", "Intl.Segmenter is unavailable");
-        boundaries.resize(count);
+        constexpr int32_t line = 2;
+        // Intl.Segmenter has no line granularity. Use UAX #14 for UTF-16 line offsets.
+        if (type == line) {
+          boundaries = LineBoundaries(text, locale.c_str());
+        } else {
+          boundaries.resize(text.size() + 1);
+          const auto count = SegmentBoundaries(text.data(), text.size(), locale.c_str(), type, boundaries.data());
+          if (count < 0) vm.Fail("Ljava/lang/UnsupportedOperationException;", "Intl.Segmenter is unavailable");
+          boundaries.resize(count);
+        }
 #else
         using Open = void* (*)(int, const char*, const char16_t*, int32_t, int32_t*);
         using Close = void (*)(void*);

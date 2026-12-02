@@ -310,6 +310,7 @@ async function run() {
     report.video1DecoderTrace = tracePlayback(first);
     report.video2DecoderTrace = tracePlayback(second);
     if (values.perf) await measureWarmPlayback();
+    await verifySidebar();
     report.warmShutdownMode = await evaluate('douyinTest.app.close()');
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
     assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
@@ -541,6 +542,24 @@ async function run() {
   function touch(type, point) {
     return send('Input.dispatchTouchEvent', { type, touchPoints: point
       ? [{ x: surfaceX() + point.x, y: surfaceY() + point.y, id: 0 }] : [] });
+  }
+
+  async function verifySidebar() {
+    const tab = await waitFor('the recommendation feed before opening the sidebar', snapshot =>
+      !hasBlockingPrompt(snapshot) && hasRecommendationFeed(snapshot.labels) &&
+      snapshot.labels.findLast(({ text, y }) => text === '推荐' && y < height * .15), dismissBlockingDialog);
+    const input = last.stats.inputEventsProcessed;
+    await touch('touchStart', { x: 28, y: tab.y });
+    await touch('touchEnd');
+    const menu = await waitFor('the sidebar and its feature grid', ({ labels, stats }) => {
+      if (!stats || stats.inputEventsProcessed < input + 2) return;
+      const drawerRight = (stats.surfaceWidth || width) * .72;
+      const visible = new Set(labels.filter(({ x }) => x < drawerRight).map(({ text }) => text));
+      const gridItem = ['观看历史', '离线模式', '离线缓存', '稍后再看'].some(text => visible.has(text));
+      const header = visible.has('设置') || visible.has('扫一扫');
+      return header && visible.has('常用功能') && gridItem && [...visible];
+    });
+    report.sidebarLabels = menu;
   }
 
   async function pressKey(key, windowsVirtualKeyCode) {

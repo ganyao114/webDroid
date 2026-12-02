@@ -145,17 +145,28 @@ frameworks/base/core/java/com/android/internal/util/AnnotationValidations.java
 # Phase 2 W3: upstream android.widget
 frameworks/base/core/java/android/widget/AbsListView.java
 frameworks/base/core/java/android/widget/AbsSeekBar.java
+frameworks/base/core/java/android/widget/AbsSpinner.java
+frameworks/base/core/java/android/widget/AbsoluteLayout.java
 frameworks/base/core/java/android/widget/Adapter.java
 frameworks/base/core/java/android/widget/AdapterView.java
 frameworks/base/core/java/android/widget/Advanceable.java
 frameworks/base/core/java/android/widget/ArrayAdapter.java
 frameworks/base/core/java/android/widget/BaseAdapter.java
+frameworks/base/core/java/android/widget/BaseExpandableListAdapter.java
 frameworks/base/core/java/android/widget/CheckBox.java
 frameworks/base/core/java/android/widget/CompoundButton.java
 frameworks/base/core/java/android/widget/EdgeEffect.java
+frameworks/base/core/java/android/widget/ExpandableListAdapter.java
+frameworks/base/core/java/android/widget/ExpandableListConnector.java
+frameworks/base/core/java/android/widget/ExpandableListPosition.java
+frameworks/base/core/java/android/widget/ExpandableListView.java
 frameworks/base/core/java/android/widget/Filter.java
 frameworks/base/core/java/android/widget/Filterable.java
 frameworks/base/core/java/android/widget/FrameLayout.java
+frameworks/base/core/java/android/widget/HeterogeneousExpandableList.java
+frameworks/base/core/java/android/widget/ImageSwitcher.java
+frameworks/base/core/java/android/widget/TableLayout.java
+frameworks/base/core/java/android/widget/TableRow.java
 frameworks/base/core/java/android/widget/TabHost.java
 frameworks/base/core/java/android/widget/TabWidget.java
 frameworks/base/core/java/android/location/Location.java
@@ -190,6 +201,7 @@ frameworks/base/core/java/android/widget/ViewAnimator.java
 frameworks/base/core/java/android/widget/ViewFlipper.java
 frameworks/base/core/java/android/widget/ViewSwitcher.java
 frameworks/base/core/java/android/widget/TextSwitcher.java
+frameworks/base/core/java/android/widget/GridLayout.java
 frameworks/base/core/java/android/widget/GridView.java
 frameworks/base/core/java/android/widget/HeaderViewListAdapter.java
 frameworks/base/core/java/android/widget/HorizontalScrollView.java
@@ -208,10 +220,13 @@ frameworks/base/core/java/android/widget/Scroller.java
 frameworks/base/core/java/android/widget/SectionIndexer.java
 frameworks/base/core/java/android/widget/SeekBar.java
 frameworks/base/core/java/android/widget/Space.java
+frameworks/base/core/java/android/widget/Spinner.java
 frameworks/base/core/java/android/widget/SpinnerAdapter.java
 frameworks/base/core/java/android/widget/Switch.java
+frameworks/base/core/java/android/widget/ToggleButton.java
 frameworks/base/core/java/android/widget/Toast.java
 frameworks/base/core/java/android/widget/WrapperListAdapter.java
+frameworks/base/core/java/android/view/SoundEffectConstants.java
 
 # Embedded widgets and input method client
 frameworks/base/core/java/android/os/CancellationSignalBeamer.java
@@ -392,6 +407,7 @@ frameworks/base/core/java/android/util/MergedConfiguration.java
 frameworks/base/core/java/android/util/Pair.java
 frameworks/base/core/java/android/util/Pools.java
 frameworks/base/core/java/android/util/Printer.java
+frameworks/base/core/java/android/util/LogPrinter.java
 frameworks/base/core/java/android/util/SparseArray.java
 frameworks/base/core/java/android/util/SparseBooleanArray.java
 frameworks/base/core/java/android/util/SparseLongArray.java
@@ -1502,6 +1518,7 @@ android/annotation/TestApi.java
 android/annotation/UiContext.java
 android/annotation/UiThread.java
 android/annotation/UserIdInt.java
+android/annotation/Widget.java
 android/annotation/WorkerThread.java
 android/annotation/XmlRes.java
 android/compat/annotation/ChangeId.java
@@ -1951,3 +1968,5 @@ patches/1208-gainmap-sdk-annotation.patch
 patches/1209-themed-resource-cache-lock-order.patch
 patches/1210-embedded-window-recording-canvas.patch
 patches/1211-embedded-concurrent-map-keys.patch
+patches/1212-embedded-log-printer.patch
+patches/1213-navigation-sound-constants.patch

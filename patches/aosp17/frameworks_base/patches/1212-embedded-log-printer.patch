@@ -1,0 +1,15 @@
+--- a/frameworks/base/core/java/android/util/LogPrinter.java
++++ b/frameworks/base/core/java/android/util/LogPrinter.java
+@@ -27 +26,0 @@
+-    private final int mBuffer;
+@@ -44 +42,0 @@
+-        mBuffer = Log.LOG_ID_MAIN;
+@@ -52,3 +50 @@
+-        mPriority = priority;
+-        mTag = tag;
+-        mBuffer = buffer;
++        this(priority, tag);
+@@ -58 +54,2 @@
+-        Log.println_native(mBuffer, mPriority, mTag, x);
++        // The embedded runtime collects Android log messages in a single sink.
++        Log.println(mPriority, mTag, x);

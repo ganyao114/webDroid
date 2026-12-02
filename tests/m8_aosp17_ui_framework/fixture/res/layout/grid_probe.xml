@@ -1,0 +1,11 @@
+<GridLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:columnCount="2"
+    android:rowCount="1">
+    <View
+        android:layout_width="24px"
+        android:layout_height="18px"
+        android:layout_row="0"
+        android:layout_column="0" />
+</GridLayout>

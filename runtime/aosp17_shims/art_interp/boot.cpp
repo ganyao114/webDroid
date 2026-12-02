@@ -2976,7 +2976,9 @@ void InstallStrings(Runtime& vm) {
                              a.size() == 1 ? vm.ArrayLength(chars) : a[2].i()));
       return Value{};
     });
-    cl.AddMethod(str, "valueOf", std::string(parameters) + "Ljava/lang/String;", art::kAccStatic, from_chars);
+    const auto string_factory = std::string(parameters) + "Ljava/lang/String;";
+    cl.AddMethod(str, "valueOf", string_factory, art::kAccStatic, from_chars);
+    cl.AddMethod(str, "copyValueOf", string_factory, art::kAccStatic, from_chars);
   }
   const Builtin from_bytes = [](Runtime& vm, Object* self, Values args) {
     const auto& bytes = vm.NonNull(args[0].ref());

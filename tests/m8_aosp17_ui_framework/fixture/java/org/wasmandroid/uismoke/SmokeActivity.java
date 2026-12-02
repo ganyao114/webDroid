@@ -79,6 +79,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
+import android.view.LayoutInflater;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -89,6 +90,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RemoteViews;
@@ -283,6 +285,44 @@ public final class SmokeActivity extends Activity {
     @Override protected void onRestart() { record(7); }
     private static void record(int event) { lifecycle = (int) ((lifecycle * 10L + event) % 1_000_000_000L); }
 
+    public static boolean verifyFrameworkGrid() throws ClassNotFoundException {
+        View container = new LinearLayout(active);
+        verify(!(container instanceof GridLayout), "instance-of resolves an uncreated framework widget");
+        GridLayout grid = (GridLayout) LayoutInflater.from(active).inflate(R.layout.grid_probe, null);
+        verify(Class.forName("android.widget.GridLayout") == grid.getClass(), "reflection resolves the inflated widget");
+        verify(grid.getRowCount() == 1 && grid.getColumnCount() == 2, "GridLayout styled row and column count");
+        View extra = new View(active);
+        GridLayout.LayoutParams params = new GridLayout.LayoutParams(GridLayout.spec(0), GridLayout.spec(1));
+        params.width = 21;
+        params.height = 18;
+        grid.addView(extra, params);
+        grid.measure(View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(60, View.MeasureSpec.EXACTLY));
+        grid.layout(0, 0, 100, 60);
+        View first = grid.getChildAt(0);
+        verify(first.getLeft() == 0 && first.getWidth() == 24, "compiled grid child and its layout attributes");
+        verify(extra.getLeft() >= first.getRight() && extra.getTop() == first.getTop()
+                && extra.getWidth() == 21, "programmatic grid child occupies the second column");
+        String missing = "org.wasmandroid.uismoke.OptionalWidget";
+        try {
+            Class.forName(missing);
+        } catch (ClassNotFoundException expected) {
+            return missing.equals(expected.getMessage());
+        }
+        return false;
+    }
+
+    public static boolean verifyFrameworkWidgets() throws ClassNotFoundException {
+        LayoutInflater inflater = LayoutInflater.from(active);
+        for (String name : new String[] {
+                "AbsoluteLayout", "ExpandableListView", "ImageSwitcher", "Spinner",
+                "TableLayout", "TableRow", "ToggleButton"}) {
+            View view = inflater.createView(name, "android.widget.", null);
+            verify(view.getClass().getName().equals("android.widget." + name), "inflate " + name);
+        }
+        return true;
+    }
+
     private boolean inspectResources() {
         Resources res = getResources();
         int density = res.getDisplayMetrics().densityDpi;
@@ -379,6 +419,12 @@ public final class SmokeActivity extends Activity {
     }
 
     private void inspectTextLayout() {
+        char[] characters = "x汉😀".toCharArray();
+        String whole = String.copyValueOf(characters);
+        String suffix = String.copyValueOf(characters, 1, 3);
+        characters[1] = '?';
+        verify("x汉😀".equals(whole) && "汉😀".equals(suffix),
+                "String.copyValueOf copies whole arrays and UTF-16 slices");
         BreakIterator breaks = BreakIterator.getCharacterInstance();
         breaks.setText(new StringCharacterIterator("xA\u0301\ud83d\ude00\0", 1, 6, 1));
         verify(breaks.first() == 1 && breaks.next() == 3 && breaks.next() == 5
@@ -388,6 +434,13 @@ public final class SmokeActivity extends Activity {
                 && breaks.getText().getIndex() == 3, "Character boundary queries update the iterator position");
         breaks.setText("汉字");
         verify(breaks.next(2) == 2 && breaks.next() == BreakIterator.DONE, "Character boundaries for a string");
+        BreakIterator lines = BreakIterator.getLineInstance(java.util.Locale.CHINA);
+        lines.setText(new StringCharacterIterator("x汉字 😀\r\nabz", 1, 10, 1));
+        verify(lines.first() == 1 && lines.next() == 2 && lines.next() == 4
+                && lines.next() == 8 && lines.next() == 10 && lines.next() == BreakIterator.DONE,
+                "Line boundaries preserve CJK, surrogate pairs, CRLF and nonzero UTF-16 range offsets");
+        lines.setText("");
+        verify(lines.first() == 0 && lines.next() == BreakIterator.DONE, "An empty line has one boundary");
         TextView label = new TextView(this);
         label.setSingleLine();
         label.setHorizontallyScrolling(false);

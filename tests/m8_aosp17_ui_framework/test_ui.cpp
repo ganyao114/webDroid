@@ -765,6 +765,12 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyManifestServiceProcess") == 1, "Only services assigned to the current process start locally");
     Require(ReadBool(vm, "resourcesVerified"),
             "Compiled resources, styles, included layout, and merge inflated");
+    Require(vm.DexLocation("Landroid/widget/GridLayout;").starts_with(upstream) &&
+            vm.DexLocation("Landroid/widget/GridLayout$LayoutParams;").starts_with(upstream),
+            "The framework archive includes GridLayout and its layout parameters");
+    Require(ReadBool(vm, "verifyFrameworkGrid"),
+            "Framework widgets resolve for DEX, inflation, and reflection, and absent optional classes can be caught");
+    Require(ReadBool(vm, "verifyFrameworkWidgets"), "Inflate the platform widgets identified in compiled APK layouts");
     Require(ReadBool(vm, "packagesVerified") && user_forwarded && queried == 2 && applications >= 1,
             "PackageManager and LauncherApps query the host and load icon resources");
     vm.CallStatic("Lorg/wasmandroid/uismoke/NativeGraphicsProbe;", "verify", "()V");
@@ -1008,13 +1014,23 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
+    const bool audit = argc == 4 && std::string_view(argv[1]) == "--missing-classes";
+    if (argc != 5 && !audit) {
         std::cerr
-            << "Usage: test_aosp17_ui_framework FRAMEWORK.jar CORE.dex APP.apk PLATFORM_RESOURCES.apk\n";
+            << "Usage: test_aosp17_ui_framework FRAMEWORK.jar CORE.dex APP.apk PLATFORM_RESOURCES.apk\n"
+            << "       test_aosp17_ui_framework --missing-classes FRAMEWORK.jar CORE.dex < descriptors\n";
         return 2;
     }
     Vm vm({.gc_interval = 137, .capture_exception_stack = true});
     try {
+        if (audit) {
+            vm.LoadDexFile(argv[2]);
+            vm.LoadFallbackDexFile(argv[3]);
+            for (std::string descriptor; std::getline(std::cin, descriptor);) {
+                if (!vm.HasClass(descriptor)) std::cout << descriptor << '\n';
+            }
+            return std::cin.eof() ? 0 : 1;
+        }
 #ifdef __EMSCRIPTEN__
         VerifyManagedInitialization(argv[1], argv[2], argv[3]);
         VerifyDexWasmTier(argv[1], argv[2], argv[3]);
