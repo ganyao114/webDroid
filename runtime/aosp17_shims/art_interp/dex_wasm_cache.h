@@ -4,7 +4,7 @@
 
 namespace wa::interp {
 
-inline constexpr uint32_t kDexWasmCacheVersion = 4;
+inline constexpr uint32_t kDexWasmCacheVersion = 5;
 
 struct DexWasmCacheRecord {
   uint8_t kind;

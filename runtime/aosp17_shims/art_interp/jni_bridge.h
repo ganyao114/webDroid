@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <thread>
+#include <unordered_set>
 
 #include "runtime_internal.h"
 
@@ -21,7 +22,8 @@ class JniBridge {
   Value InvokePlatform(Method& method, Object* receiver, std::span<const Value> args);
   void VisitRoots(const std::function<void(Object*)>& mark) const;
   void RetainNativePeer(jobject peer, std::shared_ptr<void> allocation);
-  void SweepNativePeers();
+  void ReleaseNativePeers(Object* object);
+  void SweepWeakGlobals(bool major, size_t survivor_end);
   uint64_t Calls(std::string_view owner) const;
 
   JNIEnv* Env() { return &env_; }
@@ -68,6 +70,7 @@ class JniBridge {
   std::deque<LocalRefs> frames_;
   size_t frame_depth_ = 0;
   std::unordered_map<JniReference*, std::unique_ptr<JniReference>> globals_, weak_globals_;
+  std::unordered_set<JniReference*> young_weak_globals_;
   std::unordered_multimap<Object*, std::shared_ptr<void>> native_peers_;
   std::unordered_map<void*, NativeThunk> adapters_;
   size_t frame_floor_ = 1;

@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
-#include <emscripten/heap.h>
-#include <unistd.h>
 
 EM_JS(void, RecordGcPause, (double milliseconds, bool major, bool immediate), {
   globalThis.waGcTiming?.push({ milliseconds, major: !!major, immediate: !!immediate });
@@ -17,9 +17,60 @@ EM_JS(void, RecordGcPause, (double milliseconds, bool major, bool immediate), {
 namespace wa::interp {
 
 namespace {
-constexpr size_t kMaxMinorOldObjects = 512 * 1024;
-constexpr size_t kLargeHeapHeadroom = 4 * kMaxMinorOldObjects;
-constexpr size_t kLatencySensitiveHeadroom = 10 * kMaxMinorOldObjects;
+// Amortize root visitation while keeping the nursery bounded on large heaps.
+constexpr size_t kMaxMinorHeadroom = 16 * 1024;
+constexpr size_t kPlaybackMinorHeadroom = 12 * 1024;
+
+// A miss rules out the nursery without loading the target's object header.
+class NurseryBlocks {
+ public:
+  explicit NurseryBlocks(std::span<Object* const> nursery) {
+    for (auto* object : nursery) {
+      const auto bucket = BucketFor(object);
+      words_[bucket / 64] |= uint64_t{1} << (bucket % 64);
+    }
+  }
+
+  bool MayContain(const Object* object) const {
+    const auto bucket = BucketFor(object);
+    return words_[bucket / 64] & (uint64_t{1} << (bucket % 64));
+  }
+
+ private:
+  static constexpr size_t kBuckets = 1 << 15;
+  static size_t BucketFor(const Object* object) {
+    return (reinterpret_cast<uintptr_t>(object) >> 12) & (kBuckets - 1);
+  }
+  std::array<uint64_t, kBuckets / 64> words_{};
+};
+
+template<class Predicate>
+bool AnyStrongReference(const Object& object, Predicate matches) {
+  if (object.gc_shape == Object::GcShape::PrimitiveArray) return false;
+  if (object.gc_shape == Object::GcShape::ReferenceArray) {
+    return std::ranges::any_of(object.ReferenceArray(), matches);
+  }
+  if (object.gc_shape == Object::GcShape::ReferenceFields) {
+    for (const auto slot : object.type->reference_slots) {
+      if (matches(object.fields[slot].ref())) return true;
+    }
+  }
+  return std::ranges::any_of(object.native_values, matches, &Value::ref) ||
+         matches(object.payload.ref()) || matches(object.weak_queue) ||
+         (object.table && std::ranges::any_of(object.table->order, matches));
+}
+
+template<class Predicate>
+bool AnyReference(const Object& object, Predicate matches) {
+  return matches(object.weak_referent) || AnyStrongReference(object, matches);
+}
+
+double PausePercentile(std::vector<double>& samples) {
+  if (samples.empty()) return 0;
+  const auto percentile = samples.end() - 1 - samples.size() / 20;
+  std::nth_element(samples.begin(), percentile, samples.end());
+  return *percentile;
+}
 }  // namespace
 
 void Object::AllocateArrayElements(uint32_t length) {
@@ -33,7 +84,7 @@ void Object::AllocateArrayElements(uint32_t length) {
     jit_elements_data = array_storage.get();
   }
   jit_elements_len = length;
-  if (!primitive) std::ranges::fill(ReferenceArray(), nullptr);
+  if (!primitive) std::ranges::fill(MutableReferenceArray(), nullptr);
 }
 
 std::vector<Value> Object::CopyReferenceValues() const {
@@ -69,8 +120,20 @@ void Object::SetArrayElement(size_t i, Value value) {
     case 'F': FloatArrayData()[i] = value.f(); break;
     case 'J': LongArrayData()[i] = value.j(); break;
     case 'D': DoubleArrayData()[i] = value.d(); break;
-    default: ReferenceArray()[i] = value.ref(); break;
+    default: SetReferenceElement(i, value.ref()); break;
   }
+}
+
+void Object::FillReferenceElements(size_t first, size_t count, Object* value) {
+  if (count) RememberReference(value);
+  std::ranges::fill(MutableReferenceArray().subspan(first, count), value);
+}
+
+void Object::CopyReferenceElements(size_t first, std::span<Object* const> source) {
+  if (source.empty()) return;
+  heap->WriteBarrier(this, nullptr);
+  const auto destination = MutableReferenceArray().subspan(first, source.size());
+  std::memmove(destination.data(), source.data(), source.size_bytes());
 }
 
 int32_t Object::StringHashCode() noexcept {
@@ -93,48 +156,23 @@ RootScope::~RootScope() {
 }
 
 bool GcHeap::ShouldCollect(size_t interval) const {
-  return interval != 0 && allocated_.size() - survivor_end_ >= std::max(interval, collection_headroom_);
+  const size_t headroom = std::min(old_end_ / 4, latency_sensitive_ ? kPlaybackMinorHeadroom : kMaxMinorHeadroom);
+  return interval != 0 && allocated_.size() - survivor_end_ >= std::max(interval, headroom);
 }
 
 void GcHeap::SetLatencySensitive(bool active) {
-  if (latency_sensitive_ == active) return;
   latency_sensitive_ = active;
-  UpdateCollectionHeadroom();
-}
-
-void GcHeap::UpdateCollectionHeadroom() {
-  if (old_end_ < kMaxMinorOldObjects) {
-    // Amortize the bounded old scan as the live heap grows.
-    collection_headroom_ = old_end_ / 4;
-    return;
-  }
-  // Reserve more room for allocation bursts while delivering media deadlines.
-  // Allocation failure can still trigger a full collection on either budget.
-  const size_t minimum = latency_sensitive_ ? kLatencySensitiveHeadroom : kLargeHeapHeadroom;
-  collection_headroom_ = std::max(minimum, old_end_ / 2);
 }
 
 void GcHeap::CollectIfNeeded(Runtime& runtime) {
   const auto interval = runtime.options.gc_interval;
   if (runtime.gc_paused || !ShouldCollect(interval)) return;
-#ifdef __EMSCRIPTEN__
-  if (latency_sensitive_ && old_end_ >= kMaxMinorOldObjects) {
-    // Size each extension against the fixed Wasm heap. Leave room for media
-    // buffers, native allocations and an emergency trace.
-    constexpr size_t kPlaybackMemoryReserve = 384 * 1024 * 1024;
-    const auto heap_size = emscripten_get_heap_size();
-    const auto heap_end = reinterpret_cast<uintptr_t>(sbrk(0));
-    if (heap_end < heap_size && heap_size - heap_end > kPlaybackMemoryReserve) {
-      collection_headroom_ = allocated_.size() - survivor_end_ + kMaxMinorOldObjects;
-      return;
-    }
-  }
-#endif
-  // Transient nursery churn does not consume full-heap growth headroom.
+  // Promotions consume the major collection budget. Latency-sensitive work
+  // still collects the nursery and can recover from allocation failure.
   constexpr size_t kMinMajorGrowthIntervals = 16;
   const auto promoted = old_end_ - last_major_live_;
-  const bool major = old_end_ >= kMaxMinorOldObjects ||
-                     (promoted / kMinMajorGrowthIntervals >= interval && promoted >= last_major_live_);
+  const bool major = !latency_sensitive_ && promoted / kMinMajorGrowthIntervals >= interval &&
+                     promoted >= last_major_live_;
   Collect(runtime, major, /*reclaim_immediately=*/false);
 }
 
@@ -176,6 +214,7 @@ Object* GcHeap::AllocateFromFreeList(Class& cls) {
   allocated_.push_back(object);
   free_ = object->next_free;
   object->heap_index = allocated_.size() - 1;
+  object->heap = this;
   object->type = &cls;
   if (cls.IsArray()) {
     object->gc_shape = cls.IsPrimitiveArray() ? Object::GcShape::PrimitiveArray : Object::GcShape::ReferenceArray;
@@ -186,6 +225,18 @@ Object* GcHeap::AllocateFromFreeList(Class& cls) {
 }
 
 void GcHeap::Retire(Runtime& runtime, Object* object) {
+  if (object->has_native_resources) {
+    runtime.jni->ReleaseNativePeers(object);
+    if (runtime.direct_arrays) runtime.direct_arrays->erase(object);
+    {
+      std::lock_guard lock(runtime.file_handles_mutex);
+      runtime.file_handles.erase(object);
+      runtime.stream_sockets.erase(object);
+    }
+    runtime.zlib_streams.erase(object);
+    runtime.tls_clients.erase(object);
+    runtime.regex_programs.erase(object);
+  }
   for (auto* key = object->interned_key; key;) {
     const auto entry = runtime.interned.find(*key);
     assert(entry != runtime.interned.end() && entry->second.object == object);
@@ -237,6 +288,46 @@ bool GcHeap::IsLiveForCollection(const Object* object) const {
   return object->type && (object->heap_index < trace_begin_ || IsMarked(object->heap_index));
 }
 
+void GcHeap::VerifyRememberedSet() const {
+  std::unordered_set<const Object*> entries;
+  entries.reserve(remembered_.size());
+  for (const auto* object : remembered_) {
+    if (object->heap_index >= old_end_ || allocated_[object->heap_index] != object ||
+        !object->dirty_old || !entries.insert(object).second) {
+      throw std::logic_error("Invalid GC remembered-set entry");
+    }
+  }
+  const auto is_young = [&](const Object* target) { return target && target->heap_index >= old_end_; };
+  for (const auto* object : std::span(allocated_).first(old_end_)) {
+    if ((object->dirty_old || AnyReference(*object, is_young)) && !entries.contains(object)) {
+      throw std::logic_error("Missing GC write barrier for " + object->type->descriptor);
+    }
+  }
+}
+
+void GcHeap::UpdateRememberedSet(size_t previous_old_end) {
+  const auto young = std::span(allocated_).subspan(old_end_);
+  if (young.empty()) {
+    for (auto* object : remembered_) object->dirty_old = 0;
+    remembered_.clear();
+    return;
+  }
+  const bool check_blocks = old_end_ > young.size();
+  const NurseryBlocks blocks(check_blocks ? young : std::span<Object*>{});
+  const auto is_young = [&](const Object* target) {
+    return target && (!check_blocks || blocks.MayContain(target)) && target->heap_index >= old_end_;
+  };
+  std::erase_if(remembered_, [&](Object* object) {
+    if (AnyReference(*object, is_young)) return false;
+    object->dirty_old = 0;
+    return true;
+  });
+  // Any newly promoted holder may still point into the surviving nursery.
+  for (auto* object : std::span(allocated_).subspan(previous_old_end, old_end_ - previous_old_end)) {
+    if (AnyReference(*object, is_young)) WriteBarrier(object, nullptr);
+  }
+}
+
 void GcHeap::SweepMinor(Runtime& runtime) {
   size_t write = old_end_;
   size_t promoted_end = old_end_;
@@ -286,38 +377,33 @@ GcStats GcHeap::Collect(Runtime& runtime) {
 }
 
 void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
+  if (verify_remembered_set_) {
+    VerifyRememberedSet();
+    runtime.linker.VerifyYoungRoots();
+  }
   const auto started = std::chrono::steady_clock::now();
   const auto live_before = allocated_.size();
   const size_t trace_begin = major ? 0 : old_end_;
   trace_begin_ = trace_begin;
   const auto traced = live_before - trace_begin;
+  // Reserve before promotions so barriers in generated code and native
+  // unwinding can always append without allocating.
+  const auto capacity_needed = major ? live_before : survivor_end_;
+  if (remembered_.capacity() < capacity_needed) {
+    remembered_.reserve(std::max(capacity_needed, remembered_.capacity() * 2));
+  }
   marks_.assign(traced / 64 + (traced % 64 != 0), 0);
   worklist_.clear();
   weak_references_.clear();
 
-  // Reject most old targets without loading their headers. Address blocks can
-  // collide, so a hit still checks the object's exact heap index.
-  constexpr size_t kAddressBuckets = 1 << 15;
-  std::array<uint64_t, kAddressBuckets / 64> nursery_blocks{};
-  const auto bucket_for = [](const Object* object) {
-    return (reinterpret_cast<uintptr_t>(object) >> 12) & (kAddressBuckets - 1);
-  };
   const bool check_blocks = trace_begin > traced;
-  if (check_blocks) {
-    for (auto* object : std::span(allocated_).subspan(trace_begin)) {
-      const auto bucket = bucket_for(object);
-      nursery_blocks[bucket / 64] |= uint64_t{1} << (bucket % 64);
-    }
-  }
+  const NurseryBlocks nursery_blocks(check_blocks ? std::span(allocated_).subspan(trace_begin) : std::span<Object*>{});
 
   const auto mark = [&](Object* object) {
     if (!object) return;
-    if (check_blocks) {
-      const auto bucket = bucket_for(object);
-      if (!(nursery_blocks[bucket / 64] & (uint64_t{1} << (bucket % 64)))) {
-        assert(object->type && object->heap_index < trace_begin);
-        return;
-      }
+    if (check_blocks && !nursery_blocks.MayContain(object)) {
+      assert(object->type && object->heap_index < trace_begin);
+      return;
     }
     if (!object->type) [[unlikely]] throw std::logic_error("Dangling managed reference during GC");
     const auto index = object->heap_index;
@@ -339,30 +425,20 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     worklist_.push_back(object);
   };
   const auto scan = [&](const Object& object) {
-    if (object.gc_shape == Object::GcShape::PrimitiveArray) return;
-    if (object.gc_shape == Object::GcShape::ReferenceArray) {
-      for (auto* element : object.ReferenceArray()) mark(element);
-      return;
-    }
-    if (object.gc_shape == Object::GcShape::ReferenceFields) {
-      for (const auto slot : object.type->reference_slots) mark(object.fields[slot].ref());
-    }
-    for (Value value : object.native_values) mark(value.ref());
-    mark(object.payload.ref());
-    mark(object.weak_queue);
-    if (object.table) {
-      for (auto* entry : object.table->order) mark(entry);
-    }
+    AnyStrongReference(object, [&](Object* target) {
+      mark(target);
+      return false;
+    });
   };
 
-  // Builtins and generated Wasm can keep raw slot aliases across safepoints.
-  // Only small heaps use this conservative scan to preserve those writes.
-  assert(!trace_begin || trace_begin < kMaxMinorOldObjects);
-  for (size_t index = 0; index < trace_begin; ++index) {
-    auto* object = allocated_[index];
-    if (object->weak_referent && object->weak_referent->heap_index >= trace_begin)
-      weak_references_.push_back(object);
-    scan(*object);
+  if (!major) {
+    last_minor_old_objects_traced_ = 0;
+    for (auto* object : remembered_) {
+      ++last_minor_old_objects_traced_;
+      if (object->weak_referent && object->weak_referent->heap_index >= trace_begin)
+        weak_references_.push_back(object);
+      scan(*object);
+    }
   }
 
   for (const RootScope* scope = runtime.roots; scope; scope = scope->previous) {
@@ -418,7 +494,7 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   }
   const auto literal_begin = major ? 0 : old_literal_end_;
   for (auto* string : std::span(runtime.dex_literals).subspan(literal_begin)) mark(string);
-  runtime.linker.VisitRoots(mark);
+  runtime.linker.VisitRoots(mark, major);
   runtime.jni->VisitRoots(mark);
   mark(runtime.exception);
   mark(runtime.uncaught_exception);
@@ -435,24 +511,20 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     }
   }
   weak_references_.clear();
-  runtime.jni->SweepNativePeers();
-  const auto dead_key = [&](const auto& entry) { return !IsLiveForCollection(entry.first); };
-  if (runtime.direct_arrays) std::erase_if(*runtime.direct_arrays, dead_key);
-  {
-    std::lock_guard lock(runtime.file_handles_mutex);
-    std::erase_if(runtime.file_handles, dead_key);
-    std::erase_if(runtime.stream_sockets, dead_key);
-  }
-  std::erase_if(runtime.zlib_streams, dead_key);
-  std::erase_if(runtime.tls_clients, dead_key);
-  std::erase_if(runtime.regex_programs, dead_key);
+  runtime.jni->SweepWeakGlobals(major, survivor_end_);
 
-  if (major) SweepMajor(runtime);
-  else SweepMinor(runtime);
+  if (major) {
+    for (auto* object : remembered_) object->dirty_old = 0;
+    remembered_.clear();
+    SweepMajor(runtime);
+  } else {
+    SweepMinor(runtime);
+    UpdateRememberedSet(trace_begin);
+  }
+  runtime.linker.PruneYoungRoots();
   if (reclaim_immediately) ReclaimPending();
   survivor_end_ = allocated_.size();
   survivor_literal_end_ = runtime.dex_literals.size();
-  UpdateCollectionHeadroom();
   stats_.reclaimed += live_before - allocated_.size();
   ++stats_.collections;
   if (major) ++stats_.major_count;
@@ -462,6 +534,7 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   stats_.pause_max_ms = std::max(stats_.pause_max_ms, pause);
   try {
     pause_ms_.push_back(pause);
+    if (!major) minor_pause_ms_.push_back(pause);
   } catch (const std::bad_alloc&) {
     // Under memory pressure the collector can still reclaim managed storage.
   }
@@ -471,16 +544,15 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
 }
 
 GcStats GcHeap::Stats() const {
-  const auto samples = pause_ms_.size();
-  if (summarized_pauses_ != samples) {
-    const auto percentile = pause_ms_.begin() + samples - 1 - samples / 20;
-    std::nth_element(pause_ms_.begin(), percentile, pause_ms_.end());
-    pause_p95_ms_ = *percentile;
-    summarized_pauses_ = samples;
+  if (summarized_pauses_ != pause_ms_.size()) {
+    pause_p95_ms_ = PausePercentile(pause_ms_);
+    minor_pause_p95_ms_ = PausePercentile(minor_pause_ms_);
+    summarized_pauses_ = pause_ms_.size();
   }
   auto stats = stats_;
   stats.live = allocated_.size();
   stats.pause_p95_ms = pause_p95_ms_;
+  stats.minor_pause_p95_ms = minor_pause_p95_ms_;
   return stats;
 }
 
@@ -490,7 +562,7 @@ bool Runtime::EnqueueReference(Object& reference) {
 
   auto& queue_class = linker.Resolve("Ljava/lang/ref/ReferenceQueue;");
   const auto& lock = linker.FindField(queue_class, "lock", "Ljava/lang/Object;", false);
-  queue->native_values.push_back(Value::Ref(&reference));
+  queue->AppendNativeValue(Value::Ref(&reference));
   reference.weak_queue = nullptr;
   reference.weak_enqueued = true;
   if (auto* monitor = queue->fields[lock.slot].ref()) NotifyWaiters(*monitor, true);

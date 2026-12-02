@@ -183,6 +183,10 @@ EMSCRIPTEN_KEEPALIVE int32_t wa_art_jit_string_equals(const Object* left, const 
   return left->text == right->text;
 }
 
+EMSCRIPTEN_KEEPALIVE void wa_art_jit_write_barrier(Object* holder, Object* value) noexcept {
+  if (value) holder->heap->WriteBarrier(holder, value);
+}
+
 }  // extern "C"
 
 float FloatRemainder(float lhs, float rhs) { return std::fmod(lhs, rhs); }
@@ -201,7 +205,7 @@ EM_JS(uint32_t, CreateDexWasmTable, (Runtime* runtime, const uintptr_t* helpers,
     const env = {memory: wasmMemory, table};
     const names = ['rt_op', 'rt_invoke_site', 'rt_divide_by_zero', 'rt_checkpoint', 'rt_catch',
                    'rt_resume_fast', 'rt_finish_managed', 'rt_rollover', 'fmodf', 'fmod',
-                   'rt_try_allocate', 'rt_string_hash', 'rt_string_equals'];
+                   'rt_try_allocate', 'rt_string_hash', 'rt_string_equals', 'rt_write_barrier'];
     for (let i = 0; i < names.length; ++i)
       env[names[i]] = getWasmTableEntry(HEAPU32[(helpers >>> 2) + i]);
     const dispatchModule = Module['javaJitDispatcher'] || (Module['javaJitDispatcher'] =
@@ -322,19 +326,21 @@ enum WasmOp : uint8_t {
 constexpr uint8_t kI32 = 0x7f, kI64 = 0x7e, kF32 = 0x7d, kF64 = 0x7c, kVoid = 0x40;
 enum class Function : uint8_t {
   Operation, Invoke, DivideByZero, Checkpoint, Catch, ResumeFast, FinishManaged, Rollover,
-  Fmodf, Fmod, TryAllocate, StringHash, StringEquals, ManagedDispatch
+  Fmodf, Fmod, TryAllocate, StringHash, StringEquals, WriteBarrier, ManagedDispatch
 };
 enum FunctionType : uint8_t {
-  EntryType, HelperType, ResumeFastType, RolloverType, F32BinaryType, F64BinaryType, ManagedDispatchType, UnaryI32Type
+  EntryType, HelperType, ResumeFastType, UnaryVoidType, F32BinaryType, F64BinaryType, ManagedDispatchType,
+  UnaryI32Type, BinaryVoidType
 };
 
 constexpr std::array kImportNames{
     "rt_op", "rt_invoke_site", "rt_divide_by_zero", "rt_checkpoint", "rt_catch", "rt_resume_fast",
     "rt_finish_managed", "rt_rollover", "fmodf", "fmod", "rt_try_allocate", "rt_string_hash",
-    "rt_string_equals", "rt_managed"};
+    "rt_string_equals", "rt_write_barrier", "rt_managed"};
 constexpr std::array kImportTypes{
     HelperType, HelperType, HelperType, HelperType, HelperType, ResumeFastType,
-    HelperType, RolloverType, F32BinaryType, F64BinaryType, HelperType, UnaryI32Type, HelperType, ManagedDispatchType};
+    HelperType, UnaryVoidType, F32BinaryType, F64BinaryType, HelperType, UnaryI32Type, HelperType,
+    BinaryVoidType, ManagedDispatchType};
 
 struct Bytes {
   std::vector<uint8_t> data;
@@ -788,6 +794,7 @@ class Compiler : private WasmWriter {
   uint32_t DispatchDepth() const { return nested_ - dispatch_label_; }
 
   void EmitField(uint32_t pc, const FieldAccess& field, const I& insn);
+  void EmitWriteBarrier(uint32_t holder, Operand value);
   void EmitArrayLength(uint32_t pc, const I& insn);
   void EmitArray(uint32_t pc, const I& insn);
   void EmitFillArray(uint32_t pc, const I& insn);
@@ -1983,7 +1990,8 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
   const Operand value{field.reg, field.type};
   const auto result = field.is_put ? std::nullopt : std::optional(value);
   if (!field.resolved || (field.is_static ? field.resolved->owner->init_state != InitState::Initialized
-                                        : field.resolved->owner->IsInterface())) {
+                                        : field.resolved->owner->IsInterface()) ||
+      (field.is_static && field.is_put && IsReference(field.type) && field.resolved->owner->dex)) {
     EmitOperation(pc, result);
     return;
   }
@@ -2002,6 +2010,7 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
     ObjectClass(kTemp0);
     Set(kTemp1);
     GuardClassLayout(kTemp1, *field.resolved->owner, Binding::FieldOwner, pc, field.resolved);
+    if (field.is_put && IsReference(field.type)) EmitWriteBarrier(kTemp0, value);
     Get(kTemp0);
     Load(offsetof(Object, jit_fields_data));
     Set(kTemp0);
@@ -2018,6 +2027,23 @@ void Compiler::EmitField(uint32_t pc, const FieldAccess& field, const I& insn) {
     EmitOperation(pc, result);
     Close();
   }
+}
+
+void Compiler::EmitWriteBarrier(uint32_t holder, Operand value) {
+  Get(holder);
+  Load(offsetof(Object, heap_index));
+  RuntimePointer(runtime_.heap.OldEndAddress());
+  Load(0);
+  Op(I32LtU);
+  Get(holder);
+  LoadByte(offsetof(Object, dirty_old));
+  Op(I32Eqz);
+  Op(I32And);
+  Begin(If);
+  Get(holder);
+  Read(value.reg, value.type);
+  CallHelper(Function::WriteBarrier);
+  Close();
 }
 
 void Compiler::EmitArrayLength(uint32_t pc, const I& insn) {
@@ -2091,6 +2117,7 @@ void Compiler::EmitArray(uint32_t pc, const I& insn) {
     BranchTo(BrIf, 1);  // Subtypes and covariant arrays are checked in the runtime.
     Close();
   }
+  if (put && reference) EmitWriteBarrier(kTemp0, value);
   Get(kTemp0);
   Load(offsetof(Object, jit_elements_data));
   if (!reference) {
@@ -2914,6 +2941,7 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
         if (!field || !field->resolved) return false;
         if (field->is_static) {
           if (field->resolved->owner->init_state != InitState::Initialized) return false;
+          if (field->is_put && IsReference(field->type) && field->resolved->owner->dex) return false;
         } else if (is_static || receiver_written || insn.VRegB_22c() != first_arg ||
                    !runtime_.linker.IsAssignable(*field->resolved->owner, *receiver.receiver)) {
           return false;
@@ -2991,6 +3019,10 @@ bool Compiler::EmitInlinedInvoke(uint32_t pc, const InvokeSite& site) {
       } else {
         Require(Binding::InlineInstanceField, pc, at, field.resolved);
         Read(first_arg, 'L');
+        if (field.is_put && IsReference(field.type)) {
+          Tee(kTemp0);
+          EmitWriteBarrier(kTemp0, {field.reg, field.type});
+        }
         Load(offsetof(Object, jit_fields_data));
         offset = field.resolved->slot * sizeof(Value);
       }
@@ -3315,7 +3347,7 @@ struct PendingFunction {
 Bytes ModulePrefix(bool shared_memory) {
   Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
   Bytes types;
-  types.U32(8);
+  types.U32(9);
   Signature(types, {kI32, kI32, kI32}, kI32);
   Signature(types, {kI32, kI32}, kI32);
   Signature(types, {kI32, kI32, kI32, kI32}, kI32);
@@ -3324,6 +3356,7 @@ Bytes ModulePrefix(bool shared_memory) {
   Signature(types, {kF64, kF64}, kF64);
   Signature(types, {kI32, kI32, kI32, kI32, kI32}, kI32);
   Signature(types, {kI32}, kI32);
+  types.data.insert(types.data.end(), {0x60, 2, kI32, kI32, 0});
   module.Section(1, types);
 
   Bytes imports;
@@ -3600,7 +3633,8 @@ void Runtime::FlushDexWasm() {
           reinterpret_cast<uintptr_t>(&wa_art_jit_finish_managed), reinterpret_cast<uintptr_t>(&wa_art_jit_rollover),
           reinterpret_cast<uintptr_t>(&FloatRemainder), reinterpret_cast<uintptr_t>(&DoubleRemainder),
           reinterpret_cast<uintptr_t>(&wa_art_jit_try_allocate), reinterpret_cast<uintptr_t>(&wa_art_jit_string_hash),
-          reinterpret_cast<uintptr_t>(&wa_art_jit_string_equals)};
+          reinterpret_cast<uintptr_t>(&wa_art_jit_string_equals),
+          reinterpret_cast<uintptr_t>(&wa_art_jit_write_barrier)};
       const auto bridge = MakeDispatchModule(*this, SharedDexMemory());
       jit_dispatch_slot = CreateDexWasmTable(this, helpers.data(), bridge.data.data(), bridge.data.size());
     }

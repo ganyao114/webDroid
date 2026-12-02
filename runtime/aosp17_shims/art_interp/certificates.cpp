@@ -138,7 +138,7 @@ Value SupportedCipherSuites(Runtime& vm, Object*, Values) {
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), ciphers.size()));
   for (size_t i = 0; i < ciphers.size(); ++i) {
-    result->ReferenceArray()[i] = vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(ciphers[i])));
+    result->SetReferenceElement(i, vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(ciphers[i]))));
   }
   return Value::Ref(result);
 }
@@ -196,6 +196,7 @@ Value BeginTls(Runtime& vm, Object* self, Values args) {
   if (!incoming || !outgoing) vm.Fail(kSslHandshake, "Could not allocate TLS buffers");
   SSL_set_bio(ssl.get(), incoming.release(), outgoing.release());
   vm.tls_clients.insert_or_assign(self, std::make_shared<TlsClient>(TlsClient{std::move(ssl)}));
+  self->has_native_resources = true;
   return {};
 }
 
@@ -253,7 +254,8 @@ Value PeerCertificates(Runtime& vm, Object* self, Values) {
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[[B"), sk_CRYPTO_BUFFER_num(chain)));
   for (size_t i = 0; i < result->ArrayLength(); ++i) {
     const auto* certificate = sk_CRYPTO_BUFFER_value(chain, i);
-    result->ReferenceArray()[i] = MakeBytes(vm, {CRYPTO_BUFFER_data(certificate), CRYPTO_BUFFER_len(certificate)}).ref();
+    const auto bytes = MakeBytes(vm, {CRYPTO_BUFFER_data(certificate), CRYPTO_BUFFER_len(certificate)});
+    result->SetReferenceElement(i, bytes.ref());
   }
   return Value::Ref(result);
 }
@@ -262,13 +264,13 @@ Value TlsDetails(Runtime& vm, Object* self, Values) {
   auto* ssl = Tls(vm, self);
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), 3));
-  result->ReferenceArray()[0] = vm.NewString(DecodeUtf8(SSL_get_version(ssl)));
-  result->ReferenceArray()[1] = vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(SSL_get_current_cipher(ssl))));
+  result->SetReferenceElement(0, vm.NewString(DecodeUtf8(SSL_get_version(ssl))));
+  result->SetReferenceElement(1, vm.NewString(DecodeUtf8(SSL_CIPHER_standard_name(SSL_get_current_cipher(ssl)))));
   const uint8_t* selected = nullptr;
   unsigned size = 0;
   SSL_get0_alpn_selected(ssl, &selected, &size);
-  result->ReferenceArray()[2] = vm.NewString(size
-      ? DecodeUtf8(std::string_view(reinterpret_cast<const char*>(selected), size)) : std::u16string{});
+  result->SetReferenceElement(2, vm.NewString(size
+      ? DecodeUtf8(std::string_view(reinterpret_cast<const char*>(selected), size)) : std::u16string{}));
   return Value::Ref(result);
 }
 

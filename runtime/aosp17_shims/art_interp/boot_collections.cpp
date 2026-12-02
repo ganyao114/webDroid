@@ -207,7 +207,7 @@ Value MakeArray(Runtime& vm, Values values, Object* supplied = nullptr) {
       ? supplied : vm.NewArray(type, values.size());
   roots.Hold(array);
   for (size_t i = 0; i < values.size(); ++i) vm.StoreArrayElement(*array, i, values[i]);
-  if (array->ArrayLength() > values.size()) array->ReferenceArray()[values.size()] = nullptr;
+  if (array->ArrayLength() > values.size()) array->SetReferenceElement(values.size(), nullptr);
   return Value::Ref(array);
 }
 
@@ -243,7 +243,7 @@ Value ListSet(Runtime& vm, Object& list, size_t index, Value value) {
   CheckMutable(vm, list);
   const Value previous = ListItem(list, index);
   if (list.payload.ref()) vm.StoreArrayElement(*list.payload.ref(), index, value);
-  else list.native_values[index] = value;
+  else list.SetNativeValue(index, value);
   return previous;
 }
 
@@ -366,6 +366,7 @@ void InstallListCursor(ClassLinker& cl) {
     auto& owner = CheckCursor(vm, *self);
     CheckListResize(vm, owner);
     const size_t pos = self->native_values[Position].bits();
+    if (a[0].ref()) vm.heap.WriteBarrier(&owner, a[0].ref());
     owner.native_values.insert(owner.native_values.begin() + pos, a[0]);
     self->native_values[Position] = Value::Int(pos + 1);
     self->native_values[Last] = Value::Int(-1);
@@ -400,19 +401,22 @@ void InstallList(ClassLinker& cl, Class& iface) {
     return Value{};
   });
   add_array_list("<init>", "(Ljava/util/Collection;)V", [](Runtime& vm, Object* self, Values a) {
-    self->native_values = vm.NonNull(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;").ref())
+    auto values = vm.NonNull(CallVirtual(vm, a[0].ref(), "toArray", "()[Ljava/lang/Object;").ref())
         .CopyReferenceValues();
+    if (!values.empty()) vm.heap.WriteBarrier(self, nullptr);
+    self->native_values = std::move(values);
     return Value{};
   });
   add("add", "(Ljava/lang/Object;)Z", [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
-    self->native_values.push_back(a[0]);
+    self->AppendNativeValue(a[0]);
     ++self->modifications;
     return Value::Int(1);
   });
   add("add", "(ILjava/lang/Object;)V", [](Runtime& vm, Object* self, Values a) {
     CheckListResize(vm, *self);
     const size_t at = Index(vm, a[0].i(), self->native_values.size(), true);
+    if (a[1].ref()) vm.heap.WriteBarrier(self, a[1].ref());
     self->native_values.insert(self->native_values.begin() + at, a[1]);
     ++self->modifications;
     return Value{};
@@ -425,6 +429,7 @@ void InstallList(ClassLinker& cl, Class& iface) {
         vm.NonNull(CallVirtual(vm, a.back().ref(), "toArray", "()[Ljava/lang/Object;").ref()).ReferenceArray();
     if (version != self->modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
     if (additions.empty()) return Value::Int(0);
+    vm.heap.WriteBarrier(self, nullptr);
     self->native_values.insert_range(self->native_values.begin() + at, additions | std::views::transform(Value::Ref));
     ++self->modifications;
     return Value::Int(1);
@@ -504,7 +509,7 @@ void InstallList(ClassLinker& cl, Class& iface) {
       const auto size = array->ArrayLength();
       auto* result = supplied && supplied->ArrayLength() >= size ? supplied : vm.NewArray(type, size);
       vm.CopyArrayElements(*result, 0, *array, 0, size);
-      if (result->ArrayLength() > size) result->ReferenceArray()[size] = nullptr;
+      if (result->ArrayLength() > size) result->SetReferenceElement(size, nullptr);
       return Value::Ref(result);
     }
     return MakeArray(vm, self->native_values, supplied);
@@ -517,10 +522,12 @@ void InstallList(ClassLinker& cl, Class& iface) {
     auto values = ListSnapshot(*self);
     SortObjects(vm, values, a[0].ref());
     if (version != self->modifications) vm.Fail("Ljava/util/ConcurrentModificationException;");
-    if (auto* array = self->payload.ref())
-      std::ranges::transform(values, array->ReferenceArray().begin(), &Value::ref);
-    else
+    if (auto* array = self->payload.ref()) {
+      for (size_t i = 0; i < values.size(); ++i) array->SetReferenceElement(i, values[i].ref());
+    } else {
+      if (!values.empty()) vm.heap.WriteBarrier(self, nullptr);
       self->native_values = std::move(values);
+    }
     ++self->modifications;
     return Value{};
   });
@@ -592,6 +599,7 @@ void InsertEntry(Runtime& vm, Object& map, int32_t hash, Value key, Value value)
     table.buckets.rehash(table.initial_capacity);
     table.initial_capacity = 0;
   }
+  vm.heap.WriteBarrier(&map, node);
   const auto pos = table.order.insert(table.order.end(), node);
   try {
     table.buckets.emplace(hash, pos);
@@ -604,7 +612,7 @@ void InsertEntry(Runtime& vm, Object& map, int32_t hash, Value key, Value value)
 
 bool EraseEntry(Object& map, Object* node) {
   if (!map.table) return false;
-  const auto [first, last] = map.table->buckets.equal_range(node->payload.i());
+  const auto [first, last] = map.table->buckets.equal_range(node->payload.Get().i());
   for (auto it = first; it != last; ++it) {
     if (*it->second != node) continue;
     map.table->order.erase(it->second);
@@ -630,7 +638,7 @@ Value MapPut(Runtime& vm, Object& map, Value key, Value value, bool only_absent)
     return {};
   }
   const auto previous = match.entry->native_values[1];
-  if (!only_absent || !previous.ref()) match.entry->native_values[1] = value;
+  if (!only_absent || !previous.ref()) match.entry->SetNativeValue(1, value);
   AccessEntry(map, match);
   return previous;
 }
@@ -703,7 +711,7 @@ void InstallMapEntry(ClassLinker& cl) {
   cl.AddMethod(node, "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", 0,
       [](Runtime&, Object* self, Values a) {
         const auto previous = self->native_values[1];
-        self->native_values[1] = a[0];
+        self->SetNativeValue(1, a[0]);
         return previous;
       });
   cl.AddMethod(node, "equals", "(Ljava/lang/Object;)Z", 0, [](Runtime& vm, Object* self, Values a) {
@@ -879,7 +887,7 @@ void InstallMaps(ClassLinker& cl) {
           if (!self->native_values[index].ref()) {
             auto* view = vm.heap.Allocate(vm, vm.linker.Resolve(kMapViews[index]));
             view->payload = Value::Ref(self);
-            self->native_values[index] = Value::Ref(view);
+            self->SetNativeValue(index, Value::Ref(view));
           }
           return self->native_values[index];
         });
@@ -1061,7 +1069,7 @@ void InstallArrays(ClassLinker& cl) {
         case 'D': fill(array.DoubleArrayData(), value.d()); break;
         default:
           vm.StoreArrayElement(array, first, value);
-          fill(array.ReferenceArray().data(), value.ref());
+          array.FillReferenceElements(first + 1, last - first - 1, value.ref());
           break;
       }
       return Value{};
@@ -1115,7 +1123,7 @@ void InstallArrays(ClassLinker& cl) {
           values.reserve(slots.size());
           for (auto* object : slots) values.push_back(Value::Ref(object));
           SortObjects(vm, values, a.size() > (range ? 3 : 1) ? a.back().ref() : nullptr);
-          std::ranges::transform(values, slots.begin(), &Value::ref);
+          for (size_t i = 0; i < values.size(); ++i) array.SetReferenceElement(first + i, values[i].ref());
         } else {
           const auto sort = [first, last](auto* data, auto less) { std::sort(data + first, data + last, less); };
           const auto real_less = [](auto lhs, auto rhs) { return RealCompare(lhs, rhs) < 0; };
@@ -1276,8 +1284,9 @@ void InstallUnmodifiableMap(ClassLinker& cl, Class& collections) {
       }
       RootScope roots(vm);
       auto* array = roots.Hold(CallVirtual(vm, self->payload.ref(), "toArray", "()[Ljava/lang/Object;")).ref();
-      for (auto*& value : array->ReferenceArray())
-        value = WrapReadOnly(vm, kReadOnlyEntry, Value::Ref(value)).ref();
+      for (size_t i = 0; i < array->ArrayLength(); ++i) {
+        array->SetReferenceElement(i, WrapReadOnly(vm, kReadOnlyEntry, array->GetArrayElement(i)).ref());
+      }
       return a.empty() ? Value::Ref(array) : MakeArray(vm, array->CopyReferenceValues(), &vm.NonNull(a[0].ref()));
     };
     cl.AddMethod(view, "toArray", "()[Ljava/lang/Object;", 0, to_array);
@@ -1403,7 +1412,7 @@ void InstallUtilities(ClassLinker& cl, const Interfaces& interfaces) {
         }
         RootScope roots(vm);
         auto* set = roots.Hold(vm.heap.Allocate(vm, vm.linker.Resolve(map_set.descriptor)));
-        set->fields[set_map.slot] = a[0];
+        set->SetField(set_map.slot, a[0]);
         set->payload = CallVirtual(vm, a[0].ref(), "keySet", "()Ljava/util/Set;");
         return Value::Ref(set);
       });

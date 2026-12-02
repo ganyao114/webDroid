@@ -404,6 +404,7 @@ void InstallStreamSockets(Runtime& vm) {
     socket->Bind(number);
     std::lock_guard lock(vm.file_handles_mutex);
     vm.stream_sockets.insert_or_assign(self, std::move(socket));
+    self->has_native_resources = true;
     return Value{};
   });
   linker.AddBootNative(owner, "finishConnect", "()Z", [](Runtime& vm, Object* self, Values) {
@@ -1383,7 +1384,7 @@ void InstallSystem(Runtime& vm) {
             std::ranges::find(self->native_values, hook.ref(), &Value::ref) != self->native_values.end()) {
           vm.Fail("Ljava/lang/IllegalArgumentException;", "Hook is already registered or has started");
         }
-        self->native_values.push_back(hook);
+        self->AppendNativeValue(hook);
         return Value{};
       });
   cl.AddMethod(runtime, "removeShutdownHook", "(Ljava/lang/Thread;)Z", 0,
@@ -1512,7 +1513,9 @@ void InstallSystem(Runtime& vm) {
           Class& type = vm.linker.Resolve(std::string(sizes.size() - depth, '[') + component.descriptor);
           auto* array = roots.Hold(vm.NewArray(type, sizes[depth]));
           if (depth + 1 < sizes.size()) {
-            for (auto*& value : array->ReferenceArray()) value = self(self, depth + 1);
+            for (size_t i = 0; i < array->ArrayLength(); ++i) {
+              array->SetReferenceElement(i, self(self, depth + 1));
+            }
           }
           return array;
         };
@@ -1596,7 +1599,7 @@ const Field& InstallThread(Runtime& vm) {
       [&thread, &main, &current, &name, &id, &native_peer, &priority, &started](Runtime& vm, Object*, Values) {
     auto* object = vm.heap.Allocate(vm, thread);
     current.value = main.value = Value::Ref(object);
-    object->fields[name.slot] = StringValue(vm, "main");
+    object->SetField(name.slot, StringValue(vm, "main"));
     object->fields[id.slot] = Value::Long(1);
     object->fields[native_peer.slot] = object->fields[id.slot];
     object->fields[priority.slot] = Value::Int(5);
@@ -1612,11 +1615,11 @@ const Field& InstallThread(Runtime& vm) {
     auto* parent = current.value.ref();
     self->fields[priority.slot] = parent->fields[priority.slot];
     self->fields[daemon.slot] = parent->fields[daemon.slot];
-    self->fields[group.slot] = parent->fields[group.slot];
-    self->fields[loader.slot] = parent->fields[loader.slot];
-    if (!a.empty()) self->fields[target.slot] = a[0];
-    self->fields[name.slot] = a.size() == 2 ? Value::Ref(&vm.NonNull(a[1].ref()))
-                                         : StringValue(vm, "Thread-" + std::to_string(thread_id - 2));
+    self->SetField(group.slot, parent->fields[group.slot]);
+    self->SetField(loader.slot, parent->fields[loader.slot]);
+    if (!a.empty()) self->SetField(target.slot, a[0]);
+    self->SetField(name.slot, a.size() == 2 ? Value::Ref(&vm.NonNull(a[1].ref()))
+                                           : StringValue(vm, "Thread-" + std::to_string(thread_id - 2)));
     return Value{};
   };
   for (const auto sig : {"()V", "(Ljava/lang/Runnable;)V", "(Ljava/lang/Runnable;Ljava/lang/String;)V"}) {
@@ -1626,7 +1629,7 @@ const Field& InstallThread(Runtime& vm) {
       [ctor](Runtime& vm, Object* self, Values a) { return ctor(vm, self, std::array{Value{}, a[0]}); });
   const Builtin group_ctor = [ctor, &group](Runtime& vm, Object* self, Values a) {
     ctor(vm, self, a.subspan(1, 2));
-    if (a[0].ref()) self->fields[group.slot] = a[0];
+    if (a[0].ref()) self->SetField(group.slot, a[0]);
     return Value{};
   };
   cl.AddMethod(thread, "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", 0, group_ctor);
@@ -1639,7 +1642,7 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(context, "setIoBlocker", "(Ljava/lang/Runnable;)V", art::kAccStatic,
       [&thread, &current, &io_blocker](Runtime& vm, Object*, Values a) {
         vm.linker.Initialize(thread);
-        current.value.ref()->fields[io_blocker.slot] = a[0];
+        current.value.ref()->SetField(io_blocker.slot, a[0]);
         return Value{};
       });
   cl.AddMethod(context, "swap", "(Ljava/lang/Thread;)Ljava/lang/Thread;", art::kAccStatic,
@@ -1715,7 +1718,7 @@ const Field& InstallThread(Runtime& vm) {
       });
   cl.AddMethod(context, "setParkBlocker", "(Ljava/lang/Thread;Ljava/lang/Object;)V", art::kAccStatic,
       [&park_blocker](Runtime& vm, Object*, Values args) {
-        vm.NonNull(args[0].ref()).fields[park_blocker.slot] = args[1];
+        vm.NonNull(args[0].ref()).SetField(park_blocker.slot, args[1]);
         return Value{};
       });
   cl.AddMethod(context, "getParkBlocker", "(Ljava/lang/Thread;)Ljava/lang/Object;", art::kAccStatic,
@@ -1725,8 +1728,8 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(context, "setExecutor", "(Ljava/lang/Thread;Ljava/lang/Object;Ljava/lang/Runnable;)V", art::kAccStatic,
       [&executor, &executor_task](Runtime& vm, Object*, Values args) {
         auto& worker = vm.NonNull(args[0].ref());
-        worker.fields[executor.slot] = args[1];
-        worker.fields[executor_task.slot] = args[2];
+        worker.SetField(executor.slot, args[1]);
+        worker.SetField(executor_task.slot, args[2]);
         return Value{};
       });
   cl.AddMethod(context, "unpark", "(Ljava/lang/Thread;)V", art::kAccStatic,
@@ -1820,7 +1823,7 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(thread, "getName", "()Ljava/lang/String;", 0,
       [&name](Runtime&, Object* self, Values) { return self->fields[name.slot]; });
   cl.AddMethod(thread, "setName", "(Ljava/lang/String;)V", 0, [&name](Runtime& vm, Object* self, Values a) {
-    self->fields[name.slot] = Value::Ref(&vm.NonNull(a[0].ref()));
+    self->SetField(name.slot, Value::Ref(&vm.NonNull(a[0].ref())));
     return Value{};
   });
   cl.AddMethod(thread, "getId", "()J", 0, [&id](Runtime&, Object* self, Values) { return self->fields[id.slot]; });
@@ -1938,7 +1941,7 @@ const Field& InstallThread(Runtime& vm) {
       [&loader](Runtime&, Object* self, Values) { return self->fields[loader.slot]; });
   cl.AddMethod(thread, "setContextClassLoader", "(Ljava/lang/ClassLoader;)V", 0,
       [&loader](Runtime&, Object* self, Values a) {
-        self->fields[loader.slot] = a[0];
+        self->SetField(loader.slot, a[0]);
         return Value{};
       });
   const Builtin get_group = [&group](Runtime& vm, Object* self, Values) {
@@ -1974,7 +1977,7 @@ const Field& InstallThread(Runtime& vm) {
       });
   cl.AddMethod(thread, "setUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V", 0,
       [&exception_handler](Runtime&, Object* self, Values a) {
-        self->fields[exception_handler.slot] = a[0];
+        self->SetField(exception_handler.slot, a[0]);
         return Value{};
       });
   cl.AddMethod(thread, "getDefaultUncaughtExceptionHandler", "()Ljava/lang/Thread$UncaughtExceptionHandler;",
@@ -2149,40 +2152,41 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
       [&supplier](Runtime& vm, Object*, Values a) {
         vm.NonNull(a[0].ref());
         auto* wrapper = vm.heap.Allocate(vm, vm.linker.Resolve(kSupplied));
-        wrapper->fields[supplier.slot] = a[0];
+        wrapper->SetField(supplier.slot, a[0]);
         return Value::Ref(wrapper);
       });
-  const auto slots = [&current, &map, &locals](Runtime& vm, bool create) -> std::vector<Value>* {
+  const auto slots = [&current, &map, &locals](Runtime& vm, bool create) -> Object* {
     vm.linker.Initialize(*current.owner);
-    auto& field = current.value.ref()->fields[locals.slot];
-    if (!field.ref()) {
+    auto* thread = current.value.ref();
+    auto* entries = thread->fields[locals.slot].ref();
+    if (!entries) {
       if (!create) return nullptr;
-      field = Value::Ref(vm.heap.Allocate(vm, map));
+      entries = vm.heap.Allocate(vm, map);
+      thread->SetField(locals.slot, Value::Ref(entries));
     }
-    auto& items = field.ref()->native_values;
-    std::erase_if(items, [](Value slot) { return slot.ref()->weak_referent == nullptr; });
-    return &items;
+    std::erase_if(entries->native_values, [](Value slot) { return slot.ref()->weak_referent == nullptr; });
+    return entries;
   };
   const auto match = [](const Object* key) { return [key](Value slot) { return slot.ref()->weak_referent == key; }; };
   const auto assign = [&entry, slots, match](Runtime& vm, Object* key, Value value) {
     RootScope roots(vm);
     roots.Hold(value);
-    auto& items = *slots(vm, true);
-    auto found = std::ranges::find_if(items, match(key));
-    if (found == items.end()) {
+    auto* entries = slots(vm, true);
+    auto found = std::ranges::find_if(entries->native_values, match(key));
+    if (found == entries->native_values.end()) {
       auto* item = vm.heap.Allocate(vm, vm.linker.Resolve(entry.descriptor));
-      item->weak_referent = key;
+      item->SetWeakReferent(key);
       item->payload = value;
-      items.push_back(Value::Ref(item));
+      entries->AppendNativeValue(Value::Ref(item));
     } else {
       found->ref()->payload = value;
     }
     return value;
   };
   cl.AddMethod(local, "get", "()Ljava/lang/Object;", 0, [slots, match, assign](Runtime& vm, Object* self, Values) {
-    if (const auto* items = slots(vm, false)) {
-      const auto found = std::ranges::find_if(*items, match(self));
-      if (found != items->end()) return found->ref()->payload;
+    if (const auto* entries = slots(vm, false)) {
+      const auto found = std::ranges::find_if(entries->native_values, match(self));
+      if (found != entries->native_values.end()) return found->ref()->payload.Get();
     }
     return assign(vm, self, CallVirtual(vm, self, "initialValue", "()Ljava/lang/Object;"));
   });
@@ -2191,7 +2195,7 @@ void InstallThreadLocal(ClassLinker& cl, const Field& current) {
     return Value{};
   });
   cl.AddMethod(local, "remove", "()V", 0, [slots, match](Runtime& vm, Object* self, Values) {
-    if (auto* items = slots(vm, false)) std::erase_if(*items, match(self));
+    if (auto* entries = slots(vm, false)) std::erase_if(entries->native_values, match(self));
     return Value{};
   });
 }
@@ -2259,7 +2263,7 @@ struct ManagedSlot {
     if (value.ref() && !vm.linker.IsAssignable(vm.linker.Resolve(field->type), *value.ref()->type)) {
       vm.Fail("Ljava/lang/IllegalArgumentException;", "Incompatible managed field value");
     }
-    object.fields[field->slot] = Normalize(value, field->value_type);
+    object.SetField(field->slot, Normalize(value, field->value_type));
   }
 };
 
@@ -2394,6 +2398,7 @@ void InstallAtomicUpdaters(ClassLinker& cl) {
       cl.AddMethod(api, method, receiver + value_type + ")V", 0, [](Runtime& vm, Object* self, Values a) {
         auto& slot = AtomicFieldValue(vm, self, a[0].ref());
         CheckAtomicValue(vm, *self, a[1]);
+        if (auto* value = a[1].ref()) vm.heap.WriteBarrier(a[0].ref(), value);
         slot = a[1];
         return Value{};
       });
@@ -2402,6 +2407,7 @@ void InstallAtomicUpdaters(ClassLinker& cl) {
         [](Runtime& vm, Object* self, Values a) {
           auto& slot = AtomicFieldValue(vm, self, a[0].ref());
           CheckAtomicValue(vm, *self, a[1]);
+          if (auto* value = a[1].ref()) vm.heap.WriteBarrier(a[0].ref(), value);
           return std::exchange(slot, a[1]);
         });
     for (auto method : {"compareAndSet", "weakCompareAndSet"}) {
@@ -2410,7 +2416,10 @@ void InstallAtomicUpdaters(ClassLinker& cl) {
             auto& slot = AtomicFieldValue(vm, self, a[0].ref());
             CheckAtomicValue(vm, *self, a[2]);
             const bool equal = reference ? slot.ref() == a[1].ref() : slot.bits() == a[1].bits();
-            if (equal) slot = a[2];
+            if (equal) {
+              if (auto* value = a[2].ref()) vm.heap.WriteBarrier(a[0].ref(), value);
+              slot = a[2];
+            }
             return Value::Int(equal);
           });
     }

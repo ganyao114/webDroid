@@ -76,40 +76,56 @@ void CheckPartitionedGc() {
   vm.SetGcPaused(true);
   auto& node = runtime.linker.Define(kNode, "Ljava/lang/Object;");
   const auto& next = runtime.linker.AddField(node, "next", kNode, false);
+  runtime.linker.AddField(node, "held", kNode, true);
   runtime.linker.Resolve(kNode);
   const auto allocate = [&] { return runtime.heap.Allocate(runtime, node); };
   auto* head = roots.Hold(allocate());
   auto* tail = head;
   for (size_t i = 1; i < kGraphSize; ++i) {
     auto* child = allocate();
-    tail->fields[next.slot] = Value::Ref(child);
+    tail->SetField(next.slot, Value::Ref(child));
     tail = child;
   }
-  tail->fields[next.slot] = Value::Ref(head);
-  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 1));
-  auto elements = array->ReferenceArray();
+  tail->SetField(next.slot, Value::Ref(head));
+  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 2));
   auto* native = roots.Hold(allocate());
+  auto* map = roots.Hold(vm.NewObject("Ljava/util/HashMap;"));
   auto& queue_type = runtime.linker.Define(kQueue, "Ljava/lang/Object;");
   runtime.linker.AddField(queue_type, "lock", "Ljava/lang/Object;", false);
   auto* queue = roots.Hold(runtime.heap.Allocate(runtime, runtime.linker.Resolve(kQueue)));
-  auto* reference = roots.Hold(runtime.heap.Allocate(runtime, runtime.linker.Resolve("Ljava/lang/ref/WeakReference;")));
+  auto& weak_type = runtime.linker.Resolve("Ljava/lang/ref/WeakReference;");
+  auto* reference = roots.Hold(runtime.heap.Allocate(runtime, weak_type));
+  auto* weak_holder = roots.Hold(runtime.heap.Allocate(runtime, weak_type));
   auto* old_cycle = allocate();
-  old_cycle->fields[next.slot] = Value::Ref(old_cycle);
+  old_cycle->SetField(next.slot, Value::Ref(old_cycle));
   auto old_local = jni.Local(old_cycle);
   auto old_weak = jni.Weak(old_cycle);
+  auto old_resource = std::make_shared<int>(2);
+  std::weak_ptr<int> old_native_resource = old_resource;
+  jni.RetainNativePeer(old_local, std::move(old_resource));
   const auto initial = vm.Collect();
   env->DeleteLocalRef(old_local);
   vm.SetGcPaused(false);
 
-  std::array<Object*, 6> young;
+  std::array<Object*, 7> young;
   for (auto& object : young) object = allocate();
-  head->native_values.push_back(Value::Ref(young[0]));
-  tail->fields[next.slot] = Value::Ref(young[1]);
-  young[1]->fields[next.slot] = Value::Ref(head);
-  elements[0] = young[2];
+  head->AppendNativeValue(Value::Ref(young[0]));
+  const auto node_class = static_cast<jclass>(jni.Local(runtime.ClassObject(node)));
+  const auto field_id = env->GetFieldID(node_class, "next", kNode);
+  const auto field_value = jni.Local(young[1]);
+  env->SetObjectField(jni.Local(tail), field_id, field_value);
+  env->DeleteLocalRef(field_value);
+  young[1]->SetField(next.slot, Value::Ref(head));
+  const auto array_value = jni.Local(young[2]);
+  env->SetObjectArrayElement(static_cast<jobjectArray>(jni.Local(array)), 0, array_value);
+  env->DeleteLocalRef(array_value);
+  const auto static_value = jni.Local(young[6]);
+  env->SetStaticObjectField(node_class, env->GetStaticFieldID(node_class, "held", kNode), static_value);
+  env->DeleteLocalRef(static_value);
+  Expect(!env->ExceptionCheck(), vm.ExceptionSummary());
   native->payload = Value::Ref(young[3]);
-  native->table = std::make_unique<HashEntries>();
-  native->table->order.push_back(young[4]);
+  vm.CallVirtual(map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                 std::array{Value{}, Value::Ref(young[4])});
   auto global = jni.Global(young[5]);
   auto local = jni.Local(allocate());
   auto local_weak = jni.Weak(jni.Read(local));
@@ -123,11 +139,17 @@ void CheckPartitionedGc() {
 
   auto* cycle = allocate();
   auto* peer = allocate();
-  cycle->fields[next.slot] = Value::Ref(peer);
-  peer->fields[next.slot] = Value::Ref(cycle);
+  cycle->SetField(next.slot, Value::Ref(peer));
+  peer->SetField(next.slot, Value::Ref(cycle));
   auto cycle_weak = jni.Weak(cycle);
-  reference->weak_referent = cycle;
-  reference->weak_queue = queue;
+  reference->SetWeakReferent(cycle);
+  reference->SetWeakQueue(queue);
+  const auto late_reference = jni.Local(runtime.heap.Allocate(runtime, weak_type));
+  jni.Read(late_reference)->SetWeakReferent(cycle);
+  jni.Read(late_reference)->SetWeakQueue(queue);
+  const auto late_weak = jni.Weak(jni.Read(late_reference));
+  const auto weak_target = jni.Local(allocate());
+  weak_holder->SetWeakReferent(jni.Read(weak_target));
   auto* temporary = runtime.Intern(runtime.NewString(u"temporary intern"));
   temporary->SetText(u"temporary alias");
   Expect(runtime.Intern(temporary) == temporary, "Intern a second key for one string");
@@ -136,15 +158,15 @@ void CheckPartitionedGc() {
 
   const auto collect_minor = [&] {
     while (!runtime.heap.ShouldCollect(kInterval)) allocate();
-    const auto start = std::chrono::steady_clock::now();
     vm.CollectIfNeeded();
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    runtime.heap.VerifyRememberedSet();
   };
-  std::array<double, 24> pauses;
-  pauses.front() = collect_minor();
+  runtime.heap.VerifyRememberedSet();
+  collect_minor();
   Expect(!jni.Read(cycle_weak) && !reference->weak_referent && reference->weak_enqueued &&
-             queue->native_values.size() == 1 && queue->native_values.front().ref() == reference,
+             queue->native_values.size() == 2 && queue->native_values.front().ref() == reference,
          "A minor collection clears and enqueues a weak reference to a young cycle");
+  env->DeleteLocalRef(late_reference);
   Expect(!runtime.interned.contains(u"temporary intern") && !runtime.interned.contains(u"temporary alias"),
          "A minor collection removes every weak intern key for a dead string");
   Expect(native_resource.expired(), "A minor collection releases the native peer of a dead young object");
@@ -153,62 +175,177 @@ void CheckPartitionedGc() {
   }
   Expect(jni.Read(local_weak) == jni.Read(local), "A JNI local keeps a nursery object alive");
   env->DeleteLocalRef(local);
+  Expect(weak_holder->weak_referent == jni.Read(weak_target) && weak_holder->dirty_old,
+         "An old weak holder stays remembered while its referent survives");
+  env->DeleteLocalRef(weak_target);
+
+  // The holder is still young when the store runs. Its next minor promotes it
+  // and must remember the new target, which has survived only once.
+  auto* younger = allocate();
+  young[1]->SetField(next.slot, Value::Ref(younger));
+  younger->SetField(next.slot, Value::Ref(head));
+  const auto younger_weak = jni.Weak(younger);
   auto* replacement = allocate();
-  elements[0] = replacement;
+  array->SetReferenceElement(1, replacement);
   auto replacement_weak = jni.Weak(replacement);
-  for (size_t i = 1; i < pauses.size(); ++i) {
-    if (i == 2) env->DeleteGlobalRef(global);
-    pauses[i] = collect_minor();
+  collect_minor();
+  for (size_t i = 0; i < young.size(); ++i) {
+    Expect(jni.Read(young_weak[i]) == young[i] && young[i]->heap_index < *runtime.heap.OldEndAddress(),
+           "A minor collection preserves and promotes the previous survivors");
   }
-  Expect(!jni.Read(local_weak) && !jni.Read(young_weak[2]) && jni.Read(replacement_weak) == replacement,
-         "Rescanning an old array observes mutations through a span held across collection");
+  Expect(young[1]->dirty_old && !tail->dirty_old && jni.Read(late_weak) && !queue->dirty_old,
+         "The collector remembers newly promoted holders and prunes promoted targets");
+  Expect(!weak_holder->weak_referent && !weak_holder->dirty_old,
+         "A remembered weak edge does not keep its referent alive through the second minor");
+  env->DeleteGlobalRef(global);
+  collect_minor();
+  Expect(!jni.Read(local_weak) && jni.Read(replacement_weak) == replacement &&
+             jni.Read(younger_weak) == younger && !young[1]->dirty_old,
+         "Young targets survive until promotion through old arrays and newly promoted fields");
   Expect(jni.Read(old_weak) == old_cycle && jni.Read(literal_weak) == literal,
          "Minor collections retain old cycles and rooted DEX literals");
+  Expect(!old_native_resource.expired(), "Minor collections retain native resources owned by old objects");
   Expect(jni.Read(young_weak[5]) == young[5], "Two minor collections promote the object held by a JNI global");
 
   const auto churn = vm.HeapStats();
-  Equal(churn.minor_count - initial.minor_count, pauses.size(), "Minor collections during sustained churn");
+  Equal(churn.minor_count - initial.minor_count, 3, "Minor collections through both survivor cycles");
   Equal(churn.major_count, initial.major_count, "Nursery churn preserves major collection headroom");
-  Expect(churn.reclaimed > kGraphSize && churn.pause_p95_ms > 0 && churn.pause_max_ms >= churn.pause_p95_ms,
+  Expect(churn.reclaimed > initial.reclaimed + kInterval && churn.pause_p95_ms > 0 &&
+             churn.pause_max_ms >= churn.pause_p95_ms,
          "Reclaimed nursery allocations and reported ordered pause statistics");
-  std::ranges::sort(pauses);
-  std::printf("GC stress %zu live graph nodes, %zu minors, minor p95 %.3f ms, minor max %.3f ms\n",
-              kGraphSize, pauses.size(), pauses[pauses.size() - 1 - pauses.size() / 20], pauses.back());
-
   auto* link = head;
   for (size_t i = 0; i < kGraphSize; ++i) link = link->fields[next.slot].ref();
-  Expect(link == young[1] && link->fields[next.slot].ref() == head, "The large live cycle survived the minor traces");
+  Expect(link == young[1] && link->fields[next.slot].ref() == younger && younger->fields[next.slot].ref() == head,
+         "The large live cycle survived the minor traces");
+  auto* major_target = allocate();
+  auto major_weak = jni.Weak(major_target);
+  native->payload = Value::Ref(major_target);
   const auto full = vm.Collect();
   Equal(full.collections, full.minor_count + full.major_count, "GC counts sum to total collections");
   Expect(full.major_count == initial.major_count + 1 && !jni.Read(old_weak) && !jni.Read(young_weak[5]) &&
+             old_native_resource.expired() &&
              jni.Read(replacement_weak) == replacement && jni.Read(literal_weak) == literal,
          "A major collection clears dead old objects and preserves live graphs and literals");
+  Expect(jni.Read(major_weak) == major_target && !native->dirty_old, "Major GC resets remembered holders");
+  runtime.heap.VerifyRememberedSet();
+}
 
-  vm.SetGcPaused(true);
+void CheckInterpretedWriteBarriers(Vm& vm) {
+  constexpr auto kHolder = "Lorg/wasmandroid/interp/RuntimeProbe$BarrierHolder;";
+  constexpr auto kFieldStore = "(Lorg/wasmandroid/interp/RuntimeProbe$BarrierHolder;Ljava/lang/Object;)V";
+  constexpr auto kArrayStore = "([Ljava/lang/Object;Ljava/lang/Object;)V";
+  constexpr auto kStaticStore = "(Ljava/lang/Object;)V";
+  auto* env = vm.JniEnv();
+  auto& jni = JniBridge::From(env);
+  auto& runtime = jni.Vm();
+  ScopedHandleScope roots(vm);
+  auto* holder = roots.Hold(vm.NewObject(kHolder));
+  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 1));
   auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
-  auto* extra = roots.Hold(runtime.NewArray(*array->type, kGraphSize));
-  for (auto*& item : extra->ReferenceArray()) item = runtime.heap.Allocate(runtime, plain);
-  const auto large = vm.Collect();
+  const auto before = vm.Collect();
+  vm.SetGcPaused(true);
+  auto* field_target = runtime.heap.Allocate(runtime, plain);
+  auto* array_target = runtime.heap.Allocate(runtime, plain);
+  auto* static_target = runtime.heap.Allocate(runtime, plain);
+  auto* jni_target = runtime.heap.Allocate(runtime, plain);
+  auto* native_target = runtime.heap.Allocate(runtime, plain);
+  const auto field_weak = jni.Weak(field_target);
+  const auto array_weak = jni.Weak(array_target);
+  const auto static_weak = jni.Weak(static_target);
+  const auto jni_weak = jni.Weak(jni_target);
+  const auto native_weak = jni.Weak(native_target);
+  vm.CallStatic(kProbe, "storeField", kFieldStore, std::array{Value::Ref(holder), Value::Ref(field_target)});
+  vm.CallStatic(kProbe, "storeArray", kArrayStore, std::array{Value::Ref(array), Value::Ref(array_target)});
+  vm.CallStatic(kProbe, "storeStatic", kStaticStore, std::array{Value::Ref(static_target)});
+  auto holder_class = static_cast<jclass>(jni.Local(runtime.ClassObject(*holder->type)));
+  auto jni_field = env->GetStaticFieldID(holder_class, "jniRoot", "Ljava/lang/Object;");
+  auto jni_value = jni.Local(jni_target);
+  env->SetStaticObjectField(holder_class, jni_field, jni_value);
+  env->DeleteLocalRef(jni_value);
+  Expect(!env->ExceptionCheck(), vm.ExceptionSummary());
+  auto& native_root = runtime.linker.FindField(*holder->type, "nativeRoot", "Ljava/lang/Object;", true).value;
+  native_root = Value::Ref(native_target);
   vm.SetGcPaused(false);
-  auto* young_in_old_array = allocate();
-  elements[0] = young_in_old_array;
-  auto young_in_old_array_weak = jni.Weak(young_in_old_array);
-  for (size_t i = 0; i < kGraphSize; ++i) runtime.heap.Allocate(runtime, plain);
-  Equal(vm.HeapStats().collections, large.collections, "Large heaps have more allocation headroom");
-  for (size_t i = 0; i < 8 * kGraphSize && !runtime.heap.ShouldCollect(kInterval); ++i) {
-    runtime.heap.Allocate(runtime, plain);
+  Equal(vm.GetMethodStats(kProbe, "storeField", kFieldStore).interpreted, 1, "Interpreted iput-object executed");
+  Equal(vm.GetMethodStats(kProbe, "storeArray", kArrayStore).interpreted, 1, "Interpreted aput-object executed");
+  runtime.heap.VerifyRememberedSet();
+  for (const bool first_minor : {true, false}) {
+    while (!runtime.heap.ShouldCollect(runtime.options.gc_interval)) runtime.heap.Allocate(runtime, plain);
+    vm.CollectIfNeeded();
+    Expect(jni.Read(field_weak) == field_target && jni.Read(array_weak) == array_target &&
+               holder->dirty_old == first_minor && array->dirty_old == first_minor,
+           "Interpreted stores keep young objects alive through both minor collections");
+    Expect(jni.Read(static_weak) == static_target && jni.Read(jni_weak) == jni_target &&
+               jni.Read(native_weak) == native_target,
+           "DEX, JNI and native static stores preserve their young roots through both minor collections");
+    runtime.heap.VerifyRememberedSet();
+    runtime.linker.VerifyYoungRoots();
   }
-  Expect(runtime.heap.ShouldCollect(kInterval), "Large heaps still have a finite allocation budget");
+  Equal(vm.HeapStats().minor_count - before.minor_count, 2, "Interpreted stores survive two minors");
+  vm.CallStatic(kProbe, "storeStatic", kStaticStore, std::array{Value{}});
+  env->SetStaticObjectField(holder_class, jni_field, nullptr);
+  env->DeleteLocalRef(holder_class);
+  native_root = {};
+}
+
+void CheckLargeHeapMinorGc() {
+  constexpr size_t kOld = 1'000'000;
+  constexpr size_t kDirty = 100;
+  constexpr size_t kNursery = 50'000;
+  constexpr size_t kSamples = 24;
+  Vm vm({.gc_interval = kNursery});
+  auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+  ScopedHandleScope roots(vm);
+  auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+  vm.SetGcPaused(true);
+  auto* holders = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), kOld));
+  for (size_t i = 0; i < kOld; ++i) holders->SetReferenceElement(i, runtime.heap.Allocate(runtime, plain));
+  const auto before = vm.Collect();
+  vm.SetGcPaused(false);
+  const auto old = holders->ReferenceArray();
+
+  for (size_t sample = 0; sample < kSamples; ++sample) {
+    for (size_t i = 0; i < kNursery; ++i) {
+      auto* object = runtime.heap.Allocate(runtime, plain);
+      if (i < kDirty) old[i * (kOld / kDirty)]->payload = Value::Ref(object);
+    }
+    vm.CollectIfNeeded();
+    Equal(runtime.heap.LastMinorOldObjectsTraced(), kDirty, "Only dirty old holders are traced");
+    Equal(vm.HeapStats().live, before.live + kDirty, "Nursery churn leaves live size stable");
+  }
+  runtime.heap.VerifyRememberedSet();
+  const auto after = vm.HeapStats();
+  Equal(after.major_count, before.major_count, "Large old generation remains eligible for minors");
+  Equal(after.minor_count - before.minor_count, kSamples, "Minor collections run throughout large heap churn");
+  std::printf("GC stress %zu old objects, %zu dirty holders, %zu nursery allocations per minor, p95 %.3f ms\n",
+              kOld, kDirty, kNursery, after.minor_pause_p95_ms);
+}
+
+void CheckMajorDeferral() {
+  constexpr size_t kInterval = 64;
+  constexpr size_t kPromotions = 2048;
+  Vm vm({.gc_interval = kInterval});
+  auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+  ScopedHandleScope roots(vm);
+  auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), kPromotions));
+  const auto before = vm.Collect();
   vm.SetGcLatencySensitive(true);
+  vm.SetGcPaused(true);
+  for (size_t i = 0; i < kPromotions; ++i) array->SetReferenceElement(i, runtime.heap.Allocate(runtime, plain));
+  vm.SetGcPaused(false);
   vm.CollectIfNeeded();
-  Equal(vm.HeapStats().collections, large.collections, "Latency-sensitive work gets additional large-heap headroom");
+  const auto fill_nursery = [&] {
+    while (!runtime.heap.ShouldCollect(kInterval)) runtime.heap.Allocate(runtime, plain);
+    vm.CollectIfNeeded();
+  };
+  fill_nursery();
+  fill_nursery();
+  Equal(vm.HeapStats().minor_count - before.minor_count, 3, "Minor GC continues with major GC deferred");
+  Equal(vm.HeapStats().major_count, before.major_count, "Latency-sensitive work defers scheduled majors");
   vm.SetGcLatencySensitive(false);
-  vm.CollectIfNeeded();
-  const auto grown = vm.HeapStats();
-  Equal(grown.minor_count, large.minor_count, "A large old generation bypasses the conservative minor scan");
-  Equal(grown.major_count, large.major_count + 1, "Exhausting large-heap headroom starts a major collection");
-  Expect(grown.reclaimed > large.reclaimed && jni.Read(young_in_old_array_weak) == young_in_old_array,
-         "The large-heap trace reclaims garbage and follows direct writes through old array aliases");
+  fill_nursery();
+  Equal(vm.HeapStats().major_count, before.major_count + 1, "Promotion growth triggers a major after deferral");
 }
 
 void Text(Vm& vm, const Object* result, std::string_view expected, std::string_view context) {
@@ -669,10 +806,13 @@ void CheckAssetManager(Vm& vm, const char* base) {
 
 void Run(Vm& vm, char** argv) {
   CheckPartitionedGc();
+  CheckLargeHeapMinorGc();
+  CheckMajorDeferral();
   CheckParkPermit(vm);
   CheckVerifiedLoad(vm, argv[1]);
   vm.LoadDexFile(argv[2]);
   vm.RegisterResourceNatives();
+  CheckInterpretedWriteBarriers(vm);
   vm.Collect();
   CheckTier1(vm);
   CheckRuntime(vm);

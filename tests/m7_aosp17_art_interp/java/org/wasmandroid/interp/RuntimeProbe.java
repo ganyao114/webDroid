@@ -26,6 +26,25 @@ public final class RuntimeProbe {
         @Override int read() { return super.read() + 1; }
     }
 
+    public static final class BarrierHolder {
+        Object value;
+        public static Object root;
+        public static Object jniRoot;
+        public static Object nativeRoot;
+    }
+
+    public static void storeField(BarrierHolder holder, Object value) {
+        holder.value = value;
+    }
+
+    public static void storeArray(Object[] holder, Object value) {
+        holder[0] = value;
+    }
+
+    public static void storeStatic(Object value) {
+        BarrierHolder.root = value;
+    }
+
     private static native Object echo(Object value, long wide, double floating, int[] values);
 
     static int inspect(long wide, double floating, int[] values) {

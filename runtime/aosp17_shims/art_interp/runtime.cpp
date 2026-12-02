@@ -1061,8 +1061,7 @@ Object* Runtime::InternLiteral(std::u16string text) {
 
 Object* Runtime::ClassObject(Class& cls) {
   if (!cls.mirror) {
-    linker.TrackRoots(cls);
-    cls.mirror = heap.Allocate(*this, linker.Resolve("Ljava/lang/Class;"));
+    linker.SetClassRoot(cls, cls.mirror, heap.Allocate(*this, linker.Resolve("Ljava/lang/Class;")));
     cls.mirror->represented_class = &cls;
   }
   return cls.mirror;
@@ -1076,7 +1075,7 @@ Object* Runtime::NewReflectedMethod(Method& method, uint64_t guest_address) {
   mirror->reflected_method = &method;
   if (auto* executable = type.super; executable && executable->descriptor == "Ljava/lang/reflect/Executable;") {
     const auto store = [&](std::string_view name, std::string_view signature, Value value) {
-      mirror->fields[executable->fields.at(MemberKey(name, signature)).slot] = value;
+      mirror->SetField(executable->fields.at(MemberKey(name, signature)).slot, value);
     };
     store("artMethod", "J", Value::Long(guest_address));
     store("accessFlags", "I", Value::Int(method.flags));
@@ -1142,6 +1141,7 @@ Object* Runtime::NewNonMovableArray(Class& cls, int32_t length) {
     auto memory = libraries ? libraries->AllocateMemory(bytes) : std::make_unique<OwnedDirectMemory>(bytes);
     if (!memory) Fail("Ljava/lang/OutOfMemoryError;");
     GetDirectArrays().emplace(array, std::move(memory));
+    array->has_native_resources = true;
     array->jit_elements_len = length;
   } catch (const std::bad_alloc&) {
     Fail("Ljava/lang/OutOfMemoryError;");
@@ -1223,7 +1223,7 @@ void Runtime::CopyArrayElements(Object& to, size_t dst, const Object& from, size
   if (!from.type->IsPrimitiveArray()) {
     const auto source = from.ReferenceArray().subspan(src, count);
     if (linker.IsAssignable(*to.type, *from.type)) {
-      std::memmove(to.ReferenceArray().data() + dst, source.data(), source.size_bytes());
+      to.CopyReferenceElements(dst, source);
     } else {
       for (auto* value : source) StoreArrayElement(to, dst++, Value::Ref(value));
     }
@@ -1256,6 +1256,7 @@ Object* Runtime::NewDirectBuffer(int32_t capacity, std::unique_ptr<DirectBufferM
   auto* array = roots.Hold(heap.Allocate(*this, linker.Resolve("[B")));
   array->jit_elements_len = memory->size;
   GetDirectArrays().emplace(array, std::move(memory));
+  array->has_native_resources = true;
   auto& cls = linker.Resolve("Ljava/nio/HeapByteBuffer;");
   auto& ctor = linker.FindMethod(cls, "<init>", "([BI)V", false);
   const Value args[]{Value::Ref(array), Value::Int(capacity)};
@@ -1479,7 +1480,7 @@ Value Vm::ReadField(Object* receiver, std::string_view name, std::string_view de
 
 Value Vm::ReadStaticField(std::string_view owner, std::string_view name, std::string_view descriptor) {
   auto& linker = runtime_->linker;
-  const auto& field = linker.FindField(linker.Resolve(owner), name, descriptor, true);
+  const auto& field = linker.FindField(linker.Resolve(owner), name, descriptor, true, /*expose_static=*/false);
   linker.Initialize(*field.owner);
   return field.value;
 }

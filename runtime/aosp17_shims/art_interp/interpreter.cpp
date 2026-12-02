@@ -271,7 +271,7 @@ void RememberExecutorSubmission(Object* executor, Object* command) {
   const auto reference = pool->fields.find(MemberKey("embeddedSelf", "Ljava/lang/ref/WeakReference;"));
   if (state != future->fields.end() && !command->fields[state->second.slot].i() &&
       dependency != future->fields.end() && reference != pool->fields.end()) {
-    command->fields[dependency->second.slot] = executor->fields[reference->second.slot];
+    command->SetField(dependency->second.slot, executor->fields[reference->second.slot]);
   }
 }
 
@@ -333,7 +333,8 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
   if (index >= dex.NumFieldIds()) runtime.Fail("Ljava/lang/VerifyError;", "Bad DEX field index");
   const auto& id = dex.GetFieldId(index);
   Class& owner = runtime.linker.Resolve(dex.GetFieldDeclaringClassDescriptorView(id));
-  auto* field = &runtime.linker.FindField(owner, dex.GetFieldNameView(id), dex.GetFieldTypeDescriptorView(id), is_static);
+  auto* field = &runtime.linker.FindField(owner, dex.GetFieldNameView(id), dex.GetFieldTypeDescriptorView(id),
+                                        is_static, /*expose_static=*/false);
   if (cache) cache->resolved = field;
   return field;
 }
@@ -349,9 +350,10 @@ void FieldInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
     resolved = ResolveField(runtime, dex, index, is_static, cache);
   }
   Field& field = *resolved;
-  Value* storage = &field.value;
   if constexpr (is_static) {
     if (field.owner->init_state != InitState::Initialized) runtime.linker.Initialize(*field.owner);
+    if (is_put) runtime.linker.StoreStatic(field, f.Read(reg, field.value_type));
+    else f.Write(reg, field.value, field.value_type);
   } else {
     Object& object = runtime.NonNull(f.Reg(insn.VRegB_22c()).ref());
     if (field.owner != object.type && field.owner != object.type->super &&
@@ -361,10 +363,9 @@ void FieldInstruction(Runtime& runtime, ShadowFrame& f, const art::DexFile& dex,
       }
       if (cache) cache->receiver = object.type;
     }
-    storage = &object.fields[field.slot];
+    if (is_put) object.SetField(field.slot, f.Read(reg, field.value_type));
+    else f.Write(reg, object.fields[field.slot], field.value_type);
   }
-  if (is_put) *storage = f.Read(reg, field.value_type);
-  else f.Write(reg, *storage, field.value_type);
 }
 
 void ArrayInstruction(Runtime& runtime, ShadowFrame& f, const I& insn, uint8_t op) {

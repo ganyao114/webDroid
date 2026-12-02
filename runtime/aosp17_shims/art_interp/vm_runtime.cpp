@@ -68,7 +68,7 @@ void InstallVmRuntime(Runtime& runtime) {
     auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), vm.system_properties.size()));
     size_t index = 0;
     for (const auto& [key, value] : vm.system_properties)
-      array->ReferenceArray()[index++] = StringValue(vm, key + '=' + value).ref();
+      array->SetReferenceElement(index++, StringValue(vm, key + '=' + value).ref());
     return Value::Ref(array);
   });
   bind("bootClassPath", "()Ljava/lang/String;", [](Runtime& vm, Object*, Values) {

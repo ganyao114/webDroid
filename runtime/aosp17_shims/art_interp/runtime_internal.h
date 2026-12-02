@@ -16,6 +16,7 @@
 #include <list>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 
 #include "dex/code_item_accessors.h"
@@ -27,6 +28,7 @@ namespace wa::interp {
 
 struct Class;
 struct Method;
+class GcHeap;
 class ShadowFrame;
 class JniBridge;
 struct WorkerSuspended {};
@@ -73,6 +75,8 @@ struct Field {
   std::string type;
   char value_type;
   bool is_static;
+  bool young_root_tracked = false;
+  bool native_root_exposed = false;
   uint32_t flags;
   size_t slot;
   Value value;
@@ -254,6 +258,20 @@ struct HashEntries {
 };
 
 struct Object {
+  // The guest JNI bridge also assigns this slot directly when saving a
+  // pending exception on an attached Java thread. It is the first member
+  // so the assignment operator can recover the owning Object.
+  class Payload {
+   public:
+    Payload() = default;
+    Payload(Value value) : value_(value) {}
+    Payload& operator=(const Payload& other) noexcept;
+    Value Get() const { return value_; }
+    Object* ref() const { return value_.ref(); }
+
+   private:
+    Value value_;
+  } payload;
   Class* type = nullptr;
   Class* represented_class = nullptr;  // Set for java.lang.Class instances.
   union {
@@ -272,13 +290,16 @@ struct Object {
   bool dex_literal = false;
   bool read_only = false;
   bool stack_at_construction = false;
+  uint8_t dirty_old = 0;
+  bool has_native_resources = false;
   unsigned monitor_depth = 0;
   Object* monitor_owner = nullptr;
   uint32_t modifications = 0;
+  int32_t text_hash = 0;
   std::vector<Value> fields;
   std::vector<Value> native_values;  // State used by builtins on non-array objects.
   std::u16string text;
-  int32_t text_hash = 0;
+  GcHeap* heap = nullptr;
   struct FreeArrayData {
     void operator()(void* data) const { std::free(data); }
   };
@@ -311,10 +332,6 @@ struct Object {
     return {static_cast<const uint8_t*>(jit_elements_data),
             HasArrayData() ? ArrayLength() << type->primitive_array_shift : 0};
   }
-  std::span<Object*> ReferenceArray() {
-    assert(type->IsArray() && !type->IsPrimitiveArray());
-    return {static_cast<Object**>(jit_elements_data), ArrayLength()};
-  }
   std::span<Object* const> ReferenceArray() const {
     assert(type->IsArray() && !type->IsPrimitiveArray());
     return {static_cast<Object* const*>(jit_elements_data), ArrayLength()};
@@ -337,6 +354,14 @@ struct Object {
   const double* DoubleArrayData() const { return ArrayDataAs<double>(); }
   Value GetArrayElement(size_t i) const;
   void SetArrayElement(size_t i, Value value);
+  void SetReferenceElement(size_t i, Object* value);
+  void FillReferenceElements(size_t first, size_t count, Object* value);
+  void CopyReferenceElements(size_t first, std::span<Object* const> source);
+  void SetField(size_t slot, Value value);
+  void SetNativeValue(size_t slot, Value value);
+  void AppendNativeValue(Value value);
+  void SetWeakReferent(Object* value);
+  void SetWeakQueue(Object* value);
 
   void SyncJitText() {
     text_hash = 0;
@@ -351,7 +376,6 @@ struct Object {
   }
   int32_t StringHashCode() noexcept;
 
-  Value payload;
   std::unique_ptr<HashEntries> table;
   struct TraceFrame {
     const Method* method;
@@ -359,6 +383,13 @@ struct Object {
   };
   std::unique_ptr<std::vector<TraceFrame>> exception_stack;
   const std::u16string* interned_key = nullptr;
+
+ private:
+  void RememberReference(Object* value) noexcept;
+  std::span<Object*> MutableReferenceArray() {
+    assert(type->IsArray() && !type->IsPrimitiveArray());
+    return {static_cast<Object**>(jit_elements_data), ArrayLength()};
+  }
 };
 
 class DirectBufferMemory {
@@ -407,12 +438,19 @@ class ClassLinker {
   Method& FindMethod(Class& cls, std::string_view name, std::string_view signature, bool is_static,
                      bool dex_direct_invoke = false);
   Method& VirtualMethod(Class& receiver, Method& method);
-  Field& FindField(Class& cls, std::string_view name, std::string_view type, bool is_static);
+  // Native callers may keep writable aliases to exposed static slots.
+  Field& FindField(Class& cls, std::string_view name, std::string_view type, bool is_static,
+                   bool expose_static = true);
   bool IsAssignable(const Class& target, const Class& source) const;
-  void TrackRoots(Class& cls);
-  void VisitRoots(const std::function<void(Object*)>& mark) const;
+  void StoreStatic(Field& field, Value value);
+  void SetClassRoot(Class& cls, Object*& slot, Object* value);
+  void VisitRoots(const std::function<void(Object*)>& mark, bool major) const;
+  void PruneYoungRoots();
+  void VerifyYoungRoots() const;
 
  private:
+  void TrackRoots(Class& cls);
+  void ExposeStaticRoot(Field& field);
   void RunInitializer(Class& cls, std::span<Class* const> dependencies,
                       const std::function<void()>& resume);
   struct DexClass {
@@ -471,6 +509,9 @@ class ClassLinker {
   std::vector<DexIndex> dex_indices_;
   std::unordered_map<std::string, Class, DescriptorHash, std::equal_to<>> classes_;
   std::vector<Class*> rooted_classes_;
+  std::vector<Field*> native_static_roots_;
+  std::vector<Field*> young_static_roots_;
+  std::vector<Object* const*> young_class_roots_;
   std::map<std::string, std::map<std::string, Builtin>, std::less<>> boot_natives_;
   size_t linked_dex_classes_ = 0;
 };
@@ -495,6 +536,18 @@ struct RootScope {
 
 class GcHeap {
  public:
+  // A null value records a mutation without checking its target.
+  void WriteBarrier(Object* holder, Object* value) noexcept {
+    if (holder && holder->heap_index < old_end_ && !holder->dirty_old &&
+        (!value || value->heap_index >= old_end_)) {
+      assert(remembered_.size() < remembered_.capacity());
+      remembered_.push_back(holder);
+      holder->dirty_old = 1;
+    }
+  }
+  const size_t* OldEndAddress() const { return &old_end_; }
+  bool IsYoung(const Object* object) const { return object && object->heap_index >= old_end_; }
+  void VerifyRememberedSet() const;
   Object* Allocate(Runtime& runtime, Class& cls);
   Object* TryAllocate(Runtime& runtime, Class& cls) noexcept;
   bool ShouldCollect(size_t interval) const;
@@ -505,6 +558,7 @@ class GcHeap {
   bool RecoverAllocation(Runtime& runtime);
   GcStats Stats() const;
   size_t ObjectCapacity() const { return slabs_.size() * kSlabSize; }
+  size_t LastMinorOldObjectsTraced() const { return last_minor_old_objects_traced_; }
 
  private:
   Object* AllocateFromFreeList(Class& cls);
@@ -514,7 +568,7 @@ class GcHeap {
   void ReclaimPending();
   void SweepMinor(Runtime& runtime);
   void SweepMajor(Runtime& runtime);
-  void UpdateCollectionHeadroom();
+  void UpdateRememberedSet(size_t previous_old_end);
   bool IsMarked(size_t index) const;
   static constexpr size_t kSlabSize = 256;
   std::vector<std::unique_ptr<Object[]>> slabs_;
@@ -523,21 +577,67 @@ class GcHeap {
   size_t old_end_ = 0;
   size_t survivor_end_ = 0;
   size_t last_major_live_ = 0;
-  size_t collection_headroom_ = 0;
+  size_t last_minor_old_objects_traced_ = 0;
   bool latency_sensitive_ = false;
+  bool verify_remembered_set_ = std::getenv("WA_GC_VERIFY_REMEMBERED_SET") != nullptr;
   size_t trace_begin_ = 0;
   size_t old_literal_end_ = 0;
   size_t survivor_literal_end_ = 0;
   std::vector<uint64_t> marks_;
   std::vector<Object*> worklist_;
+  std::vector<Object*> remembered_;
   std::vector<Object*> weak_references_;
   mutable std::vector<double> pause_ms_;
+  mutable std::vector<double> minor_pause_ms_;
   mutable size_t summarized_pauses_ = 0;
   mutable double pause_p95_ms_ = 0;
+  mutable double minor_pause_p95_ms_ = 0;
   Object* free_ = nullptr;
   Object* retired_ = nullptr;
   GcStats stats_;
 };
+
+inline void Object::RememberReference(Object* value) noexcept {
+  if (value) heap->WriteBarrier(this, value);
+}
+
+inline Object::Payload& Object::Payload::operator=(const Payload& other) noexcept {
+  static_assert(std::is_standard_layout_v<Object> && offsetof(Object, payload) == 0);
+  auto* holder = reinterpret_cast<Object*>(this);
+  holder->RememberReference(other.ref());
+  value_ = other.value_;
+  return *this;
+}
+
+inline void Object::SetField(size_t slot, Value value) {
+  RememberReference(value.ref());
+  fields[slot] = value;
+}
+
+inline void Object::SetNativeValue(size_t slot, Value value) {
+  RememberReference(value.ref());
+  native_values[slot] = value;
+}
+
+inline void Object::AppendNativeValue(Value value) {
+  RememberReference(value.ref());
+  native_values.push_back(value);
+}
+
+inline void Object::SetWeakReferent(Object* value) {
+  RememberReference(value);
+  weak_referent = value;
+}
+
+inline void Object::SetWeakQueue(Object* value) {
+  RememberReference(value);
+  weak_queue = value;
+}
+
+inline void Object::SetReferenceElement(size_t i, Object* value) {
+  RememberReference(value);
+  MutableReferenceArray()[i] = value;
+}
 
 struct Runtime {
   static constexpr size_t kMaxCallDepth = 384;

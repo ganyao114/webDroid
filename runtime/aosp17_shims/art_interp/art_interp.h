@@ -177,6 +177,7 @@ struct GcStats {
   size_t major_count = 0;
   double pause_p95_ms = 0;
   double pause_max_ms = 0;
+  double minor_pause_p95_ms = 0;
 };
 
 struct MethodStats {
@@ -312,7 +313,7 @@ class Vm {
   bool HasClass(std::string_view descriptor) const;
   // Defers allocation-triggered collections. Explicit Collect() remains available.
   void SetGcPaused(bool paused);
-  // Gives a large heap more allocation headroom during latency-sensitive work.
+  // Defers scheduled major collections during latency-sensitive work.
   void SetGcLatencySensitive(bool active);
   // Switches resolution caches off or on for the same loaded methods.
   // Disabling caches also pauses the direct DEX Wasm JIT, which uses resolved sites.

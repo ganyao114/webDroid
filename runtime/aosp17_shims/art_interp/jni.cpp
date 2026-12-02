@@ -231,7 +231,15 @@ template<class T, class Receiver> T GetField(JNIEnv* env, Receiver object, jfiel
 
 template<class T, class Receiver> void SetField(JNIEnv* env, Receiver object, jfieldID id, T value) {
   Guard(env, [&](JniBridge& bridge) {
-    FieldStorage(bridge, object, id) = Normalize(FromNative(value), reinterpret_cast<Field*>(id)->type.front());
+    auto& storage = FieldStorage(bridge, object, id);
+    auto& field = *reinterpret_cast<Field*>(id);
+    const auto normalized = Normalize(FromNative(value), field.value_type);
+    if constexpr (std::is_same_v<Receiver, jclass>) {
+      bridge.Vm().linker.StoreStatic(field, normalized);
+    } else {
+      if (auto* target = normalized.ref()) bridge.Vm().heap.WriteBarrier(JniBridge::Read(object), target);
+      storage = normalized;
+    }
   });
 }
 
@@ -461,7 +469,7 @@ JNINativeInterface MakeTable() {
       Class& cls = bridge.AsClass(ref);
       auto& linker = bridge.Vm().linker;
       linker.Initialize(cls);
-      return reinterpret_cast<jfieldID>(&linker.FindField(cls, name, type, true));
+      return reinterpret_cast<jfieldID>(&linker.FindField(cls, name, type, true, /*expose_static=*/false));
     });
   };
 
@@ -553,7 +561,7 @@ JNINativeInterface MakeTable() {
       Object* value = JniBridge::Read(initial);
       if (value && !vm.linker.IsAssignable(component_type, *value->type)) vm.Fail("Ljava/lang/ArrayStoreException;");
       Object* array = vm.NewArray(vm.linker.Resolve("[" + component_type.descriptor), length);
-      std::ranges::fill(array->ReferenceArray(), value);
+      array->FillReferenceElements(0, length, value);
       return static_cast<jobjectArray>(bridge.Local(array));
     });
   };
@@ -713,10 +721,22 @@ jweak JniBridge::Weak(Object* object) {
   auto ref = std::make_unique<JniReference>(JniReference{object, JNIWeakGlobalRefType});
   auto* address = ref.get();
   weak_globals_.emplace(address, std::move(ref));
+  if (runtime_.heap.IsYoung(object)) {
+    try {
+      young_weak_globals_.insert(address);
+    } catch (...) {
+      weak_globals_.erase(address);
+      throw;
+    }
+  }
   return reinterpret_cast<jweak>(address);
 }
 
-void JniBridge::DeleteWeak(jweak ref) { weak_globals_.erase(reinterpret_cast<JniReference*>(ref)); }
+void JniBridge::DeleteWeak(jweak ref) {
+  auto* address = reinterpret_cast<JniReference*>(ref);
+  young_weak_globals_.erase(address);
+  weak_globals_.erase(address);
+}
 
 void JniBridge::DeleteLocal(jobject ref) {
   if (!ref) return;
@@ -737,14 +757,30 @@ void JniBridge::DeleteLocal(jobject ref) {
 void JniBridge::DeleteGlobal(jobject ref) { globals_.erase(reinterpret_cast<JniReference*>(ref)); }
 
 void JniBridge::RetainNativePeer(jobject peer, std::shared_ptr<void> allocation) {
-  native_peers_.emplace(&runtime_.NonNull(Read(peer)), std::move(allocation));
+  auto& object = runtime_.NonNull(Read(peer));
+  native_peers_.emplace(&object, std::move(allocation));
+  object.has_native_resources = true;
 }
 
-void JniBridge::SweepNativePeers() {
+void JniBridge::ReleaseNativePeers(Object* object) {
+  native_peers_.erase(object);
+}
+
+void JniBridge::SweepWeakGlobals(bool major, size_t survivor_end) {
   const auto& heap = runtime_.heap;
-  std::erase_if(native_peers_, [&](const auto& entry) { return !heap.IsLiveForCollection(entry.first); });
+  const auto clear_dead = [&](JniReference& reference) {
+    if (reference.object && !heap.IsLiveForCollection(reference.object)) reference.object = nullptr;
+  };
+  if (!major) {
+    std::erase_if(young_weak_globals_, [&](JniReference* reference) {
+      clear_dead(*reference);
+      return !reference->object || reference->object->heap_index < survivor_end;
+    });
+    return;
+  }
+  young_weak_globals_.clear();
   for (const auto& [address, reference] : weak_globals_) {
-    if (reference->object && !heap.IsLiveForCollection(reference->object)) reference->object = nullptr;
+    clear_dead(*reference);
   }
 }
 

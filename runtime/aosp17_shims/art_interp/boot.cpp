@@ -511,7 +511,7 @@ Value MaterializeAnnotation(Runtime& vm, const art::DexFile& dex, const uint8_t*
   const auto count = art::DecodeUnsignedLeb128(&data);
   RootScope roots(vm);
   auto* members = roots.Hold(vm.NewArray(array_class, count));
-  for (auto*& member : members->ReferenceArray()) {
+  for (size_t i = 0; i < count; ++i) {
     const auto name = dex.GetStringView(art::dex::StringIndex(art::DecodeUnsignedLeb128(&data)));
     const auto method = std::ranges::find_if(type.methods, [&](const auto& entry) {
       return entry.second.name == name && entry.second.IsVirtual() && entry.second.shorty.size() == 1;
@@ -523,9 +523,9 @@ Value MaterializeAnnotation(Runtime& vm, const art::DexFile& dex, const uint8_t*
     if (value_type.IsPrimitive()) value = BoxReflectivePrimitive(vm, value, value_type.kind);
     temporary.Hold(value);
     auto* reflected = temporary.Hold(vm.NewReflectedMethod(method->second));
-    member = vm.NewObject(member_class, constructor,
+    members->SetReferenceElement(i, vm.NewObject(member_class, constructor,
         std::array{temporary.Hold(StringValue(vm, name)), value,
-                   Value::Ref(vm.ClassObject(value_type)), Value::Ref(reflected)});
+                   Value::Ref(vm.ClassObject(value_type)), Value::Ref(reflected)}));
   }
   auto& factory = vm.linker.Resolve(kAnnotationFactory);
   vm.linker.Initialize(factory);
@@ -564,7 +564,7 @@ Value RuntimeAnnotations(Runtime& vm, const Class& owner, const art::dex::Annota
   auto* result = roots.Hold(vm.NewArray(array, visible.size()));
   for (size_t i = 0; i < visible.size(); ++i) {
     auto [dex, data, type] = visible[i];
-    result->ReferenceArray()[i] = MaterializeAnnotation(vm, *dex, data, *type, 0).ref();
+    result->SetReferenceElement(i, MaterializeAnnotation(vm, *dex, data, *type, 0).ref());
   }
   return Value::Ref(result);
 }
@@ -578,7 +578,7 @@ Value ReadParameterAnnotations(Runtime& vm, Object* self, Values) {
   for (size_t i = 0; i < result->ArrayLength(); ++i) {
     const auto* set = parameters && i < parameters->size_ ?
         method.owner->dex->DataPointer<art::dex::AnnotationSetItem>(parameters->list_[i].annotations_off_) : nullptr;
-    result->ReferenceArray()[i] = RuntimeAnnotations(vm, *method.owner, set).ref();
+    result->SetReferenceElement(i, RuntimeAnnotations(vm, *method.owner, set).ref());
   }
   return Value::Ref(result);
 }
@@ -629,7 +629,7 @@ Value ReflectArgument(Runtime& vm, Value argument, Class& type) {
   if (!object) vm.Fail("Ljava/lang/IllegalArgumentException;");
   const auto wrapper = std::ranges::find(kBoxedTypes, object->type->descriptor);
   if (wrapper == kBoxedTypes.end()) vm.Fail("Ljava/lang/IllegalArgumentException;");
-  return WidenPrimitive(vm, object->payload, kBoxedPrimitives[wrapper - kBoxedTypes.begin()], type.kind);
+  return WidenPrimitive(vm, object->payload.Get(), kBoxedPrimitives[wrapper - kBoxedTypes.begin()], type.kind);
 }
 
 std::vector<Value> ReflectArguments(Runtime& vm, const Method& method, Object* array) {
@@ -657,7 +657,7 @@ Value InvokeProxy(Runtime& vm, Object* proxy, Method& method, Values args) {
     boxed = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Object;"), args.size()));
     for (size_t i = 0; i < args.size(); ++i) {
       const auto type = method.shorty[i + 1];
-      boxed->ReferenceArray()[i] = (type == 'L' ? args[i] : BoxReflectivePrimitive(vm, args[i], type)).ref();
+      boxed->SetReferenceElement(i, (type == 'L' ? args[i] : BoxReflectivePrimitive(vm, args[i], type)).ref());
     }
   }
   auto& base = vm.linker.Resolve("Ljava/lang/reflect/Proxy;");
@@ -798,7 +798,7 @@ Value PublicMethods(Runtime& vm, Class& type) {
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Method;"), methods.size()));
   size_t index = 0;
-  for (const auto& [key, method] : methods) result->ReferenceArray()[index++] = vm.NewReflectedMethod(*method);
+  for (const auto& [key, method] : methods) result->SetReferenceElement(index++, vm.NewReflectedMethod(*method));
   return Value::Ref(result);
 }
 
@@ -814,7 +814,7 @@ Value ReflectedParameterTypes(Runtime& vm, Object* self, Values) {
   }
   RootScope roots(vm);
   auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Class;"), types.size()));
-  for (size_t i = 0; i < types.size(); ++i) result->ReferenceArray()[i] = vm.ClassObject(*types[i]);
+  for (size_t i = 0; i < types.size(); ++i) result->SetReferenceElement(i, vm.ClassObject(*types[i]));
   return Value::Ref(result);
 }
 
@@ -847,11 +847,11 @@ bool IsReflectivelyUnmodifiable(const Runtime& vm, const Field& field) {
 
 Value& ReflectiveFieldValue(Runtime& vm, Object& mirror, Object* receiver, bool write) {
   const auto& field = *mirror.reflected_field;
-  if (!mirror.payload.i()) {
+  if (!mirror.payload.Get().i()) {
     CheckReflectiveAccess(vm, *field.owner, field.flags, field.flags & art::kAccPublic, field.name);
   }
   if (write && (IsReflectivelyUnmodifiable(vm, field) ||
-                ((field.flags & art::kAccFinal) && !mirror.payload.i()))) {
+                ((field.flags & art::kAccFinal) && !mirror.payload.Get().i()))) {
     vm.Fail("Ljava/lang/IllegalAccessException;", field.name);
   }
   if (field.is_static) {
@@ -880,7 +880,7 @@ Object* ReflectField(Runtime& vm, Field& field) {
   auto* mirror = roots.Hold(vm.heap.Allocate(vm, type));
   mirror->reflected_field = &field;
   const auto initialize = [&](std::string_view name, std::string_view signature, Value value) {
-    mirror->fields[vm.linker.FindField(type, name, signature, false).slot] = value;
+    mirror->SetField(vm.linker.FindField(type, name, signature, false).slot, value);
   };
   initialize("accessFlags", "I", Value::Int(field.flags));
   initialize("offset", "I", Value::Int(static_cast<int32_t>(field.slot)));
@@ -922,7 +922,7 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
         gather(gather, *self->represented_class);
         RootScope roots(vm);
         auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Field;"), fields.size()));
-        for (size_t i = 0; i < fields.size(); ++i) array->ReferenceArray()[i] = ReflectField(vm, *fields[i]);
+        for (size_t i = 0; i < fields.size(); ++i) array->SetReferenceElement(i, ReflectField(vm, *fields[i]));
         return Value::Ref(array);
       });
   }
@@ -940,7 +940,13 @@ void InstallFieldReflection(ClassLinker& linker, Class& cls) {
   bind("set", "(Ljava/lang/Object;Ljava/lang/Object;)V", [](Runtime& vm, Object* self, Values a) {
     auto& storage = ReflectiveFieldValue(vm, *self, a[0].ref(), true);
     auto& type = vm.linker.Resolve(self->reflected_field->type);
-    storage = ReflectArgument(vm, a[1], type);
+    const auto value = ReflectArgument(vm, a[1], type);
+    if (self->reflected_field->is_static) {
+      vm.linker.StoreStatic(*self->reflected_field, value);
+    } else {
+      if (value.ref()) vm.heap.WriteBarrier(a[0].ref(), value.ref());
+      storage = value;
+    }
     return Value{};
   });
   constexpr std::array labels{"Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double"};
@@ -1002,7 +1008,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   cl.AddMethod(loader, "<init>", "()V", art::kAccProtected, Void);
   cl.AddMethod(loader, "<init>", "(Ljava/lang/ClassLoader;)V", art::kAccProtected,
       [&parent](Runtime&, Object* self, Values args) {
-        self->fields[parent.slot] = args[0];
+        self->SetField(parent.slot, args[0]);
         return Value{};
       });
   auto& class_loader = cl.AddField(cls, "appLoader", loader.descriptor, true);
@@ -1225,7 +1231,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
     const auto& interfaces = self->represented_class->interfaces;
     RootScope roots(vm);
     auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Class;"), interfaces.size()));
-    for (size_t i = 0; i < interfaces.size(); ++i) array->ReferenceArray()[i] = vm.ClassObject(*interfaces[i]);
+    for (size_t i = 0; i < interfaces.size(); ++i) array->SetReferenceElement(i, vm.ClassObject(*interfaces[i]));
     return Value::Ref(array);
   });
   cl.AddMethod(cls, "isInterface", "()Z", 0,
@@ -1270,7 +1276,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
     return Value{};
   });
   cl.AddMethod(accessible, "isAccessible", "()Z", 0,
-      [](Runtime&, Object* self, Values) { return self->payload; });
+      [](Runtime&, Object* self, Values) { return self->payload.Get(); });
   cl.AddMethod(accessible, "getAnnotations", "()[Ljava/lang/annotation/Annotation;", 0,
       [](Runtime& vm, Object* self, Values) {
         return CallVirtual(vm, self, "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;");
@@ -1373,7 +1379,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
           RootScope roots(vm);
           auto* result = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/reflect/Constructor;"), methods.size()));
           for (size_t i = 0; i < methods.size(); ++i) {
-            result->ReferenceArray()[i] = vm.NewReflectedMethod(*methods[i]);
+            result->SetReferenceElement(i, vm.NewReflectedMethod(*methods[i]));
           }
           return Value::Ref(result);
         });
@@ -1388,7 +1394,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
       [](Runtime& vm, Object* self, Values a) {
         Method& method = *self->reflected_method;
         Class& type = *method.owner;
-        if (!self->payload.i()) CheckReflectiveAccess(vm, method);
+        if (!self->payload.Get().i()) CheckReflectiveAccess(vm, method);
         if (type.flags & art::kAccAbstract) vm.Fail("Ljava/lang/InstantiationException;", type.descriptor);
         if (type.flags & art::kAccEnum) vm.Fail("Ljava/lang/IllegalArgumentException;", type.descriptor);
         const auto arguments = ReflectArguments(vm, method, a[0].ref());
@@ -1462,7 +1468,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         size_t i = 0;
         for (auto& [key, method] : methods) {
           if (method.name.starts_with('<')) continue;
-          result->ReferenceArray()[i++] = vm.NewReflectedMethod(method);
+          result->SetReferenceElement(i++, vm.NewReflectedMethod(method));
         }
         return Value::Ref(result);
       });
@@ -1492,7 +1498,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
   cl.AddMethod(method_type, "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", 0,
       [](Runtime& vm, Object* self, Values a) {
         auto& method = *self->reflected_method;
-        if (!self->payload.i()) CheckReflectiveAccess(vm, method);
+        if (!self->payload.Get().i()) CheckReflectiveAccess(vm, method);
         Object* receiver = method.IsStatic() ? nullptr : &vm.NonNull(a[0].ref());
         if (receiver && !vm.linker.IsAssignable(*method.owner, *receiver->type)) {
           vm.Fail("Ljava/lang/IllegalArgumentException;", "Receiver is not an instance of the declaring class");
@@ -1555,6 +1561,7 @@ void InstallObject(Runtime& vm) {
         }
         const bool array = self->type->IsArray();
         Object* copy = array ? vm.NewArray(*self->type, self->ArrayLength()) : vm.heap.Allocate(vm, *self->type);
+        // The clone is still young while its state is copied.
         std::ranges::copy(self->fields, copy->fields.begin());
         if (array) vm.CopyArrayElements(*copy, 0, *self, 0, self->ArrayLength());
         else copy->native_values = self->native_values;
@@ -1652,7 +1659,7 @@ void InstallThrowable(Runtime& vm) {
   cl.AddMethod(base, "getLocalizedMessage", "()Ljava/lang/String;", 0,
       [](Runtime& vm, Object* self, Values) { return CallVirtual(vm, self, "getMessage", "()Ljava/lang/String;"); });
   cl.AddMethod(base, "getCause", "()Ljava/lang/Throwable;", 0,
-      [](Runtime&, Object* self, Values) { return self->payload; });
+      [](Runtime&, Object* self, Values) { return self->payload.Get(); });
   cl.AddMethod(base, "initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", 0,
       [&cause_assigned](Runtime& vm, Object* self, Values a) {
         if (self->fields[cause_assigned.slot].i() || self->payload.ref()) {
@@ -1672,13 +1679,15 @@ void InstallThrowable(Runtime& vm) {
   cl.AddMethod(base, "addSuppressed", "(Ljava/lang/Throwable;)V", suppression_flags,
       [](Runtime& vm, Object* self, Values args) {
         if (&vm.NonNull(args[0].ref()) == self) vm.Fail("Ljava/lang/IllegalArgumentException;", "Self-suppression");
-        self->native_values.push_back(args[0]);
+        self->AppendNativeValue(args[0]);
         return Value{};
       });
   cl.AddMethod(base, "getSuppressed", "()[Ljava/lang/Throwable;", suppression_flags,
       [](Runtime& vm, Object* self, Values) {
         auto* array = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Throwable;"), self->native_values.size());
-        std::ranges::transform(self->native_values, array->ReferenceArray().begin(), &Value::ref);
+        for (size_t i = 0; i < self->native_values.size(); ++i) {
+          array->SetReferenceElement(i, self->native_values[i].ref());
+        }
         return Value::Ref(array);
       });
   const Builtin print_stack = [&stack](Runtime& vm, Object* self, Values a) {
@@ -1721,7 +1730,7 @@ void InstallThrowable(Runtime& vm) {
         for (auto* element : trace.ReferenceArray()) vm.NonNull(element);
         auto* copy = vm.NewArray(*trace.type, trace.ArrayLength());
         vm.CopyArrayElements(*copy, 0, trace, 0, trace.ArrayLength());
-        self->fields[stack.slot] = Value::Ref(copy);
+        self->SetField(stack.slot, Value::Ref(copy));
         return Value{};
       });
   cl.AddMethod(base, "getStackTrace", "()[Ljava/lang/StackTraceElement;", 0,
@@ -1752,7 +1761,7 @@ void InstallThrowable(Runtime& vm) {
   auto& invocation_target = define("Ljava/lang/reflect/InvocationTargetException;",
                                    "Ljava/lang/ReflectiveOperationException;");
   cl.AddMethod(invocation_target, "getTargetException", "()Ljava/lang/Throwable;", 0,
-      [](Runtime&, Object* self, Values) { return self->payload; });
+      [](Runtime&, Object* self, Values) { return self->payload.Get(); });
   define("Ljava/lang/CloneNotSupportedException;", exception);
   define("Ljava/lang/InstantiationException;", "Ljava/lang/ReflectiveOperationException;");
   define("Landroid/os/RemoteException;", exception);
@@ -2459,6 +2468,7 @@ void InstallRegex(Runtime& vm) {
     program->marks = text == u"\\p{M}+" && !(a[1].i() & 16);
     if (!program->marks) program->expression = CompileRegex(vm, text, a[1].i(), program.get());
     vm.regex_programs.insert_or_assign(self, std::move(program));
+    self->has_native_resources = true;
     return Value{};
   });
   cl.AddBootNative(owner, "groupCountNative", "()I", [](Runtime& vm, Object* self, Values) {
@@ -2733,7 +2743,7 @@ Value Split(Runtime& vm, Object* self, Values args) {
   RootScope roots(vm);
   auto* array = roots.Hold(vm.NewArray(vm.linker.Resolve("[Ljava/lang/String;"), parts.size()));
   for (size_t i = 0; i < parts.size(); ++i)
-    array->ReferenceArray()[i] = StringValue(vm, std::u16string(parts[i])).ref();
+    array->SetReferenceElement(i, StringValue(vm, std::u16string(parts[i])).ref());
   return Value::Ref(array);
 }
 
@@ -2789,7 +2799,7 @@ Value Format(Runtime& vm, Object*, Values args) {
   const bool locale = args.size() == 3;
   const auto& format = vm.NonNull(args[locale].ref()).text;
   Object* array = args[locale + 1].ref();
-  const auto values = array ? array->ReferenceArray() : std::span<Object*>{};
+  const auto values = array ? array->ReferenceArray() : std::span<Object* const>{};
   std::u16string result;
   size_t next = 0, previous = 0;
   bool have_previous = false;
@@ -2844,7 +2854,7 @@ Value Format(Runtime& vm, Object*, Values args) {
       if (array && previous >= values.size()) vm.Fail("Ljava/util/MissingFormatArgumentException;");
       Object* object = array ? values[previous] : nullptr;
       const char kind = BoxKind(object);
-      const Value val = object ? object->payload : Value{};
+      const Value val = object ? object->payload.Get() : Value{};
       if (conversion == u's') {
         text = JavaText(vm, object);
       } else if (conversion == u'b') {
@@ -3250,8 +3260,8 @@ void InstallStrings(Runtime& vm) {
     for (char16_t& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char16_t>(c + 32);
     for (char16_t& c : upper) if (c >= 'a' && c <= 'z') c = static_cast<char16_t>(c - 32);
     auto set = [&](std::string_view name, std::u16string_view v) {
-      obj.fields[locale.fields.at(MemberKey(name, kString)).slot] =
-          Value::Ref(vm.InternLiteral(std::u16string(v)));
+      obj.SetField(locale.fields.at(MemberKey(name, kString)).slot,
+                   Value::Ref(vm.InternLiteral(std::u16string(v))));
     };
     set("language", lower);
     set("country", upper);
@@ -3701,25 +3711,25 @@ void InstallNumbers(Runtime& vm) {
       return Value{};
     });
     cl.AddMethod(cls, box.accessor, std::string("()") + type, 0,
-        [](Runtime&, Object* self, Values) { return self->payload; });
+        [](Runtime&, Object* self, Values) { return self->payload.Get(); });
     if (number) {
       if (type != 'I') cl.AddMethod(cls, "intValue", "()I", 0, [type](Runtime&, Object* self, Values) {
-        return Value::Int(NumberCast<int32_t>(self->payload, type));
+        return Value::Int(NumberCast<int32_t>(self->payload.Get(), type));
       });
       if (type != 'J') cl.AddMethod(cls, "longValue", "()J", 0, [type](Runtime&, Object* self, Values) {
-        return Value::Long(NumberCast<int64_t>(self->payload, type));
+        return Value::Long(NumberCast<int64_t>(self->payload.Get(), type));
       });
       if (type != 'F') cl.AddMethod(cls, "floatValue", "()F", 0, [type](Runtime&, Object* self, Values) {
-        return Value::Float(NumberCast<float>(self->payload, type));
+        return Value::Float(NumberCast<float>(self->payload.Get(), type));
       });
       if (type != 'D') cl.AddMethod(cls, "doubleValue", "()D", 0, [type](Runtime&, Object* self, Values) {
-        return Value::Double(NumberCast<double>(self->payload, type));
+        return Value::Double(NumberCast<double>(self->payload.Get(), type));
       });
     }
     const Builtin compare = [type](Runtime& vm, Object* self, Values a) {
       const auto& other = vm.NonNull(a[0].ref());
       if (other.type != self->type) vm.Fail("Ljava/lang/ClassCastException;", other.type->descriptor);
-      return Value::Int(CompareBoxes(type, self->payload, other.payload));
+      return Value::Int(CompareBoxes(type, self->payload.Get(), other.payload.Get()));
     };
     cl.AddMethod(cls, "compareTo", "(" + cls.descriptor + ")I", 0, compare);
     cl.AddMethod(cls, "compareTo", "(Ljava/lang/Object;)I", 0, compare);
@@ -3735,16 +3745,17 @@ void InstallNumbers(Runtime& vm) {
           [unsigned_value](Runtime&, Object*, Values a) { return Value::Long(unsigned_value(a[0])); });
     }
     cl.AddMethod(cls, "toString", "()Ljava/lang/String;", 0, [type](Runtime& vm, Object* self, Values) {
-      return StringValue(vm, BoxText(type, self->payload));
+      return StringValue(vm, BoxText(type, self->payload.Get()));
     });
     cl.AddMethod(cls, "toString", arg + "Ljava/lang/String;", art::kAccStatic,
         [type](Runtime& vm, Object*, Values a) { return StringValue(vm, BoxText(type, a[0])); });
     cl.AddMethod(cls, "equals", "(Ljava/lang/Object;)Z", 0, [type](Runtime&, Object* self, Values a) {
       const Object* other = a[0].ref();
       if (!other || other->type != self->type) return Value::Int(0);
-      if (type == 'F' && std::isnan(self->payload.f()) && std::isnan(other->payload.f())) return Value::Int(1);
-      if (type == 'D' && std::isnan(self->payload.d()) && std::isnan(other->payload.d())) return Value::Int(1);
-      return Value::Int(self->payload.bits() == other->payload.bits());
+      const Value left = self->payload.Get(), right = other->payload.Get();
+      if (type == 'F' && std::isnan(left.f()) && std::isnan(right.f())) return Value::Int(1);
+      if (type == 'D' && std::isnan(left.d()) && std::isnan(right.d())) return Value::Int(1);
+      return Value::Int(left.bits() == right.bits());
     });
     const auto hash = [type](Value value) {
       uint64_t bits = value.bits();
@@ -3754,7 +3765,7 @@ void InstallNumbers(Runtime& vm) {
       return Value::Int(static_cast<uint32_t>(bits ^ (bits >> 32)));
     };
     cl.AddMethod(cls, "hashCode", "()I", 0,
-        [hash](Runtime&, Object* self, Values) { return hash(self->payload); });
+        [hash](Runtime&, Object* self, Values) { return hash(self->payload.Get()); });
     cl.AddMethod(cls, "hashCode", arg + "I", art::kAccStatic,
         [hash](Runtime&, Object*, Values a) { return hash(a[0]); });
     auto& primitive = cl.AddField(cls, "TYPE", "Ljava/lang/Class;", true);
@@ -3778,17 +3789,17 @@ void InstallNumbers(Runtime& vm) {
           Value val = Normalize(a[0], type);
           const int64_t num = type == 'J' ? val.j() : val.i();
           const bool cached = type != 'F' && type != 'D' && num >= (type == 'C' ? 0 : -128) && num <= 127;
-          Object** slot = nullptr;
+          Object* boxes = nullptr;
           if (cached) {
             if (!cache.value.ref()) {
               cache.value = Value::Ref(vm.NewArray(vm.linker.Resolve("[Ljava/lang/Object;"), 256));
             }
-            slot = &cache.value.ref()->ReferenceArray()[num + 128];
-            if (*slot) return Value::Ref(*slot);
+            boxes = cache.value.ref();
+            if (auto* boxed = boxes->ReferenceArray()[num + 128]) return Value::Ref(boxed);
           }
           Object* obj = vm.heap.Allocate(vm, cls);
           obj->payload = val;
-          if (slot) *slot = obj;
+          if (boxes) boxes->SetReferenceElement(num + 128, obj);
           return Value::Ref(obj);
         });
     if (type != 'C') {
@@ -4072,7 +4083,7 @@ void InstallNumbers(Runtime& vm) {
         });
     for (bool nan : {false, true}) {
       const Builtin test = [type, nan](Runtime&, Object* self, Values a) {
-        const Value value = self ? self->payload : a[0];
+        const Value value = self ? self->payload.Get() : a[0];
         const double real = type == 'D' ? value.d() : value.f();
         return Value::Int(nan ? std::isnan(real) : std::isinf(real));
       };
@@ -4100,7 +4111,7 @@ void InstallEnumAndReferences(Runtime& vm) {
       });
   for (auto name : {"name", "toString"}) {
     cl.AddMethod(enumeration, name, "()Ljava/lang/String;", 0,
-        [](Runtime&, Object* self, Values) { return self->payload; });
+        [](Runtime&, Object* self, Values) { return self->payload.Get(); });
   }
   cl.AddMethod(enumeration, "ordinal", "()I", 0,
       [&ordinal](Runtime&, Object* self, Values) { return self->fields[ordinal.slot]; });
@@ -4144,8 +4155,8 @@ void InstallEnumAndReferences(Runtime& vm) {
   cl.AddMethod(reference, "reachabilityFence", "(Ljava/lang/Object;)V", art::kAccStatic, Void);
   auto& weak = cl.Define("Ljava/lang/ref/WeakReference;", reference.descriptor);
   const Builtin init = [](Runtime&, Object* self, Values a) {
-    self->weak_referent = a[0].ref();
-    if (a.size() > 1) self->weak_queue = a[1].ref();
+    self->SetWeakReferent(a[0].ref());
+    if (a.size() > 1) self->SetWeakQueue(a[1].ref());
     return Value{};
   };
   for (auto sig : {"(Ljava/lang/Object;)V", "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V"}) {
@@ -4207,7 +4218,7 @@ void InstallUnicodeScript(ClassLinker& cl) {
         auto* result = vm.NewArray(vm.linker.Resolve("[Ljava/lang/Character$UnicodeScript;"),
                                    script.field_order.size());
         for (size_t i = 0; i < script.field_order.size(); ++i)
-          result->ReferenceArray()[i] = script.field_order[i]->value.ref();
+          result->SetReferenceElement(i, script.field_order[i]->value.ref());
         return Value::Ref(result);
       });
 }
@@ -4228,8 +4239,8 @@ void InstallLocaleCategories(ClassLinker& cl) {
   cl.AddMethod(category, "values", "()[Ljava/util/Locale$Category;", art::kAccStatic,
       [&display, &format](Runtime& vm, Object*, Values) {
         auto* values = vm.NewArray(vm.linker.Resolve("[Ljava/util/Locale$Category;"), 2);
-        values->ReferenceArray()[0] = display.value.ref();
-        values->ReferenceArray()[1] = format.value.ref();
+        values->SetReferenceElement(0, display.value.ref());
+        values->SetReferenceElement(1, format.value.ref());
         return Value::Ref(values);
       });
   auto& locale = cl.Resolve("Ljava/util/Locale;");
@@ -4280,7 +4291,7 @@ Value StackTraceArray(Runtime& vm, std::span<const Object::TraceFrame> trace) {
     const std::array args{entry.Hold(StringValue(vm, ClassName(*method->owner))),
         entry.Hold(StringValue(vm, method->name)), file ? entry.Hold(StringValue(vm, file)) : Value{},
         Value::Int(line)};
-    result->ReferenceArray()[i] = vm.NewObject(element, ctor, args);
+    result->SetReferenceElement(i, vm.NewObject(element, ctor, args));
   }
   return Value::Ref(result);
 }
@@ -4299,7 +4310,7 @@ Value Runtime::UnboxProxyResult(Value result, const Method& method) {
   if (value.type->descriptor != kBoxedTypes[kBoxedPrimitives.find(type)]) {
     Fail("Ljava/lang/ClassCastException;", value.type->descriptor);
   }
-  return value.payload;
+  return value.payload.Get();
 }
 
 Value Runtime::BoxReflectionResult(Value value, char type) {

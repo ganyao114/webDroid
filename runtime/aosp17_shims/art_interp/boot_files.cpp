@@ -275,6 +275,7 @@ Object* NewGuestDescriptor(Runtime& vm, const Runtime::FileHandlePtr& handle) {
   auto* descriptor = vm.NewObject(type, ctor, {&number, 1});
   std::lock_guard lock(vm.file_handles_mutex);
   vm.file_handles.emplace(descriptor, handle);
+  descriptor->has_native_resources = true;
   return descriptor;
 }
 
@@ -935,7 +936,7 @@ void InstallFiles(Runtime& vm) {
         if (!header) return Value{};
         auto& entry = vm.NonNull(args[0].ref());
         const auto write = [&](const char* name, const char* signature, Value value) {
-          entry.fields[vm.linker.FindField(*entry.type, name, signature, false).slot] = value;
+          entry.SetField(vm.linker.FindField(*entry.type, name, signature, false).slot, value);
         };
         write("flag", "I", Value::Int(header->Read16(8)));
         write("method", "I", Value::Int(header->Read16(10)));
@@ -1300,7 +1301,7 @@ void InstallFiles(Runtime& vm) {
     }
     auto* array = vm.NewArray(vm.linker.Resolve(names_only ? "[Ljava/lang/String;" : "[Ljava/io/File;"),
                               accepted.size());
-    std::ranges::copy(accepted, array->ReferenceArray().begin());
+    array->CopyReferenceElements(0, accepted);
     return Value::Ref(array);
   };
   cl.AddMethod(file, "listFiles", "()[Ljava/io/File;", 0, [list_files](Runtime& vm, Object* self, Values) {
@@ -1366,7 +1367,7 @@ void InstallFiles(Runtime& vm) {
   Field& wrapped = cl.AddField(parcel_fd, "descriptor", "Ljava/io/FileDescriptor;", false);
   cl.AddMethod(parcel_fd, "<init>", "(Ljava/io/FileDescriptor;)V", 0,
       [&wrapped](Runtime& vm, Object* self, Values a) {
-        self->fields[wrapped.slot] = Value::Ref(&vm.NonNull(a[0].ref()));
+        self->SetField(wrapped.slot, Value::Ref(&vm.NonNull(a[0].ref())));
         return Value{};
       });
   const Builtin detach = [&wrapped, &android_fd, &host_fd](Runtime& vm, Object* self, Values) {

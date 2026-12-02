@@ -99,6 +99,7 @@ void InstallZlibStreams(Runtime& vm) {
     if (status == Z_STREAM_ERROR) vm.Fail("Ljava/lang/IllegalArgumentException;", "Invalid deflater parameters");
     CheckZlib(vm, status);
     vm.zlib_streams.insert_or_assign(owner, state);
+    owner->has_native_resources = true;
     return Value{};
   });
   linker.AddBootNative(kInflater, "init", "(Z)V", [](Runtime& vm, Object* owner, Values args) {
@@ -106,6 +107,7 @@ void InstallZlibStreams(Runtime& vm) {
     state->decompress = true;
     CheckZlib(vm, inflateInit2(&state->stream, args[0].i() ? -MAX_WBITS : MAX_WBITS));
     vm.zlib_streams.insert_or_assign(owner, state);
+    owner->has_native_resources = true;
     return Value{};
   });
   linker.AddBootNative(kDeflater, "deflateBytesBytes", "([BII[BIIII)J", [](Runtime& vm, Object* owner, Values args) {

@@ -25,6 +25,24 @@ public final class DexWasmProbe extends DexWasmPeer {
         static Object sr;
 
         Cell(Object ref) { this.ref = ref; }
+
+        void store(Object value) { ref = value; }
+    }
+
+    public static void storeField(Cell holder, Object value) {
+        holder.ref = value;
+    }
+
+    public static void storeArray(Object[] holder, Object value) {
+        holder[0] = value;
+    }
+
+    public static void storeInline(Cell holder, Object value) {
+        holder.store(value);
+    }
+
+    public static void storeStatic(Object value) {
+        Cell.sr = value;
     }
 
     static int initialized;

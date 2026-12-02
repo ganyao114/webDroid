@@ -7,6 +7,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <sys/mman.h>
 
 #include "base/mem_map.h"
@@ -666,10 +667,14 @@ Field& ClassLinker::AddField(Class& cls, std::string_view name, std::string_view
   if (reference_root) TrackRoots(cls);
   auto [it, added] = cls.fields.emplace(MemberKey(name, type),
       Field{&cls, std::string(name), std::string(type), type.front(), is_static,
-            is_static ? art::kAccStatic : 0u, 0, initial});
+            false, false, is_static ? art::kAccStatic : 0u, 0, initial});
   if (!added) throw std::logic_error("Duplicate field " + cls.descriptor + "->" + std::string(name));
   cls.field_order.push_back(&it->second);
-  if (reference_root) cls.static_references.push_back(&it->second);
+  if (reference_root) {
+    cls.static_references.push_back(&it->second);
+    if (cls.dex) StoreStatic(it->second, initial);
+    else ExposeStaticRoot(it->second);
+  }
   return it->second;
 }
 
@@ -871,8 +876,7 @@ void ClassLinker::Link(Class& cls) {
     if (cls.dex) ++linked_dex_classes_;
   } catch (const ManagedException&) {
     cls.link_state = LinkState::Failed;
-    TrackRoots(cls);
-    cls.failure = runtime_.exception;
+    SetClassRoot(cls, cls.failure, runtime_.exception);
     throw;
   } catch (...) {
     cls.link_state = LinkState::Failed;
@@ -899,10 +903,12 @@ void ClassLinker::InitializeConstants(Class& cls) {
       case Encoded::kBoolean: field->value = Value::Int(literal.z); break;
       case Encoded::kNull: field->value = {}; break;
       case Encoded::kString:
-        field->value = Value::Ref(runtime_.InternLiteral(DecodeUtf8(dex.GetStringData(art::dex::StringIndex(literal.i)))));
+        StoreStatic(*field, Value::Ref(runtime_.InternLiteral(
+            DecodeUtf8(dex.GetStringData(art::dex::StringIndex(literal.i))))));
         break;
       case Encoded::kType:
-        field->value = Value::Ref(runtime_.ClassObject(Resolve(dex.GetTypeDescriptorView(art::dex::TypeIndex(literal.i)))));
+        StoreStatic(*field, Value::Ref(runtime_.ClassObject(
+            Resolve(dex.GetTypeDescriptorView(art::dex::TypeIndex(literal.i))))));
         break;
       default: runtime_.Fail("Ljava/lang/VerifyError;", "Unsupported static field constant");
     }
@@ -930,8 +936,7 @@ void ClassLinker::Initialize(Class& cls) {
 #ifdef __EMSCRIPTEN__
   if (runtime_.options.browser_worker_scheduling && runtime_.current_thread_field &&
       runtime_.current_thread_field->value.ref()) {
-    TrackRoots(cls);
-    cls.initialization_lock = runtime_.heap.Allocate(runtime_, Resolve("Ljava/lang/Object;"));
+    SetClassRoot(cls, cls.initialization_lock, runtime_.heap.Allocate(runtime_, Resolve("Ljava/lang/Object;")));
     runtime_.EnterMonitor(*cls.initialization_lock, std::nullopt);
   }
 #endif
@@ -986,8 +991,7 @@ void ClassLinker::RunInitializer(Class& cls, std::span<Class* const> dependencie
       runtime_.exception = runtime_.MakeException("Ljava/lang/ExceptionInInitializerError;", cls.descriptor);
       runtime_.exception->payload = Value::Ref(cause);
     }
-    TrackRoots(cls);
-    cls.failure = runtime_.exception;
+    SetClassRoot(cls, cls.failure, runtime_.exception);
     throw;
   } catch (...) {
     if (!runtime_.UnwindingSuspendedDispatch()) cls.init_state = InitState::Failed;
@@ -1040,7 +1044,8 @@ Method& ClassLinker::VirtualMethod(Class& receiver, Method& method) {
   runtime_.Fail("Ljava/lang/AbstractMethodError;", method.QualifiedName());
 }
 
-Field& ClassLinker::FindField(Class& cls, std::string_view name, std::string_view type, bool is_static) {
+Field& ClassLinker::FindField(Class& cls, std::string_view name, std::string_view type, bool is_static,
+                              bool expose_static) {
   const std::string key = MemberKey(name, type);
   const auto find = [&](auto&& self, Class& current) -> Field* {
     const auto it = current.fields.find(key);
@@ -1053,6 +1058,7 @@ Field& ClassLinker::FindField(Class& cls, std::string_view name, std::string_vie
   Field* field = find(find, cls);
   if (!field) runtime_.Fail("Ljava/lang/NoSuchFieldError;", cls.descriptor + "->" + key);
   if (field->is_static != is_static) runtime_.Fail("Ljava/lang/IncompatibleClassChangeError;", key);
+  if (is_static && expose_static && IsReference(field->value_type)) ExposeStaticRoot(*field);
   return *field;
 }
 
@@ -1073,7 +1079,35 @@ void ClassLinker::TrackRoots(Class& cls) {
   cls.roots_tracked = true;
 }
 
-void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark) const {
+void ClassLinker::ExposeStaticRoot(Field& field) {
+  if (field.native_root_exposed) return;
+  native_static_roots_.push_back(&field);
+  field.native_root_exposed = true;
+}
+
+void ClassLinker::StoreStatic(Field& field, Value value) {
+  assert(field.is_static);
+  if (!field.native_root_exposed && !field.young_root_tracked && runtime_.heap.IsYoung(value.ref())) {
+    young_static_roots_.push_back(&field);
+    field.young_root_tracked = true;
+  }
+  field.value = value;
+}
+
+void ClassLinker::SetClassRoot(Class& cls, Object*& slot, Object* value) {
+  TrackRoots(cls);
+  if (runtime_.heap.IsYoung(value) && !runtime_.heap.IsYoung(slot)) young_class_roots_.push_back(&slot);
+  slot = value;
+}
+
+void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark, bool major) const {
+  if (!major) {
+    // Native code can retain aliases to these fields across collections.
+    for (const auto* field : native_static_roots_) mark(field->value.ref());
+    for (const auto* field : young_static_roots_) mark(field->value.ref());
+    for (const auto* slot : young_class_roots_) mark(*slot);
+    return;
+  }
   for (const auto* cls : rooted_classes_) {
     if (cls->mirror) mark(cls->mirror);
     if (cls->failure) mark(cls->failure);
@@ -1082,6 +1116,29 @@ void ClassLinker::VisitRoots(const std::function<void(Object*)>& mark) const {
       if (auto* value = field->value.ref()) mark(value);
     }
   }
+}
+
+void ClassLinker::PruneYoungRoots() {
+  const auto& heap = runtime_.heap;
+  std::erase_if(young_class_roots_, [&](const auto* slot) { return !heap.IsYoung(*slot); });
+  std::erase_if(young_static_roots_, [&](Field* field) {
+    if (!field->native_root_exposed && heap.IsYoung(field->value.ref())) return false;
+    field->young_root_tracked = false;
+    return true;
+  });
+}
+
+void ClassLinker::VerifyYoungRoots() const {
+  std::unordered_set<const Object*> young;
+  const auto& heap = runtime_.heap;
+  VisitRoots([&](const Object* object) {
+    if (heap.IsYoung(object)) young.insert(object);
+  }, /*major=*/false);
+  VisitRoots([&](const Object* object) {
+    if (heap.IsYoung(object) && !young.contains(object)) {
+      throw std::logic_error("Missing class root during minor GC: " + object->type->descriptor);
+    }
+  }, /*major=*/true);
 }
 
 }  // namespace wa::interp

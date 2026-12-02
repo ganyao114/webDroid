@@ -25,7 +25,7 @@ constexpr auto kCross = "(Lwasmandroid/jit/DexWasmPeer;I)I";
 constexpr auto kRange = "(IIIJI)I";
 constexpr auto kRangeImpl = "Lwasmandroid/jit/DexWasmProbe$RangeImplementation;";
 constexpr uint32_t kTryAllocateImport = 10, kStringHashImport = 11, kStringEqualsImport = 12,
-                   kManagedDispatchImport = 13;
+                   kWriteBarrierImport = 13, kManagedDispatchImport = 14;
 
 EM_JS(int, TestDexWasmCache, (int mode), {
   if (mode === 0) {
@@ -512,8 +512,8 @@ void ArrayCopies(Fixture& tier0, Fixture& jit) {
     Check(ints->IntArrayData()[0] == INT32_MIN, "Arraycopy can read and write guest-backed arrays");
     auto* refs = make("[Ljava/lang/Object;");
     auto* strings = make("[Ljava/lang/String;");
-    refs->ReferenceArray()[0] = fixture->text;
-    refs->ReferenceArray()[1] = fixture->marker;
+    refs->SetReferenceElement(0, fixture->text);
+    refs->SetReferenceElement(1, fixture->marker);
     copy(refs, 0, refs, 1, 2);
     Check(refs->ReferenceArray()[1] == fixture->text && refs->ReferenceArray()[2] == fixture->marker,
           "Overlapping reference arraycopy");
@@ -1028,6 +1028,77 @@ void LoopsAndCollection(Fixture& tier0, Fixture& jit) {
   jit.Compiled("hotLoop", "(I)I");
 }
 
+void RememberedStores(Fixture& jit) {
+  constexpr auto kCell = "Lwasmandroid/jit/DexWasmProbe$Cell;";
+  constexpr auto kFieldStore = "(Lwasmandroid/jit/DexWasmProbe$Cell;Ljava/lang/Object;)V";
+  constexpr auto kArrayStore = "([Ljava/lang/Object;Ljava/lang/Object;)V";
+  constexpr auto kObjectArg = "(Ljava/lang/Object;)V";
+  auto& vm = jit.vm;
+  auto& runtime = jit.runtime;
+  auto& jni = JniBridge::From(vm.JniEnv());
+  ScopedHandleScope roots(vm);
+  const std::array empty{Value{}};
+  auto* cell = roots.Hold(vm.NewObject(kCell, kObjectArg, empty));
+  auto* inline_cell = roots.Hold(vm.NewObject(kCell, kObjectArg, empty));
+  auto* array = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), 1));
+  auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+
+  jit.Call("storeField", kFieldStore, {Value::Ref(cell), Value{}});
+  jit.Call("storeArray", kArrayStore, {Value::Ref(array), Value{}});
+  jit.Call("storeInline", kFieldStore, {Value::Ref(inline_cell), Value{}});
+  jit.Call("storeStatic", kObjectArg, {Value{}});
+  auto& setter = jit.MethodAt("store", kObjectArg, false, kCell);
+  runtime.PromoteDexWasm(setter);
+  for (const auto [name, signature] : {std::pair{"storeField", kFieldStore}, {"storeArray", kArrayStore},
+                                       {"storeInline", kFieldStore}}) {
+    auto& method = jit.MethodAt(name, signature);
+    runtime.PromoteDexWasm(method);
+    Check(method.jit_slot && WasmBody(Generated(jit, method)).Calls(kWriteBarrierImport) == 1,
+          method.QualifiedName() + " emits a direct store with a guarded write barrier");
+  }
+  runtime.PromoteDexWasm(jit.MethodAt("storeStatic", kObjectArg));
+
+  const auto before = vm.Collect();
+  jit.Call("storeField", kFieldStore, {Value::Ref(cell), Value::Ref(jit.marker)});
+  jit.Call("storeArray", kArrayStore, {Value::Ref(array), Value{}});
+  Check(!cell->dirty_old && !array->dirty_old, "Compiled stores remember only old-to-young edges");
+  vm.SetGcPaused(true);
+  auto* field_target = runtime.heap.Allocate(runtime, plain);
+  auto* array_target = runtime.heap.Allocate(runtime, plain);
+  auto* inline_target = runtime.heap.Allocate(runtime, plain);
+  auto* static_target = runtime.heap.Allocate(runtime, plain);
+  const auto field_weak = jni.Weak(field_target);
+  const auto array_weak = jni.Weak(array_target);
+  const auto inline_weak = jni.Weak(inline_target);
+  const auto static_weak = jni.Weak(static_target);
+  const auto direct_calls = setter.DirectJitCalls();
+  jit.Call("storeField", kFieldStore, {Value::Ref(cell), Value::Ref(field_target)});
+  jit.Call("storeArray", kArrayStore, {Value::Ref(array), Value::Ref(array_target)});
+  jit.Call("storeInline", kFieldStore, {Value::Ref(inline_cell), Value::Ref(inline_target)});
+  jit.Call("storeStatic", kObjectArg, {Value::Ref(static_target)});
+  vm.SetGcPaused(false);
+  jit.Compiled("storeField", kFieldStore);
+  jit.Compiled("storeArray", kArrayStore);
+  jit.Compiled("storeInline", kFieldStore);
+  jit.Compiled("storeStatic", kObjectArg);
+  Check(setter.DirectJitCalls() == direct_calls + 1, "The inlined setter runs inside its compiled caller");
+  runtime.heap.VerifyRememberedSet();
+
+  for (const bool first_minor : {true, false}) {
+    while (!runtime.heap.ShouldCollect(runtime.options.gc_interval)) runtime.heap.Allocate(runtime, plain);
+    vm.CollectIfNeeded();
+    Check(jni.Read(field_weak) == field_target && jni.Read(array_weak) == array_target &&
+              jni.Read(inline_weak) == inline_target && jni.Read(static_weak) == static_target &&
+              cell->dirty_old == first_minor &&
+              array->dirty_old == first_minor && inline_cell->dirty_old == first_minor,
+          "Compiled stores keep young targets alive through both minor collections");
+    runtime.heap.VerifyRememberedSet();
+    runtime.linker.VerifyYoungRoots();
+  }
+  Check(vm.HeapStats().minor_count == before.minor_count + 2, "Both collections use the minor collector");
+  jit.Call("storeStatic", kObjectArg, {Value{}});
+}
+
 void CooperativeWorkers(Fixture& fixture) {
   auto& vm = fixture.vm;
   auto& runtime = fixture.runtime;
@@ -1184,6 +1255,7 @@ void PersistentCache(char** argv) {
 int main(int argc, char** argv) {
   const bool cache_only = argc == 6 && std::string_view(argv[5]) == "--persistent-cache";
   if (argc != 5 && !cache_only) return 2;
+  setenv("WA_GC_VERIFY_REMEMBERED_SET", "1", 1);
   Fixture tier0(argv, false);
   Fixture jit(argv, true);
   try {
@@ -1207,6 +1279,7 @@ int main(int argc, char** argv) {
     LargeMethods(jit);
     InvokesAndExceptions(tier0, jit);
     LoopsAndCollection(tier0, jit);
+    RememberedStores(jit);
     CooperativeWorkers(jit);
     MainLoopBudget(tier0, jit);
     PersistentCache(argv);
@@ -1214,7 +1287,7 @@ int main(int argc, char** argv) {
           "The compiled unwind channel and frame stack are empty");
     GuestExit(jit);
     const auto stats = jit.vm.GetTier1Stats();
-    std::cout << "Verified 19 DEX-to-Wasm test groups with " << stats.compilations
+    std::cout << "Verified 20 DEX-to-Wasm test groups with " << stats.compilations
               << " compiled methods in " << stats.modules << " modules\n";
   } catch (const ManagedException&) {
     std::cerr << jit.vm.ExceptionSummary() << '\n' << tier0.vm.ExceptionSummary() << '\n';
