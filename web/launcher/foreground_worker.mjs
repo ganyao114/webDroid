@@ -6,11 +6,12 @@ import { serveWorker } from '../workers/worker_rpc.mjs';
 import { javaJitCacheAbi, measureApkReads } from './abi_helpers.mjs';
 import { loadAndroidSystem } from './assets.mjs';
 import { createBootCache } from './boot_cache.mjs';
+import { ElfCache } from './elf_cache.mjs';
 import { bootForegroundActivity, foregroundViewport } from './foreground_java_apk.mjs';
 import { createNetBridge } from './net_bridge.mjs';
 import { BridgeState, Signal } from './net_bridge_protocol.mjs';
 
-let preparing, module, abi, access, bootCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
+let preparing, module, abi, access, bootCache, elfCache, netBridge, viewport, state, frameInfo, startedAt, tickGuest;
 let input, compositorSignals, releaseFonts, refreshState;
 let workerMessage, workerMessageId = 0, workerTimer, workerTimerAt = Infinity;
 let pumping = false, guestWork, pendingTick = false;
@@ -189,10 +190,19 @@ async function watchNetwork(bridge) {
   }
 }
 
+function flushElfCache() {
+  // The compositor signals before drawing. Its second turn follows
+  // presentation of the boot scene.
+  if (compositorSignals && Atomics.load(compositorSignals, Vsync) > 1) return elfCache?.flush();
+}
+
 function dispose() {
   stopWorkerPump();
   bootCache?.close();
+  elfCache?.close();
   bootCache = undefined;
+  elfCache = undefined;
+  if (module) delete module.waApkInflateCache;
   try {
     releaseFonts?.();
   } finally {
@@ -256,6 +266,7 @@ serveWorker({
           classpath: [assets.frameworkDex, assets.fallbackDex].filter(Boolean),
         },
       });
+      const elves = elfCache = new ElfCache(apkKey, handle);
       void apk.catch(() => {});
       module = await readyModule;
       preparing = undefined;
@@ -263,12 +274,13 @@ serveWorker({
       module.waNetBridge = netBridge;
       // Give any remaining storage reads time to finish before synchronous guest boot.
       let cacheTimer;
-      const preload = Promise.race([cache.ready.catch(() => {}), new Promise(resolve => {
+      const preload = Promise.race([Promise.all([cache.ready.catch(() => {}), elves.ready]), new Promise(resolve => {
         cacheTimer = setTimeout(resolve, 250);
       })]);
       const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, preload)])
         .finally(() => clearTimeout(cacheTimer));
       module.waDbtApkHandle = handle;
+      module.waApkInflateCache = elves;
       if (module.waDbtNativeWake) cache.jit?.connectNativeWorkers(module);
       const source = { ...measureApkReads(apkSize, read), workerReadable: true };
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
@@ -314,9 +326,10 @@ serveWorker({
             frameInfo.finishing === sentFrameInfo.finishing &&
             frameInfo.videoActive === sentFrameInfo.videoActive) return;
         cache.scheduleFlush(module, () => frameInfo.videoActive);
+        void flushElfCache();
         self.postMessage({
           type: 'state', snapshot: state !== sentState ? state : undefined,
-          state: { ...frameInfo, ...source.stats, ...cache.stats, bootHeapEndBytes,
+          state: { ...frameInfo, ...source.stats, ...cache.stats, ...elves.stats, bootHeapEndBytes,
             freeHeadroomBytes: state.wasmLinearBytes - state.wasmHeapEndBytes },
         });
         sentAt = now;
@@ -348,7 +361,7 @@ serveWorker({
   hold() { stopWorkerPump(); },
   flushAppData() {
     if (abi && bootCache) return Promise.all([bootCache.flushAppData(abi.module), bootCache.flushJavaJit(abi.module),
-      bootCache.jit?.flush()]);
+      bootCache.jit?.flush(), flushElfCache()]);
   },
   async prepareShutdown() {
     stopWorkerPump();
@@ -362,7 +375,7 @@ serveWorker({
       try {
         const appData = bootCache.flushAppData(abi.module, { required: true })
           ?.then(() => { appDataSaved = true; });
-        const artifacts = Promise.resolve().then(() => bootCache.flushBoot(abi.module));
+        const artifacts = Promise.resolve().then(() => Promise.all([bootCache.flushBoot(abi.module), flushElfCache()]));
         await Promise.race([Promise.allSettled([appData, artifacts]), new Promise(resolve => {
           timeout = setTimeout(resolve, 7000);
         })]);

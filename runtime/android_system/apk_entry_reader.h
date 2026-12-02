@@ -28,6 +28,7 @@ class ApkEntryCache {
     static constexpr size_t kWindowBytes = 64 * 1024;
     enum class Contents { Compressed, Inflated };
     ApkEntryCache();
+    ~ApkEntryCache();
     std::span<const uint8_t> Get(Contents contents, uint64_t entry, uint64_t offset);
     void Put(Contents contents, uint64_t entry, uint64_t offset, std::span<const uint8_t> bytes,
              bool speculative = false);
@@ -35,6 +36,7 @@ class ApkEntryCache {
 
   private:
     friend class ApkEntryReader;
+    struct Buffers;
     struct Window {
         std::unique_ptr<uint8_t[]> data;
         uint64_t entry = 0, offset = 0, used = 0;
@@ -42,15 +44,16 @@ class ApkEntryCache {
         bool speculative = true;
     };
     std::span<Window> Candidates(Contents contents, uint64_t entry, uint64_t offset);
-    size_t CheckpointsPerEntry() const { return large_ ? 256 : 64; }
+    size_t CheckpointsPerEntry() const { return large_ ? 384 : 64; }
     void UseInflater(ApkEntryReader& reader);
     void RemoveInflater(ApkEntryReader& reader) noexcept;
-    void AddCheckpoint();
+    bool ReserveCheckpoint();
 
     wa::FutexMutex mutex_;
     const bool large_;
     std::array<Window, 16> compressed_{};
     std::vector<Window> inflated_;
+    std::unique_ptr<Buffers> buffers_;
     std::list<ApkEntryReader*> inflaters_;
     size_t checkpoints_ = 0;
     uint64_t sequence_ = 0, next_entry_ = 0;
@@ -81,6 +84,10 @@ class ApkEntryReader {
     const uint64_t cache_id_;
     const bool worker_readable_;
     const std::string name_;
+#ifdef __EMSCRIPTEN__
+    // Only the foreground worker uses this token. Native workers use the APK.
+    int opfs_entry_ = -1;
+#endif
     std::unique_ptr<Deflate> deflate_;
     // Preserve the checksummed prefix and replay accounting if the cursor
     // and its checkpoints are reclaimed.

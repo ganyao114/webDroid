@@ -8,6 +8,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
@@ -32,6 +33,26 @@ EM_JS(int, ReadNativeApkBacking, (void* output, size_t length, double offset), {
         return 0;
     }
 });
+
+EM_JS_DEPS(wa_apk_inflate_cache, "$UTF8ToString");
+EM_JS(int, OpenApkInflateCache, (const char* name, uint32_t crc, double size,
+                                 double offset, double compressed_size), {
+    try {
+        return Module['waApkInflateCache']?.open(UTF8ToString(name >>> 0), crc >>> 0, size,
+                                                offset, compressed_size) ?? 0;
+    } catch {
+        return 0;
+    }
+});
+EM_JS(bool, ReadApkInflateCache, (int entry, void* output, size_t length, double offset), {
+    try {
+        const start = output >>> 0;
+        return Module['waApkInflateCache']?.read(entry, HEAPU8.subarray(start, start + (length >>> 0)), offset)
+            === true;
+    } catch {
+        return false;
+    }
+});
 #endif
 
 namespace wa::system {
@@ -45,14 +66,34 @@ bool HasLargeHeap() {
 #endif
 }
 
+bool HasInflateHeadroom() {
+#ifdef __EMSCRIPTEN__
+    // The activity and its native mappings share a fixed linear heap. Limit
+    // optional cache growth while there is still room for their allocations.
+    constexpr size_t reserve = 96 * 1024 * 1024;
+    const auto capacity = emscripten_get_heap_size();
+    const auto end = reinterpret_cast<uintptr_t>(sbrk(0));
+    return end < capacity && capacity - end >= reserve;
+#else
+    return true;
+#endif
+}
+
 } // namespace
 
-ApkEntryCache::ApkEntryCache() : large_(HasLargeHeap()), inflated_(large_ ? 384 : 64) {}
+struct ApkEntryCache::Buffers {
+    std::array<uint8_t, kWindowBytes> input, chunk;
+    uint64_t input_entry = 0, input_start = 0, chunk_entry = 0, chunk_start = 0;
+    size_t input_size = 0, chunk_size = 0;
+};
+
+ApkEntryCache::ApkEntryCache() : large_(HasLargeHeap()), inflated_(large_ ? 768 : 64) {}
+ApkEntryCache::~ApkEntryCache() = default;
 
 std::span<ApkEntryCache::Window> ApkEntryCache::Candidates(Contents contents, uint64_t entry,
                                                          uint64_t offset) {
     if (contents == Contents::Compressed) return compressed_;
-    // Eight ways per set, with up to 4 MiB on the standard heap and 24 MiB on the large heap.
+    // Eight ways per set, with up to 4 MiB on the standard heap and 48 MiB on the large heap.
     constexpr size_t ways = 8;
     const auto key = (entry * 0x9e3779b97f4a7c15ull) ^
                      (offset / kWindowBytes * 0xbf58476d1ce4e5b9ull);
@@ -79,16 +120,31 @@ void ApkEntryCache::Put(Contents contents, uint64_t entry, uint64_t offset,
         return window.data && window.entry == entry && window.offset == offset;
     });
     if (match != windows.end()) {
-        if (!speculative) {
+        if (!speculative || (large_ && match->speculative)) {
             match->used = ++sequence_;
-            match->speculative = false;
+            match->speculative = speculative;
         }
         return;
     }
-    auto& window = *std::ranges::min_element(windows, {}, [](const Window& candidate) {
-        return std::pair{!candidate.speculative, candidate.used};
+    const bool keep_recent = large_ && contents == Contents::Inflated;
+    constexpr uint64_t speculative_penalty = 128;
+    const auto age = [&](const Window& candidate) {
+        const auto penalty = keep_recent && candidate.speculative
+            ? std::min(candidate.used, speculative_penalty) : 0;
+        return candidate.used - penalty;
+    };
+    auto victim = std::ranges::min_element(windows, {}, [&](const Window& candidate) {
+        return std::tuple{bool(candidate.data), !keep_recent && !candidate.speculative, age(candidate)};
     });
-    if (speculative && !window.speculative) return;
+    if (!victim->data && keep_recent && !HasInflateHeadroom()) {
+        victim = std::ranges::min_element(windows, {}, [&](const Window& candidate) {
+            return std::pair{!candidate.data, age(candidate)};
+        });
+        if (!victim->data) return;
+    }
+    auto& window = *victim;
+    if (speculative && !window.speculative &&
+        (!keep_recent || sequence_ - window.used < speculative_penalty)) return;
     if (!window.data) window.data.reset(new (std::nothrow) uint8_t[kWindowBytes]);
     if (!window.data) return;
     std::memcpy(window.data.get(), bytes.data(), bytes.size());
@@ -117,23 +173,29 @@ struct ApkEntryReader::Deflate {
             if (stream.state) inflateEnd(&stream);
         }
 
+        void DetachInput() {
+            // Refill from the next compressed byte when resuming with shared staging.
+            input_end -= stream.avail_in;
+            stream.next_in = nullptr;
+            stream.avail_in = 0;
+        }
+
         std::unique_ptr<Cursor> Copy() {
             auto copy = std::make_unique<Cursor>();
             if (inflateCopy(&copy->stream, &stream) != Z_OK) throw std::bad_alloc();
-            // Refill from the next compressed byte when this state is restored.
-            copy->input_end = input_end - stream.avail_in;
+            copy->input_end = input_end;
             copy->position = position;
             copy->ended = ended;
-            copy->stream.next_in = nullptr;
-            copy->stream.avail_in = 0;
+            copy->DetachInput();
             copy->stream.next_out = nullptr;
             copy->stream.avail_out = 0;
             return copy;
         }
     };
 
-    bool Seek(ApkEntryReader& source, uint64_t offset) {
-        if (offset >= chunk_start && offset - chunk_start < chunk_size) return true;
+    bool Seek(ApkEntryReader& source, ApkEntryCache::Buffers& buffers, uint64_t offset) {
+        if (buffers.chunk_entry == source.cache_id_ && offset >= buffers.chunk_start &&
+            offset - buffers.chunk_start < buffers.chunk_size) return true;
         const BootProfile::Scope phase(BootProfile::ApkEntryInflate);
         const auto upper = std::ranges::upper_bound(checkpoints, offset, {}, [](const auto& item) {
             return item->position;
@@ -147,32 +209,49 @@ struct ApkEntryReader::Deflate {
             if (status == Z_MEM_ERROR) throw std::bad_alloc();
             if (status != Z_OK) return false;
         }
+        buffers.chunk_entry = source.cache_id_;
+        const bool large = source.cache_ && source.cache_->large_;
         while (cursor->position <= offset) {
-            if (!Fill(source)) return false;
-            // Keep the windows just before a seek target. ELF metadata and
-            // demand-paged code often revisit them in descending order.
+            buffers.chunk_start = cursor->position;
+            buffers.chunk_size = 0;
+            const auto count = std::min<uint64_t>(buffers.chunk.size(), source.Size() - cursor->position);
+            const auto fresh = cursor->position >= source.crc_position_;
+            if (!Fill(source, buffers, count)) return false;
+            buffers.chunk_size = count;
+            // ELF relocation and code reads revisit the first traversal of
+            // each stream. Admit a wider range on fresh inflation and keep
+            // replayed windows near the seek target.
+            const size_t lookbehind = large ? (fresh ? 128 : 8) : 2;
             if (source.cache_ && cursor->position <= offset &&
-                offset - cursor->position < 2 * kChunkSize) {
+                offset - cursor->position < lookbehind * kChunkSize) {
                 source.cache_->Put(ApkEntryCache::Contents::Inflated, source.cache_id_,
-                                   chunk_start, std::span(chunk).first(chunk_size), true);
+                                   buffers.chunk_start, std::span(buffers.chunk).first(count), true);
             }
         }
+        cursor->DetachInput();
         return true;
     }
 
-    bool Inflate(ApkEntryReader& source, uint8_t* output, size_t size) {
+    bool Inflate(ApkEntryReader& source, ApkEntryCache::Buffers& buffers, uint8_t* output, size_t size) {
         auto& z = cursor->stream;
         z.next_out = output;
         z.avail_out = static_cast<uInt>(size);
         while (z.avail_out && !cursor->ended) {
             if (!z.avail_in && cursor->input_end < source.entry_.compressed_length) {
-                const auto start = cursor->input_end - cursor->input_end % input.size();
-                const auto count = std::min<uint64_t>(input.size(),
+                const auto start = cursor->input_end - cursor->input_end % buffers.input.size();
+                const auto count = std::min<uint64_t>(buffers.input.size(),
                     source.entry_.compressed_length - start);
                 const auto skip = cursor->input_end - start;
-                if (!source.ReadCompressed(input.data(), count, start)) return false;
+                if (buffers.input_entry != source.cache_id_ || buffers.input_start != start ||
+                    buffers.input_size != count) {
+                    buffers.input_size = 0;
+                    if (!source.ReadCompressed(buffers.input.data(), count, start)) return false;
+                    buffers.input_entry = source.cache_id_;
+                    buffers.input_start = start;
+                    buffers.input_size = count;
+                }
                 cursor->input_end = start + count;
-                z.next_in = input.data() + skip;
+                z.next_in = buffers.input.data() + skip;
                 z.avail_in = static_cast<uInt>(count - skip);
             }
             const auto status = inflate(&z, Z_NO_FLUSH);
@@ -182,18 +261,15 @@ struct ApkEntryReader::Deflate {
         return true;
     }
 
-    bool Fill(ApkEntryReader& source) {
-        if (cursor->ended || cursor->position >= source.Size()) return false;
-        const auto count = std::min<uint64_t>(chunk.size(), source.Size() - cursor->position);
-        if (!Inflate(source, chunk.data(), count) || cursor->stream.avail_out) return false;
-        chunk_start = cursor->position;
-        chunk_size = count;
+    bool Fill(ApkEntryReader& source, ApkEntryCache::Buffers& buffers, size_t count) {
+        if (cursor->ended || !count) return false;
+        if (!Inflate(source, buffers, buffers.chunk.data(), count) || cursor->stream.avail_out) return false;
         cursor->position += count;
         // Checkpoints all lie inside the contiguous prefix already checksummed.
         // Replay covers the same immutable bytes, so add only the new suffix.
         const auto fresh = cursor->position > source.crc_position_ ? cursor->position - source.crc_position_ : 0;
         if (fresh) {
-            source.crc_ = crc32(source.crc_, chunk.data() + count - fresh, static_cast<uInt>(fresh));
+            source.crc_ = crc32(source.crc_, buffers.chunk.data() + count - fresh, static_cast<uInt>(fresh));
             source.crc_position_ = cursor->position;
         }
         if (auto* profile = BootProfile::active) {
@@ -203,7 +279,7 @@ struct ApkEntryReader::Deflate {
         }
         if (cursor->position == source.Size()) {
             uint8_t extra;
-            if (!cursor->ended && (!Inflate(source, &extra, 1) || !cursor->stream.avail_out))
+            if (!cursor->ended && (!Inflate(source, buffers, &extra, 1) || !cursor->stream.avail_out))
                 return false;
             return cursor->ended && source.crc_ == source.entry_.crc32 &&
                 cursor->input_end - cursor->stream.avail_in == source.entry_.compressed_length;
@@ -211,16 +287,28 @@ struct ApkEntryReader::Deflate {
         if (cursor->ended) return false;
         if (cursor->position % checkpoint_interval == 0 &&
                 (checkpoints.empty() || cursor->position > checkpoints.back()->position)) {
-            checkpoints.push_back(cursor->Copy());
-            if (source.cache_) source.cache_->AddCheckpoint();
+            auto* cache = source.cache_;
+            if ((!cache || cache->ReserveCheckpoint()) && cursor->position % checkpoint_interval == 0) {
+                try {
+                    checkpoints.push_back(cursor->Copy());
+                    if (cache) ++cache->checkpoints_;
+                } catch (const std::bad_alloc&) {
+                    // A snapshot is optional. Keep the live cursor usable.
+                }
+            }
         }
         return true;
     }
 
-    const uint64_t checkpoint_interval;
-    std::array<uint8_t, kChunkSize> input, chunk;
-    uint64_t chunk_start = 0;
-    size_t chunk_size = 0;
+    size_t CoarsenCheckpoints() {
+        checkpoint_interval *= 2;
+        return std::erase_if(checkpoints, [&](const auto& saved) {
+            return saved->position % checkpoint_interval != 0;
+        });
+    }
+
+    uint64_t checkpoint_interval;
+    std::unique_ptr<ApkEntryCache::Buffers> buffers;
     std::unique_ptr<Cursor> cursor;
     std::vector<std::unique_ptr<Cursor>> checkpoints;
     std::optional<std::list<ApkEntryReader*>::iterator> lru;
@@ -233,8 +321,11 @@ void ApkEntryCache::UseInflater(ApkEntryReader& reader) {
     } else {
         inflaters_.push_front(&reader);
         lru = inflaters_.begin();
-        // Bound cursor and staging-buffer memory even for many small entries.
-        if (inflaters_.size() > (large_ ? 64 : 12)) inflaters_.back()->ReleaseInflateState();
+        // All archive readers share one staging buffer. Each live cursor still
+        // owns its zlib dictionary.
+        if (inflaters_.size() > (large_ ? 160 : 12) ||
+            (large_ && inflaters_.size() > 64 && !HasInflateHeadroom()))
+            inflaters_.back()->ReleaseInflateState();
     }
 }
 
@@ -245,16 +336,30 @@ void ApkEntryCache::RemoveInflater(ApkEntryReader& reader) noexcept {
     inflaters_.erase(*state.lru);
 }
 
-void ApkEntryCache::AddCheckpoint() {
-    ++checkpoints_;
-    // A zlib snapshot is about 40 KiB. Reclaim idle readers to bound peak memory.
-    const size_t limit = large_ ? 1024 : 128;
-    while (checkpoints_ > limit) inflaters_.back()->ReleaseInflateState();
+bool ApkEntryCache::ReserveCheckpoint() {
+    // Each zlib snapshot uses about 40 KiB. Thin older checkpoint sets under
+    // pressure so their next seek can still start well inside the stream.
+    const size_t limit = large_ ? 1792 : 128;
+    if (checkpoints_ < limit && (checkpoints_ < 1024 || HasInflateHeadroom())) return true;
+    for (auto it = inflaters_.rbegin(); it != inflaters_.rend(); ++it) {
+        auto& state = *(*it)->deflate_;
+        if (state.checkpoints.size() < 2) continue;
+        const auto removed = state.CoarsenCheckpoints();
+        checkpoints_ -= removed;
+        if (removed) return true;
+    }
+    return false;
 }
 
 void ApkEntryCache::TrimInflaters() noexcept {
     std::lock_guard lock(mutex_);
     while (!inflaters_.empty()) inflaters_.back()->ReleaseInflateState();
+    buffers_.reset();
+    // Keep the windows the loader actually used when releasing boot state.
+    if (large_) {
+        for (auto& window : inflated_)
+            if (window.speculative) window = {};
+    }
 }
 
 ApkEntryReader::ApkEntryReader(int fd, const ApkZipEntry& entry,
@@ -333,21 +438,41 @@ int64_t ApkEntryReader::Read(void* output, size_t count, uint64_t offset) {
         return ReadCompressed(output, count, offset) ? static_cast<int64_t>(count) : WA_ERR_FAULT;
     }
     if (entry_.method != ApkZipEntry::Deflated) return WA_ERR_NOTSUP;
+#ifdef __EMSCRIPTEN__
+    if (worker_readable_ && wa_kern_is_ui_thread()) {
+        if (opfs_entry_ < 0) {
+            opfs_entry_ = name_.ends_with(".so")
+                ? OpenApkInflateCache(name_.c_str(), entry_.crc32, static_cast<double>(Size()),
+                                      static_cast<double>(entry_.offset), static_cast<double>(entry_.compressed_length))
+                : 0;
+        }
+        if (opfs_entry_ > 0) {
+            const BootProfile::Scope phase(BootProfile::ApkEntryRead);
+            if (ReadApkInflateCache(opfs_entry_, output, count, static_cast<double>(offset))) return count;
+            opfs_entry_ = 0;
+        }
+    }
+#endif
     std::unique_lock<wa::FutexMutex> cache_lock;
     if (cache_) cache_lock = std::unique_lock(cache_->mutex_);
     try {
+        if (cache_ && deflate_) cache_->UseInflater(*this);
         for (size_t done = 0; done < count;) {
             const auto base = offset - offset % Deflate::kChunkSize;
             auto chunk = cache_ ? cache_->Get(ApkEntryCache::Contents::Inflated, cache_id_, base) :
                 std::span<const uint8_t>{};
             if (chunk.empty()) {
-                if (!deflate_) deflate_ = std::make_unique<Deflate>(Size(), cache_ ? cache_->CheckpointsPerEntry() : 128);
-                if (cache_) cache_->UseInflater(*this);
-                if (!deflate_->Seek(*this, offset)) {
+                if (!deflate_) {
+                    deflate_ = std::make_unique<Deflate>(Size(), cache_ ? cache_->CheckpointsPerEntry() : 128);
+                    if (cache_) cache_->UseInflater(*this);
+                }
+                auto& buffers = cache_ ? cache_->buffers_ : deflate_->buffers;
+                if (!buffers) buffers = std::make_unique_for_overwrite<ApkEntryCache::Buffers>();
+                if (!deflate_->Seek(*this, *buffers, offset)) {
                     ReleaseInflateState();
                     return WA_ERR_FAULT;
                 }
-                chunk = std::span(deflate_->chunk).first(deflate_->chunk_size);
+                chunk = std::span(buffers->chunk).first(buffers->chunk_size);
                 if (cache_) cache_->Put(ApkEntryCache::Contents::Inflated, cache_id_, base, chunk);
             }
             const size_t start = offset - base;
