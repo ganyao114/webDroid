@@ -2116,6 +2116,21 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         CHECK(platform_status == 0);
         std::cout << "platform-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
 
+        const auto buffered_status = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_buffered_io"), {probe});
+        if (buffered_status) std::cerr << "Guest buffered file fixture returned " << buffered_status << '\n';
+        CHECK(buffered_status == 0);
+        std::cout << "buffered-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        emscripten_proxy_execute_queue(emscripten_proxy_get_system_queue());
+        // Inspect the raw nodes without an observing FS call to exercise async publication.
+        CHECK(EM_ASM_INT({
+            return FS.lookupPath('/tmp/wa-pool-append').node.usedBytes === 2048 &&
+                   FS.lookupPath('/tmp/wa-pool-sequential').node.usedBytes === 2048;
+        }));
+        const auto barrier_status = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_memfs_barriers"));
+        if (barrier_status) std::cerr << "Guest MEMFS observer fixture returned " << barrier_status << '\n';
+        CHECK(barrier_status == 0);
+        std::cout << "memfs-observers " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
         const auto access = Find(dbt.get(), "wa_native_workers_cached_access");
         const auto mutate = Find(dbt.get(), "wa_native_workers_mutate_access");
         constexpr std::array<uint64_t, 10> access_results{0, 3, 0, 3, 3, 1, 4, 5, 0, 0};

@@ -74,14 +74,18 @@ function reportGuestError(error) {
 function runGuest(work, workerTurn = false) {
   // A JNI call can keep a native stack live across a browser turn. Keep
   // guest execution serialized while the compositor presents committed frames.
-  guestWork = work().catch(reportGuestError).finally(() => {
+  const finish = nextWake => {
     guestWork = undefined;
-    const delay = pendingPump;
+    const delay = Math.min(nextWake, pendingPump);
     pendingPump = noWorkerWakeup;
     // Give a due frame the next turn after a worker slice, and give runnable
     // workers a turn between frames even when input and vsync are both busy.
     if (pumping && pendingTick && (workerTurn || delay !== 0)) runTick();
     scheduleWorkerPump(delay);
+  };
+  guestWork = work().then(finish, error => {
+    try { reportGuestError(error); }
+    finally { finish(noWorkerWakeup); }
   });
 }
 
@@ -96,7 +100,7 @@ async function pumpGuestWorkers() {
     refreshState();
     if (frameInfo.frames !== frames && !hasPendingInput()) pendingTick = false;
   }
-  scheduleWorkerPump(delay);
+  return delay;
 }
 
 function pumpWorkers() {
@@ -148,7 +152,7 @@ function wakeNativeWorkers() {
 async function watchInput(reader) {
   let write = reader.ring.writeIndex;
   while (pumping && reader === input) {
-    if (hasPendingInput() && !frameInfo.mainThreadWaiting && performance.now() - lastTick >= frameInterval) {
+    if (write !== reader.ring.readIndex && !frameInfo.mainThreadWaiting && performance.now() - lastTick >= frameInterval) {
       pendingTick = true;
       if (!guestWork) runTick();
     }
@@ -336,7 +340,7 @@ serveWorker({
         if (timing) timing.ticks.push(performance.now() - start);
         refreshState();
         // A frame can wake Java, native threads, or media even after an idle pump.
-        scheduleWorkerPump();
+        return 0;
       };
       refreshState = () => {
         frameInfo = abi.frameInfo();

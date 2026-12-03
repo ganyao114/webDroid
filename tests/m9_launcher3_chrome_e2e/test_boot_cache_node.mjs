@@ -1361,6 +1361,43 @@ test('OPFS app data merges concurrent saves and preserves guest deletions', asyn
   assert.deepEqual(warm.FS.readdir(path).sort(), ['.', '..', 'first', 'second']);
 });
 
+test('AppData publishes pending MEMFS writes before collecting dirty paths', async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  const root = `/data/user/0/${packageName}`;
+  const handle = await seedAppData(storage, [
+    ['shared_prefs', null, 0o700, 1_000], ['shared_prefs/state', Uint8Array.of(1), 0o600, 1_000],
+    ['log', Uint8Array.of(2), 0o600, 1_000],
+  ]);
+  const cache = createBootCache(packageName, apk, { appData: true });
+  t.after(() => cache.close());
+  const module = appModule(t);
+  const { FS } = module;
+  const write = FS.write;
+  await cache.hydrate(module);
+
+  let mapped = false;
+  let drained = false;
+  module._wa_system_app_sync_preferences = () => { mapped = true; };
+  module.waFlushMemfsWrites = () => {
+    assert(mapped);
+    if (drained) return;
+    drained = true;
+    for (const [path, byte] of [['shared_prefs/state', 3], ['log', 4]]) {
+      const { node } = FS.lookupPath(`${root}/${path}`);
+      write({ node }, Uint8Array.of(byte));
+      FS.doSetAttr(null, node, { atime: 1_000, mtime: 1_000 });
+    }
+  };
+  await cache.flushAppData(module, { preferencesOnly: true, required: true });
+  let saved = await readAppDataArchive(await handle.getFile(), true);
+  assert.deepEqual(saved.get('shared_prefs/state').data, Uint8Array.of(3));
+  assert.deepEqual(saved.get('log').data, Uint8Array.of(2));
+  await cache.flushAppData(module, { required: true });
+  saved = await readAppDataArchive(await handle.getFile(), true);
+  assert.deepEqual(saved.get('log').data, Uint8Array.of(4));
+});
+
 test('OPFS snapshots only dirty files and saves preferences ahead of bulk playback writes', async t => {
   installStorage(t, undefined, opfs().navigator);
   const root = `/data/user/0/${packageName}`;

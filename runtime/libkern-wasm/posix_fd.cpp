@@ -1,12 +1,16 @@
 #include "posix_fd.h"
 #include "linux_errno.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -131,10 +135,276 @@ EM_JS(void, wa_emit_console, (int fd, int device, const uint8_t* data, size_t co
         for (let i = 0; i < (count >>> 0); ++i) tty.ops.put_char(tty, HEAPU8[data + i]);
     }
 });
+
+EM_JS(void, wa_init_memfs_io, (size_t cacheLimit, int noSpace, int tooBig, int overflow), {
+    if (FS.waMemfsBind || !Module['waDbtNativeWorkerCount'] || !MEMFS.ops_table) return;
+    const files = new Map();
+    const nodes = new WeakMap();
+    const cursors = new WeakMap();
+    const bindings = new Map();
+    const readWindowBytes = 1024 * 1024;
+    const withFile = (record, operation) => {
+        if (record.active) return operation();
+        _wa_memfs_lock(record.file);
+        record.active = true;
+        try {
+            _wa_memfs_publish(record.file);
+            return operation();
+        } finally {
+            record.active = false;
+            _wa_memfs_unlock(record.file);
+        }
+    };
+    const cacheBytes = (record, start, capacity, writable) => {
+        const { file, node } = record;
+        const address = _wa_memfs_reserve(file, capacity, writable, start) >>> 0;
+        record.windowStart = start;
+        record.windowEnd = address ? Math.min(start + capacity, node.usedBytes) : start;
+        if (record.windowEnd > start) HEAPU8.set(node.contents.subarray(start, record.windowEnd), address);
+    };
+    const refresh = (record, changedBytes, opening = false, writeStart, writeEnd) => {
+        const { file, node } = record;
+        const size = node.usedBytes;
+        _wa_memfs_refresh(file, size, node.mode, node.atime, node.mtime, node.ctime);
+        if (!changedBytes) return;
+        const wasLarge = record.large;
+        record.large = size > cacheLimit;
+        if (node.contents !== record.reserved) record.reserved = undefined;
+        if (record.large) {
+            // Keep a read window across disjoint writes, such as a download
+            // appending to a file while its reader consumes an earlier range.
+            if (opening) cacheBytes(record, 0, readWindowBytes, false);
+            else if (!wasLarge || writeStart === undefined ||
+                     (writeStart < record.windowEnd && writeEnd > record.windowStart))
+                cacheBytes(record, 0, 0, false);
+            return;
+        }
+        if (record.writable && !record.reserved) {
+            try {
+                // Detach archive views and reserve growth in the destination
+                // before workers can acknowledge a write into that space.
+                const space = Math.min(cacheLimit, size + 64 * 1024);
+                const bytes = new Uint8Array(space);
+                bytes.set(node.contents.subarray(0, size));
+                node.contents = record.reserved = bytes;
+            } catch (error) {
+                if (!(error instanceof RangeError)) throw error;
+            }
+        }
+        const writable = node.contents === record.reserved;
+        cacheBytes(record, 0, writable ? node.contents.length : size, writable);
+    };
+
+    FS.waMemfsBind = (raw, entry, stat) => {
+        const stream = FS.getStream(raw);
+        const node = stream?.node;
+        if (node?.mount?.type !== MEMFS || stream.stream_ops !== MEMFS.ops_table.file.stream ||
+            !stream.seekable || !Number.isSafeInteger(stream.position) || stream.position < 0 ||
+            !(node.contents instanceof Uint8Array) ||
+            node.contents.buffer instanceof SharedArrayBuffer || cursors.has(stream.shared)) return;
+        let record = nodes.get(node);
+        if (!record) {
+            if (files.size >= 256) return;
+            const file = _wa_memfs_create(stat);
+            if (!file) return;
+            const ops = node.node_ops;
+            record = { file, node, ops, refs: 0, active: false, writable: false, large: false, reserved: undefined };
+            files.set(file, record);
+            nodes.set(node, record);
+            node.node_ops = {
+                ...ops,
+                getattr: node => withFile(record, () => ops.getattr(node)),
+                setattr: (node, attr) => withFile(record, () => {
+                    try { ops.setattr(node, attr); }
+                    finally { refresh(record, attr.size !== undefined); }
+                }),
+            };
+        }
+        const { shared } = stream;
+        const binding = { entry, stream, record };
+        withFile(record, () => {
+            if (!record.refs++ || stream.isWrite && !record.writable) {
+                record.writable ||= stream.isWrite;
+                refresh(record, true, stream.isRead);
+            }
+            let flags = shared.flags;
+            _wa_memfs_attach(entry, record.file, shared.position, flags);
+            cursors.set(shared, binding);
+            bindings.set(entry, binding);
+            Object.defineProperties(shared, {
+                position: {
+                    configurable: true, enumerable: true,
+                    get: () => withFile(record, () => _wa_memfs_position(entry, NaN)),
+                    set: value => {
+                        if (!Number.isSafeInteger(value)) throw new FS.ErrnoError(overflow);
+                        withFile(record, () => _wa_memfs_position(entry, value));
+                    },
+                },
+                flags: {
+                    configurable: true, enumerable: true, get: () => flags,
+                    set: value => withFile(record, () => {
+                        _wa_memfs_flags(entry, value);
+                        flags = value;
+                    }),
+                },
+            });
+        });
+    };
+
+    FS.waMemfsUnbind = (raw, entry) => {
+        const stream = FS.getStream(raw);
+        // Keep an independent binding even if a host caller closed the stream.
+        const binding = bindings.get(entry);
+        const { record, stream: original } = binding;
+        withFile(record, () => {
+            const { shared } = original;
+            Object.defineProperties(shared, {
+                position: { value: shared.position, writable: true, configurable: true, enumerable: true },
+                flags: { value: shared.flags, writable: true, configurable: true, enumerable: true },
+            });
+            cursors.delete(shared);
+        });
+        bindings.delete(entry);
+        if (!--record.refs) {
+            const { node } = record;
+            if (node.contents === record.reserved && node.usedBytes < node.contents.length) {
+                try { node.contents = node.contents.slice(0, node.usedBytes); }
+                catch (error) { if (!(error instanceof RangeError)) throw error; }
+            }
+            node.node_ops = record.ops;
+            nodes.delete(node);
+            files.delete(record.file);
+            _wa_memfs_destroy(record.file);
+        }
+        return stream === original;
+    };
+
+    FS.waMemfsPublish = (file, data, offset, count, size, mtime) => {
+        const { node } = files.get(file);
+        node.contents.set(HEAPU8.subarray(data, data + count), offset);
+        node.usedBytes = size;
+        // Notify the same metadata observers used by normal MEMFS changes,
+        // including the AppData tracker, even for an overwrite of equal size.
+        FS.doSetAttr(null, node, { mtime, ctime: mtime });
+    };
+    const flushNode = node => {
+        const record = nodes.get(node);
+        if (record) withFile(record, () => {});
+    };
+    FS.waMemfsFlushFd = raw => flushNode(FS.getStream(raw)?.node);
+    const streamOps = MEMFS.ops_table.file.stream;
+    const fsync = streamOps.fsync;
+    streamOps.fsync = stream => {
+        flushNode(stream.node);
+        return fsync?.(stream) ?? 0;
+    };
+    const flush = Module['waFlushMemfsWrites'] = () => {
+        for (const record of files.values()) {
+            if (_wa_memfs_dirty(record.file)) withFile(record, () => {});
+        }
+    };
+
+    const read = FS.read;
+    FS.read = function(stream, buffer, offset, length, position) {
+        const record = nodes.get(stream.node);
+        if (!record) return read.call(this, stream, buffer, offset, length, position);
+        return withFile(record, () => {
+            const size = stream.node.usedBytes;
+            const at = size > cacheLimit ? position ?? stream.position : 0;
+            const count = read.call(this, stream, buffer, offset, length, position);
+            if (size > cacheLimit && count > 0 && count <= readWindowBytes &&
+                (at < record.windowStart || at + count > record.windowEnd)) {
+                cacheBytes(record, Math.min(at, size - readWindowBytes), readWindowBytes, false);
+            }
+            return count;
+        });
+    };
+    for (const name of ['llseek', 'mmap', 'close']) {
+        const original = FS[name];
+        FS[name] = function(stream, ...args) {
+            const record = nodes.get(stream.node);
+            if (!record) return original.call(this, stream, ...args);
+            return withFile(record, () => {
+                const result = original.call(this, stream, ...args);
+                if (name === 'close') {
+                    const binding = cursors.get(stream.shared);
+                    if (binding?.stream === stream) _wa_memfs_close(binding.entry);
+                }
+                return result;
+            });
+        };
+    }
+    const write = FS.write;
+    FS.write = function(stream, buffer, offset, length, position, canOwn) {
+        const record = nodes.get(stream.node);
+        if (!record) return write.call(this, stream, buffer, offset, length, position, canOwn);
+        return withFile(record, () => {
+            const before = stream.position;
+            const at = position ?? (stream.isAppend ? stream.node.usedBytes : before);
+            const { mtime, ctime } = stream.node;
+            let count;
+            try { count = write.call(this, stream, buffer, offset, length, position, false); }
+            catch (error) {
+                stream.position = before;
+                if (!(error instanceof RangeError)) throw error;
+                stream.node.mtime = mtime;
+                stream.node.ctime = ctime;
+                throw new FS.ErrnoError(at + length > 0xffffffff ? tooBig : noSpace);
+            }
+            if (position !== undefined || !count) stream.position = before;
+            if (count) refresh(record, true, false, at, at + count);
+            return count;
+        });
+    };
+    const msync = FS.msync;
+    FS.msync = function(stream, ...args) {
+        const record = nodes.get(stream.node);
+        if (!record) return msync.call(this, stream, ...args);
+        return withFile(record, () => {
+            const result = msync.call(this, stream, ...args);
+            refresh(record, true);
+            return result;
+        });
+    };
+    for (const name of ['rename', 'unlink']) {
+        const original = FS[name];
+        FS[name] = function(...args) {
+            flush();
+            return original.apply(this, args);
+        };
+    }
+    const readFile = FS.readFile;
+    FS.readFile = function(path, options) {
+        const { node } = FS.lookupPath(path, { follow: true, noent_okay: true });
+        const record = nodes.get(node);
+        return record ? withFile(record, () => readFile.call(this, path, options)) : readFile.call(this, path, options);
+    };
+});
+
+EM_JS(void, wa_bind_memfs, (int fd, wa::fd::PosixFd* entry, const struct stat* info), {
+    FS.waMemfsBind?.(fd, entry, info);
+});
+EM_JS(int, wa_unbind_memfs, (int fd, wa::fd::PosixFd* entry), { return FS.waMemfsUnbind(fd, entry); });
+EM_JS(void, wa_publish_memfs, (wa::fd::MemfsFile* file, const uint8_t* data, size_t offset,
+                              size_t count, double size, double modified), {
+    FS.waMemfsPublish(file, data >>> 0, offset, count, size, modified);
+});
+EM_JS(void, wa_flush_posix_memfs, (), { Module['waFlushMemfsWrites']?.(); });
+EM_JS(void, wa_flush_posix_memfs_fd, (int fd), { FS.waMemfsFlushFd?.(fd); });
 #endif
 
 namespace wa::fd {
 namespace {
+
+constexpr size_t kMemfsCacheBudget = 16 * 1024 * 1024;
+std::atomic<size_t> memfs_cache_bytes{0};
+constexpr int64_t kMaxMemfsOffset = (int64_t{1} << 53) - 1;
+
+timespec file_time(int64_t millis) {
+    const auto remainder = millis % 1'000;
+    return {static_cast<time_t>(millis / 1'000 - (remainder < 0)),
+            static_cast<long>((remainder + 1'000) % 1'000 * 1'000'000)};
+}
 
 constexpr struct { uint32_t linux_flag; int host_flag; } kOpenFlags[] = {
     {00000100, O_CREAT}, {00000200, O_EXCL}, {00000400, O_NOCTTY}, {00001000, O_TRUNC},
@@ -243,6 +513,113 @@ const wa_kern_fd_backend_t kPosixBackend{
 
 }  // namespace
 
+MemfsFile::~MemfsFile() {
+    reserve(0, false);
+}
+
+std::span<uint8_t> MemfsFile::reserve(size_t capacity, bool writable, int64_t start) {
+    capacity = std::min(capacity, max_cached_bytes);
+    if (capacity != capacity_) {
+        bytes_.reset();
+        memfs_cache_bytes.fetch_sub(std::exchange(capacity_, 0), std::memory_order_relaxed);
+        if (capacity) {
+            const auto allocated = memfs_cache_bytes.fetch_add(capacity, std::memory_order_relaxed);
+            if (allocated <= kMemfsCacheBudget - capacity) bytes_.reset(new (std::nothrow) uint8_t[capacity]);
+            if (bytes_) capacity_ = capacity;
+            else memfs_cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+        }
+    }
+    start_ = start;
+    writable_ = writable && capacity_ != 0 && start == 0;
+    return {bytes_.get(), capacity_};
+}
+
+void MemfsFile::refresh(int64_t size, mode_t mode, double atime, double mtime, double ctime) {
+    info.st_size = size;
+    info.st_blocks = size / info.st_blksize + (size % info.st_blksize != 0);
+    info.st_mode = mode;
+#ifdef __APPLE__
+    info.st_atimespec = file_time(atime);
+    info.st_mtimespec = file_time(mtime);
+    info.st_ctimespec = file_time(ctime);
+#else
+    info.st_atim = file_time(atime);
+    info.st_mtim = file_time(mtime);
+    info.st_ctim = file_time(ctime);
+#endif
+}
+
+std::optional<int64_t> MemfsFile::transfer(Cursor& cursor, void* data, size_t count, bool write, int64_t offset) {
+    std::lock_guard lock(mutex);
+    const auto access = cursor.flags & O_ACCMODE;
+    if (cursor.closed || access == (write ? O_RDONLY : O_WRONLY)) return WA_ERR_BADF;
+    if (!count) return 0;
+
+    const bool positioned = offset >= 0;
+    auto at = positioned ? offset : cursor.offset;
+    if (!write) {
+        if (at >= info.st_size) return 0;
+        const auto length = static_cast<size_t>(std::min<uint64_t>(count, info.st_size - at));
+        if (at < start_ || static_cast<uint64_t>(at - start_) + length > capacity_) return std::nullopt;
+        std::memcpy(data, bytes_.get() + (at - start_), length);
+        if (!positioned) cursor.offset += length;
+        return length;
+    }
+
+    // Allocation and synchronous writes still run through the owner. The
+    // reserved range below needs no allocation or I/O after write returns.
+    if (!writable_ || (cursor.flags & (O_SYNC | O_DSYNC))) return std::nullopt;
+    if (!positioned && (cursor.flags & O_APPEND)) at = info.st_size;
+    if (static_cast<uint64_t>(at) > capacity_ || count > capacity_ - at) return std::nullopt;
+    const auto start = std::min(at, static_cast<int64_t>(info.st_size));
+    const auto end = static_cast<size_t>(at) + count;
+    if (at > info.st_size) std::memset(bytes_.get() + info.st_size, 0, at - info.st_size);
+    std::memcpy(bytes_.get() + at, data, count);
+    if (!positioned) cursor.offset = end;
+    if (end > static_cast<uint64_t>(info.st_size)) {
+        info.st_size = end;
+        info.st_blocks = end / info.st_blksize + (end % info.st_blksize != 0);
+    }
+    const auto time = file_time(clock_ns(0) / 1'000'000);
+#ifdef __APPLE__
+    info.st_mtimespec = info.st_ctimespec = time;
+#else
+    info.st_mtim = info.st_ctim = time;
+#endif
+    dirty_begin_ = dirty_end_ ? std::min(dirty_begin_, static_cast<size_t>(start)) : start;
+    dirty_end_ = std::max(dirty_end_, end);
+    dirty_.store(true, std::memory_order_release);
+    return count;
+}
+
+int64_t MemfsFile::seek(Cursor& cursor, int64_t offset, int whence) {
+    std::lock_guard lock(mutex);
+    if (cursor.closed) return WA_ERR_BADF;
+    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) return WA_ERR_INVALID;
+    const auto base = whence == SEEK_CUR ? cursor.offset : whence == SEEK_END ? info.st_size : 0;
+    int64_t position;
+    if (__builtin_add_overflow(base, offset, &position) || position > kMaxMemfsOffset) return WA_ERR_OVERFLOW;
+    if (position < 0) return WA_ERR_INVALID;
+    return cursor.offset = position;
+}
+
+int32_t MemfsFile::stat(const Cursor& cursor, struct stat& out) {
+    std::lock_guard lock(mutex);
+    if (cursor.closed) return WA_ERR_BADF;
+    out = info;
+    return WA_OK;
+}
+
+MemfsFile::PendingWrite MemfsFile::pending() const {
+    if (!dirty_end_) return {};
+    return {dirty_begin_, {bytes_.get() + dirty_begin_, dirty_end_ - dirty_begin_}};
+}
+
+void MemfsFile::published() {
+    dirty_end_ = 0;
+    dirty_.store(false, std::memory_order_release);
+}
+
 PathAccessCache::Probe PathAccessCache::lookup(std::string_view path, unsigned mode, uint64_t scope) {
     std::lock_guard lock(mutex_);
     const auto found = paths_.find(path);
@@ -286,6 +663,93 @@ void PathAccessCache::invalidate(std::string_view path, std::string_view destina
 }
 
 #ifdef __EMSCRIPTEN__
+extern "C" {
+EMSCRIPTEN_KEEPALIVE MemfsFile* wa_memfs_create(const struct stat* info) {
+    return new (std::nothrow) MemfsFile(*info);
+}
+
+EMSCRIPTEN_KEEPALIVE void wa_memfs_destroy(MemfsFile* file) { delete file; }
+EMSCRIPTEN_KEEPALIVE void wa_memfs_lock(MemfsFile* file) { file->mutex.lock(); }
+EMSCRIPTEN_KEEPALIVE void wa_memfs_unlock(MemfsFile* file) { file->mutex.unlock(); }
+EMSCRIPTEN_KEEPALIVE int wa_memfs_dirty(MemfsFile* file) { return file->dirty(); }
+
+EMSCRIPTEN_KEEPALIVE uint8_t* wa_memfs_reserve(MemfsFile* file, size_t capacity, int writable, double start) {
+    return file->reserve(capacity, writable, start).data();
+}
+
+EMSCRIPTEN_KEEPALIVE void wa_memfs_refresh(MemfsFile* file, double size, int mode, double atime, double mtime,
+                                           double ctime) {
+    file->refresh(size, mode, atime, mtime, ctime);
+}
+
+EMSCRIPTEN_KEEPALIVE void wa_memfs_attach(PosixFd* entry, MemfsFile* file, double position, int flags) {
+    entry->memfs = file;
+    entry->cursor = {static_cast<int64_t>(position), flags};
+}
+
+EMSCRIPTEN_KEEPALIVE double wa_memfs_position(PosixFd* entry, double position) {
+    if (!std::isnan(position)) entry->cursor.offset = position;
+    return entry->cursor.offset;
+}
+
+EMSCRIPTEN_KEEPALIVE void wa_memfs_flags(PosixFd* entry, int flags) { entry->cursor.flags = flags; }
+EMSCRIPTEN_KEEPALIVE void wa_memfs_close(PosixFd* entry) { entry->cursor.closed = true; }
+
+EMSCRIPTEN_KEEPALIVE void wa_memfs_publish(MemfsFile* file) {
+    const auto writes = file->pending();
+    if (writes.bytes.empty()) return;
+    const auto& modified = file->info.st_mtim;
+    wa_publish_memfs(file, writes.bytes.data(), writes.offset, writes.bytes.size(), file->info.st_size,
+                     modified.tv_sec * 1'000.0 + modified.tv_nsec / 1'000'000);
+    file->published();
+}
+}  // extern "C"
+
+std::optional<int64_t> transfer_memfs(const DescriptorPtr& descriptor, void* data, size_t count,
+                                      bool write, int64_t offset) {
+    auto* host = posix_fd(descriptor);
+    if (!host || !host->memfs) return std::nullopt;
+    if (descriptor->closed.load(std::memory_order_acquire)) return WA_ERR_BADF;
+    const auto done = host->memfs->transfer(host->cursor, data, count, write, offset);
+    if (write && done && *done > 0) {
+        // One pending callback drains every file with buffered writes. Clear
+        // the flag before scanning so a racing write can request another turn.
+        static std::atomic<bool> scheduled{false};
+        if (!scheduled.exchange(true, std::memory_order_acq_rel)) {
+            const auto drain = +[](void*) {
+                scheduled.exchange(false, std::memory_order_acq_rel);
+                wa_flush_posix_memfs();
+            };
+            if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+                                        drain, nullptr)) scheduled.store(false, std::memory_order_release);
+        }
+    }
+    return done;
+}
+
+std::optional<int64_t> seek_memfs(const DescriptorPtr& descriptor, int64_t offset, int whence) {
+    auto* host = posix_fd(descriptor);
+    if (!host || !host->memfs) return std::nullopt;
+    if (descriptor->closed.load(std::memory_order_acquire)) return WA_ERR_BADF;
+    if (host->memfs->dirty() && emscripten_is_main_runtime_thread()) wa_flush_posix_memfs_fd(host->fd);
+    return host->memfs->seek(host->cursor, offset, whence);
+}
+
+std::optional<int32_t> stat_memfs(const DescriptorPtr& descriptor, struct stat& out) {
+    const auto* host = posix_fd(descriptor);
+    if (!host || !host->memfs) return std::nullopt;
+    if (descriptor->closed.load(std::memory_order_acquire)) return WA_ERR_BADF;
+    if (host->memfs->dirty() && emscripten_is_main_runtime_thread()) wa_flush_posix_memfs_fd(host->fd);
+    return host->memfs->stat(host->cursor, out);
+}
+
+bool has_memfs_file(const DescriptorPtr& descriptor) {
+    const auto* host = posix_fd(descriptor);
+    return host && host->memfs;
+}
+
+void flush_memfs_file(int raw) { wa_flush_posix_memfs_fd(raw); }
+
 PathAccessCache& posix_access_cache() {
     static PathAccessCache cache;
     return cache;
@@ -355,6 +819,9 @@ uint32_t linux_open_flags(int flags) {
 PosixFd::~PosixFd() {
     const auto previous = errno;
     if (detach) detach(fd, this);
+#ifdef __EMSCRIPTEN__
+    if (memfs && !wa_unbind_memfs(fd, this)) owned = false;
+#endif
     if (owned) ::close(fd);
     errno = previous;
 }
@@ -395,8 +862,13 @@ int32_t adopt_posix(wa_kern_fd_table_t* table, int raw, uint32_t flags, bool own
     auto file = std::unique_ptr<PosixFd>(new (std::nothrow) PosixFd{raw, owned, socket, publishes_readiness, force, {}});
     if (!file) return WA_ERR_NOMEM;
 #ifdef __EMSCRIPTEN__
-    if (has_stat && S_ISCHR(st.st_mode) && emscripten_is_main_runtime_thread())
-        file->console_device = wa_console_device(raw);
+    if (has_stat && emscripten_is_main_runtime_thread()) {
+        if (S_ISCHR(st.st_mode)) file->console_device = wa_console_device(raw);
+        if (owned && S_ISREG(st.st_mode)) {
+            wa_init_memfs_io(MemfsFile::max_cached_bytes, ENOSPC, EFBIG, EOVERFLOW);
+            wa_bind_memfs(raw, file.get(), &st);
+        }
+    }
 #endif
     pending.owned = false;
     auto backend = kPosixBackend;

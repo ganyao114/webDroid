@@ -485,6 +485,126 @@ static int RunFileWorkers(unsigned count, void* (*routine)(void*), void* argumen
     return status;
 }
 
+enum { memfs_writers = 8, memfs_rounds = 32, memfs_bytes = memfs_writers * memfs_rounds * sizeof(uint64_t) };
+static const char memfs_append[] = "/tmp/wa-pool-append";
+static const char memfs_seq[] = "/tmp/wa-pool-sequential";
+static const off64_t memfs_window = 1280 * 1024;
+static struct {
+    uint64_t (*on_pool)(void);
+    int append[memfs_writers], reader[memfs_writers], sequential, alias, large;
+    unsigned started;
+} memfs;
+
+static void* WorkerBufferedMemfs(void* unused) {
+    (void)unused;
+    const unsigned index = __atomic_fetch_add(&memfs.started, 1, __ATOMIC_RELAXED);
+    const int append = memfs.append[index], reader = memfs.reader[index];
+    const int sequential = index & 1 ? memfs.alias : memfs.sequential;
+    if (!memfs.on_pool() || write(reader, "x", 1) != -1 || errno != EBADF ||
+        write(-1, "x", 1) != -1 || errno != EBADF) return (void*)1;
+    for (unsigned round = 0; round < memfs_rounds; ++round) {
+        char large;
+        if (pread64(memfs.large, &large, 1, memfs_window) != 1 || large != 'q') return (void*)5;
+        if (!index && (lseek64(memfs.large, memfs_window, SEEK_SET) != memfs_window ||
+                       read(memfs.large, &large, 1) != 1 || large != 'q')) return (void*)6;
+        const uint64_t value = UINT64_C(0xfedcba9800000000) | index << 16 | round;
+        if (write(append, &value, sizeof(value)) != sizeof(value) ||
+            write(sequential, &value, sizeof(value)) != sizeof(value)) return (void*)2;
+        const off64_t end = lseek64(append, 0, SEEK_CUR);
+        struct stat64 info;
+        if (end < sizeof(value) || end > memfs_bytes || fstat64(reader, &info) || info.st_size < end ||
+            lseek64(reader, 0, SEEK_END) < end || lseek64(reader, end - sizeof(value), SEEK_SET) < 0)
+            return (void*)3;
+        uint64_t actual = 0;
+        if (read(reader, &actual, sizeof(actual)) != sizeof(actual) || actual != value ||
+            lseek64(reader, 0, SEEK_CUR) != end || lseek64(reader, -1, SEEK_CUR) != end - 1 ||
+            !memfs.on_pool()) return (void*)4;
+    }
+    return NULL;
+}
+
+int wa_native_workers_buffered_io(uint64_t (*on_pool)(void)) {
+    memfs.on_pool = on_pool;
+    memfs.started = 0;
+    for (unsigned i = 0; i < memfs_writers; ++i) {
+        memfs.append[i] = open(memfs_append, O_CREAT | O_WRONLY | O_APPEND | (i == 0 ? O_TRUNC : 0), 0600);
+        memfs.reader[i] = open(memfs_append, O_RDONLY);
+        if (memfs.append[i] < 0 || memfs.reader[i] < 0) return 1;
+    }
+    memfs.sequential = open(memfs_seq, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    memfs.alias = dup(memfs.sequential);
+    if (memfs.sequential < 0 || memfs.alias < 0) return 2;
+    memfs.large = open("/tmp/wa-pool-large", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    char large;
+    if (memfs.large < 0 || ftruncate(memfs.large, 3 * 1024 * 1024) ||
+        pwrite64(memfs.large, "q", 1, memfs_window) != 1 ||
+        pread64(memfs.large, &large, 1, memfs_window) != 1 || large != 'q' ||
+        pwrite64(memfs.large, "x", 1, 3 * 1024 * 1024) != 1) return 3;
+    return RunFileWorkers(memfs_writers, WorkerBufferedMemfs, NULL);
+}
+
+static int CheckMemfsRecords(int fd) {
+    unsigned next[memfs_writers] = {0};
+    uint64_t records[memfs_bytes / sizeof(uint64_t)];
+    if (pread64(fd, records, sizeof(records), 0) != sizeof(records)) return 1;
+    for (unsigned i = 0; i < sizeof(records) / sizeof(records[0]); ++i) {
+        const unsigned writer = (records[i] >> 16) & 0xff;
+        if (writer >= memfs_writers || records[i] != (UINT64_C(0xfedcba9800000000) | writer << 16 | next[writer]++))
+            return 2;
+    }
+    for (unsigned i = 0; i < memfs_writers; ++i) if (next[i] != memfs_rounds) return 3;
+    return 0;
+}
+
+static void* WorkerMemfsObservers(void* unused) {
+    (void)unused;
+    const int append = memfs.append[0], reader = memfs.reader[0];
+    if (!memfs.on_pool() || lseek64(reader, 0, SEEK_END) != 16 ||
+        write(append, "log", 3) != 3 || lseek64(append, 0, SEEK_CUR) != 19) return (void*)1;
+    uint8_t data[4];
+    struct stat64 info;
+    if (fstat64(reader, &info) || info.st_size != 19 || pread64(reader, data, sizeof(data), 15) != sizeof(data) ||
+        data[0] || memcmp(data + 1, "log", 3) || fsync(append) || fdatasync(append) || close(append) ||
+        write(append, "x", 1) != -1 || errno != EBADF) return (void*)2;
+    char large;
+    if (pread64(memfs.large, &large, 1, memfs_window) != 1 || large != 'r') return (void*)3;
+    return NULL;
+}
+
+static void* WorkerMemfsCapacity(void* unused) {
+    (void)unused;
+    const int fd = memfs.alias;
+    const off64_t full = 128 * 1024;
+    if (!memfs.on_pool() || lseek64(fd, full, SEEK_SET) != full || write(fd, "x", 1) != -1 || errno != ENOSPC ||
+        lseek64(fd, 0, SEEK_CUR) != full || lseek64(fd, 80 * 1024, SEEK_SET) != 80 * 1024 || write(fd, "g", 1) != 1)
+        return (void*)1;
+    if (lseek64(fd, 0, SEEK_CUR) != 80 * 1024 + 1 || lseek64(fd, 0, SEEK_END) != 80 * 1024 + 1) return (void*)2;
+    return NULL;
+}
+
+int wa_native_workers_memfs_barriers(void) {
+    struct stat64 info;
+    const int reader = memfs.reader[0];
+    const char moved[] = "/tmp/wa-pool-append-moved";
+    if (stat64(memfs_append, &info) || info.st_size != memfs_bytes ||
+        lseek64(memfs.alias, 0, SEEK_CUR) != memfs_bytes || CheckMemfsRecords(reader) ||
+        CheckMemfsRecords(memfs.sequential)) return 1;
+    const off64_t before = lseek64(memfs.append[0], 0, SEEK_CUR);
+    if (ftruncate(memfs.append[0], 5) || truncate(memfs_append, 16) ||
+        lseek64(memfs.append[0], 0, SEEK_CUR) != before || rename(memfs_append, moved) ||
+        fstat64(reader, &info) || info.st_size != 16 || unlink(moved) || stat64(moved, &info) != -1 || errno != ENOENT)
+        return 2;
+    if (pwrite64(memfs.large, "r", 1, memfs_window) != 1) return 3;
+    if (RunFileWorkers(1, WorkerMemfsObservers, NULL)) return 3;
+    void* map = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, reader, 0);
+    if (map == MAP_FAILED || memcmp((char*)map + 16, "log", 3) || munmap(map, 4096)) return 4;
+    if (RunFileWorkers(1, WorkerMemfsCapacity, NULL)) return 5;
+    for (unsigned i = 0; i < memfs_writers; ++i) {
+        if (close(memfs.reader[i]) || (i && close(memfs.append[i]))) return 6;
+    }
+    return close(memfs.alias) || close(memfs.sequential) || close(memfs.large) ? 7 : 0;
+}
+
 int wa_native_workers_cached_access(unsigned flags, unsigned count) {
     return RunFileWorkers(count, WorkerCachedAccess, &flags);
 }

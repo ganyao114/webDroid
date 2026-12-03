@@ -1238,7 +1238,20 @@ export function createBootCache(packageName, source, options = {}) {
   };
   const flushBoot = module => Promise.all([jit?.flush(), dex?.flush(() => module.HEAPU8), dexClasses?.flush(),
     flushJavaJit(module)]);
-  const flush = (module, options) => Promise.all([flushBoot(module), appData?.flush(module, options)]);
+  const flushAppData = (module, options) => {
+    if (!appData) return;
+    // AppData calls these immediately before collecting dirty paths, after
+    // its asynchronous storage wait. Publish worker writes in that same turn.
+    const sync = name => module[name] || module.waFlushMemfsWrites ? () => {
+      module[name]?.();
+      module.waFlushMemfsWrites?.();
+    } : undefined;
+    return appData.flush({ FS: module.FS,
+      _wa_system_app_sync_data: sync('_wa_system_app_sync_data'),
+      _wa_system_app_sync_preferences: sync('_wa_system_app_sync_preferences'),
+    }, options);
+  };
+  const flush = (module, options) => Promise.all([flushBoot(module), flushAppData(module, options)]);
   let scheduled = false, stopped = false, timer, javaFlushTimer, appDataTimer, savingAppData = false;
   let lastAppDataFlush = -Infinity, lastBulkFlush = -Infinity;
   let lastJavaFlush = -Infinity;
@@ -1256,8 +1269,7 @@ export function createBootCache(packageName, source, options = {}) {
     reader?.close();
     reader = undefined;
   }
-  return { jit, javaJit, dex, dexClasses, stats, ready, flush, flushBoot, flushJavaJit,
-    flushAppData: (module, options) => appData?.flush(module, options),
+  return { jit, javaJit, dex, dexClasses, stats, ready, flush, flushBoot, flushJavaJit, flushAppData,
     async hydrate(module, preloadBudget) {
       const artifacts = Promise.all([ready, jit?.hydrate(module), javaJit?.hydrate(module)]);
       const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate,
@@ -1294,7 +1306,7 @@ export function createBootCache(packageName, source, options = {}) {
         lastAppDataFlush = now;
         const preferencesOnly = now - lastBulkFlush < (isPlaying?.() ? 20_000 : 12_000);
         if (!preferencesOnly) lastBulkFlush = now;
-        try { await appData.flush(module, { preferencesOnly }); }
+        try { await flushAppData(module, { preferencesOnly }); }
         finally { savingAppData = false; }
       }, 1000);
     },

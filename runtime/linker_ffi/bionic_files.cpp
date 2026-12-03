@@ -314,21 +314,24 @@ template <Open op> void OpenFile(wa_host_call_ctx_t& ctx) {
 int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
                    size_t count, bool write, int64_t offset) {
     if (!descriptor) return WA_ERR_BADF;
-    auto& thread = *CurrentThread(dbt);
-    if (offset >= 0) return fd::transfer(descriptor, data, count, write, offset, true);
     const auto host = fd::posix_fd(descriptor);
 #ifdef __EMSCRIPTEN__
-    if (write && host && host->console_device && CurrentNativeWorker(dbt)) {
-        if (const auto forwarded = fd::forward_console_write(descriptor, data, count)) return *forwarded;
-        throw FileHandoff{"platform-fd"};
+    if (host && CurrentNativeWorker(dbt)) {
+        if (const auto cached = fd::transfer_memfs(descriptor, data, count, write, offset)) return *cached;
+        if (write && offset < 0 && host->console_device)
+            if (const auto forwarded = fd::forward_console_write(descriptor, data, count)) return *forwarded;
+        throw FileHandoff{host->publishes_readiness ? "network" : "platform-fd"};
     }
 #endif
+    if (offset >= 0) return fd::transfer(descriptor, data, count, write, offset, true);
+    auto& thread = *CurrentThread(dbt);
     for (;;) {
         const auto observed = descriptor->epoch.load();
         int64_t next = -1;
         const auto done = fd::transfer(descriptor, data, count, write, -1, true, &next);
 #ifdef __EMSCRIPTEN__
-        if (done > 0 && write) RefreshEpollNotifications(dbt);
+        if (done > 0 && write && !(host && descriptor->external->backend.regular_file))
+            RefreshEpollNotifications(dbt);
 #endif
         if (host && (host->socket || host->detach)) {
             if (RetrySocketIo(dbt, {descriptor, host->fd}, NativeFdResult(done), write)) continue;
@@ -362,7 +365,10 @@ template <Io op, bool Checked = false, bool FromSyscall = false> void Transfer(w
     CallReader args(ctx);
     const auto descriptor = TransferDescriptor(*ctx.dbt, args.Next());
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
-    RequireDescriptorOwner(ctx, descriptor, !read && !positioned);
+#ifdef __EMSCRIPTEN__
+    if (!fd::has_memfs_file(descriptor))
+#endif
+        RequireDescriptorOwner(ctx, descriptor, !read && !positioned);
     const auto address = args.Next(), count = args.Next();
     int64_t offset = -1;
     if constexpr (positioned) {
@@ -380,13 +386,16 @@ template <Io op, bool Checked = false, bool FromSyscall = false> void Transfer(w
     auto size = std::min<uint64_t>(count, kMaxTransfer);
     if (descriptor->kind == fd::Kind::Event || descriptor->kind == fd::Kind::Timer)
         size = std::min<uint64_t>(size, sizeof(uint64_t));
-    std::unique_ptr<uint8_t[]> bytes(size ? new uint8_t[size] : nullptr);
-    if constexpr (!read) mem.Read(address, bytes.get(), size);
+    std::array<uint8_t, 512> local;
+    std::unique_ptr<uint8_t[]> allocated;
+    if (size > local.size()) allocated.reset(new uint8_t[size]);
+    auto* bytes = allocated ? allocated.get() : local.data();
+    if constexpr (!read) mem.Read(address, bytes, size);
     else if (size) CheckGuest(CheckMappedAccess(ctx.dbt, address, size, WA_PROT_WRITE));
-    const auto result = TransferFd(*ctx.dbt, descriptor, bytes.get(), size, !read, offset);
+    const auto result = TransferFd(*ctx.dbt, descriptor, bytes, size, !read, offset);
     KernelResult(ctx, result);
     if constexpr (read)
-        if (result > 0) mem.Write(address, bytes.get(), result);
+        if (result > 0) mem.Write(address, bytes, result);
 } catch (const std::bad_alloc&) {
     KernelResult(ctx, WA_ERR_NOMEM);
 }
@@ -397,7 +406,10 @@ template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) try {
     if (count < 0 || count > int(kIovLimit)) return KernelResult(ctx, WA_ERR_INVALID);
     const auto descriptor = TransferDescriptor(*ctx.dbt, ctx.args[0]);
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
-    RequireDescriptorOwner(ctx, descriptor, !Read);
+#ifdef __EMSCRIPTEN__
+    if (!fd::has_memfs_file(descriptor))
+#endif
+        RequireDescriptorOwner(ctx, descriptor, !Read);
     struct Slice { uint64_t address; size_t size; };
     std::vector<Slice> vectors;
     vectors.reserve(count);
@@ -452,13 +464,20 @@ template <bool Wide, bool Truncate> void OffsetCall(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
     const auto descriptor = fd::get(ctx.dbt->bionic->fds.get(), args.Next());
-    RequireDescriptorOwner(ctx, descriptor);
     const auto offset =
         Wide ? static_cast<int64_t>(args.Next(ArgKind::Long)) : SignedWord(mem, args.Next());
     if constexpr (Truncate) {
+        RequireDescriptorOwner(ctx, descriptor);
         KernelResult(ctx, fd::truncate(descriptor, offset));
     } else {
-        const auto result = fd::seek(descriptor, offset, args.Next());
+        const auto whence = static_cast<int>(args.Next());
+        const auto result = [&] {
+#ifdef __EMSCRIPTEN__
+            if (const auto cached = fd::seek_memfs(descriptor, offset, whence)) return *cached;
+#endif
+            RequireDescriptorOwner(ctx, descriptor);
+            return fd::seek(descriptor, offset, whence);
+        }();
         if (!Wide && mem.width() == 4 && result > INT32_MAX)
             return Fail(ctx, EOVERFLOW);
         KernelResult(ctx, result);
@@ -700,6 +719,9 @@ enum class Stat { File, Link, Descriptor, At };
 
 int StatDescriptor(const wa_host_call_ctx_t& ctx, uint64_t number, struct stat& result) {
     const auto descriptor = fd::get(ctx.dbt->bionic->fds.get(), number);
+#ifdef __EMSCRIPTEN__
+    if (const auto cached = fd::stat_memfs(descriptor, result)) return NativeFdResult(*cached);
+#endif
     RequireDescriptorOwner(ctx, descriptor);
     if (const auto* host = fd::posix_fd(descriptor)) return fstat(host->fd, &result);
     wa_stat_t info{};
@@ -1297,24 +1319,42 @@ template <bool At> void ScanDirectory(wa_host_call_ctx_t& ctx) {
     ctx.ret0 = entries.size();
 }
 
+#ifdef __EMSCRIPTEN__
 template <typename Operation>
-std::optional<int32_t> ChangeUnwatchedFd(const wa_host_call_ctx_t& ctx, Operation operation) {
+std::optional<int32_t> ChangeUnwatchedFd(const wa_host_call_ctx_t& ctx,
+                                         const fd::DescriptorPtr& descriptor, Operation operation) {
     if (!OnNativeWorker(ctx)) return std::nullopt;
+    std::unique_lock<FutexMutex> file_lock;
+    if (const auto* host = fd::posix_fd(descriptor); host && host->memfs) {
+        file_lock = std::unique_lock(host->memfs->mutex);
+        if (host->memfs->dirty()) return std::nullopt;
+    }
     auto& dbt = *ctx.dbt;
     // Serialize with ALooper_addFd while a slot becomes available for reuse.
     std::lock_guard lock(dbt.runtime_meta_mutex);
     if (!dbt.bionic->loopers.empty()) return std::nullopt;
     return operation();
 }
+#endif
 
 void Close(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const auto number = static_cast<int32_t>(ctx.args[0]);
+#ifdef __EMSCRIPTEN__
     const auto table = dbt.bionic->fds.get();
-    if (const auto result = ChangeUnwatchedFd(ctx, [=] { return wa_kern_fd_table_close(table, number); }))
+    const auto descriptor = fd::get(table, number);
+    if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
+    if (const auto result = ChangeUnwatchedFd(ctx, descriptor, [&] { return fd::close(table, number, descriptor); }))
         return KernelResult(ctx, *result);
-    if (OnNativeWorker(ctx)) RequireDescriptorOwner(ctx, fd::get(table, number));
+    RequireDescriptorOwner(ctx, descriptor);
+    if (fd::has_memfs_file(descriptor))
+        fd::flush_memfs_file(fd::posix_fd(descriptor)->fd);
+    const auto result = fd::close(table, number, descriptor);
+    if (result == WA_OK) DropDescriptorFromLoopers(dbt, number);
+    KernelResult(ctx, result);
+#else
     PosixResult(ctx, CloseFd(dbt, number));
+#endif
 }
 
 template <int Arguments> void Dup(wa_host_call_ctx_t& ctx) {
@@ -1328,10 +1368,15 @@ template <int Arguments> void Dup(wa_host_call_ctx_t& ctx) {
             return Arguments == 2 ? wa_kern_fd_table_dup2(table, source, target) :
                                     wa_kern_fd_table_dup3(table, source, target, ctx.args[2]);
         };
+#ifdef __EMSCRIPTEN__
         if (source != target) {
-            if (const auto result = ChangeUnwatchedFd(ctx, duplicate)) return KernelResult(ctx, *result);
-            if (OnNativeWorker(ctx)) RequireDescriptorOwner(ctx, fd::get(table, target));
+            const auto replaced = fd::get(table, target);
+            if (const auto result = ChangeUnwatchedFd(ctx, replaced, duplicate)) return KernelResult(ctx, *result);
+            RequireDescriptorOwner(ctx, replaced);
+            if (fd::has_memfs_file(replaced))
+                fd::flush_memfs_file(fd::posix_fd(replaced)->fd);
         }
+#endif
         const auto result = duplicate();
         if (result >= 0 && source != target) DropDescriptorFromLoopers(dbt, target);
         KernelResult(ctx, result);
@@ -1784,6 +1829,9 @@ template <bool DataOnly> void SyncFile(wa_host_call_ctx_t& ctx) {
     // MAP_SHARED pages live in guest memory until they are copied back.
     // Resolve aliases by inode so a separately opened fd syncs them too.
     if (const auto error = ctx.dbt->bionic->FlushSharedFile(fd)) return Fail(ctx, error);
+#ifdef __EMSCRIPTEN__
+    fd::flush_memfs_file(fd);
+#endif
 #if !defined(__APPLE__)
     if constexpr (DataOnly) return PosixResult(ctx, fdatasync(fd));
 #endif

@@ -928,8 +928,11 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
         if (std::ranges::find(files, name) != std::end(files) ||
             ((name == "fcntl" || name == "fcntl64") && static_cast<int32_t>(call.args[1]) == WA_F_SETFL)) {
             const auto& wait = CurrentThread(dbt)->fd_wait;
+            const auto descriptor = wait ? wait : wa::fd::get(dbt.bionic->fds.get(), call.args[0]);
+            if ((name == "lseek" || name == "lseek64" || name == "fstat" || name == "fstat64") &&
+                wa::fd::has_memfs_file(descriptor)) return {};
             const bool console_write = name == "write" || name == "writev" || name == "__write_chk";
-            return DescriptorHandoffReason(wait ? wait : wa::fd::get(dbt.bionic->fds.get(), call.args[0]), console_write);
+            return DescriptorHandoffReason(descriptor, console_write);
         }
     }
     if ((name == "mmap" || name == "mmap64") && !(call.args[3] & 0x20)) return "filesystem";
