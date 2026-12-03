@@ -28,7 +28,9 @@ final class HybridBridge {
     static native boolean editBitmap(Bitmap bitmap);
     static native boolean readAsset(AssetManager assets);
     static native boolean postSurface(Surface surface, boolean rgb565);
+    static native boolean postYv12Surface(Surface surface);
     static native String dynamicBanner(String label, int seed);
+    static native String roundTripUtf(String value);
     static native int decorated_name(int[] values);
     static native int decorated_name(String value);
     static native int métier();

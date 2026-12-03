@@ -1,0 +1,83 @@
+--- a/frameworks/base/core/java/android/view/SurfaceControl.java
++++ b/frameworks/base/core/java/android/view/SurfaceControl.java
+@@ -48,15 +48,22 @@
+     public static final int BUFFER_TRANSFORM_MIRROR_VERTICAL_ROTATE_90 = 0x06;
+ 
++    private Surface mEmbeddedSurface;
++
+     public SurfaceControl() {}
+ 
++    SurfaceControl(Surface surface) {
++        mEmbeddedSurface = Objects.requireNonNull(surface);
++    }
++
+     public SurfaceControl(SurfaceControl other, String callsite) {
+-        Objects.requireNonNull(other);
++        mEmbeddedSurface = Objects.requireNonNull(other).mEmbeddedSurface;
+     }
+ 
+     public boolean isValid() {
+-        return false;
++        Surface surface = mEmbeddedSurface;
++        return surface != null && surface.isValid();
+     }
+ 
+-    public void release() { }
++    public void release() { mEmbeddedSurface = null; }
+ 
+     @Override public int describeContents() { return 0; }
+@@ -64,7 +71,9 @@
+     public void readFromParcel(Parcel in) {
+         if (in.readInt() != 0) throw new IllegalArgumentException("Platform surface handles are unavailable");
++        release();
+     }
+ 
+     @Override public void writeToParcel(Parcel out, int flags) {
++        if (isValid()) throw new UnsupportedOperationException("Embedded surface handles are local");
+         out.writeInt(0);
+     }
+--- a/frameworks/base/core/java/android/view/SurfaceView.java
++++ b/frameworks/base/core/java/android/view/SurfaceView.java
+@@ -173,4 +173,5 @@
+ 
+     private android.graphics.SurfaceTexture mEmbeddedTexture;
++    private SurfaceControl mEmbeddedSurfaceControl;
+     private int mEmbeddedFormat;
+     private boolean mZOrderOnTop;
+@@ -185,9 +186,19 @@
+         if (!mSurfaceCreated) return;
+         mSurfaceCreated = false;
+-        for (SurfaceHolder.Callback callback : getSurfaceCallbacks()) callback.surfaceDestroyed(mSurfaceHolder);
+-        mSurface.release();
+-        mEmbeddedTexture.release();
+-        mEmbeddedTexture = null;
+-        mSurfaceFrame.setEmpty();
++        final Surface surface = mSurface;
++        final SurfaceControl control = mEmbeddedSurfaceControl;
++        final android.graphics.SurfaceTexture texture = mEmbeddedTexture;
++        try {
++            for (SurfaceHolder.Callback callback : getSurfaceCallbacks()) callback.surfaceDestroyed(mSurfaceHolder);
++        } finally {
++            control.release();
++            surface.release();
++            texture.release();
++            if (mEmbeddedTexture == texture) {
++                mEmbeddedSurfaceControl = null;
++                mEmbeddedTexture = null;
++                mSurfaceFrame.setEmpty();
++            }
++        }
+     }
+ 
+@@ -417,4 +428,5 @@
+             });
+             mSurface = new Surface(mEmbeddedTexture);
++            mEmbeddedSurfaceControl = new SurfaceControl(mSurface);
+             mSurfaceCreated = true;
+         }
+@@ -630,4 +642,4 @@
+      */
+     public SurfaceControl getSurfaceControl() {
+-        return null; // Local canvas surfaces have no compositor token.
++        return mEmbeddedSurfaceControl;
+     }

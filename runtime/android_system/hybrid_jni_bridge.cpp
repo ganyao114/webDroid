@@ -11,6 +11,7 @@
 #include <android_runtime/android_util_AssetManager.h>
 
 #include <cstdio>
+#include <limits>
 #include <tuple>
 #include <type_traits>
 
@@ -1250,6 +1251,19 @@ void HybridJniBridge::DispatchStrings(Slot slot, wa_host_call_ctx_t& ctx) {
         Return(ctx, jni_.Local(Vm().NewString(std::move(text))));
         return;
     }
+    case Slot::NewStringUTF: {
+        if (!ctx.args[1]) {
+            ctx.ret0 = 0;
+            return;
+        }
+        constexpr auto max_units = std::numeric_limits<jsize>::max();
+        // Modified UTF-8 encodes each UTF-16 unit in at most three bytes.
+        constexpr auto limit = std::min<uint64_t>(uint64_t{max_units} * 3 + 1, std::numeric_limits<size_t>::max());
+        auto text = DecodeUtf8(memory_.String(ctx.args[1], static_cast<size_t>(limit)));
+        if (text.size() > max_units) Vm().Fail("Ljava/lang/OutOfMemoryError;", "JNI string is too long");
+        Return(ctx, jni_.Local(Vm().NewString(std::move(text))));
+        return;
+    }
     case Slot::ReleaseStringChars: case Slot::ReleaseStringUTFChars: case Slot::ReleaseStringCritical:
         if (string_copies_.erase(ctx.args[2])) dbt::FreeGuest(dbt_, ctx.args[2]);
         return;
@@ -1451,7 +1465,7 @@ void HybridJniBridge::Dispatch(Slot slot, wa_host_call_ctx_t& ctx) {
         slot == Slot::GetPrimitiveArrayCritical || slot == Slot::ReleasePrimitiveArrayCritical)
         return DispatchArrays(slot, ctx);
     if ((slot >= Slot::NewString && slot <= Slot::ReleaseStringUTFChars) &&
-        slot != Slot::NewStringUTF && slot != Slot::GetStringLength && slot != Slot::GetStringUTFLength)
+        slot != Slot::GetStringLength && slot != Slot::GetStringUTFLength)
         return DispatchStrings(slot, ctx);
     if (slot >= Slot::NewDirectByteBuffer && slot <= Slot::GetDirectBufferCapacity)
         return DispatchDirectBuffers(slot, ctx);
@@ -1478,7 +1492,6 @@ void HybridJniBridge::Dispatch(Slot slot, wa_host_call_ctx_t& ctx) {
     FORWARD(GetStaticMethodID)
     FORWARD(GetFieldID)
     FORWARD(GetStaticFieldID)
-    FORWARD(NewStringUTF)
     FORWARD(GetStringLength)
     FORWARD(GetStringUTFLength)
     FORWARD(GetArrayLength)

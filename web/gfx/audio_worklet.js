@@ -8,9 +8,11 @@ const WRITE_POS = 4;
 const READ_POS = 5;
 const UNDERRUNS = 6;
 const STEREO = 2;
+const READER_BUSY = 1;
+const READER_AUDIBLE = 2;
 
 class WaPcmRingProcessor extends AudioWorkletProcessor {
-  constructor({ processorOptions: { buffer, byteOffset = 0 } = {} } = {}) {
+  constructor({ processorOptions: { buffer, byteOffset = 0, reader } = {} } = {}) {
     super();
     if (!(buffer instanceof SharedArrayBuffer) || !Number.isSafeInteger(byteOffset) ||
         byteOffset < 0 || byteOffset % 4 !== 0) {
@@ -25,6 +27,7 @@ class WaPcmRingProcessor extends AudioWorkletProcessor {
     }
     this.mask = capacity - 1;
     this.pcm = new Float32Array(buffer, byteOffset + HEADER_WORDS * 4, capacity * STEREO);
+    this.reader = reader;
   }
 
   process(_inputs, outputs) {
@@ -33,6 +36,16 @@ class WaPcmRingProcessor extends AudioWorkletProcessor {
     const right = output?.[1];
     if (!left || !right) return true;
 
+    const reader = this.reader;
+    if (reader) {
+      const owner = Atomics.load(reader, 0);
+      // Leave the cursor with the muted reader until its current drain completes.
+      if (owner === READER_BUSY || Atomics.compareExchange(reader, 0, owner, READER_BUSY) !== owner) {
+        left.fill(0);
+        right.fill(0);
+        return true;
+      }
+    }
     const start = Atomics.load(this.header, READ_POS) >>> 0;
     const end = Atomics.load(this.header, WRITE_POS) >>> 0;
     const count = Math.min((end - start) >>> 0, left.length);
@@ -42,6 +55,7 @@ class WaPcmRingProcessor extends AudioWorkletProcessor {
       right[i] = this.pcm[sample + 1];
     }
     if (count > 0) Atomics.store(this.header, READ_POS, start + count);
+    if (reader) Atomics.store(reader, 0, READER_AUDIBLE);
     if (count < left.length) {
       left.fill(0, count);
       right.fill(0, count);

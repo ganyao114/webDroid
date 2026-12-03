@@ -20,6 +20,7 @@ import android.opengl.GLES20;
 import android.os.Bundle;
 import android.view.Choreographer;
 import android.view.Surface;
+import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.TextureView;
@@ -49,6 +50,7 @@ public class MediaActivity extends Activity {
     private final Choreographer.FrameCallback frame = this::tick;
     private Surface ownedSurface;
     private DummyOutput dummy;
+    private SurfaceView surfaceView;
     private TextureView textureView;
     private TextView status;
     private String mime;
@@ -141,9 +143,13 @@ public class MediaActivity extends Activity {
         root.setBackgroundColor(0xff101010);
         if (ndk()) {
             System.loadLibrary("m21_codec");
-            SurfaceView view = new SurfaceView(this);
+            SurfaceView view = surfaceView = new SurfaceView(this);
             view.getHolder().addCallback(new SurfaceHolder.Callback() {
-                @Override public void surfaceCreated(SurfaceHolder holder) { open(holder.getSurface()); }
+                @Override public void surfaceCreated(SurfaceHolder holder) {
+                    SurfaceControl control = view.getSurfaceControl();
+                    check(control != null && control.isValid(), "Surface control is live in surfaceCreated");
+                    open(holder.getSurface());
+                }
                 @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
                 @Override public void surfaceDestroyed(SurfaceHolder holder) { stop(); }
             });
@@ -177,7 +183,16 @@ public class MediaActivity extends Activity {
         place(root, status, VIDEO_X, 280, 256, 40);
         Button stop = new Button(this);
         stop.setText("Stop video");
-        stop.setOnClickListener(view -> stop());
+        stop.setOnClickListener(view -> {
+            if (surfaceView == null) {
+                stop();
+                return;
+            }
+            SurfaceControl control = surfaceView.getSurfaceControl();
+            surfaceView.setVisibility(View.GONE);
+            check(control != null && !control.isValid() && surfaceView.getSurfaceControl() == null,
+                    "Hiding the SurfaceView invalidates its control");
+        });
         place(root, stop, VIDEO_X, 326, 180, 48);
         setContentView(root);
     }

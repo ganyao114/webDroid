@@ -2,6 +2,7 @@ package com.wasmandroid.hybrid;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.os.Bundle;
 import android.view.Surface;
@@ -42,6 +43,12 @@ public final class HybridActivity extends Activity {
         System.load(directPath);
         Runtime.getRuntime().load(directPath);
         check(HybridBridge.loadCount() == 1, "Repeated library loading");
+        char[] utfUnits = new char[(1 << 20) + 2];
+        java.util.Arrays.fill(utfUnits, 'x');
+        utfUnits[utfUnits.length - 2] = '\0';
+        utfUnits[utfUnits.length - 1] = '\u754c';
+        String config = new String(utfUnits);
+        check(config.equals(HybridBridge.roundTripUtf(config)), "JNI accepts a large modified UTF-8 string");
         checkFileVisibility();
         try {
             System.loadLibrary("hybrid_absent");
@@ -112,6 +119,13 @@ public final class HybridActivity extends Activity {
             check(HybridBridge.postSurface(surface, true), "NDK RGB565 window buffer post");
             Bitmap packed = (Bitmap) getBitmap.invoke(surface);
             check(packed.getPixel(1, 0) == 0xffff00ff, "NDK RGB565 buffer converts to the presented bitmap");
+            check(HybridBridge.postYv12Surface(surface), "NDK locks and posts a padded YV12 window buffer");
+            Bitmap yv12 = (Bitmap) getBitmap.invoke(surface);
+            int red = yv12.getPixel(0, 0), green = yv12.getPixel(33, 3);
+            check(yv12.getWidth() == 34 && yv12.getHeight() == 4
+                    && Color.red(red) > 240 && Color.green(red) < 4 && Color.blue(red) < 4
+                    && Color.green(green) > 240 && Color.red(green) < 4 && Color.blue(green) < 4,
+                    "NDK YV12 planes convert to the presented bitmap");
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         } finally {

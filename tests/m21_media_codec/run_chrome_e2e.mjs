@@ -106,10 +106,14 @@ try {
     await waitFor('foreground worker WebGPU', ({ stats }) => stats?.backend === 'webgpu');
     assert(compositorSession, 'Expected a compositor worker session');
     await compositorTiming;
+    const muted = await waitFor('muted video and advancing PCM before any gesture', ({ stats }) =>
+      stats?.presented >= 30 && stats.videoUploads >= 30 && stats.audio_frames >= 4800);
+    assert.equal(await evaluate('navigator.userActivation.hasBeenActive'), false);
+    assert.equal(muted.stats.audio_state, undefined);
     await click(12, 16);
     const done = await waitFor('codec EOS and 48 kHz audio', ({ labels, stats }) =>
       labels?.some(({ text }) => text === 'Playback complete') &&
-      stats.audio_frames >= 48000 && stats.audio_state === 'running');
+      stats.audio_frames - muted.stats.audio_frames >= 48000 && stats.audio_state === 'running');
     // Measure from presentation timestamps so CDP polling and message coalescing cannot skew the window.
     const samples = await evaluate('globalThis.waCompositorVideoTiming', compositorSession);
     const start = samples.find(([, uploads]) => uploads >= 30);
@@ -123,6 +127,7 @@ try {
     assert.equal(done.stats.errors, 0);
     assert.equal(done.stats.unsupported, 0);
     assert.equal(done.stats.audio_error, undefined);
+    assert.equal(done.stats.audio_sample_rate, 48000);
     const { decoded, presented, videoUploads } = done.stats;
     assert(decoded >= 186 && presented >= 184 && videoUploads >= 177,
       `${name} decoded ${decoded}, released for display ${presented}, uploaded ${videoUploads}`);

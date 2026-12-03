@@ -422,14 +422,18 @@ export class MediaCodecBridge {
 }
 
 const workletUrl = new URL('../gfx/audio_worklet.js', import.meta.url);
+const sampleRate = 3;
+const writePosition = 4;
 const readPosition = 5;
 const underrunFrames = 6;
+const readerIdle = 0, readerBusy = 1, readerAudible = 2;
+const mutedIntervalMs = 10;
 
-export async function connectPcmRing(context, buffer, byteOffset) {
+export async function connectPcmRing(context, buffer, byteOffset, reader) {
   await context.audioWorklet.addModule(workletUrl);
   const node = new AudioWorkletNode(context, 'wa-pcm-ring', {
     numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
-    processorOptions: { buffer, byteOffset },
+    processorOptions: { buffer, byteOffset, reader },
   });
   node.connect(context.destination);
   return node;
@@ -440,6 +444,10 @@ export class PcmAudioOutput {
   #node;
   #header;
   #start;
+  #reader;
+  #mutedTimer;
+  #mutedTime;
+  #frameFraction = 0;
   #connecting;
   #closed = false;
   #error;
@@ -451,23 +459,72 @@ export class PcmAudioOutput {
       this.offset = offset;
       this.#header = new Uint32Array(buffer, offset, 8);
       this.#start = Atomics.load(this.#header, readPosition);
+      this.#reader = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+      this.#startMutedDrain();
     }
+  }
+
+  #startMutedDrain() {
+    if (this.#closed || this.#mutedTimer !== undefined) return;
+    this.#mutedTime = performance.now();
+    this.#frameFraction = 0;
+    this.#mutedTimer = setInterval(() => this.#drainMuted(), mutedIntervalMs);
+  }
+
+  #stopMutedDrain() {
+    clearInterval(this.#mutedTimer);
+    this.#mutedTimer = undefined;
+  }
+
+  #drainMuted() {
+    const now = performance.now();
+    const frames = (now - this.#mutedTime) * Atomics.load(this.#header, sampleRate) / 1000 + this.#frameFraction;
+    this.#mutedTime = now;
+    const budget = Math.floor(frames);
+    this.#frameFraction = frames - budget;
+
+    const owner = Atomics.load(this.#reader, 0);
+    if (owner === readerAudible && this.#node && this.#context.state === 'running') {
+      this.#stopMutedDrain();
+      return;
+    }
+    // The worklet may start processing before the context reports its new state.
+    if (owner === readerBusy || Atomics.compareExchange(this.#reader, 0, owner, readerBusy) !== owner) return;
+    const start = Atomics.load(this.#header, readPosition);
+    const end = Atomics.load(this.#header, writePosition);
+    const count = Math.min((end - start) >>> 0, budget);
+    if (count) Atomics.store(this.#header, readPosition, start + count);
+    Atomics.store(this.#reader, 0, readerIdle);
   }
 
   unlock() {
     if (this.#closed || !this.#header || typeof AudioContext !== 'function') return;
     try {
-      const context = this.#context ??= new AudioContext({ sampleRate: 48000 });
+      if (!this.#context) {
+        this.#context = new AudioContext({ sampleRate: Atomics.load(this.#header, sampleRate) });
+        this.#context.addEventListener('statechange', () => {
+          if (this.#context.state !== 'running') this.#startMutedDrain();
+        });
+      }
+      const context = this.#context;
       if (context.state !== 'running') {
         void context.resume().catch(error => { if (!this.#closed) this.#error = error.message; });
       }
-      this.#connecting ??= connectPcmRing(context, this.buffer, this.offset).then(node => {
+      this.#connecting ??= connectPcmRing(context, this.buffer, this.offset, this.#reader).then(node => {
         if (this.#closed) {
           node.disconnect();
           node.port.close();
           return;
         }
         this.#node = node;
+        node.addEventListener('processorerror', () => {
+          if (this.#closed) return;
+          this.#error = 'PCM AudioWorklet stopped processing';
+          this.#node = undefined;
+          node.disconnect();
+          node.port.close();
+          this.#startMutedDrain();
+        });
       }).catch(error => { if (!this.#closed) this.#error = error.message; });
     } catch (error) {
       this.#error = error.message;
@@ -486,6 +543,7 @@ export class PcmAudioOutput {
 
   dispose() {
     this.#closed = true;
+    this.#stopMutedDrain();
     this.#node?.disconnect();
     this.#node?.port.close();
     void this.#context?.close().catch(() => {});

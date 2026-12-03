@@ -1822,6 +1822,14 @@ public final class SmokeActivity extends Activity {
         if (!Pattern.compile("[^\\p{Alnum}]").matcher("a1_b❤").replaceAll("").equals("a1b")) return 0;
         Pattern intersection = Pattern.compile("[a-c[x-z]&&[^b]]+");
         if (!intersection.matcher("acxyz").matches() || intersection.matcher("ab").matches()) return 0;
+        Pattern endpoint = Pattern.compile("(?i:(?:https?|wss))://([[a-z\ud800\udc00-\ud800\udc7f]"
+                + "&&[^\ud800\udc02]]+)/Path[\\_\\%]");
+        var url = endpoint.matcher("HTTPS://\ud800\udc01/Path%");
+        if (!url.matches() || url.start(1) != 8 || url.end(1) != 10
+                || endpoint.matcher("HTTPS://\ud800\udc02/Path%").matches()
+                || endpoint.matcher("HTTPS://abc/path_").matches()) return 0;
+        Pattern scopedCase = Pattern.compile("(?i:[a-z]+(?-i:\\x41))");
+        if (!scopedCase.matcher("ABCZA").matches() || scopedCase.matcher("ABCZa").matches()) return 0;
         var parameters = Pattern.compile("(?<=(^|&|\\?)__biz=)([^&]*)(?=&|$)")
                 .matcher("__biz=first&not__biz=ignored&__biz=last");
         if (!parameters.find() || parameters.start() != 6 || !parameters.group(2).equals("first")) return 0;

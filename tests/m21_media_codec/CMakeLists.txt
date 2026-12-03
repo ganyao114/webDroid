@@ -60,6 +60,8 @@ set(inputs "${WA_LAUNCHER_FRAMEWORK_DEX}" "${fallback}" "${WA_LAUNCHER_FRAMEWORK
     "${apk_arm64-v8a}" "${apk_armeabi-v7a}")
 
 if(EMSCRIPTEN)
+    add_test(NAME test_m21_pcm_audio_output_node COMMAND "${WA_NODE_EXECUTABLE}" --test
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_pcm_audio_output.mjs")
     add_test(NAME test_m21_media_codec_node COMMAND "${WA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_media_codec.mjs" "$<TARGET_FILE:android_system>" ${inputs})
     set_tests_properties(test_m21_media_codec_node PROPERTIES TIMEOUT 180)

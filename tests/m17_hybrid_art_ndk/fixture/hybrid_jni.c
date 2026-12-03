@@ -378,6 +378,37 @@ static jboolean post_surface(JNIEnv* env, jclass unused, jobject surface, jboole
     return ok;
 }
 
+static jboolean post_yv12_surface(JNIEnv* env, jclass unused, jobject surface) {
+    enum { width = 34, height = 4, yv12 = 0x32315659 };
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (!window) return JNI_FALSE;
+
+    ANativeWindow_Buffer buffer;
+    jboolean ok = ANativeWindow_setBuffersGeometry(window, width - 1, height, yv12) < 0 &&
+        ANativeWindow_setBuffersGeometry(window, width, height, yv12) == 0 &&
+        ANativeWindow_getFormat(window) == yv12 && ANativeWindow_lock(window, &buffer, NULL) == 0;
+    if (ok) {
+        ok = buffer.bits && buffer.width == width && buffer.height == height && buffer.format == yv12 &&
+            buffer.stride == 48;
+        if (ok) {
+            const int chroma_stride = 32;
+            uint8_t* luma = buffer.bits;
+            uint8_t* cr = luma + buffer.stride * height;
+            uint8_t* cb = cr + chroma_stride * (height / 2);
+            for (int row = 0; row < height; ++row) {
+                memset(luma + row * buffer.stride, row < 2 ? 81 : 145, width);
+            }
+            memset(cr, 240, width / 2);
+            memset(cb, 90, width / 2);
+            memset(cr + chroma_stride, 34, width / 2);
+            memset(cb + chroma_stride, 54, width / 2);
+        }
+        ok = ANativeWindow_unlockAndPost(window) == 0 && ok;
+    }
+    ANativeWindow_release(window);
+    return ok;
+}
+
 static void require_positive(JNIEnv* env, jclass unused, jint input) {
     if (input < 0) {
         jclass type = ENV(env, FindClass, "java/lang/IllegalArgumentException");
@@ -524,6 +555,15 @@ static jboolean load_private_library(JNIEnv* env, jclass unused, jstring filenam
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_wasmandroid_hybrid_HybridBridge_roundTripUtf(JNIEnv* env, jclass unused, jstring value) {
+    const char* bytes = ENV(env, GetStringUTFChars, value, NULL);
+    if (!bytes) return NULL;
+    jstring result = ENV(env, NewStringUTF, bytes);
+    ENV(env, ReleaseStringUTFChars, value, bytes);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_wasmandroid_hybrid_HybridBridge_dynamicBanner(JNIEnv* env, jclass unused, jstring label, jint seed) {
     const char* prefix = ENV(env, GetStringUTFChars, label, NULL);
     if (!prefix) return NULL;
@@ -577,6 +617,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* unused) {
         {"editBitmap", "(Landroid/graphics/Bitmap;)Z", edit_bitmap},
         {"readAsset", "(Landroid/content/res/AssetManager;)Z", read_asset},
         {"postSurface", "(Landroid/view/Surface;Z)Z", post_surface},
+        {"postYv12Surface", "(Landroid/view/Surface;)Z", post_yv12_surface},
         {"pollTimer", "()Z", poll_timer},
         {"exchangeFile", "(Ljava/lang/String;Ljava/io/FileDescriptor;)Z", exchange_file},
         {"protectImageData", "()Z", protect_image_data},

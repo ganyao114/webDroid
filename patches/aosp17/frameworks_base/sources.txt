@@ -1873,3 +1873,4 @@ patches/1263-embedded-app-op-noted-callback.patch
 patches/1264-embedded-package-launch-intent.patch
 patches/1265-embedded-translucent-activities.patch
 patches/1266-embedded-render-node-replay.patch
+patches/1267-embedded-surface-view-control.patch

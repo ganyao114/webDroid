@@ -5,6 +5,7 @@
 #include "guest_media.h"
 #include "native_methods.h"
 
+#include <algorithm>
 #include <cerrno>
 
 namespace wa::system {
@@ -53,9 +54,61 @@ enum class WindowPerform : int32_t {
 constexpr int kRgba8888 = ANDROID_BITMAP_FORMAT_RGBA_8888;
 constexpr int kRgbx8888 = 2;
 constexpr int kRgb565 = ANDROID_BITMAP_FORMAT_RGB_565;
+constexpr int kYv12 = 0x32315659;
 constexpr uint32_t kCpuUsageMask = 0x33; // GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN
 constexpr const char* kTexture = "Landroid/graphics/SurfaceTexture;";
 constexpr const char* kBitmap = "Landroid/graphics/Bitmap;";
+
+struct Yv12Layout {
+    explicit Yv12Layout(const AndroidBitmapInfo& info)
+        : stride(dbt::AlignUp(info.width, 16)), chroma_stride(dbt::AlignUp(stride / 2, 16)),
+          cr_offset(stride * info.height), cb_offset(cr_offset + chroma_stride * (info.height / 2)) {}
+
+    size_t Size() const { return cb_offset + (cb_offset - cr_offset); }
+
+    size_t stride, chroma_stride, cr_offset, cb_offset;
+};
+
+void PackYv12(std::span<const uint8_t> rgba, std::span<uint8_t> yv12, const AndroidBitmapInfo& info,
+              const Yv12Layout& layout) {
+    // Limited-range BT.601. One chroma sample represents four pixels.
+    for (uint32_t y = 0; y < info.height; y += 2) {
+        for (uint32_t x = 0; x < info.width; x += 2) {
+            int red = 0, green = 0, blue = 0;
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+                for (uint32_t dx = 0; dx < 2; ++dx) {
+                    const auto* pixel = rgba.data() + size_t(y + dy) * info.stride + 4 * (x + dx);
+                    yv12[(y + dy) * layout.stride + x + dx] =
+                        16 + ((66 * pixel[0] + 129 * pixel[1] + 25 * pixel[2] + 128) >> 8);
+                    red += pixel[0];
+                    green += pixel[1];
+                    blue += pixel[2];
+                }
+            }
+            const auto chroma = (y / 2) * layout.chroma_stride + x / 2;
+            yv12[layout.cr_offset + chroma] = 128 + ((112 * red - 94 * green - 18 * blue + 512) >> 10);
+            yv12[layout.cb_offset + chroma] = 128 + ((-38 * red - 74 * green + 112 * blue + 512) >> 10);
+        }
+    }
+}
+
+void UnpackYv12(std::span<const uint8_t> yv12, std::span<uint8_t> rgba, const AndroidBitmapInfo& info,
+                const Yv12Layout& layout) {
+    const auto color = [](int value) { return static_cast<uint8_t>(std::clamp((value + 128) >> 8, 0, 255)); };
+    for (uint32_t y = 0; y < info.height; ++y) {
+        for (uint32_t x = 0; x < info.width; ++x) {
+            const auto chroma = (y / 2) * layout.chroma_stride + x / 2;
+            const int luma = 298 * std::max(0, yv12[y * layout.stride + x] - 16);
+            const int cr = yv12[layout.cr_offset + chroma] - 128;
+            const int cb = yv12[layout.cb_offset + chroma] - 128;
+            auto* pixel = rgba.data() + size_t(y) * info.stride + 4 * x;
+            pixel[0] = color(luma + 409 * cr);
+            pixel[1] = color(luma - 100 * cb - 208 * cr);
+            pixel[2] = color(luma + 516 * cb);
+            pixel[3] = 0xff;
+        }
+    }
+}
 
 size_t PackWindowPixels(std::span<uint8_t> rgba, int32_t format) {
     if (format != kRgb565) return rgba.size();
@@ -345,7 +398,9 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         const auto format = static_cast<int32_t>(ctx.args[3]);
         if (window.canvas) return SetWindowError(ctx, EBUSY);
         if (width < 0 || height < 0 || (!width != !height) ||
-                (format && format != kRgba8888 && format != kRgbx8888 && format != kRgb565))
+                (format && format != kRgba8888 && format != kRgbx8888 && format != kRgb565 && format != kYv12))
+            return SetWindowError(ctx, EINVAL);
+        if (format == kYv12 && ((width ? width : window.width) % 2 || (height ? height : window.height) % 2))
             return SetWindowError(ctx, EINVAL);
         if (width && height) {
             const auto texture = SurfaceTexture(env, window.surface, type);
@@ -383,20 +438,32 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         try {
             const auto image = env->GetObjectField(texture, working_frame);
             const auto bitmap = ui_jni::AccessNativeBitmap(env, image);
-            if (!bitmap.data || !bitmap.writable || bitmap.info.format != kRgba8888) {
+            const bool yv12 = window.format == kYv12;
+            if (!bitmap.data || !bitmap.writable || bitmap.info.format != kRgba8888 ||
+                    (yv12 && (bitmap.info.width % 2 || bitmap.info.height % 2))) {
                 cancel();
                 return SetWindowError(ctx, EINVAL);
             }
             std::vector<uint8_t> bytes(size_t(bitmap.info.stride) * bitmap.info.height);
             ui_jni::CopyNativeBitmapPixels(bitmap, bytes, false);
-            const auto packed = std::span(bytes).first(PackWindowPixels(bytes, window.format));
+            size_t stride = bitmap.info.stride / sizeof(uint32_t);
+            std::vector<uint8_t> planar;
+            std::span<const uint8_t> packed;
+            if (yv12) {
+                const Yv12Layout layout(bitmap.info);
+                planar.resize(layout.Size());
+                PackYv12(bytes, planar, bitmap.info, layout);
+                stride = layout.stride;
+                packed = planar;
+            } else {
+                packed = std::span(bytes).first(PackWindowPixels(bytes, window.format));
+            }
             auto pixels = AllocateMemory(packed.size());
             if (!pixels->Write(0, packed)) throw dbt::GuestFault{WA_ERR_FAULT};
             window.canvas = env->NewGlobalRef(canvas);
             window.bitmap = env->NewGlobalRef(image);
             window.pixels = std::move(pixels);
             if (!window.canvas || !window.bitmap) throw std::bad_alloc();
-            const auto stride = bitmap.info.stride / sizeof(uint32_t);
             const uint32_t header[]{bitmap.info.width, bitmap.info.height, static_cast<uint32_t>(stride),
                                     static_cast<uint32_t>(window.format)};
             const uint32_t reserved[6]{};
@@ -421,9 +488,16 @@ void HybridJniBridge::DispatchWindow(WindowOp operation, wa_host_call_ctx_t& ctx
         const auto bitmap = ui_jni::AccessNativeBitmap(env, window.bitmap);
         if (!bitmap.data || !bitmap.writable) return SetWindowError(ctx, EINVAL);
         std::vector<uint8_t> bytes(size_t(bitmap.info.stride) * bitmap.info.height);
-        const auto packed = std::span(bytes).first(window.format == kRgb565 ? bytes.size() / 2 : bytes.size());
-        if (!window.pixels->Read(0, packed)) return SetWindowError(ctx, EFAULT);
-        UnpackWindowPixels(bytes, window.format);
+        if (window.format == kYv12) {
+            const Yv12Layout layout(bitmap.info);
+            std::vector<uint8_t> planar(layout.Size());
+            if (!window.pixels->Read(0, planar)) return SetWindowError(ctx, EFAULT);
+            UnpackYv12(planar, bytes, bitmap.info, layout);
+        } else {
+            const auto packed = std::span(bytes).first(window.format == kRgb565 ? bytes.size() / 2 : bytes.size());
+            if (!window.pixels->Read(0, packed)) return SetWindowError(ctx, EFAULT);
+            UnpackWindowPixels(bytes, window.format);
+        }
         ui_jni::CopyNativeBitmapPixels(bitmap, bytes, true);
         const auto post = env->GetMethodID(type, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V");
         env->CallVoidMethod(window.surface, post, window.canvas);

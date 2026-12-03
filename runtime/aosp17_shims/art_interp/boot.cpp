@@ -2227,6 +2227,120 @@ size_t FindRegexBoundary(std::u16string_view pattern, char16_t boundary, bool co
   return pattern.npos;
 }
 
+void AppendOtherAsciiCase(std::wstring& result, wchar_t first, wchar_t last) {
+  constexpr int difference = L'a' - L'A';
+  constexpr std::pair<wchar_t, int> ranges[]{{L'A', difference}, {L'a', -difference}};
+  for (const auto [base, shift] : ranges) {
+    const auto begin = std::max(first, base);
+    const auto end = std::min(last, static_cast<wchar_t>(base + 25));
+    if (begin > end) continue;
+    result += static_cast<wchar_t>(begin + shift);
+    if (begin != end) {
+      result += L'-';
+      result += static_cast<wchar_t>(end + shift);
+    }
+  }
+}
+
+wchar_t ReadRegexCaseLiteral(std::wstring_view pattern, size_t& i) {
+  const auto ch = pattern[i++];
+  if (ch != L'\\' || i == pattern.size()) return ch;
+  const auto escaped = pattern[i++];
+  const size_t digits = escaped == L'x' ? 2 : escaped == L'u' ? 4 : 0;
+  if (!digits || i + digits > pattern.size()) return 0;
+  unsigned value = 0;
+  for (const auto digit : pattern.substr(i, digits)) {
+    const auto hex = std::wstring_view(L"0123456789abcdef").find(
+        digit >= L'A' && digit <= L'F' ? digit + (L'a' - L'A') : digit);
+    if (hex == std::wstring_view::npos) return 0;
+    value = value * 16 + hex;
+  }
+  i += digits;
+  return static_cast<wchar_t>(value);
+}
+
+// ECMAScript has global case folding only. Preserve scoped Java ASCII folding
+// by expanding letters and ranges in each case-insensitive part of the pattern.
+std::wstring ExpandScopedRegexCase(std::wstring_view pattern, bool fold) {
+  std::wstring result;
+  std::vector<bool> scopes;
+  for (size_t i = 0; i < pattern.size();) {
+    const auto ch = pattern[i++];
+    if (ch == L'(') {
+      scopes.push_back(fold);
+      const auto suffix = pattern.substr(i);
+      if (suffix.starts_with(L"?i:") || suffix.starts_with(L"?-i:")) {
+        fold = suffix[1] == L'i';
+        i += fold ? 3 : 4;
+        result += L"(?:";
+      } else {
+        result += ch;
+      }
+    } else if (ch == L')') {
+      if (!scopes.empty()) {
+        fold = scopes.back();
+        scopes.pop_back();
+      }
+      result += ch;
+    } else if (ch == L'[') {
+      const size_t start = i;
+      if (i < pattern.size() && pattern[i] == L'^') ++i;
+      std::wstring additions;
+      bool trailing_dash = false;
+      while (i < pattern.size() && pattern[i] != L']') {
+        trailing_dash = pattern[i] == L'-';
+        const auto first = ReadRegexCaseLiteral(pattern, i);
+        if (fold && first && i + 1 < pattern.size() && pattern[i] == L'-' && pattern[i + 1] != L']') {
+          size_t end = i + 1;
+          if (const auto last = ReadRegexCaseLiteral(pattern, end)) {
+            AppendOtherAsciiCase(additions, first, last);
+            i = end;
+            trailing_dash = false;
+            continue;
+          }
+        }
+        if (fold) AppendOtherAsciiCase(additions, first, first);
+      }
+      result += ch;
+      // Put the expansion before the original closing bracket while keeping a literal trailing dash.
+      trailing_dash &= !additions.empty();
+      result += pattern.substr(start, i - start - trailing_dash);
+      result += additions;
+      if (trailing_dash) result += L'-';
+      if (i < pattern.size()) result += pattern[i++];
+    } else {
+      const auto start = i - 1;
+      i = start;
+      const auto literal = ReadRegexCaseLiteral(pattern, i);
+      if (fold && ((literal >= L'A' && literal <= L'Z') || (literal >= L'a' && literal <= L'z'))) {
+        result += L'[';
+        result += pattern.substr(start, i - start);
+        AppendOtherAsciiCase(result, literal, literal);
+        result += L']';
+      } else {
+        result += pattern.substr(start, i - start);
+      }
+    }
+  }
+  return result;
+}
+
+void CombineRegexSurrogates(std::wstring& text) {
+  if constexpr (sizeof(wchar_t) >= 4) {
+    size_t write = 0;
+    for (size_t read = 0; read < text.size();) {
+      const auto first = text[read++];
+      if (first >= 0xd800 && first <= 0xdbff && read < text.size() &&
+          text[read] >= 0xdc00 && text[read] <= 0xdfff) {
+        text[write++] = static_cast<wchar_t>(0x10000 + ((first - 0xd800) << 10) + text[read++] - 0xdc00);
+      } else {
+        text[write++] = first;
+      }
+    }
+    text.resize(write);
+  }
+}
+
 std::wregex CompileRegex(Runtime& vm, std::u16string_view pattern, int flags = 0,
                          RegexProgram* program = nullptr) {
   constexpr int kCaseInsensitive = 2, kComments = 4, kMultiline = 8, kLiteral = 16;
@@ -2319,7 +2433,11 @@ std::wregex CompileRegex(Runtime& vm, std::u16string_view pattern, int flags = 0
         if (!in_class && escaped >= u'1' && escaped <= u'9' && program && program->LookBehindGroups()) {
           invalid();
         }
-        translated += L'\\';
+        // Java permits escaping punctuation that has no special meaning in ECMAScript.
+        const bool alphanumeric = (escaped >= u'a' && escaped <= u'z') ||
+            (escaped >= u'A' && escaped <= u'Z') || (escaped >= u'0' && escaped <= u'9');
+        const std::u16string_view special = in_class ? u"\\[]^-" : u"\\.[]{}()+*?|^$";
+        if (alphanumeric || special.contains(escaped)) translated += L'\\';
         translated += escaped;
       }
       continue;
@@ -2361,7 +2479,12 @@ std::wregex CompileRegex(Runtime& vm, std::u16string_view pattern, int flags = 0
   }
   try {
     auto opt = std::regex_constants::ECMAScript;
-    if (flags & kCaseInsensitive) opt |= std::regex_constants::icase;
+    if (!(flags & kLiteral) && (translated.contains(L"(?i:") || translated.contains(L"(?-i:"))) {
+      translated = ExpandScopedRegexCase(translated, flags & kCaseInsensitive);
+    } else if (flags & kCaseInsensitive) {
+      opt |= std::regex_constants::icase;
+    }
+    CombineRegexSurrogates(translated);
     if (flags & kMultiline) opt |= std::regex_constants::multiline;
     return std::wregex(translated, opt);
   } catch (const std::regex_error&) {
@@ -2419,17 +2542,43 @@ Value MatchRegex(Runtime& vm, Object* self, Values a) {
   }
   const bool anchors = (a[4].i() & 4) != 0;
   const bool transparent = (a[4].i() & 8) != 0;
-  const std::wstring wide(text.begin(), text.end());
+  std::wstring wide;
+  std::vector<int32_t> utf16_offsets;
+  size_t wide_from = from, wide_start = start, wide_to = to;
+  if (sizeof(wchar_t) >= 4 && std::ranges::any_of(text, [](char16_t ch) { return ch >= 0xd800 && ch <= 0xdbff; })) {
+    wide.reserve(text.size());
+    utf16_offsets.reserve(text.size() + 1);
+    // Region bounds and explicit find offsets can split a surrogate pair.
+    const auto append = [&](size_t first, size_t last) {
+      const auto prefix = std::u16string_view(text).substr(0, last);
+      while (first < last) {
+        utf16_offsets.push_back(first);
+        wide += static_cast<wchar_t>(ReadCodePoint(prefix, first));
+      }
+      return wide.size();
+    };
+    wide_from = append(0, from);
+    wide_start = append(from, start);
+    wide_to = append(start, to);
+    append(to, text.size());
+    utf16_offsets.push_back(text.size());
+  } else {
+    wide.assign(text.begin(), text.end());
+  }
+  const auto offset = [&](std::wstring::const_iterator point) {
+    const auto index = static_cast<int32_t>(point - wide.cbegin());
+    return utf16_offsets.empty() ? index : utf16_offsets[index];
+  };
   const auto save = [&](size_t group, const std::wssub_match& capture) {
-    vm.StoreArrayElement(groups, group * 2, Value::Int(capture.matched ? capture.first - wide.cbegin() : -1));
-    vm.StoreArrayElement(groups, group * 2 + 1, Value::Int(capture.matched ? capture.second - wide.cbegin() : -1));
+    vm.StoreArrayElement(groups, group * 2, Value::Int(capture.matched ? offset(capture.first) : -1));
+    vm.StoreArrayElement(groups, group * 2 + 1, Value::Int(capture.matched ? offset(capture.second) : -1));
   };
   try {
-    const auto end = wide.cbegin() + to;
-    auto begin = wide.cbegin() + start;
+    const auto end = wide.cbegin() + wide_to;
+    auto begin = wide.cbegin() + wide_start;
     for (;;) {
       auto flags = std::regex_constants::match_default;
-      if (begin > wide.cbegin() + from || ((!anchors || transparent) && begin > wide.cbegin())) {
+      if (begin > wide.cbegin() + wide_from || ((!anchors || transparent) && begin > wide.cbegin())) {
         flags |= std::regex_constants::match_prev_avail;
       }
       if (!anchors && static_cast<size_t>(to) < text.size()) flags |= std::regex_constants::match_not_eol;
@@ -2439,10 +2588,10 @@ Value MatchRegex(Runtime& vm, Object* self, Values a) {
                                    : std::regex_search(begin, end, match, program.expression, flags);
       if (!found) return Value::Int(2);
       if (const auto& look_behind = program.look_behind) {
-        const int32_t lower = transparent ? 0 : from;
+        const auto lower = transparent ? 0 : wide_from;
         auto prefix_flags = std::regex_constants::match_default;
         if (!anchors && lower > 0) prefix_flags |= std::regex_constants::match_prev_avail;
-        if (match[0].first < wide.cbegin() + (anchors ? to : wide.size())) {
+        if (match[0].first < wide.cbegin() + (anchors ? wide_to : wide.size())) {
           prefix_flags |= std::regex_constants::match_not_eol;
         }
         std::wsmatch prefix;
