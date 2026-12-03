@@ -47,21 +47,6 @@ struct MonitorGuard {
   }
 };
 
-std::vector<uint8_t> ReadDexFile(const std::string& path) {
-  std::ifstream input(path, std::ios::binary | std::ios::ate);
-  if (!input) throw std::runtime_error("Cannot open DEX " + path);
-  const std::streamoff size = input.tellg();
-  if (size < 0 || static_cast<uint64_t>(size) > std::vector<uint8_t>().max_size() ||
-      size > std::numeric_limits<std::streamsize>::max()) {
-    throw std::runtime_error("Invalid DEX file size for " + path);
-  }
-  std::vector<uint8_t> bytes(static_cast<size_t>(size));
-  if (!input.seekg(0) || !input.read(reinterpret_cast<char*>(bytes.data()), size)) {
-    throw std::runtime_error("Cannot read DEX " + path);
-  }
-  return bytes;
-}
-
 }  // namespace
 
 std::u16string DecodeUtf8(std::string_view text) {
@@ -1384,15 +1369,19 @@ void Vm::SetWaitingWorkerFramePump(std::function<bool()> pending, std::function<
 Vm::~Vm() = default;
 
 void Vm::LoadDexFile(const std::string& path) {
-  LoadDexFile(path, ReadDexFile(path));
+  runtime_->linker.LoadDexFile(path, false);
 }
 
 void Vm::LoadDexFile(std::string location, std::vector<uint8_t> bytes) {
   runtime_->linker.LoadDexFile(std::move(location), std::move(bytes));
 }
 
+void Vm::LoadDexArchive(std::string location, std::span<const uint8_t> bytes) {
+  runtime_->linker.LoadDexArchive(std::move(location), bytes);
+}
+
 void Vm::LoadFallbackDexFile(const std::string& path) {
-  LoadFallbackDexFile(path, ReadDexFile(path));
+  runtime_->linker.LoadDexFile(path, true);
 }
 
 void Vm::LoadFallbackDexFile(std::string location, std::vector<uint8_t> bytes) {

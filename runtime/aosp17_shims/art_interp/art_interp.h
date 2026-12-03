@@ -223,6 +223,7 @@ class Vm {
   // Loads a raw DEX or an archive with consecutive classes*.dex entries as parent classes.
   void LoadDexFile(const std::string& path);
   void LoadDexFile(std::string location, std::vector<uint8_t> bytes);
+  void LoadDexArchive(std::string location, std::span<const uint8_t> bytes);
   // Fills holes in the existing class path without replacing earlier definitions.
   void LoadFallbackDexFile(const std::string& path);
   void LoadFallbackDexFile(std::string location, std::vector<uint8_t> bytes);

@@ -416,7 +416,9 @@ struct DirectBufferView {
 class ClassLinker {
  public:
   explicit ClassLinker(Runtime& runtime) : runtime_(runtime) {}
+  void LoadDexFile(const std::string& path, bool fallback = false);
   void LoadDexFile(std::string location, std::vector<uint8_t> bytes, bool fallback = false);
+  void LoadDexArchive(std::string location, std::span<const uint8_t> bytes, bool fallback = false);
   void LoadApkDexFiles(const std::string& path, bool fallback);
   std::optional<std::vector<uint8_t>> ReadApkResource(std::string_view name) const;
   DexStats GetDexStats() const;

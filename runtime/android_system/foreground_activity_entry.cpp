@@ -1118,7 +1118,7 @@ int32_t wa_system_app_load_framework_dex(const uint8_t* bytes, size_t size) {
     return Prepared("Load upstream framework DEX archive", [&](Session& s) -> int32_t {
         if (!bytes || !size) return WA_ERR_INVALID;
         if (s.framework_loaded) return WA_ERR_BUSY;
-        s.vm.LoadDexFile("aosp17_upstream_framework.jar", {bytes, bytes + size});
+        s.vm.LoadDexArchive("aosp17_upstream_framework.jar", std::span(bytes, size));
         s.framework_loaded = true;
         return WA_OK;
     });

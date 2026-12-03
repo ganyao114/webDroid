@@ -347,24 +347,112 @@ Method* Class::FindVirtual(std::string_view key) const {
 
 std::string Method::QualifiedName() const { return owner->descriptor + "->" + name + signature; }
 
+namespace {
+
+constexpr std::array<uint8_t, 4> kZipMagic{'P', 'K', 3, 4};
+
+bool HasZipMagic(std::span<const uint8_t> bytes) {
+  return bytes.size() >= kZipMagic.size() && std::ranges::equal(kZipMagic, bytes.first(4));
+}
+
+std::vector<uint8_t> ReadRawDexFile(const std::string& path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) throw std::runtime_error("Cannot open DEX " + path);
+  const std::streamoff size = input.tellg();
+  if (size < 0 || static_cast<uint64_t>(size) > std::vector<uint8_t>().max_size() ||
+      size > std::numeric_limits<std::streamsize>::max()) {
+    throw std::runtime_error("Invalid DEX file size for " + path);
+  }
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  if (!input.seekg(0) || !input.read(reinterpret_cast<char*>(bytes.data()), size)) {
+    throw std::runtime_error("Cannot read DEX " + path);
+  }
+  return bytes;
+}
+
+}  // namespace
+
+void ClassLinker::LoadDexFile(const std::string& path, bool fallback) {
+  std::array<uint8_t, 4> magic{};
+  {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot open DEX " + path);
+    input.read(reinterpret_cast<char*>(magic.data()), magic.size());
+    if (input.gcount() != static_cast<std::streamsize>(magic.size()) || !HasZipMagic(magic)) {
+      input.close();
+      LoadDexFile(path, ReadRawDexFile(path), fallback);
+      return;
+    }
+  }
+  const bool verify = runtime_.options.verify_dex;
+  ZipArchiveHandle handle = nullptr;
+  const auto status = OpenArchive(path.c_str(), &handle);
+  const std::unique_ptr<ZipArchive, decltype(&CloseArchive)> archive(handle, CloseArchive);
+  if (status != 0) throw std::runtime_error("DEX archive " + path + ": " + ErrorCodeString(status));
+  DexFiles files;
+  for (const auto& [number, entry] : ReadDexEntries(handle, path)) {
+    if (number != files.size() + 1)
+      throw std::runtime_error("DEX archive " + path + ": missing " +
+                               art::DexFileLoader::GetMultiDexZipEntryName(files.size()));
+    const auto shard = path + '!' + art::DexFileLoader::GetMultiDexZipEntryName(number - 1);
+    files.push_back(OpenApkEntry(handle, entry, shard, verify, /*file_backed=*/false));
+  }
+  DexIndex index;
+  index.fallback = fallback;
+  for (const auto& dex : files) {
+    if (dex->NumClassDefs() > kMaxDexClasses)
+      throw std::runtime_error("Too many class definitions in " + dex->GetLocation());
+    index.slots.push_back({dex->GetLocation(), dex->Size(), dex->NumClassDefs(), dex.get()});
+    for (uint32_t i = 0; i < dex->NumClassDefs(); ++i)
+      index.Add(dex->GetTypeDescriptorView(dex->GetClassDef(i).class_idx_), index.slots.size() - 1, i);
+  }
+  std::ranges::sort(index.classes, {}, [&](const DexClass& c) { return index.Descriptor(c); });
+  dex_files_.reserve(dex_files_.size() + files.size());
+  AddDexIndex(std::move(index));
+  for (auto& dex : files) dex_files_.push_back(std::move(dex));
+}
+
+void ClassLinker::LoadDexArchive(std::string location, std::span<const uint8_t> bytes, bool fallback) {
+  if (!HasZipMagic(bytes)) {
+    LoadDexFile(std::move(location), std::vector<uint8_t>(bytes.begin(), bytes.end()), fallback);
+    return;
+  }
+  const bool verify = runtime_.options.verify_dex;
+  ZipArchiveHandle handle = nullptr;
+  const auto status = OpenArchiveFromMemory(bytes.data(), bytes.size(), location.c_str(), &handle);
+  const std::unique_ptr<ZipArchive, decltype(&CloseArchive)> archive(handle, CloseArchive);
+  if (status != 0) throw std::runtime_error("DEX archive " + location + ": " + ErrorCodeString(status));
+  DexFiles files;
+  for (const auto& [number, entry] : ReadDexEntries(handle, location)) {
+    if (number != files.size() + 1)
+      throw std::runtime_error("DEX archive " + location + ": missing " +
+                               art::DexFileLoader::GetMultiDexZipEntryName(files.size()));
+    const auto shard = location + '!' + art::DexFileLoader::GetMultiDexZipEntryName(number - 1);
+    files.push_back(OpenApkEntry(handle, entry, shard, verify, /*file_backed=*/false));
+  }
+  DexIndex index;
+  index.fallback = fallback;
+  for (const auto& dex : files) {
+    if (dex->NumClassDefs() > kMaxDexClasses)
+      throw std::runtime_error("Too many class definitions in " + dex->GetLocation());
+    index.slots.push_back({dex->GetLocation(), dex->Size(), dex->NumClassDefs(), dex.get()});
+    for (uint32_t i = 0; i < dex->NumClassDefs(); ++i)
+      index.Add(dex->GetTypeDescriptorView(dex->GetClassDef(i).class_idx_), index.slots.size() - 1, i);
+  }
+  std::ranges::sort(index.classes, {}, [&](const DexClass& c) { return index.Descriptor(c); });
+  dex_files_.reserve(dex_files_.size() + files.size());
+  AddDexIndex(std::move(index));
+  for (auto& dex : files) dex_files_.push_back(std::move(dex));
+}
+
 void ClassLinker::LoadDexFile(std::string location, std::vector<uint8_t> bytes, bool fallback) {
-  constexpr std::array<uint8_t, 4> zip_magic{'P', 'K', 3, 4};
+  if (HasZipMagic(bytes)) {
+    LoadDexArchive(std::move(location), std::span<const uint8_t>(bytes), fallback);
+    return;
+  }
   const bool verify = runtime_.options.verify_dex;
   DexFiles files;
-  if (bytes.size() >= zip_magic.size() && std::ranges::equal(zip_magic, std::span(bytes).first(4))) {
-    ZipArchiveHandle handle = nullptr;
-    const auto status = OpenArchiveFromMemory(bytes.data(), bytes.size(), location.c_str(), &handle);
-    const std::unique_ptr<ZipArchive, decltype(&CloseArchive)> archive(handle, CloseArchive);
-    if (status != 0) throw std::runtime_error("DEX archive " + location + ": " + ErrorCodeString(status));
-    for (const auto& [number, entry] : ReadDexEntries(handle, location)) {
-      // Memory-backed class path archives use consecutive framework shard names.
-      if (number != files.size() + 1)
-        throw std::runtime_error("DEX archive " + location + ": missing " +
-                                 art::DexFileLoader::GetMultiDexZipEntryName(files.size()));
-      const auto shard = location + '!' + art::DexFileLoader::GetMultiDexZipEntryName(number - 1);
-      files.push_back(OpenApkEntry(handle, entry, shard, verify, /*file_backed=*/false));
-    }
-  } else {
+  {
     art::ArtDexFileLoader loader(std::move(bytes), location);
     files.push_back(OpenDex(loader, location, verify));
   }
@@ -429,6 +517,7 @@ void ClassLinker::LoadApkDexFiles(const std::string& path, bool fallback) {
       slot.definitions = table.Count();
       for (uint32_t j = 0; j < table.Count(); ++j) index.Add(table.Descriptor(j), i, j);
     }
+    scratch.reset();
     std::ranges::sort(index.classes, {}, [&](const DexClass& c) { return index.Descriptor(c); });
   }
   std::string resource_path;
@@ -587,6 +676,8 @@ void ClassLinker::AddDexIndex(DexIndex index, [[maybe_unused]] bool store_direct
     }
     entries.resize(next);
   }
+  index.descriptors.shrink_to_fit();
+  index.classes.shrink_to_fit();
   dex_indices_.push_back(std::move(index));
 }
 
