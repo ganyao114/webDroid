@@ -55,6 +55,7 @@ using wa::ui_jni::PackageActivity;
 constexpr char kUiRuntime[] = "Landroid/app/UiRuntime;";
 constexpr char kViewRoot[] = "Landroid/view/ViewRootImpl;";
 constexpr char kActivity[] = "Landroid/app/Activity;";
+constexpr char kResources[] = "Landroid/content/res/Resources;";
 constexpr char kIntent[] = "Landroid/content/Intent;";
 constexpr int32_t kBack = 4;
 constexpr uint32_t kActivityLayer = 1;
@@ -342,12 +343,23 @@ struct Session {
         if (!scene) throw std::bad_alloc{};
     }
 
+    void UpdateSystemDisplay(uint32_t width, uint32_t height, uint32_t dpi) {
+        ScopedHandleScope roots(vm);
+        auto* resources = roots.Hold(vm.CallStatic(kResources, "getSystem", "()Landroid/content/res/Resources;").ref());
+        const std::array dimensions{Value::Int(static_cast<int32_t>(width)),
+                                    Value::Int(static_cast<int32_t>(height)),
+                                    Value::Int(static_cast<int32_t>(dpi))};
+        vm.CallVirtual(resources, "updateDisplay", "(III)V", dimensions);
+    }
+
     void Resize(uint32_t width, uint32_t height, uint32_t dpi) {
         const auto fit = [](uint64_t side, uint64_t opposite) {
             return std::max<uint64_t>(1, (side * side + opposite / 2) / opposite);
         };
         if (orientation == Orientation::Portrait && width > height) width = fit(height, width);
         else if (orientation == Orientation::Landscape && height > width) height = fit(width, height);
+        if (booted && (width != display.viewport_w || height != display.viewport_h || dpi != display.density_dpi))
+            UpdateSystemDisplay(width, height, dpi);
         display.viewport_w = width;
         display.viewport_h = height;
         display.density_dpi = dpi;
@@ -1300,6 +1312,9 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         throw;
     }
     record_lifecycle();
+    // Launch mounts a separate system Resources instance. Publish the display
+    // before the first Looper dispatch, which can read it during view layout.
+    s.UpdateSystemDisplay(s.display.viewport_w, s.display.viewport_h, s.display.density_dpi);
     {
         ScopedHandleScope roots(s.vm);
         auto* current = roots.Hold(s.Activity());

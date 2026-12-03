@@ -2,6 +2,7 @@ package com.wasmandroid.video;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
@@ -23,6 +24,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.view.Choreographer;
 import android.view.Surface;
 import android.view.SurfaceControl;
@@ -94,6 +96,10 @@ public class MediaActivity extends Activity {
         @Override boolean expectDecoderError() { return true; }
     }
 
+    public static class DisplayHandoff extends MediaActivity {
+        @Override boolean rebindFromMainMessage() { return true; }
+    }
+
     public static class Rebind extends MediaActivity {
         @Override boolean rebindDuringDraw() { return true; }
     }
@@ -140,6 +146,7 @@ public class MediaActivity extends Activity {
     boolean recordDescription() { return false; }
     boolean async() { return false; }
     boolean expectDecoderError() { return false; }
+    boolean rebindFromMainMessage() { return false; }
     boolean rebindDuringDraw() { return false; }
 
     private static final class Output {
@@ -405,6 +412,7 @@ public class MediaActivity extends Activity {
         audio.play();
         submitted = dequeued = 0;
         flushed = sentEos = formatChanged = complete = false;
+        rebindRequested = false;
         running = true;
         status.setText("Decoding video");
         Choreographer.getInstance().postFrameCallback(frame);
@@ -518,10 +526,11 @@ public class MediaActivity extends Activity {
     }
 
     private void drainFrame() {
-        long pts = output(dequeued != 0);
+        boolean render = dequeued != 0 && (!rebindFromMainMessage() || dummy == null);
+        long pts = output(render);
         if (pts == -2) {
             formatChanged = true;
-            pts = output(dequeued != 0);
+            pts = output(render);
         }
         if (pts == -1) return;
         if (pts == -3) {
@@ -535,10 +544,25 @@ public class MediaActivity extends Activity {
     }
 
     private void moveOutputToView() {
-        check(dummy.texture.getTimestamp() > 0, "Decode to the dummy Surface before switching");
+        long timestamp = dummy.texture.getTimestamp();
+        check(rebindFromMainMessage() ? timestamp == 0 : timestamp > 0,
+                "Only rendered frames advance the dummy Surface timestamp");
         javaCodec.setOutputSurface(ownedSurface);
         dummy.close();
         dummy = null;
+    }
+
+    private void moveOutputUsingSystemDisplay() {
+        DisplayMetrics system = Resources.getSystem().getDisplayMetrics();
+        DisplayMetrics app = getResources().getDisplayMetrics();
+        // Normalize an offset in host-display coordinates before attaching the video.
+        int y = app.heightPixels + 17;
+        int height = system.heightPixels;
+        while (y > height) y -= height;
+        check(y == 17 && height == app.heightPixels && system.widthPixels == app.widthPixels
+                        && system.densityDpi == app.densityDpi,
+                "The main Looper sees the foreground system display");
+        moveOutputToView();
     }
 
     private synchronized void tick(long time) {
@@ -552,17 +576,20 @@ public class MediaActivity extends Activity {
             // Give the decoder a head start and release at most one frame per vsync.
             if (submitted >= DECODE_AHEAD) drainFrame();
 
-            if (dummy != null && dequeued >= 3) {
-                if (!rebindDuringDraw()) {
-                    moveOutputToView();
-                } else if (!rebindRequested) {
-                    rebindRequested = true;
+            if (dummy != null && dequeued >= 3 && !rebindRequested) {
+                rebindRequested = true;
+                if (rebindDuringDraw()) {
                     RebindControls.player = this;
                     startActivity(new Intent(this, RebindControls.class));
+                } else if (rebindFromMainMessage()) {
+                    new Handler(Looper.getMainLooper()).post(this::moveOutputUsingSystemDisplay);
+                } else {
+                    moveOutputToView();
                 }
             }
 
             int flushAfter = rebindDuringDraw() ? 42 : FLUSH_AFTER;
+            if (rebindFromMainMessage()) flushAfter += 2;
             if (!flushed && dequeued == flushAfter && (!async() || callbackInput >= 0)) {
                 if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
                 else javaCodec.flush();

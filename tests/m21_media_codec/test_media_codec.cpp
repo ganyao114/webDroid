@@ -1,5 +1,7 @@
 #include "foreground_test.h"
+#include "foreground_test_access.h"
 
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -7,6 +9,22 @@
 namespace {
 
 using namespace hybrid_test;
+
+void CheckSystemDisplay(std::string_view expected) {
+    const auto read_display = [](wa::interp::Vm& vm, wa::interp::Object*) {
+        wa::interp::ScopedHandleScope roots(vm);
+        auto* resources = roots.Hold(vm.CallStatic("Landroid/content/res/Resources;", "getSystem",
+                                                   "()Landroid/content/res/Resources;").ref());
+        auto* metrics = roots.Hold(vm.CallVirtual(resources, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;").ref());
+        return std::to_string(vm.ReadField(metrics, "widthPixels", "I").i()) + 'x' +
+            std::to_string(vm.ReadField(metrics, "heightPixels", "I").i()) + " @ " +
+            std::to_string(vm.ReadField(metrics, "densityDpi", "I").i()) + " dpi";
+    };
+    std::array<char, 64> actual{};
+    Check(wa::system::RunForegroundProbe(read_display, actual.data(), actual.size()), "Read system display metrics");
+    Require(actual.data() == expected, "System display " + std::string(actual.data()) +
+            ", expected " + std::string(expected));
+}
 
 struct Pump {
     struct Stream {
@@ -132,6 +150,12 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
     Foreground foreground(assets[0], assets[1], assets[2]);
     const std::string activity = "com.wasmandroid.video.MediaActivity" + suffix;
     Check(foreground.Boot(path, activity.c_str()), activity);
+    if (suffix.empty()) {
+        CheckSystemDisplay("480x800 @ 160 dpi");
+        Check(wa_system_app_resize(504, 816, 240), "Resize foreground display");
+        CheckSystemDisplay("504x816 @ 240 dpi");
+        Check(wa_system_app_resize(480, 800, 160), "Restore fixture display");
+    }
     auto* scene = wa_system_app_sf_ctx();
     Pump pump{scene, kind, config | WA_CODEC_MANAGED_OUTPUT};
     const bool rebind = suffix == "$Rebind";
