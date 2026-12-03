@@ -13,6 +13,18 @@ using ui_jni::detail::Register;
 using ui_jni::detail::Throw;
 using ui_jni::detail::Utf8;
 
+// MediaCodec.EventHandler owns the callback and its selected Looper.
+constexpr jint kEventCallback = 1, kEventSetCallback = 2;
+
+class LocalFrame {
+  public:
+    explicit LocalFrame(interp::JniBridge& jni, size_t capacity = 24) : jni_(jni) { jni_.PushFrame(capacity); }
+    ~LocalFrame() { jni_.PopFrame(nullptr); }
+
+  private:
+    interp::JniBridge& jni_;
+};
+
 void Init(JNIEnv*, jclass) {}
 
 jfieldID ContextField(JNIEnv* env, jobject codec) {
@@ -23,19 +35,22 @@ jfieldID InputField(JNIEnv* env, jobject codec) {
     return env->GetFieldID(env->GetObjectClass(codec), "mEmbeddedInputBuffer", "Ljava/nio/ByteBuffer;");
 }
 
+jobject CodecException(JNIEnv* env, int32_t status) {
+    const auto type = env->FindClass("android/media/MediaCodec$CodecException");
+    if (!type) return nullptr;
+    const auto init = env->GetMethodID(type, "<init>", "(IILjava/lang/String;)V");
+    if (!init) return nullptr;
+    const auto message = env->NewStringUTF(status == MediaCodecs::Unsupported
+        ? "WebCodecs does not support this video configuration" : "WebCodecs decoder failed");
+    return env->NewObject(type, init, status, 0, message);
+}
+
 void Check(JNIEnv* env, int32_t status) {
     if (status >= MediaCodecs::FormatChanged || env->ExceptionCheck()) return;
     if (status == MediaCodecs::InvalidParameter) {
         Throw(env, "java/lang/IllegalArgumentException", "Invalid MediaCodec buffer, format, or Surface");
     } else if (status == MediaCodecs::CodecError || status == MediaCodecs::Unsupported) {
-        const auto type = env->FindClass("android/media/MediaCodec$CodecException");
-        const auto init = env->GetMethodID(type, "<init>", "(IILjava/lang/String;)V");
-        const auto message = env->NewStringUTF(status == MediaCodecs::Unsupported
-            ? "WebCodecs does not support this video configuration" : "WebCodecs decoder failed");
-        if (init) {
-            if (auto error = env->NewObject(type, init, status, 0, message))
-                env->Throw(static_cast<jthrowable>(error));
-        }
+        if (auto error = CodecException(env, status)) env->Throw(static_cast<jthrowable>(error));
     } else {
         Throw(env, "java/lang/IllegalStateException", "MediaCodec is not in the required state");
     }
@@ -88,9 +103,9 @@ void StateChange(JNIEnv* env, jobject owner) {
     });
 }
 
-void Reset(JNIEnv* env, jobject owner) {
+void ResetJava(JNIEnv* env, jobject owner) {
     WithCodec(env, owner, [&](auto& media, auto& codec) {
-        if (media.Format(codec, true)) Check(env, media.Stop(codec));
+        Check(env, media.Reset(codec));
         env->SetObjectField(owner, InputField(env, owner), nullptr);
     });
 }
@@ -166,25 +181,45 @@ jint DequeueInputJava(JNIEnv* env, jobject owner, [[maybe_unused]] jlong timeout
     });
 }
 
+jobject AllocateDirectBuffer(JNIEnv* env, jclass type, jint capacity) {
+    if (!type) return nullptr;
+    const auto alloc = env->GetStaticMethodID(type, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
+    return alloc ? env->CallStaticObjectMethod(type, alloc, capacity) : nullptr;
+}
+
 jobject InputBuffer(JNIEnv* env, jobject owner) {
     const auto field = InputField(env, owner);
     if (const auto existing = env->GetObjectField(owner, field)) return existing;
-    const auto type = env->FindClass("java/nio/ByteBuffer");
-    const auto alloc = env->GetStaticMethodID(type, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
-    const auto buffer = env->CallStaticObjectMethod(type, alloc, jint(WA_CODEC_AU_CAPACITY));
+    const auto buffer = AllocateDirectBuffer(env, env->FindClass("java/nio/ByteBuffer"), WA_CODEC_AU_CAPACITY);
     if (buffer) env->SetObjectField(owner, field, buffer);
     return buffer;
 }
 
+jobjectArray LegacySurfaceBuffers(JNIEnv* env, jclass type) {
+    // Codec2 gives legacy graphic output slots distinct read-only views of a shared dummy byte.
+    const auto backing = AllocateDirectBuffer(env, type, 1);
+    if (!backing) return nullptr;
+    const auto read_only = env->GetMethodID(type, "asReadOnlyBuffer", "()Ljava/nio/ByteBuffer;");
+    if (!read_only) return nullptr;
+    const auto slots = env->NewObjectArray(MediaCodecs::OutputBufferCount, type, nullptr);
+    if (!slots) return nullptr;
+    for (jsize index = 0; index < MediaCodecs::OutputBufferCount; ++index) {
+        const auto view = env->CallObjectMethod(backing, read_only);
+        if (!view) return nullptr;
+        env->SetObjectArrayElement(slots, index, view);
+        env->DeleteLocalRef(view);
+    }
+    return slots;
+}
+
 jobjectArray GetBuffers(JNIEnv* env, jobject owner, jboolean input) {
     return WithCodec(env, owner, [&](auto& media, auto& codec) -> jobjectArray {
-        if (!media.Format(codec, input)) {
+        if (MediaCodecs::IsAsync(codec) || !media.Format(codec, input)) {
             Check(env, MediaCodecs::InvalidOperation);
             return nullptr;
         }
         const auto type = env->FindClass("java/nio/ByteBuffer");
-        return env->NewObjectArray(input ? 1 : MediaCodecs::OutputBufferCount, type,
-                                   input ? InputBuffer(env, owner) : nullptr);
+        return input ? env->NewObjectArray(1, type, InputBuffer(env, owner)) : LegacySurfaceBuffers(env, type);
     });
 }
 
@@ -221,8 +256,17 @@ void QueueInputJava(JNIEnv* env, jobject owner, jint index, jint offset, jint si
     });
 }
 
+void SetBufferInfo(JNIEnv* env, jobject target, const MediaCodecs::BufferInfo& info) {
+    const auto set = env->GetMethodID(env->GetObjectClass(target), "set", "(IIJI)V");
+    if (set) env->CallVoidMethod(target, set, info.offset, info.size, jlong(info.timestamp), jint(info.flags));
+}
+
 jint DequeueOutputJava(JNIEnv* env, jobject owner, jobject info, [[maybe_unused]] jlong timeout) {
     return WithCodec(env, owner, [&](auto& media, auto& codec) -> jint {
+        if (MediaCodecs::IsAsync(codec)) {
+            Check(env, MediaCodecs::InvalidOperation);
+            return MediaCodecs::InvalidOperation;
+        }
         if (!info) {
             Throw(env, "java/lang/NullPointerException", "MediaCodec.BufferInfo");
             return MediaCodecs::TryAgain;
@@ -235,8 +279,7 @@ jint DequeueOutputJava(JNIEnv* env, jobject owner, jobject info, [[maybe_unused]
         if (index < 0) {
             Check(env, index);
         } else {
-            const auto set = env->GetMethodID(env->GetObjectClass(info), "set", "(IIJI)V");
-            env->CallVoidMethod(info, set, buffer.offset, buffer.size, jlong(buffer.timestamp), jint(buffer.flags));
+            SetBufferInfo(env, info, buffer);
         }
         return index;
     });
@@ -255,44 +298,46 @@ jobject NewMap(JNIEnv* env) {
 
 jobject GlobalSettings(JNIEnv* env, jclass) { return NewMap(env); }
 
+jobject FormatMap(JNIEnv* env, const VideoFormat& format, bool input) {
+    const auto map = NewMap(env);
+    if (!map) return nullptr;
+    const auto put = env->GetMethodID(env->GetObjectClass(map), "put",
+                                      "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    const auto integer = env->FindClass("java/lang/Integer");
+    const auto box = env->GetStaticMethodID(integer, "valueOf", "(I)Ljava/lang/Integer;");
+    const auto value = [&](const char* key, jobject entry) {
+        env->CallObjectMethod(map, put, env->NewStringUTF(key), entry);
+    };
+    const auto number = [&](const char* key, jint n) {
+        value(key, env->CallStaticObjectMethod(integer, box, n));
+    };
+    value("mime", env->NewStringUTF(format.mime.c_str()));
+    number("width", format.width);
+    number("height", format.height);
+    if (input) {
+        number("rotation-degrees", format.rotation);
+        number("max-input-size", WA_CODEC_AU_CAPACITY);
+        const auto byte_buffer = env->FindClass("java/nio/ByteBuffer");
+        const auto wrap = env->GetStaticMethodID(byte_buffer, "wrap", "([B)Ljava/nio/ByteBuffer;");
+        for (size_t i = 0; i < format.csd.size(); ++i) {
+            const auto& csd = format.csd[i];
+            if (csd.empty()) continue;
+            const auto array = env->NewByteArray(csd.size());
+            if (!array) return nullptr;
+            env->SetByteArrayRegion(array, 0, csd.size(), reinterpret_cast<const jbyte*>(csd.data()));
+            value(("csd-" + std::to_string(i)).c_str(), env->CallStaticObjectMethod(byte_buffer, wrap, array));
+        }
+    } else {
+        number("color-format", MediaCodecs::SurfaceColorFormat);
+    }
+    return map;
+}
+
 jobject GetFormat(JNIEnv* env, jobject owner, jboolean input) {
     return WithCodec(env, owner, [&](auto& media, auto& codec) -> jobject {
-        const auto* format = media.Format(codec, input);
-        if (!format) {
-            Check(env, MediaCodecs::InvalidOperation);
-            return nullptr;
-        }
-        const auto map = NewMap(env);
-        const auto put = env->GetMethodID(env->GetObjectClass(map), "put",
-                                          "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-        const auto integer = env->FindClass("java/lang/Integer");
-        const auto box = env->GetStaticMethodID(integer, "valueOf", "(I)Ljava/lang/Integer;");
-        const auto value = [&](const char* key, jobject entry) {
-            env->CallObjectMethod(map, put, env->NewStringUTF(key), entry);
-        };
-        const auto number = [&](const char* key, jint n) {
-            value(key, env->CallStaticObjectMethod(integer, box, n));
-        };
-        value("mime", env->NewStringUTF(format->mime.c_str()));
-        number("width", format->width);
-        number("height", format->height);
-        if (input) {
-            number("rotation-degrees", format->rotation);
-            number("max-input-size", WA_CODEC_AU_CAPACITY);
-            const auto byte_buffer = env->FindClass("java/nio/ByteBuffer");
-            const auto wrap = env->GetStaticMethodID(byte_buffer, "wrap", "([B)Ljava/nio/ByteBuffer;");
-            for (size_t i = 0; i < format->csd.size(); ++i) {
-                const auto& csd = format->csd[i];
-                if (csd.empty()) continue;
-                const auto array = env->NewByteArray(csd.size());
-                if (!array) return nullptr;
-                env->SetByteArrayRegion(array, 0, csd.size(), reinterpret_cast<const jbyte*>(csd.data()));
-                value(("csd-" + std::to_string(i)).c_str(), env->CallStaticObjectMethod(byte_buffer, wrap, array));
-            }
-        } else {
-            number("color-format", MediaCodecs::SurfaceColorFormat);
-        }
-        return map;
+        if (const auto* format = media.Format(codec, input)) return FormatMap(env, *format, input);
+        Check(env, MediaCodecs::InvalidOperation);
+        return nullptr;
     });
 }
 
@@ -313,8 +358,10 @@ jobject OwnCodecInfo(JNIEnv* env, jobject owner) {
     return nullptr;
 }
 
-void SetCallback(JNIEnv* env, jobject, jobject callback) {
-    if (callback) Throw(env, "java/lang/UnsupportedOperationException", "Use synchronous MediaCodec buffers");
+void SetCallbackJava(JNIEnv* env, jobject owner, jobject callback) {
+    WithCodec(env, owner, [&](auto& media, auto& codec) {
+        Check(env, media.SetCallback(codec, callback ? owner : nullptr));
+    });
 }
 
 void SetParameters(JNIEnv* env, jobject owner, jobjectArray, jobjectArray) {
@@ -358,6 +405,62 @@ jint FindByName(JNIEnv* env, jclass, jstring name) {
 }
 
 } // namespace
+
+void MediaCodecs::RemoveCallbackMessages(jobject owner_ref, bool clear) {
+    auto* env = env_;
+    if (env->ExceptionCheck()) return;
+    LocalFrame frame(interp::JniBridge::From(env));
+    const auto owner = env->NewLocalRef(owner_ref);
+    if (!owner) return;
+    const auto type = env->GetObjectClass(owner);
+    const auto field = env->GetFieldID(type, "mCallbackHandler", "Landroid/media/MediaCodec$EventHandler;");
+    if (!field) return;
+    if (const auto handler = env->GetObjectField(owner, field)) {
+        const auto remove = env->GetMethodID(env->GetObjectClass(handler), "removeMessages", "(I)V");
+        if (!remove) return;
+        env->CallVoidMethod(handler, remove, kEventCallback);
+        if (clear) env->CallVoidMethod(handler, remove, kEventSetCallback);
+    }
+    if (clear && !env->ExceptionCheck()) {
+        const auto callback = env->GetFieldID(type, "mCallback", "Landroid/media/MediaCodec$Callback;");
+        if (callback) env->SetObjectField(owner, callback, nullptr);
+    }
+}
+
+void MediaCodecs::PostCallback(jobject owner_ref, CallbackEvent event, int32_t argument,
+                               const BufferInfo* info, const VideoFormat* format) {
+    auto* env = env_;
+    LocalFrame frame(interp::JniBridge::From(env));
+    const auto owner = env->NewLocalRef(owner_ref);
+    if (!owner) return;
+    const auto type = env->GetObjectClass(owner);
+    const auto post = env->GetMethodID(type, "postEventFromNative", "(IIILjava/lang/Object;)V");
+    if (!post) return;
+    jobject payload = nullptr;
+    switch (event) {
+        case CallbackEvent::Input:
+            break;
+        case CallbackEvent::Output: {
+            const auto buffer = env->FindClass("android/media/MediaCodec$BufferInfo");
+            if (!buffer) return;
+            const auto init = env->GetMethodID(buffer, "<init>", "()V");
+            if (!init) return;
+            payload = env->NewObject(buffer, init);
+            if (!payload) return;
+            SetBufferInfo(env, payload, *info);
+            break;
+        }
+        case CallbackEvent::Error:
+            payload = CodecException(env, argument);
+            argument = 0;
+            break;
+        case CallbackEvent::Format:
+            payload = FormatMap(env, *format, false);
+            break;
+    }
+    if (!env->ExceptionCheck())
+        env->CallNonvirtualVoidMethod(owner, type, post, kEventCallback, static_cast<jint>(event), argument, payload);
+}
 
 #ifdef __EMSCRIPTEN__
 MediaCodecs::JavaDequeueCapture::JavaDequeueCapture(MediaCodecs* media, wa_dbt_t& dbt)
@@ -410,9 +513,7 @@ void MediaCodecs::WaitForJavaDequeue(wa_dbt_t& dbt, JNIEnv* env, jobject owner,
     const auto delay = std::min(microseconds(timeout_us), duration_cast<microseconds>(dbt::kNoDeadline - now));
     const auto deadline = previous.kind == kind ? previous.deadline : now + delay;
     if (deadline <= now) return;
-    auto& jni = interp::JniBridge::From(env);
-    jni.PushFrame(2);
-    struct Pop { interp::JniBridge& jni; ~Pop() { jni.PopFrame(nullptr); } } locals{jni};
+    LocalFrame frame(interp::JniBridge::From(env), 2);
     const auto handle = env->GetLongField(owner, ContextField(env, owner));
     const auto* media = Find(env);
     if (media && handle && !env->ExceptionCheck()) dbt::Park(dbt, kind, handle, deadline);
@@ -435,7 +536,7 @@ void MediaCodecs::RegisterJava(interp::Vm& vm) {
         Method<Setup>(vm, "native_setup", "(Ljava/lang/String;ZZII)V"),
         Method<Release>(vm, "native_release", "()V"),
         Method<Release>(vm, "native_finalize", "()V"),
-        Method<Reset>(vm, "native_reset", "()V"),
+        Method<ResetJava>(vm, "native_reset", "()V"),
         Method<ConfigureJava>(vm, "native_configure", "(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCrypto;I)V"),
         Method<StateChange<&MediaCodecs::Start>>(vm, "native_start", "()V"),
         Method<StateChange<&MediaCodecs::Stop>>(vm, "native_stop", "()V"),
@@ -454,7 +555,7 @@ void MediaCodecs::RegisterJava(interp::Vm& vm) {
         Method<CanonicalName>(vm, "getCanonicalName", "()Ljava/lang/String;"),
         Method<OwnCodecInfo>(vm, "getOwnCodecInfo", "()Landroid/media/MediaCodecInfo;"),
         Method<SetParameters>(vm, "setParameters", "([Ljava/lang/String;[Ljava/lang/Object;)V"),
-        Method<SetCallback>(vm, "native_setCallback", "(Landroid/media/MediaCodec$Callback;)V"));
+        Method<SetCallbackJava>(vm, "native_setCallback", "(Landroid/media/MediaCodec$Callback;)V"));
 }
 
 } // namespace wa::system

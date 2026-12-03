@@ -69,8 +69,11 @@ class MediaCodecs {
     int32_t Configure(Decoder& codec, VideoFormat format, std::unique_ptr<CodecSurface> surface);
     int32_t Start(Decoder& codec);
     int32_t Stop(Decoder& codec);
+    int32_t Reset(Decoder& codec);
     int32_t Flush(Decoder& codec);
     void Delete(uint32_t handle);
+    int32_t SetCallback(Decoder& codec, _jobject* owner);
+    static bool IsAsync(const Decoder& codec);
     int32_t SetSurface(Decoder& codec, std::unique_ptr<CodecSurface> surface);
     int32_t SetScaling(Decoder& codec, int32_t mode);
     int32_t DequeueInput(Decoder& codec);
@@ -116,10 +119,19 @@ class MediaCodecs {
         std::vector<uint8_t> bytes;
     };
     void OpenStream(Decoder& codec);
-    void CloseStream(Decoder& codec);
+    void CloseStream(Decoder& codec, bool clear_callback = false);
+    void PollEvents();
     void SendRequests();
     bool CanDequeueInput(const Decoder& codec) const;
     static bool CanDequeueOutput(const Decoder& codec);
+    int32_t TakeInput(Decoder& codec);
+    int32_t TakeOutput(Decoder& codec, BufferInfo& info);
+    enum class CallbackEvent : int32_t { Input = 1, Output = 2, Error = 3, Format = 4 };
+    void DispatchCallbacks(Decoder& codec);
+    void CancelCallbacks(Decoder& codec, bool clear);
+    void RemoveCallbackMessages(_jobject* owner, bool clear);
+    void PostCallback(_jobject* owner, CallbackEvent event, int32_t argument, const BufferInfo* info = nullptr,
+                      const VideoFormat* format = nullptr);
     void BindSurface(Decoder& codec);
     void BindEnvironment(_JNIEnv* env);
 #ifdef __EMSCRIPTEN__

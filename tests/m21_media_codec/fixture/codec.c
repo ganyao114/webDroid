@@ -8,6 +8,12 @@
 #define JNI(name) Java_com_wasmandroid_video_MediaActivity_native##name
 #define PTR(codec) ((AMediaCodec *)(uintptr_t)(codec))
 
+JNIEXPORT jboolean JNICALL JNI(LegacySurfaceBuffer)(JNIEnv *env, jclass type, jobject buffer) {
+    (void)type;
+    return (*env)->GetDirectBufferCapacity(env, buffer) == 1
+        && (*env)->GetDirectBufferAddress(env, buffer) != NULL;
+}
+
 JNIEXPORT jlong JNICALL JNI(Open)(JNIEnv *env, jclass type, jstring mime, jobject surface,
                                  jbyteArray csd0, jint width, jint height) {
     (void)type;

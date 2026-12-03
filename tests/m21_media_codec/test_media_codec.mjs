@@ -89,6 +89,7 @@ async function run(suffix, hevc, record, apk, path) {
       bridge.pump();
       await setImmediate();
       bridge.pump();
+      if (suffix.startsWith('$Async')) abi.pumpWorkers();
     }
     const id = videoLayer(scene);
     const labels = sceneLabels(module, scene).map(label => label.text);
@@ -107,6 +108,8 @@ async function run(suffix, hevc, record, apk, path) {
 
 await run('', false, false, arm64, arm64Path);
 await run('$JavaHevc', true, true, arm64, arm64Path);
+await run('$AsyncAvc', false, false, arm64, arm64Path);
+await run('$AsyncHevc', true, true, arm64, arm64Path);
 for (const [apk, path] of [[arm64, arm64Path], [arm32, arm32Path]]) {
   await run('$NdkAvc', false, true, apk, path);
   await run('$NdkHevc', true, false, apk, path);

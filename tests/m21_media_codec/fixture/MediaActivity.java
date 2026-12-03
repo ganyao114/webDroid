@@ -18,6 +18,9 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
 import android.view.Choreographer;
 import android.view.Surface;
 import android.view.SurfaceControl;
@@ -32,6 +35,7 @@ import android.widget.TextView;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 
 public class MediaActivity extends Activity {
     private static final int WIDTH = 1280;
@@ -64,10 +68,27 @@ public class MediaActivity extends Activity {
     private boolean flushed;
     private boolean complete;
     private boolean running;
+    private HandlerThread callbackThread;
+    private PlaybackCallback callback;
+    private int callbackInput = -1;
+    private final ArrayDeque<Output> callbackOutputs = new ArrayDeque<>();
+    private boolean restartPending;
 
     public static class JavaHevc extends MediaActivity {
         @Override boolean hevc() { return true; }
         @Override boolean recordDescription() { return true; }
+    }
+
+    public static class AsyncAvc extends MediaActivity {
+        @Override boolean async() { return true; }
+    }
+
+    public static class AsyncHevc extends JavaHevc {
+        @Override boolean async() { return true; }
+    }
+
+    public static class AsyncError extends AsyncAvc {
+        @Override boolean expectDecoderError() { return true; }
     }
 
     public static class NdkAvc extends MediaActivity {
@@ -83,6 +104,68 @@ public class MediaActivity extends Activity {
     boolean hevc() { return false; }
     boolean ndk() { return false; }
     boolean recordDescription() { return false; }
+    boolean async() { return false; }
+    boolean expectDecoderError() { return false; }
+
+    private static final class Output {
+        final int index;
+        final MediaCodec.BufferInfo info;
+
+        Output(int index, MediaCodec.BufferInfo info) {
+            this.index = index;
+            this.info = info;
+        }
+    }
+
+    private final class PlaybackCallback extends MediaCodec.Callback {
+        private final Looper looper;
+
+        PlaybackCallback(Looper looper) { this.looper = looper; }
+
+        private void verify(MediaCodec codec) {
+            check(Looper.myLooper() == looper, "MediaCodec callback ran on the selected Looper");
+            check(this == callback && codec == javaCodec && running && !complete && !restartPending,
+                    "Callback belongs to the active codec execution");
+        }
+
+        @Override public void onInputBufferAvailable(MediaCodec codec, int index) {
+            synchronized (MediaActivity.this) {
+                verify(codec);
+                check(callbackInput < 0 && codec.getInputBuffer(index) != null, "Input index is leased once");
+                callbackInput = index;
+            }
+        }
+
+        @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
+            synchronized (MediaActivity.this) {
+                verify(codec);
+                check(!formatChanged, "One output format callback per stream");
+                checkOutputFormat(format);
+                formatChanged = true;
+            }
+        }
+
+        @Override public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo buffer) {
+            synchronized (MediaActivity.this) {
+                verify(codec);
+                check(formatChanged, "Output format callback precedes buffers");
+                callbackOutputs.add(new Output(index, buffer));
+            }
+        }
+
+        @Override public void onError(MediaCodec codec, MediaCodec.CodecException error) {
+            synchronized (MediaActivity.this) {
+                verify(codec);
+                if (!expectDecoderError()) throw error;
+                check(error.getMessage().equals("WebCodecs decoder failed"), "Decoder error payload");
+                codec.reset();
+                codec.release();
+                javaCodec = null;
+                complete = true;
+                status.setText("Decoder error handled");
+            }
+        }
+    }
 
     private static final class DummyOutput implements AutoCloseable {
         final EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
@@ -141,8 +224,8 @@ public class MediaActivity extends Activity {
         mime = hevc() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xff101010);
+        if (ndk() || (hevc() && !async())) System.loadLibrary("m21_codec");
         if (ndk()) {
-            System.loadLibrary("m21_codec");
             SurfaceView view = surfaceView = new SurfaceView(this);
             view.getHolder().addCallback(new SurfaceHolder.Callback() {
                 @Override public void surfaceCreated(SurfaceHolder holder) {
@@ -210,7 +293,7 @@ public class MediaActivity extends Activity {
         return bytes;
     }
 
-    private void open(Surface surface) {
+    private synchronized void open(Surface surface) {
         if (running) return;
         byte[] csd0;
         try (DataInputStream input = new DataInputStream(getAssets().open(hevc() ? "hevc.clip" : "avc.clip"))) {
@@ -256,9 +339,16 @@ public class MediaActivity extends Activity {
                 check(caps.colorFormats[0] == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                         && caps.isFormatSupported(format), "Surface capabilities");
                 if (!hevc()) dummy = new DummyOutput();
-                javaCodec.configure(format, dummy == null ? surface : dummy.surface, null, 0);
+                Surface output = dummy == null ? surface : dummy.surface;
+                if (async()) prepareCallback(format, output);
+                javaCodec.configure(format, output, null, 0);
                 javaCodec.start();
-                if (hevc()) {
+                if (async()) {
+                    expectIllegalState(() -> javaCodec.dequeueInputBuffer(0), "Synchronous input dequeue in async mode");
+                    expectIllegalState(() -> javaCodec.dequeueOutputBuffer(info, 0), "Synchronous output dequeue in async mode");
+                    expectIllegalState(javaCodec::getInputBuffers, "Legacy input buffers in async mode");
+                    expectIllegalState(javaCodec::getOutputBuffers, "Legacy output buffers in async mode");
+                } else if (hevc()) {
                     legacy = javaCodec.getInputBuffers();
                     legacyOutput = javaCodec.getOutputBuffers();
                 }
@@ -278,8 +368,55 @@ public class MediaActivity extends Activity {
         Choreographer.getInstance().postFrameCallback(frame);
     }
 
+    private void prepareCallback(MediaFormat format, Surface surface) throws IOException {
+        Handler handler = null;
+        if (hevc()) {
+            callbackThread = new HandlerThread("MediaCodec callback test");
+            callbackThread.start();
+            handler = new Handler(callbackThread.getLooper());
+        }
+        Looper looper = handler == null ? Looper.getMainLooper() : handler.getLooper();
+        PlaybackCallback retired = new PlaybackCallback(looper);
+        javaCodec.setCallback(retired, handler);
+        javaCodec.setCallback(null);
+        checkSynchronousStart(javaCodec, format, surface);
+        for (Runnable end : new Runnable[] {javaCodec::stop, javaCodec::reset}) {
+            javaCodec.setCallback(retired, handler);
+            javaCodec.configure(format, surface, null, 0);
+            javaCodec.start();
+            end.run();
+            checkSynchronousStart(javaCodec, format, surface);
+        }
+        MediaCodec released = MediaCodec.createDecoderByType(mime);
+        try {
+            released.setCallback(retired, handler);
+            released.configure(format, surface, null, 0);
+            released.start();
+        } finally {
+            released.release();
+        }
+        callback = new PlaybackCallback(looper);
+        javaCodec.setCallback(callback, handler);
+    }
+
+    private static void checkSynchronousStart(MediaCodec codec, MediaFormat format, Surface surface) {
+        codec.configure(format, surface, null, 0);
+        codec.start();
+        check(codec.dequeueInputBuffer(0) >= 0, "Callback cleared before synchronous configure");
+        codec.stop();
+    }
+
     private static void check(boolean result, String operation) {
         if (!result) throw new IllegalStateException(operation);
+    }
+
+    private static void expectIllegalState(Runnable action, String operation) {
+        try {
+            action.run();
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        throw new AssertionError(operation);
     }
 
     private boolean queue(byte[] bytes, int flags, long pts) {
@@ -288,7 +425,7 @@ public class MediaActivity extends Activity {
             check(result == 0 || result == -1, "Queue NDK buffer " + result);
             return result == 0;
         }
-        int index = javaCodec.dequeueInputBuffer(0);
+        int index = async() ? callbackInput : javaCodec.dequeueInputBuffer(0);
         if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return false;
         check(index >= 0, "Dequeue Java input buffer");
         if (bytes.length != 0) {
@@ -296,32 +433,46 @@ public class MediaActivity extends Activity {
             data.position(3);
             data.put(bytes);
         }
+        callbackInput = -1;
         javaCodec.queueInputBuffer(index, 3, bytes.length, pts, flags);
         return true;
+    }
+
+    private static void checkOutputFormat(MediaFormat actual) {
+        check(actual.getInteger(MediaFormat.KEY_WIDTH) == WIDTH
+                && actual.getInteger(MediaFormat.KEY_HEIGHT) == HEIGHT
+                && actual.getInteger(MediaFormat.KEY_COLOR_FORMAT) ==
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, "Java output format " + actual);
     }
 
     private long output(boolean render) {
         if (ndk()) {
             return nativeOutput(ndkCodec, render, WIDTH, HEIGHT);
         }
-        int index = javaCodec.dequeueOutputBuffer(info, 0);
-        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-            MediaFormat actual = javaCodec.getOutputFormat();
-            check(actual.getInteger(MediaFormat.KEY_WIDTH) == WIDTH
-                    && actual.getInteger(MediaFormat.KEY_HEIGHT) == HEIGHT
-                    && actual.getInteger(MediaFormat.KEY_COLOR_FORMAT) ==
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, "Java output format " + actual);
-            return index;
+        int index;
+        MediaCodec.BufferInfo buffer;
+        if (async()) {
+            Output output = callbackOutputs.poll();
+            if (output == null) return MediaCodec.INFO_TRY_AGAIN_LATER;
+            index = output.index;
+            buffer = output.info;
+        } else {
+            index = javaCodec.dequeueOutputBuffer(info, 0);
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) checkOutputFormat(javaCodec.getOutputFormat());
+            if (index < 0) return index;
+            buffer = info;
         }
-        if (index < 0) return index;
-        boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-        check(info.offset == 0 && (eos ? info.size == 0 : info.size > 0), "Java output buffer info");
+        boolean eos = (buffer.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+        check(buffer.offset == 0 && (eos ? buffer.size == 0 : buffer.size > 0), "Java output buffer info");
         check(javaCodec.getOutputBuffer(index) == null, "Surface output stays on GPU");
         if (legacyOutput != null) {
-            check(index < legacyOutput.length && legacyOutput[index] == null, "Legacy Surface output slot");
+            check(index < legacyOutput.length, "Legacy Surface output index");
+            ByteBuffer slot = legacyOutput[index];
+            check(slot != null && slot.isDirect() && slot.isReadOnly() && nativeLegacySurfaceBuffer(slot),
+                    "Legacy Surface output provides a read-only native placeholder");
         }
         javaCodec.releaseOutputBuffer(index, render && !eos);
-        return eos ? -3 : info.presentationTimeUs;
+        return eos ? -3 : buffer.presentationTimeUs;
     }
 
     private void drainFrame() {
@@ -341,10 +492,14 @@ public class MediaActivity extends Activity {
         ++dequeued;
     }
 
-    private void tick(long time) {
+    private synchronized void tick(long time) {
         if (!running) return;
         audio.write(tone, 0, tone.length, AudioTrack.WRITE_NON_BLOCKING);
         if (!complete) {
+            if (restartPending) {
+                restartPending = false;
+                javaCodec.start();
+            }
             // Give the decoder a head start and release at most one frame per vsync.
             if (submitted >= DECODE_AHEAD) drainFrame();
 
@@ -355,9 +510,17 @@ public class MediaActivity extends Activity {
                 dummy = null;
             }
 
-            if (!flushed && dequeued == FLUSH_AFTER) {
+            if (!flushed && dequeued == FLUSH_AFTER && (!async() || callbackInput >= 0)) {
                 if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
                 else javaCodec.flush();
+                if (async()) {
+                    check(javaCodec.getInputBuffer(callbackInput) == null,
+                            "Flush returns an outstanding input to the codec");
+                    callbackInput = -1;
+                    callbackOutputs.clear();
+                    restartPending = true;
+                    javaCodec.flush();
+                }
                 submitted = dequeued = 0;
                 formatChanged = false;
                 flushed = true;
@@ -380,7 +543,7 @@ public class MediaActivity extends Activity {
         Choreographer.getInstance().postFrameCallback(frame);
     }
 
-    private void stop() {
+    private synchronized void stop() {
         if (!running) return;
         running = false;
         Choreographer.getInstance().removeFrameCallback(frame);
@@ -393,6 +556,14 @@ public class MediaActivity extends Activity {
             javaCodec.release();
             javaCodec = null;
         }
+        if (callbackThread != null) {
+            callbackThread.quit();
+            callbackThread = null;
+        }
+        callback = null;
+        callbackInput = -1;
+        callbackOutputs.clear();
+        restartPending = false;
         if (dummy != null) {
             dummy.close();
             dummy = null;
@@ -411,6 +582,7 @@ public class MediaActivity extends Activity {
         super.onDestroy();
     }
 
+    private static native boolean nativeLegacySurfaceBuffer(ByteBuffer buffer);
     private static native long nativeOpen(String mime, Surface surface, byte[] csd0, int width, int height);
     private static native int nativeQueue(long codec, byte[] frame, long pts, int flags);
     private static native long nativeOutput(long codec, boolean render, int width, int height);

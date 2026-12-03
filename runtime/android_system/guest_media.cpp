@@ -4,6 +4,7 @@
 #include "native_workers.h"
 #include "bionic_math.h"
 #include "hybrid_jni_bridge.h"
+#include "jni_bridge.h"
 
 #include <algorithm>
 #include <bit>
@@ -78,7 +79,7 @@ const VideoCodecInfo* FindVideoDecoder(std::string_view name, bool by_type) {
 }
 
 struct MediaCodecs::Decoder {
-    enum class State { Initial, Configured, Started };
+    enum class State { Initial, Configured, Started, Flushed };
     const VideoCodecInfo& info;
     State state = State::Initial;
     VideoFormat input, output;
@@ -93,12 +94,18 @@ struct MediaCodecs::Decoder {
 #endif
     int32_t error = 0;
     bool input_owned = false, eos = false, format_changed = false, crop = false;
+    jweak callback_owner = nullptr;
+    bool error_posted = false;
 };
 
 MediaCodecs::MediaCodecs(wa_sf_t* scene) : scene_(scene) {}
 
 MediaCodecs::~MediaCodecs() {
-    if (env_) codec_sessions.erase(env_);
+    if (!env_) return;
+    auto& jni = interp::JniBridge::From(env_);
+    for (const auto& [_, codec] : decoders_)
+        if (codec->callback_owner) jni.DeleteWeak(codec->callback_owner);
+    codec_sessions.erase(env_);
 }
 
 void MediaCodecs::BindEnvironment(JNIEnv* env) {
@@ -142,9 +149,31 @@ int32_t MediaCodecs::Configure(Decoder& codec, VideoFormat format, std::unique_p
 }
 
 int32_t MediaCodecs::Start(Decoder& codec) {
-    if (codec.state != Decoder::State::Configured) return InvalidOperation;
+    if (codec.state != Decoder::State::Configured && codec.state != Decoder::State::Flushed)
+        return InvalidOperation;
     codec.state = Decoder::State::Started;
+    DispatchCallbacks(codec);
     return 0;
+}
+
+bool MediaCodecs::IsAsync(const Decoder& codec) { return codec.callback_owner != nullptr; }
+
+int32_t MediaCodecs::SetCallback(Decoder& codec, jobject owner) {
+    if (codec.state != Decoder::State::Initial && codec.state != Decoder::State::Configured)
+        return InvalidOperation;
+    if (!owner) {
+        CancelCallbacks(codec, true);
+    } else if (!codec.callback_owner) {
+        auto& jni = interp::JniBridge::From(env_);
+        codec.callback_owner = jni.Weak(jni.Read(owner));
+    }
+    return 0;
+}
+
+void MediaCodecs::CancelCallbacks(Decoder& codec, bool clear) {
+    if (!codec.callback_owner) return;
+    RemoveCallbackMessages(codec.callback_owner, clear);
+    if (clear) interp::JniBridge::From(env_).DeleteWeak(std::exchange(codec.callback_owner, nullptr));
 }
 
 void MediaCodecs::BindSurface(Decoder& codec) {
@@ -202,7 +231,7 @@ void MediaCodecs::OpenStream(Decoder& codec) {
     BindSurface(codec);
 }
 
-void MediaCodecs::CloseStream(Decoder& codec) {
+void MediaCodecs::CloseStream(Decoder& codec, bool clear_callback) {
     if (codec.stream) {
         const auto stream = codec.stream;
         const bool unsent = std::ranges::any_of(requests_, [stream](const Request& request) {
@@ -218,23 +247,27 @@ void MediaCodecs::CloseStream(Decoder& codec) {
     }
     codec.input_owned = codec.eos = codec.format_changed = false;
     codec.error = 0;
+    codec.error_posted = false;
     codec.outputs.clear();
 #ifdef __EMSCRIPTEN__
     ++codec.output_progress;
 #endif
     codec.dequeued.clear();
+    CancelCallbacks(codec, clear_callback);
     SendRequests();
 }
 
 int32_t MediaCodecs::Flush(Decoder& codec) {
-    if (codec.state != Decoder::State::Started) return InvalidOperation;
+    if (codec.state != Decoder::State::Started && codec.state != Decoder::State::Flushed)
+        return InvalidOperation;
+    if (IsAsync(codec)) codec.state = Decoder::State::Flushed;
     CloseStream(codec);
     return 0;
 }
 
 int32_t MediaCodecs::Stop(Decoder& codec) {
     if (codec.state == Decoder::State::Initial) return InvalidOperation;
-    CloseStream(codec);
+    CloseStream(codec, true);
     codec.surface.reset();
     codec.csd.clear();
     codec.input = {};
@@ -244,9 +277,15 @@ int32_t MediaCodecs::Stop(Decoder& codec) {
     return 0;
 }
 
+int32_t MediaCodecs::Reset(Decoder& codec) {
+    if (codec.state != Decoder::State::Initial) return Stop(codec);
+    CancelCallbacks(codec, true);
+    return 0;
+}
+
 void MediaCodecs::Delete(uint32_t handle) {
     if (auto* codec = Get(handle)) {
-        CloseStream(*codec);
+        CloseStream(*codec, true);
         decoders_.erase(handle);
     }
 }
@@ -281,7 +320,7 @@ void MediaCodecs::SendRequests() {
     }
 }
 
-void MediaCodecs::Pump() {
+void MediaCodecs::PollEvents() {
     wa_codec_event_t event;
     while (wa_codec_poll(scene_, &event) > 0) {
         const auto found = streams_.find(event.decoder_id);
@@ -294,6 +333,38 @@ void MediaCodecs::Pump() {
         }
     }
     SendRequests();
+}
+
+void MediaCodecs::Pump() {
+    PollEvents();
+    for (auto it = decoders_.begin(); it != decoders_.end();) {
+        auto& [handle, codec] = *it++;
+        if (!IsAsync(*codec)) continue;
+        if (interp::JniBridge::Read(codec->callback_owner)) DispatchCallbacks(*codec);
+        else Delete(handle);
+    }
+}
+
+void MediaCodecs::DispatchCallbacks(Decoder& codec) {
+    if (!IsAsync(codec) || codec.state != Decoder::State::Started || env_->ExceptionCheck()) return;
+    const auto owner = codec.callback_owner;
+    if (codec.error) {
+        if (codec.error_posted) return;
+        CancelCallbacks(codec, false);
+        codec.input_owned = false;
+        codec.outputs.clear();
+        codec.dequeued.clear();
+        PostCallback(owner, CallbackEvent::Error, codec.error);
+        codec.error_posted = !env_->ExceptionCheck();
+        return;
+    }
+    while (CanDequeueOutput(codec) && !env_->ExceptionCheck()) {
+        BufferInfo info;
+        const auto index = TakeOutput(codec, info);
+        if (index == FormatChanged) PostCallback(owner, CallbackEvent::Format, 0, nullptr, &codec.output);
+        else PostCallback(owner, CallbackEvent::Output, index, &info);
+    }
+    if (CanDequeueInput(codec) && !env_->ExceptionCheck()) PostCallback(owner, CallbackEvent::Input, TakeInput(codec));
 }
 
 bool MediaCodecs::CanDequeueInput(const Decoder& codec) const {
@@ -338,9 +409,13 @@ void MediaCodecs::WakeNativeWaiters(wa_dbt_t& dbt) {
 #endif
 
 int32_t MediaCodecs::DequeueInput(Decoder& codec) {
-    Pump();
-    if (codec.state != Decoder::State::Started) return InvalidOperation;
+    if (codec.state != Decoder::State::Started || IsAsync(codec)) return InvalidOperation;
+    PollEvents();
     if (codec.error) return codec.error;
+    return TakeInput(codec);
+}
+
+int32_t MediaCodecs::TakeInput(Decoder& codec) {
     // A client can retain dequeued output while submitting its next input.
     // DequeueOutput limits those leases independently of the pending frames.
     if (!CanDequeueInput(codec)) return TryAgain;
@@ -377,13 +452,18 @@ int32_t MediaCodecs::QueueInput(Decoder& codec, uint64_t index, std::vector<uint
         SendRequests();
     }
     codec.input_owned = false;
+    DispatchCallbacks(codec);
     return 0;
 }
 
 int32_t MediaCodecs::DequeueOutput(Decoder& codec, BufferInfo& info) {
-    Pump();
-    if (codec.state != Decoder::State::Started) return InvalidOperation;
+    if (codec.state != Decoder::State::Started || IsAsync(codec)) return InvalidOperation;
+    PollEvents();
     if (codec.error) return codec.error;
+    return TakeOutput(codec, info);
+}
+
+int32_t MediaCodecs::TakeOutput(Decoder& codec, BufferInfo& info) {
     if (!CanDequeueOutput(codec)) return TryAgain;
     const auto& event = codec.outputs.front();
     const bool eos = event.status == WA_CODEC_EOS;
@@ -425,6 +505,7 @@ int32_t MediaCodecs::ReleaseOutput(Decoder& codec, uint64_t index, bool render, 
 #endif
     if (event.detail && render)
         codec.surface->Present(codec.stream, time_ns ? time_ns : SurfaceTimestamp(event.timestamp_us));
+    DispatchCallbacks(codec);
     return 0;
 }
 

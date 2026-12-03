@@ -7,6 +7,9 @@
             </intent-filter>
         </activity>
         <activity android:name=".MediaActivity$JavaHevc" android:exported="true"/>
+        <activity android:name=".MediaActivity$AsyncAvc" android:exported="true"/>
+        <activity android:name=".MediaActivity$AsyncHevc" android:exported="true"/>
+        <activity android:name=".MediaActivity$AsyncError" android:exported="true"/>
         <activity android:name=".MediaActivity$NdkAvc" android:exported="true"/>
         <activity android:name=".MediaActivity$NdkHevc" android:exported="true"/>
     </application>

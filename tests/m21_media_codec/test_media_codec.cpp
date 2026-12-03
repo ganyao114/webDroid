@@ -14,6 +14,7 @@ struct Pump {
     };
     wa_sf_t* scene;
     uint32_t expected_kind, expected_flags;
+    bool fail_decode = false;
     std::map<uint32_t, Stream> streams;
     uint32_t configured = 0, decoded = 0, rendered = 0, discarded = 0, closed = 0, eos = 0;
 
@@ -41,6 +42,11 @@ struct Pump {
                 case WA_CODEC_ACCESS_UNIT: {
                     auto& stream = streams.at(id);
                     if (req.byte_size) {
+                        if (fail_decode) {
+                            Event({id, WA_CODEC_ERROR});
+                            Event({id, WA_CODEC_ERROR});
+                            break;
+                        }
                         Require(req.data[0] == 0 && req.data[1] == 0 &&
                             (req.data[2] == 1 || (req.data[2] == 0 && req.data[3] == 1)),
                             "Guest copied the access unit at the requested offset");
@@ -79,7 +85,7 @@ struct Pump {
 
 struct Frame {
     uint32_t video = 0;
-    bool command = false, overlay = false, complete = false, stopped = false;
+    bool command = false, overlay = false, complete = false, stopped = false, error_handled = false;
 };
 
 Frame ReadFrame(wa_sf_t* scene, bool texture_view) {
@@ -113,6 +119,7 @@ Frame ReadFrame(wa_sf_t* scene, bool texture_view) {
                 if (label == "VIDEO OVERLAY" || label == "VIDEO") result.overlay |= result.command;
                 if (label == "Playback complete") result.complete = true;
                 if (label == "Playback stopped") result.stopped = true;
+                if (label == "Decoder error handled") result.error_handled = true;
             }
             p += header.byte_size;
         }
@@ -130,6 +137,7 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
     for (int64_t frame = 1; frame <= 205; ++frame) {
         Check(wa_system_app_tick(frame * 16'666'667), "Decode video on frame " + std::to_string(frame));
         pump.Read();
+        if (suffix.starts_with("$Async")) Check(wa_system_app_pump_workers(), "Dispatch codec callbacks");
     }
     const auto frame = ReadFrame(scene, texture);
     Require(frame.video && pump.streams.contains(frame.video) && frame.command && frame.overlay && frame.complete,
@@ -153,12 +161,29 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
               << pump.rendered << " rendered, " << pump.discarded << " discarded\n";
 }
 
+void RunAsyncError(char** assets, const char* path) {
+    Foreground foreground(assets[0], assets[1], assets[2]);
+    Check(foreground.Boot(path, "com.wasmandroid.video.MediaActivity$AsyncError"), "Boot async error test");
+    auto* scene = wa_system_app_sf_ctx();
+    Pump pump{scene, WA_CODEC_H264, WA_CODEC_MANAGED_OUTPUT, true};
+    for (int64_t frame = 1; frame <= 16; ++frame) {
+        Check(wa_system_app_tick(frame * 16'666'667), "Dispatch decoder error");
+        pump.Read();
+    }
+    const auto frame = ReadFrame(scene, true);
+    Require(frame.error_handled && !frame.video && pump.configured == 1 && pump.closed == 1 &&
+        pump.streams.empty(), "One async CodecException callback releases the failed stream: " + State());
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
     Require(argc == 6, "Expected upstream/fallback DEX, framework resources, and ARM64/ARMv7 APKs");
     Run(argv + 1, argv[4], "", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
+    Run(argv + 1, argv[4], "$AsyncAvc", WA_CODEC_H264, 0, true);
+    Run(argv + 1, argv[4], "$AsyncHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
+    RunAsyncError(argv + 1, argv[4]);
     for (const auto* apk : {argv[4], argv[5]}) {
         Run(argv + 1, apk, "$NdkAvc", WA_CODEC_H264, WA_CODEC_AVCC, false);
         Run(argv + 1, apk, "$NdkHevc", WA_CODEC_HEVC, WA_CODEC_PARAMETER_SETS, false);

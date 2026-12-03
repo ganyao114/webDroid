@@ -15,7 +15,7 @@ const output = resolve(process.env.WA_REPORT_DIR ?? build);
 await mkdir(output, { recursive: true });
 const root = await mkdtemp(join(output, 'm21-browser-'));
 const system = join(build, 'runtime/android_system');
-const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc'];
+const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc', '$AsyncAvc', '$AsyncHevc'];
 assert(values.case === undefined || cases.includes(values.case));
 let browser, server;
 
@@ -68,6 +68,11 @@ try {
       await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, x, y });
   }
   const appWorkers = new Set();
+  const fixtureWorkers = async () => {
+    const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{ type: 'worker' }] });
+    return targetInfos.filter(({ url }) => url.startsWith(`${server.origin}/`) ||
+      url.startsWith(`blob:${server.origin}/`));
+  };
   let compositorSession, compositorTiming;
   cdp.on('Target.attachedToTarget', ({ sessionId: child, targetInfo }, parent) => {
     if (parent === sessionId && targetInfo.type === 'worker' &&
@@ -161,8 +166,13 @@ try {
     assert.equal(appWorkers.size, 2, 'Expected separate foreground and compositor workers');
     await evaluate('globalThis.mediaTest.close()');
     const shutdownDeadline = performance.now() + 5_000;
-    while (appWorkers.size && performance.now() < shutdownDeadline) await delay(25);
+    let remaining = await fixtureWorkers();
+    while ((appWorkers.size || remaining.length) && performance.now() < shutdownDeadline) {
+      await delay(25);
+      remaining = await fixtureWorkers();
+    }
     assert.equal(appWorkers.size, 0, 'Closing the app must release its Chrome workers');
+    assert.deepEqual(remaining, [], 'Closing the app must also release its nested Chrome workers');
     await writeFile(join(output, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
     console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, workersAfterClose: appWorkers.size,
       decoderTrace: Object.fromEntries(trace),
