@@ -55,8 +55,15 @@ def main():
                 output.writestr(zipfile.ZipInfo(file.relative_to(classes).as_posix()), file.read_bytes())
         run(args.d8, "--release", "--min-api", "26", "--lib", args.android_jar, "--classpath",
             args.framework_jar, "--output", stage, jar)
+        dynamic = stage / "dynamic"
+        dynamic.mkdir()
+        run(args.javac, "--release", "8", "-proc:none", "-d", dynamic,
+            fixture / "dynamic/LoadedPayload.java")
+        run(args.d8, "--release", "--min-api", "26", "--lib", args.android_jar, "--output", dynamic,
+            dynamic / "org/wasmandroid/dynamic/LoadedPayload.class")
         with zipfile.ZipFile(unaligned, "a") as output:
             output.writestr(zipfile.ZipInfo("classes.dex"), (stage / "classes.dex").read_bytes())
+            output.writestr("assets/payload.dex", (dynamic / "classes.dex").read_bytes())
         run(args.zipalign, "-f", "4", unaligned, apk)
         run(args.zipalign, "-c", "4", apk)
 

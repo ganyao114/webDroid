@@ -1,0 +1,874 @@
+--- a/libcore/ojluni/src/main/java/java/time/LocalDate.java
++++ b/libcore/ojluni/src/main/java/java/time/LocalDate.java
+@@ -63,0 +64 @@
++import sun.util.calendar.EmbeddedDateMath;
+@@ -77 +77,0 @@
+-import dalvik.annotation.codegen.CovariantReturnType;
+@@ -751,2 +751 @@
+-    @CovariantReturnType(returnType = java.time.chrono.IsoEra.class, presentAfter = 33)
+-    public Era getEra() {
++    public IsoEra getEra() {
+@@ -1719 +1718 @@
+-        return Period.of(Math.toIntExact(years), months, days);
++        return Period.of(EmbeddedDateMath.toIntExact(years), months, days);
+--- a/libcore/ojluni/src/main/java/java/time/ZoneId.java
++++ b/libcore/ojluni/src/main/java/java/time/ZoneId.java
+@@ -86 +85,0 @@
+-import libcore.util.ZoneInfo;
+@@ -277,9 +276 @@
+-        // BEGIN Android-changed: don't call TimeZone.clone() if possible.
+-        // return TimeZone.getDefault().toZoneId();
+-        TimeZone defaultTimeZone = TimeZone.getDefaultRef();
+-        if (defaultTimeZone instanceof ZoneInfo) {
+-            return defaultTimeZone.toZoneId();
+-        } else {
+-            return ((TimeZone) defaultTimeZone.clone()).toZoneId();
+-        }
+-        // END Android-changed: don't call TimeZone.clone() if possible.
++        return TimeZone.getDefault().toZoneId();
+--- a/libcore/ojluni/src/main/java/java/time/zone/IcuZoneRulesProvider.java
++++ b/libcore/ojluni/src/main/java/java/time/zone/IcuZoneRulesProvider.java
+@@ -27,4 +27,3 @@
+-import android.icu.util.TimeZone;
+-
+-import com.android.icu.util.ExtendedTimeZone;
+-
++import java.io.ByteArrayInputStream;
++import java.io.DataInputStream;
++import java.io.IOException;
+@@ -32 +30,0 @@
+-import java.util.HashSet;
+@@ -36 +34 @@
+-import libcore.util.BasicLruCache;
++import java.util.concurrent.ConcurrentHashMap;
+@@ -38,5 +36 @@
+-/**
+- * A ZoneRulesProvider that generates rules from ICU4J TimeZones.
+- * This provider ensures that classes in {@link java.time} use the same time zone information
+- * as ICU4J.
+- */
++/** Reads the build JDK's TZDB using the java.time zone-rule serialization format. */
+@@ -43,0 +38,2 @@
++    private final ConcurrentHashMap<String, Object> rules = new ConcurrentHashMap<>();
++    private final String version;
+@@ -45 +41,32 @@
+-    private final BasicLruCache<String, ZoneRules> cache = new ZoneRulesCache(8);
++    public IcuZoneRulesProvider() {
++        try (DataInputStream input = new DataInputStream(EmbeddedTzdb.open())) {
++            if (input.readUnsignedByte() != 1 || !"TZDB".equals(input.readUTF())) {
++                throw new IOException("Invalid TZDB header");
++            }
++            int versionCount = input.readUnsignedShort();
++            String latest = null;
++            for (int i = 0; i < versionCount; i++) latest = input.readUTF();
++            if (latest == null) throw new IOException("TZDB has no versions");
++            version = latest;
++            String[] regions = new String[input.readUnsignedShort()];
++            for (int i = 0; i < regions.length; i++) regions[i] = input.readUTF();
++            byte[][] encoded = new byte[input.readUnsignedShort()][];
++            for (int i = 0; i < encoded.length; i++) {
++                byte[] bytes = new byte[input.readUnsignedShort()];
++                input.readFully(bytes);
++                encoded[i] = bytes;
++            }
++            for (int i = 0; i < versionCount; i++) {
++                int regionCount = input.readUnsignedShort();
++                if (i == versionCount - 1) {
++                    for (int j = 0; j < regionCount; j++) {
++                        rules.put(regions[input.readUnsignedShort()], encoded[input.readUnsignedShort()]);
++                    }
++                } else {
++                    input.skipNBytes(regionCount * 4L);
++                }
++            }
++        } catch (IOException e) {
++            throw new ZoneRulesException("Cannot load embedded TZDB", e);
++        }
++    }
+@@ -49,7 +76 @@
+-        Set<String> zoneIds = TimeZone.getAvailableIDs(TimeZone.SystemTimeZoneType.ANY, null, null);
+-        zoneIds = new HashSet<>(zoneIds);
+-        // java.time assumes ZoneId that start with "GMT" fit the pattern "GMT+HH:mm:ss" which these
+-        // do not. Since they are equivalent to GMT, just remove these aliases.
+-        zoneIds.remove("GMT+0");
+-        zoneIds.remove("GMT-0");
+-        return zoneIds;
++        return rules.keySet();
+@@ -60,2 +81,10 @@
+-        // Ignore forCaching, as this is a static provider.
+-        return cache.get(zoneId);
++        Object rule = rules.get(zoneId);
++        if (rule instanceof ZoneRules) return (ZoneRules) rule;
++        if (rule == null) throw new ZoneRulesException("Unknown time-zone ID: " + zoneId);
++        try (DataInputStream input = new DataInputStream(new ByteArrayInputStream((byte[]) rule))) {
++            ZoneRules decoded = (ZoneRules) Ser.read(input);
++            rules.replace(zoneId, rule, decoded);
++            return decoded;
++        } catch (IOException | ClassNotFoundException e) {
++            throw new ZoneRulesException("Cannot decode TZDB rules for " + zoneId, e);
++        }
+@@ -66,25 +95 @@
+-        return new TreeMap<>(
+-                Collections.singletonMap(TimeZone.getTZDataVersion(),
+-                        provideRules(zoneId, /* forCaching */ false)));
+-    }
+-
+-    static ZoneRules generateZoneRules(String zoneId) {
+-        return ExtendedTimeZone.getInstance(zoneId).createZoneRules();
+-    }
+-
+-    private static class ZoneRulesCache extends BasicLruCache<String, ZoneRules> {
+-
+-        ZoneRulesCache(int maxSize) {
+-            super(maxSize);
+-        }
+-
+-        @Override
+-        protected ZoneRules create(String zoneId) {
+-            String canonicalId = TimeZone.getCanonicalID(zoneId);
+-            if (!canonicalId.equals(zoneId)) {
+-                // Return the same object as the canonical one, to avoid wasting space, but cache
+-                // it under the non-cannonical name as well, to avoid future getCanonicalID calls.
+-                return get(canonicalId);
+-            }
+-            return generateZoneRules(zoneId);
+-        }
++        return new TreeMap<>(Collections.singletonMap(version, provideRules(zoneId, false)));
+--- a/libcore/ojluni/src/main/java/java/time/chrono/HijrahChronology.java
++++ b/libcore/ojluni/src/main/java/java/time/chrono/HijrahChronology.java
+@@ -67,3 +66,0 @@
+-import java.nio.file.Files;
+-import java.nio.file.Path;
+-import java.nio.file.StandardOpenOption;
+@@ -82,0 +80 @@
++import java.util.Enumeration;
+@@ -87,2 +84,0 @@
+-import jdk.internal.util.StaticProperty;
+-import sun.util.logging.PlatformLogger;
+@@ -290,3 +285,0 @@
+-        // custom config chronologies
+-        CONF_PATH = Path.of(StaticProperty.javaHome(), "conf", "chronology");
+-        registerCustomChrono();
+@@ -802 +794,0 @@
+-    private static final Path CONF_PATH;
+@@ -820,10 +812,4 @@
+-        String resourceName = RESOURCE_PREFIX + chronologyId + "_" + calendarType + RESOURCE_SUFFIX;
+-        try (InputStream is = calendarType.equals("islamic-umalqura")
+-                ? HijrahChronology.class.getResourceAsStream(resourceName)
+-                : Files.newInputStream(CONF_PATH.resolve(resourceName), StandardOpenOption.READ)) {
+-            if (is == null) {
+-                throw new RuntimeException("Hijrah calendar resource not found: " + resourceName);
+-            }
+-            Properties props = new Properties();
+-            props.load(is);
+-            return props;
++        try (InputStream input = EmbeddedHijrahConfig.open()) {
++            Properties properties = new Properties();
++            properties.load(input);
++            return properties;
+@@ -855,2 +841,3 @@
+-            for (Map.Entry<Object, Object> entry : props.entrySet()) {
+-                String key = (String) entry.getKey();
++            for (Enumeration<?> keys = props.keys(); keys.hasMoreElements();) {
++                String key = (String) keys.nextElement();
++                String value = props.getProperty(key);
+@@ -859 +846 @@
+-                        id = (String)entry.getValue();
++                        id = value;
+@@ -862 +849 @@
+-                        type = (String)entry.getValue();
++                        type = value;
+@@ -865 +852 @@
+-                        version = (String)entry.getValue();
++                        version = value;
+@@ -868 +855 @@
+-                        int[] ymd = parseYMD((String) entry.getValue());
++                        int[] ymd = parseYMD(value);
+@@ -876 +863 @@
+-                            int[] months = parseMonths((String) entry.getValue());
++                            int[] months = parseMonths(value);
+@@ -912,3 +898,0 @@
+-            // Log error and throw a DateTimeException
+-            PlatformLogger logger = PlatformLogger.getLogger("java.time.chrono");
+-            logger.severe("Unable to initialize Hijrah calendar proxy: " + typeId, ex);
+@@ -1018,27 +1001,0 @@
+-    private static void registerCustomChrono() {
+-
+-        if (Files.isDirectory(CONF_PATH)) {
+-            try (Stream<Path> stream = Files.list(CONF_PATH)) {
+-                stream.map(p -> p.getFileName().toString())
+-                    .filter(fn -> fn.matches("hijrah-config-[^\\.]+\\.properties"))
+-                    .map(fn -> fn.replaceAll("(hijrah-config-|\\.properties)", ""))
+-                    .forEach(idtype -> {
+-                        int delimiterPos = idtype.indexOf('_');
+-                        // '_' should be somewhere in the middle of idtype
+-                        if (delimiterPos > 1 && delimiterPos < idtype.length() - 1) {
+-                            AbstractChronology.registerChrono(
+-                                new HijrahChronology(
+-                                        idtype.substring(0, delimiterPos),
+-                                        idtype.substring(delimiterPos + 1)));
+-                        } else {
+-                            PlatformLogger.getLogger("java.time.chrono")
+-                                    .warning("Hijrah custom config init failed." +
+-                                            "'<id>_<type>' name convention not followed: " + idtype);
+-                        }
+-                    });
+-            } catch (IOException e) {
+-                PlatformLogger.getLogger("java.time.chrono")
+-                        .warning("Hijrah custom config init failed.", e);
+-            }
+-        }
+-    }
+--- a/libcore/ojluni/src/main/java/java/time/chrono/AbstractChronology.java
++++ b/libcore/ojluni/src/main/java/java/time/chrono/AbstractChronology.java
+@@ -63,0 +64 @@
++import sun.util.calendar.EmbeddedDateMath;
+@@ -101 +101,0 @@
+-import java.util.ServiceLoader;
+@@ -105 +104,0 @@
+-import sun.util.logging.PlatformLogger;
+@@ -194,12 +192,0 @@
+-            // Register Chronologies from the ServiceLoader
+-            ServiceLoader<AbstractChronology> loader = ServiceLoader.load(AbstractChronology.class, null);
+-            for (AbstractChronology chrono : loader) {
+-                String id = chrono.getId();
+-                if (id.equals("ISO") || registerChrono(chrono) != null) {
+-                    // Log the attempt to replace an existing Chronology
+-                    PlatformLogger logger = PlatformLogger.getLogger("java.time.chrono");
+-                    logger.warning("Ignoring duplicate Chronology, from ServiceLoader configuration "  + id);
+-                }
+-            }
+-
+-            // finally, register IsoChronology to mark initialization is complete
+@@ -224 +211 @@
+-        String type = locale.getUnicodeLocaleType("ca");
++        String type = null;
+@@ -237,8 +223,0 @@
+-        // Look for a Chronology using ServiceLoader of the Thread's ContextClassLoader
+-        // Application provided Chronologies must not be cached
+-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
+-        for (Chronology chrono : loader) {
+-            if (type.equals(chrono.getCalendarType())) {
+-                return chrono;
+-            }
+-        }
+@@ -269,8 +247,0 @@
+-        // Look for a Chronology using ServiceLoader of the Thread's ContextClassLoader
+-        // Application provided Chronologies must not be cached
+-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
+-        for (Chronology chrono : loader) {
+-            if (id.equals(chrono.getId()) || id.equals(chrono.getCalendarType())) {
+-                return chrono;
+-            }
+-        }
+@@ -309,5 +279,0 @@
+-        /// Add in Chronologies from the ServiceLoader configuration
+-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
+-        for (Chronology chrono : loader) {
+-            chronos.add(chrono);
+-        }
+@@ -486 +452 @@
+-                yoe = Math.toIntExact(yoeLong);
++                yoe = EmbeddedDateMath.toIntExact(yoeLong);
+--- a/libcore/ojluni/src/main/java/java/time/format/DateTimeTextProvider.java
++++ b/libcore/ojluni/src/main/java/java/time/format/DateTimeTextProvider.java
+@@ -64,2 +63,0 @@
+-import android.icu.text.DateFormatSymbols;
+-import android.icu.util.ULocale;
+@@ -72 +69,0 @@
+-import com.android.icu.text.ExtendedDateFormatSymbols;
+@@ -94 +91 @@
+-import sun.util.locale.provider.CalendarDataUtility;
++import sun.util.locale.provider.EmbeddedDateTimeData;
+@@ -203 +200 @@
+-        return CalendarDataUtility.retrieveJavaTimeFieldValueName(
++        return EmbeddedDateTimeData.retrieveJavaTimeFieldValueName(
+@@ -274 +271 @@
+-        Map<String, Integer> map = CalendarDataUtility.retrieveJavaTimeFieldValueNames(
++        Map<String, Integer> map = EmbeddedDateTimeData.retrieveJavaTimeFieldValueNames(
+@@ -340 +337 @@
+-                Map<String, Integer> displayNames = CalendarDataUtility.retrieveJavaTimeFieldValueNames(
++                Map<String, Integer> displayNames = EmbeddedDateTimeData.retrieveJavaTimeFieldValueNames(
+@@ -364 +361 @@
+-                        name = CalendarDataUtility.retrieveJavaTimeFieldValueName(
++                        name = EmbeddedDateTimeData.retrieveJavaTimeFieldValueName(
+@@ -373 +370 @@
+-                    Map<String, Integer> displayNames = CalendarDataUtility.retrieveJavaTimeFieldValueNames(
++                    Map<String, Integer> displayNames = EmbeddedDateTimeData.retrieveJavaTimeFieldValueNames(
+@@ -384 +381 @@
+-                            name = CalendarDataUtility.retrieveJavaTimeFieldValueName(
++                            name = EmbeddedDateTimeData.retrieveJavaTimeFieldValueName(
+@@ -409 +406 @@
+-                        name = CalendarDataUtility.retrieveJavaTimeFieldValueName(
++                        name = EmbeddedDateTimeData.retrieveJavaTimeFieldValueName(
+@@ -418 +415 @@
+-                    Map<String, Integer> displayNames = CalendarDataUtility.retrieveJavaTimeFieldValueNames(
++                    Map<String, Integer> displayNames = EmbeddedDateTimeData.retrieveJavaTimeFieldValueNames(
+@@ -429 +426 @@
+-                            name = CalendarDataUtility.retrieveJavaTimeFieldValueName(
++                            name = EmbeddedDateTimeData.retrieveJavaTimeFieldValueName(
+@@ -451 +448 @@
+-                Map<String, Integer> displayNames = CalendarDataUtility.retrieveJavaTimeFieldValueNames(
++                Map<String, Integer> displayNames = EmbeddedDateTimeData.retrieveJavaTimeFieldValueNames(
+@@ -489,20 +486,3 @@
+-            ULocale uLocale = ULocale.forLocale(locale);
+-            // TODO: Figure why we forced Gregorian calendar in the first patch in
+-            // https://r.android.com/311224
+-            uLocale.setKeywordValue("calendar", "gregorian");
+-            ExtendedDateFormatSymbols extendedDfs = ExtendedDateFormatSymbols.getInstance(uLocale);
+-            DateFormatSymbols dfs = extendedDfs.getDateFormatSymbols();
+-            styleMap.put(TextStyle.FULL, extractQuarters(
+-                    dfs.getQuarters(DateFormatSymbols.FORMAT, DateFormatSymbols.WIDE)));
+-            styleMap.put(TextStyle.FULL_STANDALONE, extractQuarters(
+-                    dfs.getQuarters(DateFormatSymbols.STANDALONE, DateFormatSymbols.WIDE)));
+-            styleMap.put(TextStyle.SHORT, extractQuarters(
+-                    dfs.getQuarters(DateFormatSymbols.FORMAT, DateFormatSymbols.ABBREVIATED)));
+-            styleMap.put(TextStyle.SHORT_STANDALONE, extractQuarters(
+-                    dfs.getQuarters(DateFormatSymbols.STANDALONE, DateFormatSymbols.ABBREVIATED)));
+-            styleMap.put(TextStyle.NARROW, extractQuarters(
+-                    extendedDfs.getNarrowQuarters(DateFormatSymbols.FORMAT)));
+-            styleMap.put(TextStyle.NARROW_STANDALONE, extractQuarters(
+-                    extendedDfs.getNarrowQuarters(DateFormatSymbols.STANDALONE)));
+-
+-            // END Android-changed: Use ICU resources.
++            for (TextStyle style : TextStyle.values()) {
++                styleMap.put(style, extractQuarters(EmbeddedDateTimeData.quarters(style.toCalendarStyle(), locale)));
++            }
+@@ -550 +530 @@
+-    //                                     CalendarDataUtility.findRegionOverride(locale));
++    //                                     EmbeddedDateTimeData.findRegionOverride(locale));
+--- a/libcore/ojluni/src/main/java/java/time/format/DateTimeFormatter.java
++++ b/libcore/ojluni/src/main/java/java/time/format/DateTimeFormatter.java
+@@ -101 +100,0 @@
+-import libcore.icu.ICU;
+@@ -1495,19 +1494 @@
+-        // Override decimalStyle/chronology/timezone for the locale object
+-        String tzType = locale.getUnicodeLocaleType("tz");
+-        ZoneId z  = tzType != null ?
+-                    // Android changed: Use ICU on Android.
+-                    // TimeZoneNameUtility.convertLDMLShortID(tzType)
+-                    Optional.ofNullable(ICU.convertToTzId(tzType))
+-                        .map(ZoneId::of)
+-                        .orElse(zone) :
+-                    zone;
+-        Chronology c = Chronology.ofLocale(locale);
+-        DecimalStyle ds = DecimalStyle.of(locale);
+-        if (this.locale.equals(locale) &&
+-                c.equals(chrono) &&
+-                ds.equals(decimalStyle) &&
+-                Objects.equals(z, zone)) {
+-            return this;
+-        } else {
+-            return new DateTimeFormatter(printerParser, locale, ds, resolverStyle, resolverFields, c, z);
+-        }
++        return withLocale(locale).withDecimalStyle(DecimalStyle.of(locale));
+--- a/libcore/ojluni/src/main/java/java/time/format/DateTimeFormatterBuilder.java
++++ b/libcore/ojluni/src/main/java/java/time/format/DateTimeFormatterBuilder.java
+@@ -64,6 +64,2 @@
+-import android.icu.text.LocaleDisplayNames;
+-import android.icu.text.TimeZoneFormat;
+-import android.icu.text.TimeZoneNames;
+-import android.icu.util.Calendar;
+-import android.icu.util.ULocale;
+-
++
++import sun.util.calendar.EmbeddedDateMath;
+@@ -81,3 +77 @@
+-import com.android.icu.util.ExtendedCalendar;
+-
+-import libcore.icu.ICU;
++
+@@ -127 +121,3 @@
+-import java.util.TimeZone;
++import java.text.DateFormatSymbols;
++import java.util.Calendar;
++import sun.util.locale.provider.EmbeddedDateTimeData;
+@@ -223,20 +219,2 @@
+-
+-        // BEGIN Android-changed: get format string from ICU.
+-        // LocaleProviderAdapter adapter = LocaleProviderAdapter.getAdapter(JavaTimeDateTimePatternProvider.class, locale);
+-        // JavaTimeDateTimePatternProvider provider = adapter.getJavaTimeDateTimePatternProvider();
+-        // return provider.getJavaTimeDateTimePattern(convertStyle(timeStyle),
+-        //                  convertStyle(dateStyle), chrono.getCalendarType(),
+-        //                  CalendarDataUtility.findRegionOverride(locale));
+-
+-        // "iso8601" calendar type doesn't work well for ICU due to http://b/206566562.
+-        // Workaround the issue by using Gregorian calendar.
+-        String calType = chrono instanceof IsoChronology ? "gregorian" : chrono.getCalendarType();
+-        ExtendedCalendar extendedCalendar = ICU.getExtendedCalendar(locale, calType);
+-        String pattern = extendedCalendar.getDateTimePattern(convertStyle(dateStyle),
+-                convertStyle(timeStyle));
+-        // Transform the pattern coming from ICU because DateTimeFormatter does not handle some date
+-        // symbols, e.g. 'B' / 'b', and thus we use a heuristic algorithm to remove the symbol.
+-        // See http://b/174804526.
+-        pattern = ICU.transformIcuDateTimePattern_forJavaTime(pattern);
+-        // END Android-changed: get format string from ICU.
+-        return pattern;
++        return EmbeddedDateTimeData.pattern(dateStyle == null ? -1 : dateStyle.ordinal(),
++                timeStyle == null ? -1 : timeStyle.ordinal(), locale);
+@@ -3667 +3645 @@
+-            int totalSecs = Math.toIntExact(offsetSecs);
++            int totalSecs = EmbeddedDateMath.toIntExact(offsetSecs);
+@@ -3969 +3947 @@
+-            String gmtText = ICU.getGMTZeroFormatString(context.getLocale());
++            String gmtText = "GMT";
+@@ -3974 +3952 @@
+-            int totalSecs = Math.toIntExact(offsetSecs);
++            int totalSecs = EmbeddedDateMath.toIntExact(offsetSecs);
+@@ -4021 +3999 @@
+-            String gmtText = ICU.getGMTZeroFormatString(context.getLocale());
++            String gmtText = "GMT";
+@@ -4139,25 +4116,0 @@
+-        private static final TimeZoneNames.NameType[] TYPES = new TimeZoneNames.NameType[] {
+-                TimeZoneNames.NameType.LONG_STANDARD,
+-                TimeZoneNames.NameType.SHORT_STANDARD,
+-                TimeZoneNames.NameType.LONG_DAYLIGHT,
+-                TimeZoneNames.NameType.SHORT_DAYLIGHT,
+-                TimeZoneNames.NameType.LONG_GENERIC,
+-                TimeZoneNames.NameType.SHORT_GENERIC,
+-        };
+-
+-        private static final TimeZoneNames.NameType[] FULL_TYPES = new TimeZoneNames.NameType[] {
+-                TimeZoneNames.NameType.LONG_STANDARD,
+-                TimeZoneNames.NameType.LONG_DAYLIGHT,
+-                TimeZoneNames.NameType.LONG_GENERIC,
+-        };
+-
+-        private static final TimeZoneNames.NameType[] SHORT_TYPES = new TimeZoneNames.NameType[] {
+-                TimeZoneNames.NameType.SHORT_STANDARD,
+-                TimeZoneNames.NameType.SHORT_DAYLIGHT,
+-                TimeZoneNames.NameType.SHORT_GENERIC,
+-        };
+-        // END Android-added: Lists of types used by getDisplayName().
+-
+-        private static final Map<String, SoftReference<Map<Locale, String[]>>> cache =
+-            new ConcurrentHashMap<>();
+-
+@@ -4165,67 +4118,6 @@
+-            if (textStyle == TextStyle.NARROW) {
+-                return null;
+-            }
+-            String[] names;
+-            SoftReference<Map<Locale, String[]>> ref = cache.get(id);
+-            Map<Locale, String[]> perLocale = null;
+-            if (ref == null || (perLocale = ref.get()) == null ||
+-                (names = perLocale.get(locale)) == null) {
+-                // BEGIN Android-changed: use ICU TimeZoneNames instead of TimeZoneNameUtility.
+-                /*
+-                names = TimeZoneNameUtility.retrieveDisplayNames(id, locale);
+-                if (names == null) {
+-                    return null;
+-                }
+-                names = Arrays.copyOfRange(names, 0, 7);
+-                names[5] =
+-                    TimeZoneNameUtility.retrieveGenericDisplayName(id, TimeZone.LONG, locale);
+-                if (names[5] == null) {
+-                    names[5] = names[0]; // use the id
+-                }
+-                names[6] =
+-                    TimeZoneNameUtility.retrieveGenericDisplayName(id, TimeZone.SHORT, locale);
+-                */
+-                TimeZoneNames timeZoneNames = TimeZoneNames.getInstance(locale);
+-                names = new String[TYPES.length + 1];
+-                // Zeroth index used for id, other indexes based on NameType constant + 1.
+-                names[0] = id;
+-                String canonicalId = ZoneName.getSystemCanonicalID(id);
+-                libcore.icu.TimeZoneNames.getDisplayNames(timeZoneNames, canonicalId, TYPES,
+-                        System.currentTimeMillis(), /* dest */ names, /* destoffset */ 1);
+-                if (names == null) {
+-                    return null;
+-                }
+-                if (names[1] == null || names[2] == null || names[3] == null || names[4] == null) {
+-                    // Use "GMT+XX:XX" analogous to java.util.TimeZone.getDisplayName()
+-                    TimeZone tz = TimeZone.getTimeZone(id);
+-                    String stdString = TimeZone.createGmtOffsetString(
+-                            /* includeGmt */ true, /* includeMinuteSeparator */ true,
+-                            tz.getRawOffset());
+-                    String dstString = TimeZone.createGmtOffsetString(
+-                            /* includeGmt */ true, /* includeMinuteSeparator */ true,
+-                            tz.getRawOffset() + tz.getDSTSavings());
+-                    names[1] = names[1] != null ? names[1] : stdString;
+-                    names[2] = names[2] != null ? names[2] : stdString;
+-                    names[3] = names[3] != null ? names[3] : dstString;
+-                    names[4] = names[4] != null ? names[4] : dstString;
+-                }
+-                if (names[5] == null) {
+-                    names[5] = names[0]; // use the id
+-                }
+-                // END Android-changed: use ICU TimeZoneNames instead of TimeZoneNameUtility.
+-                if (names[6] == null) {
+-                    names[6] = names[0];
+-                }
+-                if (perLocale == null) {
+-                    perLocale = new ConcurrentHashMap<>();
+-                }
+-                perLocale.put(locale, names);
+-                cache.put(id, new SoftReference<>(perLocale));
+-            }
+-            switch (type) {
+-            case STD:
+-                return names[textStyle.zoneNameStyleIndex() + 1];
+-            case DST:
+-                return names[textStyle.zoneNameStyleIndex() + 3];
+-            }
+-            return names[textStyle.zoneNameStyleIndex() + 5];
++            if (type == GENERIC) return id;
++            for (String[] names : DateFormatSymbols.getInstance(locale).getZoneStrings()) {
++                if (id.equals(names[0])) return names[(type == DST ? 3 : 1)
++                        + (textStyle == TextStyle.SHORT ? 1 : 0)];
++            }
++            return null;
+@@ -4296,82 +4188,9 @@
+-                // BEGIN Android-changed: use ICU TimeZoneNames to get Zone names.
+-                /*
+-                zoneStrings = TimeZoneNameUtility.getZoneStrings(locale);
+-                Set<String> nonRegionIds = new HashSet<>(64);
+-                Set<String> regionIds = new HashSet<>(availableZoneIds);
+-                for (String[] names : zoneStrings) {
+-                    String zid = names[0];
+-                    if (!regionIds.remove(zid)) {
+-                        nonRegionIds.add(zid);
+-                        continue;
+-                    }
+-                    tree.add(zid, zid);    // don't convert zid -> metazone
+-                    zid = ZoneName.toZid(zid, locale);
+-                    int i = textStyle == TextStyle.FULL ? 1 : 2;
+-                    for (; i < names.length; i += 2) {
+-                        tree.add(names[i], zid);
+-                    }
+-                }
+-
+-                // add names for provider's custom ids
+-                final PrefixTree t = tree;
+-                regionIds.stream()
+-                    .filter(zid -> !zid.startsWith("Etc") && !zid.startsWith("GMT"))
+-                    .forEach(cid -> {
+-                        String[] cidNames = TimeZoneNameUtility.retrieveDisplayNames(cid, locale);
+-                        int i = textStyle == TextStyle.FULL ? 1 : 2;
+-                        for (; i < cidNames.length; i += 2) {
+-                            if (cidNames[i] != null && !cidNames[i].isEmpty()) {
+-                                t.add(cidNames[i], cid);
+-                            }
+-                        }
+-                    });
+-
+-                // if we have a set of preferred zones, need a copy and
+-                // add the preferred zones again to overwrite
+-                if (preferredZones != null) {
+-                    for (String[] names : zoneStrings) {
+-                        String zid = names[0];
+-                        if (!preferredZones.contains(zid) || nonRegionIds.contains(zid)) {
+-                            continue;
+-                        }
+-                        int i = textStyle == TextStyle.FULL ? 1 : 2;
+-                        for (; i < names.length; i += 2) {
+-                            tree.add(names[i], zid);
+-                       }
+-                    }
+-                }
+-                */
+-                TimeZoneNames timeZoneNames = TimeZoneNames.getInstance(locale);
+-                long now = System.currentTimeMillis();
+-                TimeZoneNames.NameType[] types =
+-                        textStyle == TextStyle.FULL ? FULL_TYPES : SHORT_TYPES;
+-                String[] names = new String[types.length];
+-                for (String zid : regionIds) {
+-                    tree.add(zid, zid);    // don't convert zid -> metazone
+-                    zid = ZoneName.toZid(zid, locale);
+-                    libcore.icu.TimeZoneNames.getDisplayNames(timeZoneNames, zid, types, now,
+-                            names, 0);
+-                    for (int i = 0; i < names.length; i++) {
+-                        if (names[i] != null) {
+-                            tree.add(names[i], zid);
+-                        }
+-                    }
+-                }
+-                // if we have a set of preferred zones, need a copy and
+-                // add the preferred zones again to overwrite
+-                if (preferredZones != null) {
+-                    for (String zid : regionIds) {
+-                        if (!preferredZones.contains(zid)) {
+-                            continue;
+-                        }
+-                        String canonicalId = ZoneName.toZid(zid, locale);
+-                        libcore.icu.TimeZoneNames.getDisplayNames(timeZoneNames, canonicalId, types,
+-                                now, names, 0);
+-                        for (int i = 0; i < names.length; i++) {
+-                            if (names[i] != null) {
+-                                tree.add(names[i], zid);
+-                            }
+-                        }
+-                    }
+-                }
+-                // END Android-changed: use ICU TimeZoneNames to get Zone names.
++                for (String[] names : DateFormatSymbols.getInstance(locale).getZoneStrings()) {
++                    String id = names[0];
++                    if (!regionIds.contains(id)) continue;
++                    tree.add(id, id);
++                    int style = textStyle == TextStyle.SHORT ? 2 : 1;
++                    tree.add(names[style], id);
++                    tree.add(names[style + 2], id);
++                }
++                for (String id : regionIds) tree.add(id, id);
+@@ -4956,6 +4775 @@
+-            // Android-changed: Use ICU LocaleDisplayNames. http://b/28832222
+-            // String key = "calendarname." + chrono.getCalendarType();
+-            // String name = DateTimeTextProvider.getLocalizedResource(key, locale);
+-            LocaleDisplayNames displayNames = LocaleDisplayNames.getInstance(ULocale.forLocale(locale));
+-            String name = displayNames.keyValueDisplayName("calendar", chrono.getCalendarType());
+-            return Objects.requireNonNullElseGet(name, () -> chrono.getId());
++            return chrono.getId();
+--- a/libcore/ojluni/src/main/java/java/time/format/ZoneName.java
++++ b/libcore/ojluni/src/main/java/java/time/format/ZoneName.java
+@@ -27,3 +26,0 @@
+-import android.icu.text.TimeZoneNames;
+-import android.icu.util.TimeZone;
+-import android.icu.util.ULocale;
+@@ -31 +27,0 @@
+-import java.util.Map;
+@@ -33,8 +28,0 @@
+-/**
+- * A helper class to map a zone name to metazone and back to the
+- * appropriate zone id for the particular locale.
+- * <p>
+- * The zid<->metazone mappings are based on CLDR metaZones.xml.
+- * The alias mappings are based on Link entries in tzdb data files and
+- * CLDR's supplementalMetadata.xml.
+- */
+@@ -42,15 +30,2 @@
+-
+-    public static String toZid(String zid, Locale locale) {
+-        // Android-changed: delegate to ICU.
+-        TimeZoneNames tzNames = TimeZoneNames.getInstance(locale);
+-        if (tzNames.getAvailableMetaZoneIDs().contains(zid)) {
+-            // Compare TimeZoneFormat#getTargetRegion.
+-            ULocale uLocale = ULocale.forLocale(locale);
+-            String region = uLocale.getCountry();
+-            if (region.length() == 0) {
+-                uLocale = ULocale.addLikelySubtags(uLocale);
+-                region = uLocale.getCountry();
+-            }
+-            zid = tzNames.getReferenceZoneID(zid, region);
+-        }
+-        return toZid(zid);
++    static String toZid(String zone, Locale locale) {
++        return zone;
+@@ -59,7 +34,2 @@
+-    public static String toZid(String zid) {
+-        // Android-changed: Use ICU TimeZone.getCanonicalID().
+-        String canonicalCldrId = getSystemCanonicalID(zid);
+-        if (canonicalCldrId != null) {
+-            return canonicalCldrId;
+-        }
+-        return zid;
++    static String toZid(String zone) {
++        return zone;
+@@ -67,17 +36,0 @@
+-
+-    // BEGIN Android-added: Get non-custom system canonical time zone Id from ICU.
+-    public static String getSystemCanonicalID(String zid) {
+-        if (TimeZone.UNKNOWN_ZONE_ID.equals(zid)) {
+-            return zid;
+-        }
+-        boolean[] isSystemID = { false };
+-        String canonicalID = TimeZone.getCanonicalID(zid, isSystemID);
+-        if (canonicalID == null || !isSystemID[0]) {
+-            return null;
+-        }
+-        return canonicalID;
+-    }
+-    // END Android-added: Get non-custom system canonical time zone Id from ICU.
+-
+-    // Android-removed: zidMap and aliasMap containing zone id data.
+-    // Android-removed: zidToMzone, mzoneToZid, mzoneToZidL, aliases and their initialization code.
+--- a/libcore/ojluni/src/main/java/java/time/temporal/IsoFields.java
++++ b/libcore/ojluni/src/main/java/java/time/temporal/IsoFields.java
+@@ -59,2 +58,0 @@
+-import android.icu.text.DateTimePatternGenerator;
+-import android.icu.util.ULocale;
+@@ -434,15 +432 @@
+-                // BEGIN Android-changed: Use ICU name values.
+-                /*
+-                LocaleResources lr = LocaleProviderAdapter.getResourceBundleBased()
+-                                            .getLocaleResources(
+-                                                CalendarDataUtility
+-                                                    .findRegionOverride(locale));
+-                ResourceBundle rb = lr.getJavaTimeFormatData();
+-                return rb.containsKey("field.week") ? rb.getString("field.week") : toString();
+-                 */
+-                DateTimePatternGenerator dateTimePatternGenerator = DateTimePatternGenerator
+-                        .getInstance(ULocale.forLocale(locale));
+-                String icuName = dateTimePatternGenerator
+-                        .getAppendItemName(DateTimePatternGenerator.WEEK_OF_YEAR);
+-                return icuName != null && !icuName.isEmpty() ? icuName : toString();
+-                // END Android-changed: Use ICU name values.
++                return "Week";
+--- a/libcore/ojluni/src/main/java/java/time/temporal/WeekFields.java
++++ b/libcore/ojluni/src/main/java/java/time/temporal/WeekFields.java
+@@ -64,4 +64,2 @@
+-import android.icu.text.DateTimePatternGenerator;
+-import android.icu.util.Calendar;
+-import android.icu.util.ULocale;
+-
++
++import sun.util.calendar.EmbeddedDateMath;
+@@ -94 +92 @@
+-import sun.util.locale.provider.CalendarDataUtility;
++import sun.util.locale.provider.EmbeddedDateTimeData;
+@@ -304,11 +302,2 @@
+-
+-        // Android-changed: Obtain week data from ICU4J.
+-        // int calDow = CalendarDataUtility.retrieveFirstDayOfWeek(locale);
+-        Calendar calendar = Calendar.getInstance(locale);
+-        Calendar.WeekData weekData = calendar.getWeekData();
+-        int calDow = CalendarDataUtility.retrieveFirstDayOfWeek(locale, weekData.firstDayOfWeek);
+-        DayOfWeek dow = DayOfWeek.SUNDAY.plus(calDow - 1);
+-        // Android-changed: Obtain minimal days from ICU4J.
+-        // int minDays = CalendarDataUtility.retrieveMinimalDaysInFirstWeek(locale);
+-        int minDays = weekData.minimalDaysInFirstWeek;
+-        return WeekFields.of(dow, minDays);
++        DayOfWeek first = DayOfWeek.SUNDAY.plus(EmbeddedDateTimeData.firstDayOfWeek(locale) - 1);
++        return WeekFields.of(first, EmbeddedDateTimeData.minimalDaysInFirstWeek(locale));
+@@ -943 +932 @@
+-            final int newValue = Math.toIntExact(value);  // broad limit makes overflow checking lighter
++            final int newValue = EmbeddedDateMath.toIntExact(value);  // broad limit makes overflow checking lighter
+@@ -1059,15 +1047,0 @@
+-            if (rangeUnit == YEARS) {  // only have values for week-of-year
+-                // Android-changed: Use ICU name values.
+-                /*
+-                LocaleResources lr = LocaleProviderAdapter.getResourceBundleBased()
+-                        .getLocaleResources(
+-                            CalendarDataUtility.findRegionOverride(locale));
+-                ResourceBundle rb = lr.getJavaTimeFormatData();
+-                return rb.containsKey("field.week") ? rb.getString("field.week") : name;
+-                 */
+-                DateTimePatternGenerator dateTimePatternGenerator = DateTimePatternGenerator
+-                        .getInstance(ULocale.forLocale(locale));
+-                String icuName = dateTimePatternGenerator
+-                        .getAppendItemName(DateTimePatternGenerator.WEEK_OF_YEAR);
+-                return icuName != null && !icuName.isEmpty() ? icuName : name;
+-            }
+--- a/libcore/ojluni/src/main/java/java/text/DateFormatSymbols.java
++++ b/libcore/ojluni/src/main/java/java/text/DateFormatSymbols.java
+@@ -47,0 +48,2 @@
++import java.util.Calendar;
++import sun.util.locale.provider.EmbeddedDateTimeData;
+@@ -53,3 +54,0 @@
+-import libcore.icu.ICU;
+-import libcore.icu.LocaleData;
+-import libcore.icu.TimeZoneNames;
+@@ -384 +383 @@
+-        return ICU.getAvailableLocales();
++        return EmbeddedDateTimeData.locales();
+@@ -436 +435 @@
+-        Locale cacheKey = LocaleData.getCompatibleLocaleForBug159514442(locale);
++        Locale cacheKey = Objects.requireNonNull(locale);
+@@ -855 +854 @@
+-        Locale cacheKey = LocaleData.getCompatibleLocaleForBug159514442(locale);
++        Locale cacheKey = Objects.requireNonNull(locale);
+@@ -864,4 +862,0 @@
+-        // BEGIN Android-changed: Use ICU data and move cache handling to getCachedInstance().
+-        locale = LocaleData.mapInvalidAndNullLocales(locale);
+-        LocaleData localeData = LocaleData.get(locale);
+-
+@@ -869,4 +864,8 @@
+-        eras = localeData.eras;
+-        months = localeData.longMonthNames;
+-        shortMonths = localeData.shortMonthNames;
+-        ampms = localeData.amPm;
++        eras = new String[] {
++                EmbeddedDateTimeData.retrieveJavaTimeFieldValueName("gregory", Calendar.ERA, 0, Calendar.SHORT, locale),
++                EmbeddedDateTimeData.retrieveJavaTimeFieldValueName("gregory", Calendar.ERA, 1, Calendar.SHORT, locale)
++        };
++        ampms = new String[] {
++                EmbeddedDateTimeData.retrieveJavaTimeFieldValueName("gregory", Calendar.AM_PM, 0, Calendar.SHORT, locale),
++                EmbeddedDateTimeData.retrieveJavaTimeFieldValueName("gregory", Calendar.AM_PM, 1, Calendar.SHORT, locale)
++        };
+@@ -874,25 +873,16 @@
+-
+-        weekdays = localeData.longWeekdayNames;
+-        shortWeekdays = localeData.shortWeekdayNames;
+-
+-        initializeSupplementaryData(localeData);
+-        // END Android-changed: Use ICU data and move cache handling to getCachedInstance().
+-    }
+-
+-    // Android-removed: toOneBasedArray(String[]).
+-
+-    // BEGIN Android-added: initializeSupplementaryData(LocaleData) for tiny and standalone fields.
+-    private void initializeSupplementaryData(LocaleData localeData) {
+-        // Tiny weekdays and months.
+-        tinyMonths = localeData.tinyMonthNames;
+-        tinyWeekdays = localeData.tinyWeekdayNames;
+-
+-        // Standalone month names.
+-        standAloneMonths = localeData.longStandAloneMonthNames;
+-        shortStandAloneMonths = localeData.shortStandAloneMonthNames;
+-        tinyStandAloneMonths = localeData.tinyStandAloneMonthNames;
+-
+-        // Standalone weekdays.
+-        standAloneWeekdays = localeData.longStandAloneWeekdayNames;
+-        shortStandAloneWeekdays = localeData.shortStandAloneWeekdayNames;
+-        tinyStandAloneWeekdays = localeData.tinyStandAloneWeekdayNames;
++        months = EmbeddedDateTimeData.months(Calendar.LONG, locale);
++        shortMonths = EmbeddedDateTimeData.months(Calendar.SHORT, locale);
++        weekdays = EmbeddedDateTimeData.weekdays(Calendar.LONG, locale);
++        shortWeekdays = EmbeddedDateTimeData.weekdays(Calendar.SHORT, locale);
++        initializeSupplementaryData(locale);
++    }
++
++    private void initializeSupplementaryData(Locale locale) {
++        tinyMonths = EmbeddedDateTimeData.months(Calendar.NARROW_FORMAT, locale);
++        tinyWeekdays = EmbeddedDateTimeData.weekdays(Calendar.NARROW_FORMAT, locale);
++        standAloneMonths = EmbeddedDateTimeData.months(Calendar.LONG_STANDALONE, locale);
++        shortStandAloneMonths = EmbeddedDateTimeData.months(Calendar.SHORT_STANDALONE, locale);
++        tinyStandAloneMonths = EmbeddedDateTimeData.months(Calendar.NARROW_STANDALONE, locale);
++        standAloneWeekdays = EmbeddedDateTimeData.weekdays(Calendar.LONG_STANDALONE, locale);
++        shortStandAloneWeekdays = EmbeddedDateTimeData.weekdays(Calendar.SHORT_STANDALONE, locale);
++        tinyStandAloneWeekdays = EmbeddedDateTimeData.weekdays(Calendar.NARROW_STANDALONE, locale);
+@@ -951 +941 @@
+-            zoneStrings = TimeZoneNames.getZoneStrings(locale);
++            zoneStrings = EmbeddedDateTimeData.zoneStrings();
+@@ -1020,2 +1010 @@
+-            LocaleData localeData = LocaleData.get(locale);
+-            initializeSupplementaryData(localeData);
++            initializeSupplementaryData(locale == null ? Locale.ROOT : locale);
+--- a/libcore/ojluni/src/main/java/java/time/Period.java
++++ b/libcore/ojluni/src/main/java/java/time/Period.java
+@@ -63,0 +64 @@
++import sun.util.calendar.EmbeddedDateMath;
+@@ -275 +276 @@
+-                years = Math.toIntExact(unitAmount);
++                years = EmbeddedDateMath.toIntExact(unitAmount);
+@@ -277 +278 @@
+-                months = Math.toIntExact(unitAmount);
++                months = EmbeddedDateMath.toIntExact(unitAmount);
+@@ -279 +280 @@
+-                days = Math.toIntExact(unitAmount);
++                days = EmbeddedDateMath.toIntExact(unitAmount);
+@@ -653 +654 @@
+-        return create(Math.toIntExact(Math.addExact(years, yearsToAdd)), months, days);
++        return create(EmbeddedDateMath.toIntExact(Math.addExact(years, yearsToAdd)), months, days);
+@@ -673 +674 @@
+-        return create(years, Math.toIntExact(Math.addExact(months, monthsToAdd)), days);
++        return create(years, EmbeddedDateMath.toIntExact(Math.addExact(months, monthsToAdd)), days);
+@@ -693 +694 @@
+-        return create(years, months, Math.toIntExact(Math.addExact(days, daysToAdd)));
++        return create(years, months, EmbeddedDateMath.toIntExact(Math.addExact(days, daysToAdd)));
+@@ -843 +844 @@
+-        return create(Math.toIntExact(splitYears), splitMonths, days);
++        return create(EmbeddedDateMath.toIntExact(splitYears), splitMonths, days);
+--- a/libcore/ojluni/src/main/java/java/time/chrono/HijrahDate.java
++++ b/libcore/ojluni/src/main/java/java/time/chrono/HijrahDate.java
+@@ -58,0 +59 @@
++import sun.util.calendar.EmbeddedDateMath;
+@@ -609 +610 @@
+-        return getChronology().period(Math.toIntExact(years), months, days);
++        return getChronology().period(EmbeddedDateMath.toIntExact(years), months, days);
+--- a/libcore/ojluni/src/main/java/java/time/chrono/ChronoPeriodImpl.java
++++ b/libcore/ojluni/src/main/java/java/time/chrono/ChronoPeriodImpl.java
+@@ -58,0 +59 @@
++import sun.util.calendar.EmbeddedDateMath;
+@@ -235 +236 @@
+-            return new ChronoPeriodImpl(chrono, Math.toIntExact(splitYears), splitMonths, days);
++            return new ChronoPeriodImpl(chrono, EmbeddedDateMath.toIntExact(splitYears), splitMonths, days);

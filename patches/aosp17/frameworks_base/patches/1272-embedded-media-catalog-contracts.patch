@@ -1,0 +1,2675 @@
+--- a/frameworks/base/media/java/android/media/MediaScannerConnection.java
++++ b/frameworks/base/media/java/android/media/MediaScannerConnection.java
+@@ -21 +20,0 @@
+-import android.content.ContentProviderClient;
+@@ -31 +29,0 @@
+-import com.android.internal.os.BackgroundThread;
+@@ -50,5 +48,2 @@
+-    private ContentProviderClient mProvider;
+-
+-    @Deprecated
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.O)
+-    private IMediaScannerService mService;
++    private boolean connected;
++
+@@ -58,7 +52,0 @@
+-    @Deprecated
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.O)
+-    private final IMediaScannerListener.Stub mListener = new IMediaScannerListener.Stub() {
+-        @Override
+-        public void scanCompleted(String path, Uri uri) {
+-        }
+-    };
+@@ -113,8 +101,4 @@
+-            if (mProvider == null) {
+-                mProvider = mContext.getContentResolver()
+-                        .acquireContentProviderClient(MediaStore.AUTHORITY);
+-                if (mClient != null) {
+-                    mClient.onMediaScannerConnected();
+-                }
+-            }
+-        }
++            if (connected) return;
++            connected = true;
++        }
++        if (mClient != null) mClient.onMediaScannerConnected();
+@@ -127,6 +111 @@
+-        synchronized (this) {
+-            if (mProvider != null) {
+-                mProvider.close();
+-                mProvider = null;
+-            }
+-        }
++        synchronized (this) { connected = false; }
+@@ -140 +119 @@
+-        return (mProvider != null);
++        return connected;
+@@ -154 +133 @@
+-            if (mProvider == null) {
++            if (!connected) {
+@@ -157,2 +136,2 @@
+-            BackgroundThread.getExecutor().execute(() -> {
+-                final Uri uri = scanFileQuietly(mProvider, new File(path));
++            mContext.getMainExecutor().execute(() -> {
++                final Uri uri = scanFileQuietly(mContext.getContentResolver(), new File(path));
+@@ -183,7 +162,4 @@
+-        BackgroundThread.getExecutor().execute(() -> {
+-            try (ContentProviderClient client = context.getContentResolver()
+-                    .acquireContentProviderClient(MediaStore.AUTHORITY)) {
+-                for (String path : paths) {
+-                    final Uri uri = scanFileQuietly(client, new File(path));
+-                    runCallBack(context, callback, path, uri);
+-                }
++        context.getMainExecutor().execute(() -> {
++            for (String path : paths) {
++                final Uri uri = scanFileQuietly(context.getContentResolver(), new File(path));
++                runCallBack(context, callback, path, uri);
+@@ -194 +170 @@
+-    private static Uri scanFileQuietly(ContentProviderClient client, File file) {
++    private static Uri scanFileQuietly(ContentResolver resolver, File file) {
+@@ -197 +173 @@
+-            uri = MediaStore.scanFile(ContentResolver.wrap(client), file.getCanonicalFile());
++            uri = MediaStore.scanFile(resolver, file.getCanonicalFile());
+--- a/frameworks/base/media/java/android/media/MediaMuxer.java
++++ b/frameworks/base/media/java/android/media/MediaMuxer.java
+@@ -27 +26,0 @@
+-import dalvik.system.CloseGuard;
+@@ -31 +29,0 @@
+-import java.io.RandomAccessFile;
+@@ -249,4 +246,0 @@
+-    static {
+-        System.loadLibrary("media_jni");
+-    }
+-
+@@ -292,51 +285,0 @@
+-    // All the native functions are listed here.
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static native long nativeSetup(@NonNull FileDescriptor fd, int format)
+-            throws IllegalArgumentException, IOException;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static native void nativeRelease(long nativeObject);
+-    private static native void nativeStart(long nativeObject);
+-    private static native void nativeStop(long nativeObject);
+-    private static native int nativeAddTrack(
+-            long nativeObject, @NonNull String[] keys, @NonNull Object[] values);
+-    private static native void nativeSetOrientationHint(
+-            long nativeObject, int degrees);
+-    private static native void nativeSetLocation(long nativeObject, int latitude, int longitude);
+-    private static native void nativeWriteSampleData(
+-            long nativeObject, int trackIndex, @NonNull ByteBuffer byteBuf,
+-            int offset, int size, long presentationTimeUs, @MediaCodec.BufferFlag int flags);
+-
+-    // Muxer internal states.
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static final int MUXER_STATE_UNINITIALIZED  = -1;
+-    private static final int MUXER_STATE_INITIALIZED    = 0;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static final int MUXER_STATE_STARTED        = 1;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static final int MUXER_STATE_STOPPED        = 2;
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private int mState = MUXER_STATE_UNINITIALIZED;
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private final CloseGuard mCloseGuard = CloseGuard.get();
+-    private int mLastTrackIndex = -1;
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private long mNativeObject;
+-
+-    private String convertMuxerStateCodeToString(int aState) {
+-        switch (aState) {
+-            case MUXER_STATE_UNINITIALIZED:
+-                return "UNINITIALIZED";
+-            case MUXER_STATE_INITIALIZED:
+-                return "INITIALIZED";
+-            case MUXER_STATE_STARTED:
+-                return "STARTED";
+-            case MUXER_STATE_STOPPED:
+-                return "STOPPED";
+-            default:
+-                return "UNKNOWN";
+-        }
+-    }
+-
+@@ -353,16 +296,3 @@
+-        if (path == null) {
+-            throw new IllegalArgumentException("path must not be null");
+-        }
+-        // Use RandomAccessFile so we can open the file with RW access;
+-        // RW access allows the native writer to memory map the output file.
+-        RandomAccessFile file = null;
+-        try {
+-            file = new RandomAccessFile(path, "rws");
+-            file.setLength(0);
+-            FileDescriptor fd = file.getFD();
+-            setUpMediaMuxer(fd, format);
+-        } finally {
+-            if (file != null) {
+-                file.close();
+-            }
+-        }
++        if (path == null) throw new IllegalArgumentException("path must not be null");
++        checkFormat(format);
++        throw new IOException("Media muxing is unavailable");
+@@ -387,6 +317,8 @@
+-        setUpMediaMuxer(fd, format);
+-    }
+-
+-    private void setUpMediaMuxer(@NonNull FileDescriptor fd, @Format int format) throws IOException {
+-        if (format < OutputFormat.MUXER_OUTPUT_FIRST || format > OutputFormat.MUXER_OUTPUT_LAST) {
+-            throw new IllegalArgumentException("format: " + format + " is invalid");
++        if (fd == null) throw new IllegalArgumentException("fd must not be null");
++        checkFormat(format);
++        throw new IOException("Media muxing is unavailable");
++    }
++
++    private static void checkFormat(int format) {
++        if (format < OutputFormat.MUXER_OUTPUT_MPEG_4 || format > OutputFormat.MUXER_OUTPUT_LAST) {
++            throw new IllegalArgumentException("Unsupported output format " + format);
+@@ -394,3 +325,0 @@
+-        mNativeObject = nativeSetup(fd, format);
+-        mState = MUXER_STATE_INITIALIZED;
+-        mCloseGuard.open("release");
+@@ -415,9 +344 @@
+-        if (degrees != 0 && degrees != 90  && degrees != 180 && degrees != 270) {
+-            throw new IllegalArgumentException("Unsupported angle: " + degrees);
+-        }
+-        if (mState == MUXER_STATE_INITIALIZED) {
+-            nativeSetOrientationHint(mNativeObject, degrees);
+-        } else {
+-            throw new IllegalStateException("Can't set rotation degrees due" +
+-                    " to wrong state(" + convertMuxerStateCodeToString(mState) + ")");
+-        }
++        throw new IllegalStateException("Media muxer is unavailable");
+@@ -442,18 +363 @@
+-        int latitudex10000  = Math.round(latitude * 10000);
+-        int longitudex10000 = Math.round(longitude * 10000);
+-
+-        if (latitudex10000 > 900000 || latitudex10000 < -900000) {
+-            String msg = "Latitude: " + latitude + " out of range.";
+-            throw new IllegalArgumentException(msg);
+-        }
+-        if (longitudex10000 > 1800000 || longitudex10000 < -1800000) {
+-            String msg = "Longitude: " + longitude + " out of range";
+-            throw new IllegalArgumentException(msg);
+-        }
+-
+-        if (mState == MUXER_STATE_INITIALIZED && mNativeObject != 0) {
+-            nativeSetLocation(mNativeObject, latitudex10000, longitudex10000);
+-        } else {
+-            throw new IllegalStateException("Can't set location due to wrong state("
+-                                             + convertMuxerStateCodeToString(mState) + ")");
+-        }
++        throw new IllegalStateException("Media muxer is unavailable");
+@@ -470,10 +374 @@
+-        if (mNativeObject == 0) {
+-            throw new IllegalStateException("Muxer has been released!");
+-        }
+-        if (mState == MUXER_STATE_INITIALIZED) {
+-            nativeStart(mNativeObject);
+-            mState = MUXER_STATE_STARTED;
+-        } else {
+-            throw new IllegalStateException("Can't start due to wrong state("
+-                                             + convertMuxerStateCodeToString(mState) + ")");
+-        }
++        throw new IllegalStateException("Media muxer is unavailable");
+@@ -488,28 +383,3 @@
+-        if (mState == MUXER_STATE_STARTED) {
+-            try {
+-                nativeStop(mNativeObject);
+-            } catch (Exception e) {
+-                throw e;
+-            } finally {
+-                mState = MUXER_STATE_STOPPED;
+-            }
+-        } else {
+-            throw new IllegalStateException("Can't stop due to wrong state("
+-                                             + convertMuxerStateCodeToString(mState) + ")");
+-        }
+-    }
+-
+-    @Override
+-    protected void finalize() throws Throwable {
+-        try {
+-            if (mCloseGuard != null) {
+-                mCloseGuard.warnIfOpen();
+-            }
+-            if (mNativeObject != 0) {
+-                nativeRelease(mNativeObject);
+-                mNativeObject = 0;
+-            }
+-        } finally {
+-            super.finalize();
+-        }
+-    }
++        throw new IllegalStateException("Media muxer is unavailable");
++    }
++
+@@ -712,37 +582 @@
+-        if (format == null) {
+-            throw new IllegalArgumentException("format must not be null.");
+-        }
+-        if (mState != MUXER_STATE_INITIALIZED) {
+-            throw new IllegalStateException("Muxer is not initialized.");
+-        }
+-        if (mNativeObject == 0) {
+-            throw new IllegalStateException("Muxer has been released!");
+-        }
+-        int trackIndex = -1;
+-        // Convert the MediaFormat into key-value pairs and send to the native.
+-        Map<String, Object> formatMap = format.getMap();
+-
+-        String[] keys = null;
+-        Object[] values = null;
+-        int mapSize = formatMap.size();
+-        if (mapSize > 0) {
+-            keys = new String[mapSize];
+-            values = new Object[mapSize];
+-            int i = 0;
+-            for (Map.Entry<String, Object> entry : formatMap.entrySet()) {
+-                keys[i] = entry.getKey();
+-                values[i] = entry.getValue();
+-                ++i;
+-            }
+-            trackIndex = nativeAddTrack(mNativeObject, keys, values);
+-        } else {
+-            throw new IllegalArgumentException("format must not be empty.");
+-        }
+-
+-        // Track index number is expected to incremented as addTrack succeed.
+-        // However, if format is invalid, it will get a negative trackIndex.
+-        if (mLastTrackIndex >= trackIndex) {
+-            throw new IllegalArgumentException("Invalid format.");
+-        }
+-        mLastTrackIndex = trackIndex;
+-        return trackIndex;
++        throw new IllegalStateException("Media muxer is unavailable");
+@@ -774,28 +608 @@
+-        if (trackIndex < 0 || trackIndex > mLastTrackIndex) {
+-            throw new IllegalArgumentException("trackIndex is invalid");
+-        }
+-
+-        if (byteBuf == null) {
+-            throw new IllegalArgumentException("byteBuffer must not be null");
+-        }
+-
+-        if (bufferInfo == null) {
+-            throw new IllegalArgumentException("bufferInfo must not be null");
+-        }
+-        if (bufferInfo.size < 0 || bufferInfo.offset < 0
+-                || (bufferInfo.offset + bufferInfo.size) > byteBuf.capacity()) {
+-            throw new IllegalArgumentException("bufferInfo must specify a" +
+-                    " valid buffer offset and size");
+-        }
+-
+-        if (mNativeObject == 0) {
+-            throw new IllegalStateException("Muxer has been released!");
+-        }
+-
+-        if (mState != MUXER_STATE_STARTED) {
+-            throw new IllegalStateException("Can't write, muxer is not started");
+-        }
+-
+-        nativeWriteSampleData(mNativeObject, trackIndex, byteBuf,
+-                bufferInfo.offset, bufferInfo.size,
+-                bufferInfo.presentationTimeUs, bufferInfo.flags);
++        throw new IllegalStateException("Media muxer is unavailable");
+@@ -810,9 +617 @@
+-        if (mState == MUXER_STATE_STARTED) {
+-            stop();
+-        }
+-        if (mNativeObject != 0) {
+-            nativeRelease(mNativeObject);
+-            mNativeObject = 0;
+-            mCloseGuard.close();
+-        }
+-        mState = MUXER_STATE_UNINITIALIZED;
++        // No native muxer was allocated.
+--- a/frameworks/base/media/java/android/media/RingtoneManager.java
++++ b/frameworks/base/media/java/android/media/RingtoneManager.java
+@@ -19,11 +18,0 @@
+-import static android.annotation.SystemApi.Client.MODULE_LIBRARIES;
+-
+-import android.annotation.FlaggedApi;
+-import android.annotation.NonNull;
+-import android.annotation.Nullable;
+-
+-import android.annotation.RequiresPermission;
+-import android.annotation.SdkConstant;
+-import android.annotation.SdkConstant.SdkConstantType;
+-import android.annotation.SystemApi;
+-import android.annotation.WorkerThread;
+@@ -31,4 +19,0 @@
+-import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.ComponentName;
+-import android.content.ContentProvider;
+-import android.content.ContentResolver;
+@@ -37,3 +21,0 @@
+-import android.content.pm.PackageManager.NameNotFoundException;
+-import android.content.pm.UserInfo;
+-import android.content.res.AssetFileDescriptor;
+@@ -41,2 +23 @@
+-import android.database.StaleDataException;
+-import android.media.audio.Flags;
++import android.database.MatrixCursor;
+@@ -44,7 +24,0 @@
+-import android.os.Build;
+-import android.os.Environment;
+-import android.os.FileUtils;
+-import android.os.SystemProperties;
+-import android.os.UserHandle;
+-import android.os.UserManager;
+-import android.provider.BaseColumns;
+@@ -52,2 +25,0 @@
+-import android.provider.MediaStore.Audio.AudioColumns;
+-import android.provider.MediaStore.MediaColumns;
+@@ -55,15 +26,0 @@
+-import android.provider.Settings.System;
+-import android.telecom.PhoneAccountHandle;
+-import android.text.TextUtils;
+-import android.util.Log;
+-
+-import com.android.internal.database.SortCursor;
+-
+-import java.io.File;
+-import java.io.FileNotFoundException;
+-import java.io.FileOutputStream;
+-import java.io.IOException;
+-import java.io.InputStream;
+-import java.io.OutputStream;
+-import java.util.ArrayList;
+-import java.util.List;
+@@ -72,13 +29 @@
+-/**
+- * RingtoneManager provides access to ringtones, notification, and other types
+- * of sounds. It manages querying the different media providers and combines the
+- * results into a single cursor. It also provides a {@link Ringtone} for each
+- * ringtone. We generically call these sounds ringtones, however the
+- * {@link #TYPE_RINGTONE} refers to the type of sounds that are suitable for the
+- * phone ringer.
+- * <p>
+- * To show a ringtone picker to the user, use the
+- * {@link #ACTION_RINGTONE_PICKER} intent to launch the picker as a subactivity.
+- *
+- * @see Ringtone
+- */
++/** Ringtone selection and defaults backed by the embedded content resolver. */
+@@ -86,39 +30,0 @@
+-
+-    private static final String TAG = "RingtoneManager";
+-
+-    // Make sure these are in sync with attrs.xml:
+-    // <attr name="ringtoneType">
+-
+-    /**
+-     * Type that refers to sounds that are used for the phone ringer.
+-     */
+-    public static final int TYPE_RINGTONE = 1;
+-
+-    /**
+-     * Type that refers to sounds that are used for notifications.
+-     */
+-    public static final int TYPE_NOTIFICATION = 2;
+-
+-    /**
+-     * Type that refers to sounds that are used for the alarm.
+-     */
+-    public static final int TYPE_ALARM = 4;
+-
+-    /**
+-     * All types of sounds.
+-     */
+-    public static final int TYPE_ALL = TYPE_RINGTONE | TYPE_NOTIFICATION | TYPE_ALARM;
+-
+-    // </attr>
+-
+-    /**
+-     * Activity Action: Shows a ringtone picker.
+-     * <p>
+-     * Input: {@link #EXTRA_RINGTONE_EXISTING_URI},
+-     * {@link #EXTRA_RINGTONE_SHOW_DEFAULT},
+-     * {@link #EXTRA_RINGTONE_SHOW_SILENT}, {@link #EXTRA_RINGTONE_TYPE},
+-     * {@link #EXTRA_RINGTONE_DEFAULT_URI}, {@link #EXTRA_RINGTONE_TITLE},
+-     * <p>
+-     * Output: {@link #EXTRA_RINGTONE_PICKED_URI}.
+-     */
+-    @SdkConstant(SdkConstantType.ACTIVITY_INTENT_ACTION)
+@@ -126,62 +31,0 @@
+-
+-    /**
+-     * Given to the ringtone picker as a boolean. Whether to show an item for
+-     * "Default".
+-     *
+-     * @see #ACTION_RINGTONE_PICKER
+-     */
+-    public static final String EXTRA_RINGTONE_SHOW_DEFAULT =
+-            "android.intent.extra.ringtone.SHOW_DEFAULT";
+-
+-    /**
+-     * Given to the ringtone picker as a boolean. Whether to show an item for
+-     * "Silent". If the "Silent" item is picked,
+-     * {@link #EXTRA_RINGTONE_PICKED_URI} will be null.
+-     *
+-     * @see #ACTION_RINGTONE_PICKER
+-     */
+-    public static final String EXTRA_RINGTONE_SHOW_SILENT =
+-            "android.intent.extra.ringtone.SHOW_SILENT";
+-
+-    /**
+-     * Given to the ringtone picker as a boolean. Whether to include DRM ringtones.
+-     * @deprecated DRM ringtones are no longer supported
+-     */
+-    @Deprecated
+-    public static final String EXTRA_RINGTONE_INCLUDE_DRM =
+-            "android.intent.extra.ringtone.INCLUDE_DRM";
+-
+-    /**
+-     * Given to the ringtone picker as a {@link Uri}. The {@link Uri} of the
+-     * current ringtone, which will be used to show a checkmark next to the item
+-     * for this {@link Uri}. If showing an item for "Default" (@see
+-     * {@link #EXTRA_RINGTONE_SHOW_DEFAULT}), this can also be one of
+-     * {@link System#DEFAULT_RINGTONE_URI},
+-     * {@link System#DEFAULT_NOTIFICATION_URI}, or
+-     * {@link System#DEFAULT_ALARM_ALERT_URI} to have the "Default" item
+-     * checked.
+-     *
+-     * @see #ACTION_RINGTONE_PICKER
+-     */
+-    public static final String EXTRA_RINGTONE_EXISTING_URI =
+-            "android.intent.extra.ringtone.EXISTING_URI";
+-
+-    /**
+-     * Given to the ringtone picker as a {@link Uri}. The {@link Uri} of the
+-     * ringtone to play when the user attempts to preview the "Default"
+-     * ringtone. This can be one of {@link System#DEFAULT_RINGTONE_URI},
+-     * {@link System#DEFAULT_NOTIFICATION_URI}, or
+-     * {@link System#DEFAULT_ALARM_ALERT_URI} to have the "Default" point to
+-     * the current sound for the given default sound type. If you are showing a
+-     * ringtone picker for some other type of sound, you are free to provide any
+-     * {@link Uri} here.
+-     */
+-    public static final String EXTRA_RINGTONE_DEFAULT_URI =
+-            "android.intent.extra.ringtone.DEFAULT_URI";
+-
+-    /**
+-     * Given to the ringtone picker as an int. Specifies which ringtone type(s) should be
+-     * shown in the picker. One or more of {@link #TYPE_RINGTONE},
+-     * {@link #TYPE_NOTIFICATION}, {@link #TYPE_ALARM}, or {@link #TYPE_ALL}
+-     * (bitwise-ored together).
+-     */
+@@ -189,6 +33,5 @@
+-
+-    /**
+-     * Given to the ringtone picker as a {@link CharSequence}. The title to
+-     * show for the ringtone picker. This has a default value that is suitable
+-     * in most cases.
+-     */
++    public static final String EXTRA_RINGTONE_SHOW_DEFAULT = "android.intent.extra.ringtone.SHOW_DEFAULT";
++    public static final String EXTRA_RINGTONE_SHOW_SILENT = "android.intent.extra.ringtone.SHOW_SILENT";
++    public static final String EXTRA_RINGTONE_DEFAULT_URI = "android.intent.extra.ringtone.DEFAULT_URI";
++    public static final String EXTRA_RINGTONE_EXISTING_URI = "android.intent.extra.ringtone.EXISTING_URI";
++    public static final String EXTRA_RINGTONE_PICKED_URI = "android.intent.extra.ringtone.PICKED_URI";
+@@ -196,7 +39 @@
+-
+-    /**
+-     * @hide
+-     * Given to the ringtone picker as an int. Additional AudioAttributes flags to use
+-     * when playing the ringtone in the picker.
+-     * @see #ACTION_RINGTONE_PICKER
+-     */
++    public static final String EXTRA_RINGTONE_INCLUDE_DRM = "android.intent.extra.ringtone.INCLUDE_DRM";
+@@ -205,36 +42,4 @@
+-
+-    /**
+-     * Returned from the ringtone picker as a {@link Uri}.
+-     * <p>
+-     * It will be one of:
+-     * <li> the picked ringtone,
+-     * <li> a {@link Uri} that equals {@link System#DEFAULT_RINGTONE_URI},
+-     * {@link System#DEFAULT_NOTIFICATION_URI}, or
+-     * {@link System#DEFAULT_ALARM_ALERT_URI} if the default was chosen,
+-     * <li> null if the "Silent" item was picked.
+-     *
+-     * @see #ACTION_RINGTONE_PICKER
+-     */
+-    public static final String EXTRA_RINGTONE_PICKED_URI =
+-            "android.intent.extra.ringtone.PICKED_URI";
+-
+-    // Make sure the column ordering and then ..._COLUMN_INDEX are in sync
+-
+-    private static final String[] INTERNAL_COLUMNS = new String[] {
+-        MediaStore.Audio.Media._ID,
+-        MediaStore.Audio.Media.TITLE,
+-        MediaStore.Audio.Media.TITLE,
+-        MediaStore.Audio.Media.TITLE_KEY,
+-    };
+-
+-    private static final String[] MEDIA_COLUMNS = new String[] {
+-        MediaStore.Audio.Media._ID,
+-        MediaStore.Audio.Media.TITLE,
+-        MediaStore.Audio.Media.TITLE,
+-        MediaStore.Audio.Media.TITLE_KEY,
+-    };
+-
+-    /**
+-     * The column index (in the cursor returned by {@link #getCursor()} for the
+-     * row ID.
+-     */
++    public static final int TYPE_RINGTONE = 1;
++    public static final int TYPE_NOTIFICATION = 2;
++    public static final int TYPE_ALARM = 4;
++    public static final int TYPE_ALL = TYPE_RINGTONE | TYPE_NOTIFICATION | TYPE_ALARM;
+@@ -242,5 +46,0 @@
+-
+-    /**
+-     * The column index (in the cursor returned by {@link #getCursor()} for the
+-     * title.
+-     */
+@@ -248,5 +47,0 @@
+-
+-    /**
+-     * The column index (in the cursor returned by {@link #getCursor()} for the
+-     * media provider's URI.
+-     */
+@@ -255,2 +50,5 @@
+-    private final Activity mActivity;
+-    private final Context mContext;
++    private final Context context;
++    private int type = TYPE_RINGTONE;
++    private Cursor cursor;
++    private boolean stopPrevious = true;
++    private Ringtone previous;
+@@ -258,54 +55,0 @@
+-    @UnsupportedAppUsage
+-    private Cursor mCursor;
+-
+-    private int mType = TYPE_RINGTONE;
+-
+-    /**
+-     * If a column (item from this list) exists in the Cursor, its value must
+-     * be true (value of 1) for the row to be returned.
+-     */
+-    private final List<String> mFilterColumns = new ArrayList<String>();
+-
+-    private boolean mStopPreviousRingtone = true;
+-    private Ringtone mPreviousRingtone;
+-
+-    private boolean mIncludeParentRingtones;
+-
+-    private static final String EMERGENCY_PHONE_ACCOUNT_HANDLE_ID = "E";
+-
+-    /** @hide */
+-    public static final String RINGTONE_DELIMITER_FOR_PHONE_ACCOUNT_HANDLE = "_id_";
+-
+-    /**
+-     * Query parameter key used in a ringtone {@link Uri} to store the string representation of the
+-     * {@link ComponentName} of a {@link PhoneAccountHandle}.
+-     * @hide
+-     */
+-    @SystemApi(client = MODULE_LIBRARIES)
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PER_PHONE_ACCOUNT_RINGTONE)
+-    public static final String PHONE_ACCOUNT_HANDLE_COMPONENT_NAME = "phone_account_component";
+-
+-    /**
+-     * Query parameter key used in a ringtone {@link Uri} to store the ID of a
+-     * {@link PhoneAccountHandle}.
+-     * @hide
+-     */
+-    @SystemApi(client = MODULE_LIBRARIES)
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PER_PHONE_ACCOUNT_RINGTONE)
+-    public static final String PHONE_ACCOUNT_HANDLE_ID = "phone_account_id";
+-
+-    /**
+-     * Query parameter key used in a ringtone {@link Uri} to store the user ID of a
+-     * {@link PhoneAccountHandle}.
+-     * @hide
+-     */
+-    @SystemApi(client = MODULE_LIBRARIES)
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PER_PHONE_ACCOUNT_RINGTONE)
+-    public static final String PHONE_ACCOUNT_HANDLE_USER_HANDLE = "phone_account_user_handle";
+-
+-    /**
+-     * Constructs a RingtoneManager. This constructor is recommended as its
+-     * constructed instance manages cursor(s).
+-     *
+-     * @param activity The activity used to get a managed cursor.
+-     */
+@@ -313 +57 @@
+-        this(activity, /* includeParentRingtones */ false);
++        this((Context) activity);
+@@ -316,15 +60,2 @@
+-    /**
+-     * Constructs a RingtoneManager. This constructor is recommended if there's the need to also
+-     * list ringtones from the user's parent.
+-     *
+-     * @param activity The activity used to get a managed cursor.
+-     * @param includeParentRingtones if true, this ringtone manager's cursor will also retrieve
+-     *            ringtones from the parent of the user specified in the given activity
+-     *
+-     * @hide
+-     */
+-    public RingtoneManager(Activity activity, boolean includeParentRingtones) {
+-        mActivity = activity;
+-        mContext = activity;
+-        setType(mType);
+-        mIncludeParentRingtones = includeParentRingtones;
++    public RingtoneManager(Context context) {
++        this.context = Objects.requireNonNull(context);
+@@ -333,9 +64,3 @@
+-    /**
+-     * Constructs a RingtoneManager. The instance constructed by this
+-     * constructor will not manage the cursor(s), so the client should handle
+-     * this itself.
+-     *
+-     * @param context The context to used to get a cursor.
+-     */
+-    public RingtoneManager(Context context) {
+-        this(context, /* includeParentRingtones */ false);
++    public void setType(int type) {
++        if (cursor != null) throw new IllegalStateException("setType must precede getCursor");
++        this.type = type;
+@@ -344,14 +69,4 @@
+-    /**
+-     * Constructs a RingtoneManager.
+-     *
+-     * @param context The context to used to get a cursor.
+-     * @param includeParentRingtones if true, this ringtone manager's cursor will also retrieve
+-     *            ringtones from the parent of the user specified in the given context
+-     *
+-     * @hide
+-     */
+-    public RingtoneManager(Context context, boolean includeParentRingtones) {
+-        mActivity = null;
+-        mContext = context;
+-        setType(mType);
+-        mIncludeParentRingtones = includeParentRingtones;
++    public int inferStreamType() {
++        if (type == TYPE_NOTIFICATION) return AudioManager.STREAM_NOTIFICATION;
++        if (type == TYPE_ALARM) return AudioManager.STREAM_ALARM;
++        return AudioManager.STREAM_RING;
+@@ -360,16 +75,2 @@
+-    /**
+-     * Sets which type(s) of ringtones will be listed by this.
+-     *
+-     * @param type The type(s), one or more of {@link #TYPE_RINGTONE},
+-     *            {@link #TYPE_NOTIFICATION}, {@link #TYPE_ALARM},
+-     *            {@link #TYPE_ALL}.
+-     * @see #EXTRA_RINGTONE_TYPE
+-     */
+-    public void setType(int type) {
+-        if (mCursor != null) {
+-            throw new IllegalStateException(
+-                    "Setting filter columns should be done before querying for ringtones.");
+-        }
+-
+-        mType = type;
+-        setFilterColumnsList(type);
++    public void setStopPreviousRingtone(boolean stopPrevious) {
++        this.stopPrevious = stopPrevious;
+@@ -378,18 +79,2 @@
+-    /**
+-     * Infers the volume stream type based on what type of ringtones this
+-     * manager is returning.
+-     *
+-     * @return The stream type.
+-     */
+-    public int inferStreamType() {
+-        switch (mType) {
+-
+-            case TYPE_ALARM:
+-                return AudioManager.STREAM_ALARM;
+-
+-            case TYPE_NOTIFICATION:
+-                return AudioManager.STREAM_NOTIFICATION;
+-
+-            default:
+-                return AudioManager.STREAM_RING;
+-        }
++    public boolean getStopPreviousRingtone() {
++        return stopPrevious;
+@@ -398,12 +83,2 @@
+-    /**
+-     * Whether retrieving another {@link Ringtone} will stop playing the
+-     * previously retrieved {@link Ringtone}.
+-     * <p>
+-     * If this is false, make sure to {@link Ringtone#stop()} any previous
+-     * ringtones to free resources.
+-     *
+-     * @param stopPreviousRingtone If true, the previously retrieved
+-     *            {@link Ringtone} will be stopped.
+-     */
+-    public void setStopPreviousRingtone(boolean stopPreviousRingtone) {
+-        mStopPreviousRingtone = stopPreviousRingtone;
++    public void stopPreviousRingtone() {
++        if (previous != null) previous.stop();
+@@ -412,5 +87,24 @@
+-    /**
+-     * @see #setStopPreviousRingtone(boolean)
+-     */
+-    public boolean getStopPreviousRingtone() {
+-        return mStopPreviousRingtone;
++    @Deprecated
++    public boolean getIncludeDrm() { return false; }
++
++    @Deprecated
++    public void setIncludeDrm(boolean includeDrm) {}
++
++    public Cursor getCursor() {
++        if (cursor == null || cursor.isClosed()) {
++            Uri collection = MediaStore.Audio.Media.INTERNAL_CONTENT_URI;
++            String[] columns = {"_id", "title", "'" + collection + "' AS uri"};
++            String filter = "";
++            for (int bits = type & TYPE_ALL; bits != 0; bits &= bits - 1) {
++                if (!filter.isEmpty()) filter += " OR ";
++                filter += switch (Integer.lowestOneBit(bits)) {
++                    case TYPE_RINGTONE -> "is_ringtone=1";
++                    case TYPE_NOTIFICATION -> "is_notification=1";
++                    default -> "is_alarm=1";
++                };
++            }
++            cursor = filter.isEmpty() ? null : context.getContentResolver()
++                    .query(collection, columns, filter, null, "title_key");
++            if (cursor == null) cursor = new MatrixCursor(new String[] {"_id", "title", "uri"});
++        }
++        return cursor;
+@@ -419,7 +113,5 @@
+-    /**
+-     * Stops playing the last {@link Ringtone} retrieved from this.
+-     */
+-    public void stopPreviousRingtone() {
+-        if (mPreviousRingtone != null) {
+-            mPreviousRingtone.stop();
+-        }
++    public Uri getRingtoneUri(int position) {
++        Cursor rows = getCursor();
++        if (!rows.moveToPosition(position)) return null;
++        return ContentUris.withAppendedId(Uri.parse(rows.getString(URI_COLUMN_INDEX)),
++                rows.getLong(ID_COLUMN_INDEX));
+@@ -428,236 +120,5 @@
+-    /**
+-     * Returns whether DRM ringtones will be included.
+-     *
+-     * @return Whether DRM ringtones will be included.
+-     * @see #setIncludeDrm(boolean)
+-     * Obsolete - always returns false
+-     * @deprecated DRM ringtones are no longer supported
+-     */
+-    @Deprecated
+-    public boolean getIncludeDrm() {
+-        return false;
+-    }
+-
+-    /**
+-     * Sets whether to include DRM ringtones.
+-     *
+-     * @param includeDrm Whether to include DRM ringtones.
+-     * Obsolete - no longer has any effect
+-     * @deprecated DRM ringtones are no longer supported
+-     */
+-    @Deprecated
+-    public void setIncludeDrm(boolean includeDrm) {
+-        if (includeDrm) {
+-            Log.w(TAG, "setIncludeDrm no longer supported");
+-        }
+-    }
+-
+-    /**
+-     * Returns a {@link Cursor} of all the ringtones available. The returned
+-     * cursor will be the same cursor returned each time this method is called,
+-     * so do not {@link Cursor#close()} the cursor. The cursor can be
+-     * {@link Cursor#deactivate()} safely.
+-     * <p>
+-     * If {@link RingtoneManager#RingtoneManager(Activity)} was not used, the
+-     * caller should manage the returned cursor through its activity's life
+-     * cycle to prevent leaking the cursor.
+-     * <p>
+-     * Note that the list of ringtones available will differ depending on whether the caller
+-     * has the {@link android.Manifest.permission#READ_EXTERNAL_STORAGE} permission.
+-     *
+-     * @return A {@link Cursor} of all the ringtones available.
+-     * @see #ID_COLUMN_INDEX
+-     * @see #TITLE_COLUMN_INDEX
+-     * @see #URI_COLUMN_INDEX
+-     */
+-    public Cursor getCursor() {
+-        if (mCursor != null && mCursor.requery()) {
+-            return mCursor;
+-        }
+-
+-        ArrayList<Cursor> ringtoneCursors = new ArrayList<Cursor>();
+-        ringtoneCursors.add(getInternalRingtones());
+-        ringtoneCursors.add(getMediaRingtones());
+-
+-        if (mIncludeParentRingtones) {
+-            Cursor parentRingtonesCursor = getParentProfileRingtones();
+-            if (parentRingtonesCursor != null) {
+-                ringtoneCursors.add(parentRingtonesCursor);
+-            }
+-        }
+-
+-        return mCursor = new SortCursor(ringtoneCursors.toArray(new Cursor[ringtoneCursors.size()]),
+-                MediaStore.Audio.Media.DEFAULT_SORT_ORDER);
+-    }
+-
+-    private Cursor getParentProfileRingtones() {
+-        final UserManager um = UserManager.get(mContext);
+-        final UserInfo parentInfo = um.getProfileParent(mContext.getUserId());
+-        if (parentInfo != null && parentInfo.id != mContext.getUserId()) {
+-            final Context parentContext = createPackageContextAsUser(mContext, parentInfo.id);
+-            if (parentContext != null) {
+-                // We don't need to re-add the internal ringtones for the work profile since
+-                // they are the same as the personal profile. We just need the external
+-                // ringtones.
+-                final Cursor res = getMediaRingtones(parentContext);
+-                return new ExternalRingtonesCursorWrapper(res, ContentProvider.maybeAddUserId(
+-                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, parentInfo.id));
+-            }
+-        }
+-        return null;
+-    }
+-
+-    /**
+-     * Gets a {@link Ringtone} for the ringtone at the given position in the
+-     * {@link Cursor}.
+-     *
+-     * @param position The position (in the {@link Cursor}) of the ringtone.
+-     * @return A {@link Ringtone} pointing to the ringtone.
+-     */
+-    public Ringtone getRingtone(int position) {
+-        if (mStopPreviousRingtone && mPreviousRingtone != null) {
+-            mPreviousRingtone.stop();
+-        }
+-
+-        mPreviousRingtone =
+-                getRingtone(mContext, getRingtoneUri(position), inferStreamType(), true);
+-        return mPreviousRingtone;
+-    }
+-
+-    /**
+-     * Gets a {@link Uri} for the ringtone at the given position in the {@link Cursor}.
+-     *
+-     * @param position The position (in the {@link Cursor}) of the ringtone.
+-     * @return A {@link Uri} pointing to the ringtone.
+-     */
+-    public Uri getRingtoneUri(int position) {
+-        // use cursor directly instead of requerying it, which could easily
+-        // cause position to shuffle.
+-        try {
+-            if (mCursor == null || !mCursor.moveToPosition(position)) {
+-                return null;
+-            }
+-        } catch (StaleDataException | IllegalStateException e) {
+-            Log.e(TAG, "Unexpected Exception has been catched.", e);
+-            return null;
+-        }
+-
+-        return getUriFromCursor(mContext, mCursor);
+-    }
+-
+-    /**
+-     * Gets the valid ringtone uri by a given uri string and ringtone type for the restore purpose.
+-     *
+-     * @param contentResolver ContentResolver to execute media query.
+-     * @param value a canonicalized uri which refers to the ringtone.
+-     * @param ringtoneType an integer representation of the kind of uri that is being restored, can
+-     *     be RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_NOTIFICATION, or
+-     *     RingtoneManager.TYPE_ALARM.
+-     * @hide
+-     */
+-    public static @Nullable Uri getRingtoneUriForRestore(
+-            @NonNull ContentResolver contentResolver, @Nullable String value, int ringtoneType)
+-            throws FileNotFoundException, IllegalArgumentException {
+-        if (value == null) {
+-            // Return a valid null. It means the null value is intended instead of a failure.
+-            return null;
+-        }
+-
+-        Uri ringtoneUri;
+-        final Uri canonicalUri = Uri.parse(value);
+-
+-        // Try to get the media uri via the regular uncanonicalize method first.
+-        ringtoneUri = contentResolver.uncanonicalize(canonicalUri);
+-        if (ringtoneUri != null) {
+-            // Canonicalize it to make the result contain the right metadata of the media asset.
+-            ringtoneUri = contentResolver.canonicalize(ringtoneUri);
+-            return ringtoneUri;
+-        }
+-
+-        // Query the media by title and ringtone type.
+-        final String title = canonicalUri.getQueryParameter(AudioColumns.TITLE);
+-        Uri baseUri = ContentUris.removeId(canonicalUri).buildUpon().clearQuery().build();
+-        String ringtoneTypeSelection = "";
+-        switch (ringtoneType) {
+-            case RingtoneManager.TYPE_RINGTONE:
+-                ringtoneTypeSelection = MediaStore.Audio.AudioColumns.IS_RINGTONE;
+-                break;
+-            case RingtoneManager.TYPE_NOTIFICATION:
+-                ringtoneTypeSelection = MediaStore.Audio.AudioColumns.IS_NOTIFICATION;
+-                break;
+-            case RingtoneManager.TYPE_ALARM:
+-                ringtoneTypeSelection = MediaStore.Audio.AudioColumns.IS_ALARM;
+-                break;
+-            default:
+-                throw new IllegalArgumentException("Unknown ringtone type: " + ringtoneType);
+-        }
+-
+-        final String selection = ringtoneTypeSelection + "=1 AND " + AudioColumns.TITLE + "=?";
+-        Cursor cursor = null;
+-        try {
+-            cursor =
+-                    contentResolver.query(
+-                            baseUri,
+-                            /* projection */ new String[] {BaseColumns._ID},
+-                            /* selection */ selection,
+-                            /* selectionArgs */ new String[] {title},
+-                            /* sortOrder */ null,
+-                            /* cancellationSignal */ null);
+-
+-        } catch (IllegalArgumentException e) {
+-            throw new FileNotFoundException("Volume not found for " + baseUri);
+-        }
+-        if (cursor == null) {
+-            throw new FileNotFoundException("Missing cursor for " + baseUri);
+-        } else if (cursor.getCount() == 0) {
+-            FileUtils.closeQuietly(cursor);
+-            throw new FileNotFoundException("No item found for " + baseUri);
+-        } else if (cursor.getCount() > 1) {
+-            int resultCount = cursor.getCount();
+-            // Find more than 1 result.
+-            // We are not sure which one is the right ringtone file so just abandon this case.
+-            FileUtils.closeQuietly(cursor);
+-            throw new FileNotFoundException(
+-                    "Find multiple ringtone candidates by title+ringtone_type query: count: "
+-                            + resultCount);
+-        }
+-        if (cursor.moveToFirst()) {
+-            ringtoneUri = ContentUris.withAppendedId(baseUri, cursor.getLong(0));
+-            FileUtils.closeQuietly(cursor);
+-        } else {
+-            FileUtils.closeQuietly(cursor);
+-            throw new FileNotFoundException("Failed to read row from the result.");
+-        }
+-
+-        // Canonicalize it to make the result contain the right metadata of the media asset.
+-        ringtoneUri = contentResolver.canonicalize(ringtoneUri);
+-        Log.v(TAG, "Find a valid result: " + ringtoneUri);
+-        return ringtoneUri;
+-    }
+-
+-    private static Uri getUriFromCursor(Context context, Cursor cursor) {
+-        final Uri uri = ContentUris.withAppendedId(Uri.parse(cursor.getString(URI_COLUMN_INDEX)),
+-                cursor.getLong(ID_COLUMN_INDEX));
+-        return context.getContentResolver().canonicalizeOrElse(uri);
+-    }
+-
+-    /**
+-     * Gets the position of a {@link Uri} within this {@link RingtoneManager}.
+-     *
+-     * @param ringtoneUri The {@link Uri} to retreive the position of.
+-     * @return The position of the {@link Uri}, or -1 if it cannot be found.
+-     */
+-    public int getRingtonePosition(Uri ringtoneUri) {
+-        try {
+-            if (ringtoneUri == null) return -1;
+-
+-            final Cursor cursor = getCursor();
+-            cursor.moveToPosition(-1);
+-            while (cursor.moveToNext()) {
+-                Uri uriFromCursor = getUriFromCursor(mContext, cursor);
+-                if (ringtoneUri.equals(uriFromCursor)) {
+-                    return cursor.getPosition();
+-                }
+-            }
+-        } catch (NumberFormatException e) {
+-            Log.e(TAG, "NumberFormatException while getting ringtone position, returning -1", e);
++    public int getRingtonePosition(Uri uri) {
++        if (uri == null) return -1;
++        int count = getCursor().getCount();
++        for (int i = 0; i < count; i++) {
++            if (uri.equals(getRingtoneUri(i))) return i;
+@@ -668,19 +129,5 @@
+-    /**
+-     * Returns a valid ringtone URI. No guarantees on which it returns. If it
+-     * cannot find one, returns null. If it can only find one on external storage and the caller
+-     * doesn't have the {@link android.Manifest.permission#READ_EXTERNAL_STORAGE} permission,
+-     * returns null.
+-     *
+-     * @param context The context to use for querying.
+-     * @return A ringtone URI, or null if one cannot be found.
+-     */
+-    public static Uri getValidRingtoneUri(Context context) {
+-        final RingtoneManager rm = new RingtoneManager(context);
+-
+-        Uri uri = getValidRingtoneUriFromCursorAndClose(context, rm.getInternalRingtones());
+-
+-        if (uri == null) {
+-            uri = getValidRingtoneUriFromCursorAndClose(context, rm.getMediaRingtones());
+-        }
+-
+-        return uri;
++    public Ringtone getRingtone(int position) {
++        if (stopPrevious) stopPreviousRingtone();
++        previous = getRingtone(context, getRingtoneUri(position));
++        if (previous != null) previous.setStreamType(inferStreamType());
++        return previous;
+@@ -689,193 +136,4 @@
+-    private static Uri getValidRingtoneUriFromCursorAndClose(Context context, Cursor cursor) {
+-        if (cursor != null) {
+-            Uri uri = null;
+-
+-            if (cursor.moveToFirst()) {
+-                uri = getUriFromCursor(context, cursor);
+-            }
+-            cursor.close();
+-
+-            return uri;
+-        } else {
+-            return null;
+-        }
+-    }
+-
+-    @UnsupportedAppUsage
+-    private Cursor getInternalRingtones() {
+-        final Cursor res = query(
+-                MediaStore.Audio.Media.INTERNAL_CONTENT_URI, INTERNAL_COLUMNS,
+-                constructBooleanTrueWhereClause(mFilterColumns),
+-                null, MediaStore.Audio.Media.DEFAULT_SORT_ORDER);
+-        return new ExternalRingtonesCursorWrapper(res, MediaStore.Audio.Media.INTERNAL_CONTENT_URI);
+-    }
+-
+-    private Cursor getMediaRingtones() {
+-        final Cursor res = getMediaRingtones(mContext);
+-        return new ExternalRingtonesCursorWrapper(res, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI);
+-    }
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private Cursor getMediaRingtones(Context context) {
+-        // MediaStore now returns ringtones on other storage devices, even when
+-        // we don't have storage or audio permissions
+-        return query(
+-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, MEDIA_COLUMNS,
+-                constructBooleanTrueWhereClause(mFilterColumns), null,
+-                MediaStore.Audio.Media.DEFAULT_SORT_ORDER, context);
+-    }
+-
+-    private void setFilterColumnsList(int type) {
+-        List<String> columns = mFilterColumns;
+-        columns.clear();
+-
+-        if ((type & TYPE_RINGTONE) != 0) {
+-            columns.add(MediaStore.Audio.AudioColumns.IS_RINGTONE);
+-        }
+-
+-        if ((type & TYPE_NOTIFICATION) != 0) {
+-            columns.add(MediaStore.Audio.AudioColumns.IS_NOTIFICATION);
+-        }
+-
+-        if ((type & TYPE_ALARM) != 0) {
+-            columns.add(MediaStore.Audio.AudioColumns.IS_ALARM);
+-        }
+-    }
+-
+-    /**
+-     * Constructs a where clause that consists of at least one column being 1
+-     * (true). This is used to find all matching sounds for the given sound
+-     * types (ringtone, notifications, etc.)
+-     *
+-     * @param columns The columns that must be true.
+-     * @return The where clause.
+-     */
+-    private static String constructBooleanTrueWhereClause(List<String> columns) {
+-
+-        if (columns == null) return null;
+-
+-        StringBuilder sb = new StringBuilder();
+-        sb.append("(");
+-
+-        for (int i = columns.size() - 1; i >= 0; i--) {
+-            sb.append(columns.get(i)).append("=1 or ");
+-        }
+-
+-        if (columns.size() > 0) {
+-            // Remove last ' or '
+-            sb.setLength(sb.length() - 4);
+-        }
+-
+-        sb.append(")");
+-
+-        return sb.toString();
+-    }
+-
+-    private Cursor query(Uri uri,
+-            String[] projection,
+-            String selection,
+-            String[] selectionArgs,
+-            String sortOrder) {
+-        return query(uri, projection, selection, selectionArgs, sortOrder, mContext);
+-    }
+-
+-    private Cursor query(Uri uri,
+-            String[] projection,
+-            String selection,
+-            String[] selectionArgs,
+-            String sortOrder,
+-            Context context) {
+-        if (mActivity != null) {
+-            return mActivity.managedQuery(uri, projection, selection, selectionArgs, sortOrder);
+-        } else {
+-            return context.getContentResolver().query(uri, projection, selection, selectionArgs,
+-                    sortOrder);
+-        }
+-    }
+-
+-    /**
+-     * Returns a {@link Ringtone} for a given sound URI.
+-     * <p>
+-     * If the given URI cannot be opened for any reason, this method will
+-     * attempt to fallback on another sound. If it cannot find any, it will
+-     * return null.
+-     *
+-     * @param context A context used to query.
+-     * @param ringtoneUri The {@link Uri} of a sound or ringtone.
+-     * @return A {@link Ringtone} for the given URI, or null.
+-     */
+-    public static Ringtone getRingtone(final Context context, Uri ringtoneUri) {
+-        // Don't set the stream type
+-        return getRingtone(context, ringtoneUri, -1, true);
+-    }
+-
+-    /**
+-     * Returns a {@link Ringtone} with {@link VolumeShaper} if required for a given sound URI.
+-     * <p>
+-     * If the given URI cannot be opened for any reason, this method will
+-     * attempt to fallback on another sound. If it cannot find any, it will
+-     * return null.
+-     *
+-     * @param context A context used to query.
+-     * @param ringtoneUri The {@link Uri} of a sound or ringtone.
+-     * @param volumeShaperConfig config for volume shaper of the ringtone if applied.
+-     * @return A {@link Ringtone} for the given URI, or null.
+-     *
+-     * @hide
+-     */
+-    public static Ringtone getRingtone(
+-            final Context context, Uri ringtoneUri,
+-            @Nullable VolumeShaper.Configuration volumeShaperConfig) {
+-        // Don't set the stream type
+-        return getRingtone(context, ringtoneUri, -1 /* streamType */, volumeShaperConfig, true);
+-    }
+-
+-    /**
+-     * @hide
+-     */
+-    public static Ringtone getRingtone(final Context context, Uri ringtoneUri,
+-            @Nullable VolumeShaper.Configuration volumeShaperConfig,
+-            boolean createLocalMediaPlayer) {
+-        // Don't set the stream type
+-        return getRingtone(context, ringtoneUri, -1 /* streamType */, volumeShaperConfig,
+-                createLocalMediaPlayer);
+-    }
+-
+-    /**
+-     * Returns a {@link Ringtone} for a given sound URI, VolumeShaper config, and provided audio
+-     * attributes.
+-     * <p>
+-     * If the given URI cannot be opened for any reason, this method will
+-     * attempt to fallback on another sound. If it cannot find any, it will
+-     * return null.
+-     *
+-     * @param context A context used to query.
+-     * @param ringtoneUri The {@link Uri} of a sound or ringtone.
+-     * @param volumeShaperConfig The {@link VolumeShaper.Configuration} containing curve/duration
+-     *                           info used in controlling audio volume for media playback.
+-     * @param audioAttributes The {@link AudioAttributes} that contain info regarding an audio
+-     *                        stream.
+-     * @return A {@link Ringtone} for the provided params, or null if there's an issue loading the
+-     * {@link Uri} and there are fallback options available.
+-     * @hide
+-     */
+-    @FlaggedApi(com.android.media.flags.Flags.FLAG_RELEASE_RINGTONE_AS_API)
+-    @SystemApi
+-    public static @Nullable Ringtone getRingtone(@NonNull final Context context,
+-            @NonNull Uri ringtoneUri,
+-            @Nullable VolumeShaper.Configuration volumeShaperConfig,
+-            @NonNull AudioAttributes audioAttributes) {
+-        // Don't set the stream type
+-        Ringtone ringtone = getRingtone(context, ringtoneUri, -1 /* streamType */,
+-                volumeShaperConfig, false);
+-        if (muteHapticChannelForVibration(context, ringtoneUri)) {
+-            audioAttributes = new AudioAttributes.Builder(
+-                    audioAttributes).setHapticChannelsMuted(true).build();
+-        }
+-        if (ringtone != null) {
+-            ringtone.setAudioAttributesField(audioAttributes);
+-            if (!ringtone.createLocalMediaPlayer()) {
+-                Log.e(TAG, "Failed to open ringtone " + ringtoneUri);
+-                return null;
+-            }
+-        }
++    public static Ringtone getRingtone(Context context, Uri uri) {
++        if (uri == null) return null;
++        Ringtone ringtone = new Ringtone(context, false);
++        ringtone.setUri(uri);
+@@ -885,19 +143,2 @@
+-    //FIXME bypass the notion of stream types within the class
+-    /**
+-     * Returns a {@link Ringtone} for a given sound URI on the given stream
+-     * type. Normally, if you change the stream type on the returned
+-     * {@link Ringtone}, it will re-create the {@link MediaPlayer}. This is just
+-     * an optimized route to avoid that.
+-     *
+-     * @param streamType The stream type for the ringtone, or -1 if it should
+-     *            not be set (and the default used instead).
+-     * @param createLocalMediaPlayer when true, the ringtone returned will be fully
+-     *      created otherwise, it will require the caller to create the media player manually
+-     *      {@link Ringtone#createLocalMediaPlayer()} in order to play the Ringtone.
+-     * @see #getRingtone(Context, Uri)
+-     */
+-    @UnsupportedAppUsage
+-    private static Ringtone getRingtone(final Context context, Uri ringtoneUri, int streamType,
+-            boolean createLocalMediaPlayer) {
+-        return getRingtone(context, ringtoneUri, streamType, null /* volumeShaperConfig */,
+-                createLocalMediaPlayer);
++    public static Uri getValidRingtoneUri(Context context) {
++        return new RingtoneManager(context).getRingtoneUri(0);
+@@ -906,23 +147,4 @@
+-    private static Ringtone getRingtone(final Context context, Uri ringtoneUri, int streamType,
+-            @Nullable VolumeShaper.Configuration volumeShaperConfig,
+-            boolean createLocalMediaPlayer) {
+-        try {
+-            final Ringtone r = new Ringtone(context, true);
+-            if (streamType >= 0) {
+-                //FIXME deprecated call
+-                r.setStreamType(streamType);
+-            }
+-
+-            r.setVolumeShaperConfig(volumeShaperConfig);
+-            r.setUri(ringtoneUri, volumeShaperConfig);
+-            if (createLocalMediaPlayer) {
+-                if (!r.createLocalMediaPlayer()) {
+-                    Log.e(TAG, "Failed to open ringtone " + ringtoneUri);
+-                    return null;
+-                }
+-            }
+-            return r;
+-        } catch (Exception ex) {
+-            Log.e(TAG, "Failed to open ringtone " + ringtoneUri + ": " + ex);
+-        }
+-
++    private static String setting(int type) {
++        if ((type & TYPE_RINGTONE) != 0) return Settings.System.RINGTONE;
++        if ((type & TYPE_NOTIFICATION) != 0) return Settings.System.NOTIFICATION_SOUND;
++        if ((type & TYPE_ALARM) != 0) return Settings.System.ALARM_ALERT;
+@@ -932,18 +154,5 @@
+-
+-    /**
+-     * Given a {@link Uri} representing a default ringtone, returns the {@link Uri} of the actual
+-     * sound for that default ringtone.
+-     * <p>
+-     * This is the counterpart to {@link #getDefaultUri(int)}.
+-     *
+-     * @param context A context used to query.
+-     * @param uri The {@link Uri} of a default ringtone.
+-     * @return The {@link Uri} of the actual sound.
+-     * @hide
+-     */
+-    static Uri getActualUriFromSettingsUri(Context context, Uri uri) {
+-        final PhoneAccountHandle phoneAccountHandle = createPhoneAccountHandleFromUri(uri);
+-        final int type = getDefaultType(uri);
+-        return type == TYPE_RINGTONE
+-                ? getRingtoneUriForPhoneAccountHandle(context, phoneAccountHandle)
+-                : getActualDefaultRingtoneUri(context, type);
++    public static Uri getActualDefaultRingtoneUri(Context context, int type) {
++        String name = setting(type);
++        if (name == null) return null;
++        String value = Settings.System.getString(context.getContentResolver(), name);
++        return value == null ? null : Uri.parse(value);
+@@ -952,18 +161,4 @@
+-    /**
+-     * Given a {@link Uri} representing a default ringtone setting, returns the {@link Uri} of the
+-     * cache for that ringtone.
+-     * <p>
+-     * This can be used to invalidate the cache of a default ringtone.
+-     * This is the counterpart to {@link #getCacheForType(int, int)}.
+-     *
+-     * @param context A context used for the operation.
+-     * @param uri The {@link Uri} of a default ringtone setting.
+-     * @return The {@link Uri} of the cache.
+-     * @hide
+-     */
+-    static Uri getCacheUriFromSettingsUri(Context context, Uri uri) {
+-        final PhoneAccountHandle phoneAccountHandle = createPhoneAccountHandleFromUri(uri);
+-        final int type = getDefaultType(uri);
+-        return type == TYPE_RINGTONE
+-                ? getRingtoneCacheForPhoneAccountHandle(context.getUserId(), phoneAccountHandle)
+-                : getCacheForType(type, context.getUserId());
++    public static void setActualDefaultRingtoneUri(Context context, int type, Uri uri) {
++        String name = setting(type);
++        if (name != null) Settings.System.putString(context.getContentResolver(), name,
++                uri == null ? null : uri.toString());
+@@ -972,16 +167,2 @@
+-    private static PhoneAccountHandle createPhoneAccountHandleFromUri(Uri uri) {
+-        if (uri == null) {
+-            return null;
+-        }
+-        String component = uri.getQueryParameter(
+-                RingtoneManager.PHONE_ACCOUNT_HANDLE_COMPONENT_NAME);
+-        String id = uri.getQueryParameter(RingtoneManager.PHONE_ACCOUNT_HANDLE_ID);
+-        String userId = uri.getQueryParameter(RingtoneManager.PHONE_ACCOUNT_HANDLE_USER_HANDLE);
+-        if (TextUtils.isEmpty(component) || TextUtils.isEmpty(id) || TextUtils.isEmpty(userId)) {
+-            return null;
+-        }
+-        final ComponentName componentName = ComponentName.unflattenFromString(component);
+-        if (componentName == null) {
+-            return null;
+-        }
+-        return new PhoneAccountHandle(componentName, id, UserHandle.of(Integer.parseInt(userId)));
++    public static boolean isDefault(Uri uri) {
++        return getDefaultType(uri) != -1;
+@@ -990,15 +171,5 @@
+-    /**
+-     * Gets the current default sound's {@link Uri}. This will give the actual
+-     * sound {@link Uri}, instead of using this, most clients can use
+-     * {@link System#DEFAULT_RINGTONE_URI}.
+-     *
+-     * @param context A context used for querying.
+-     * @param type The type whose default sound should be returned. One of
+-     *            {@link #TYPE_RINGTONE}, {@link #TYPE_NOTIFICATION}, or
+-     *            {@link #TYPE_ALARM}.
+-     * @return A {@link Uri} pointing to the default sound for the sound type.
+-     * @see #setActualDefaultRingtoneUri(Context, int, Uri)
+-     */
+-    public static Uri getActualDefaultRingtoneUri(Context context, int type) {
+-        String setting = getSettingForType(type);
+-        return getRingtoneUriForSetting(context, setting);
++    public static int getDefaultType(Uri uri) {
++        if (Settings.System.DEFAULT_RINGTONE_URI.equals(uri)) return TYPE_RINGTONE;
++        if (Settings.System.DEFAULT_NOTIFICATION_URI.equals(uri)) return TYPE_NOTIFICATION;
++        if (Settings.System.DEFAULT_ALARM_ALERT_URI.equals(uri)) return TYPE_ALARM;
++        return -1;
+@@ -1007,232 +178,4 @@
+-    /**
+-     * Gets TYPE_RINGTONE's {@link Uri} by id of {@link PhoneAccountHandle}.
+-     *
+-     * @param context A context used for querying.
+-     * @param phoneAccountHandle The {@link PhoneAccountHandle} whose sound should be returned.
+-     *                           If null, the default ringtone will be returned.
+-     * @return A {@link Uri} pointing to the sound for TYPE_RINGTONE.
+-     * @see #setRingtoneUri(Context, Uri, PhoneAccountHandle)
+-     */
+-    @Nullable
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PER_PHONE_ACCOUNT_RINGTONE)
+-    public static Uri getRingtoneUriForPhoneAccountHandle(@NonNull Context context,
+-            @Nullable PhoneAccountHandle phoneAccountHandle) {
+-        String setting = getRingtoneSettingForPhoneAccountHandle(phoneAccountHandle);
+-        Uri ringtoneUri = getRingtoneUriForSetting(context, setting);
+-        // If the ringtoneUri for targeted phoneAccountHandle is null,
+-        // try to use the default ringtone which is saved in Settings.System.RINGTONE.
+-        if (ringtoneUri == null) {
+-            ringtoneUri = getRingtoneUriForSetting(context, Settings.System.RINGTONE);
+-        }
+-        return ringtoneUri;
+-    }
+-
+-    private static Uri getRingtoneUriForSetting(Context context, String setting) {
+-        if (setting == null) return null;
+-        final String uriString = Settings.System.getStringForUser(context.getContentResolver(),
+-                setting, context.getUserId());
+-        Uri ringtoneUri = uriString != null ? Uri.parse(uriString) : null;
+-
+-        // If this doesn't verify, the user id must be kept in the uri to ensure it resolves in the
+-        // correct user storage
+-        if (ringtoneUri != null
+-                && ContentProvider.getUserIdFromUri(ringtoneUri) == context.getUserId()) {
+-            ringtoneUri = ContentProvider.getUriWithoutUserId(ringtoneUri);
+-        }
+-
+-        return ringtoneUri;
+-    }
+-
+-    /**
+-     * Sets the {@link Uri} of the default sound for a given sound type.
+-     *
+-     * @param context A context used for querying.
+-     * @param type The type whose default sound should be set. One of
+-     *            {@link #TYPE_RINGTONE}, {@link #TYPE_NOTIFICATION}, or
+-     *            {@link #TYPE_ALARM}.
+-     * @param ringtoneUri A {@link Uri} pointing to the default sound to set.
+-     * @see #getActualDefaultRingtoneUri(Context, int)
+-     */
+-    public static void setActualDefaultRingtoneUri(Context context, int type, Uri ringtoneUri) {
+-        String setting = getSettingForType(type);
+-        setRingtoneUriForSetting(context, setting, ringtoneUri);
+-    }
+-
+-    /**
+-     * Sets the {@link Uri} of the sound by {@link PhoneAccountHandle} for TYPE_RINGTONE.
+-     *
+-     * @param context A context used for querying.
+-     * @param ringtoneUri A {@link Uri} pointing to the sound to set. This parameter can be null, in
+-     *                    which case the API behaves like
+-     *                    {@link #setActualDefaultRingtoneUri(Context, int, Uri)}.
+-     * @param phoneAccountHandle The {@link PhoneAccountHandle} whose sound should be set.
+-     *                           This parameter can be null, in which case the API behaves
+-     *                           like {@link #setActualDefaultRingtoneUri(Context, int, Uri)}.
+-     * @see #getRingtoneUriForPhoneAccountHandle(Context, PhoneAccountHandle)
+-     */
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PER_PHONE_ACCOUNT_RINGTONE)
+-    public static void setRingtoneUri(@NonNull Context context,
+-            @Nullable Uri ringtoneUri, @Nullable PhoneAccountHandle phoneAccountHandle) {
+-        String setting = getRingtoneSettingForPhoneAccountHandle(phoneAccountHandle);
+-        setRingtoneUriForSetting(context, setting, ringtoneUri);
+-    }
+-
+-    private static void setRingtoneUriForSetting(Context context, String setting, Uri ringtoneUri) {
+-        if (setting == null) return;
+-
+-        final ContentResolver resolver = context.getContentResolver();
+-        if(!isInternalRingtoneUri(ringtoneUri)) {
+-            ringtoneUri = ContentProvider.maybeAddUserId(ringtoneUri, context.getUserId());
+-        }
+-
+-        if (ringtoneUri != null) {
+-            final String mimeType = resolver.getType(ringtoneUri);
+-            if (mimeType == null) {
+-                Log.e(TAG, "Set ringtoneUri for URI:" + ringtoneUri
+-                        + " ignored: failure to find mimeType (no access from this context?)");
+-                return;
+-            }
+-            if (!(mimeType.startsWith("audio/") || mimeType.equals("application/ogg")
+-                    || mimeType.equals("application/x-flac")
+-                    // also check for video ringtones
+-                    || mimeType.startsWith("video/") || mimeType.equals("application/mp4"))) {
+-                Log.e(TAG, "Set ringtoneUri for URI:" + ringtoneUri
+-                        + " ignored: associated MIME type:" + mimeType
+-                        + " is not a recognized audio or video type");
+-                return;
+-            }
+-        }
+-
+-        Settings.System.putStringForUser(resolver, setting,
+-                ringtoneUri != null ? ringtoneUri.toString() : null, context.getUserId());
+-    }
+-
+-    private static boolean isInternalRingtoneUri(Uri uri) {
+-        return isRingtoneUriInStorage(uri, MediaStore.Audio.Media.INTERNAL_CONTENT_URI);
+-    }
+-
+-    private static boolean isExternalRingtoneUri(Uri uri) {
+-        return isRingtoneUriInStorage(uri, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI);
+-    }
+-
+-    private static boolean isRingtoneUriInStorage(Uri ringtone, Uri storage) {
+-        Uri uriWithoutUserId = ContentProvider.getUriWithoutUserId(ringtone);
+-        return uriWithoutUserId == null ? false
+-                : uriWithoutUserId.toString().startsWith(storage.toString());
+-    }
+-
+-    /**
+-     * Adds an audio file to the list of ringtones.
+-     *
+-     * After making sure the given file is an audio file, copies the file to the ringtone storage,
+-     * and asks the system to scan that file. This call will block until
+-     * the scan is completed.
+-     *
+-     * The directory where the copied file is stored is the directory that matches the ringtone's
+-     * type, which is one of: {@link android.is.Environment#DIRECTORY_RINGTONES};
+-     * {@link android.is.Environment#DIRECTORY_NOTIFICATIONS};
+-     * {@link android.is.Environment#DIRECTORY_ALARMS}.
+-     *
+-     * This does not allow modifying the type of an existing ringtone file. To change type, use the
+-     * APIs in {@link android.content.ContentResolver} to update the corresponding columns.
+-     *
+-     * @param fileUri Uri of the file to be added as ringtone. Must be a media file.
+-     * @param type The type of the ringtone to be added. Must be one of {@link #TYPE_RINGTONE},
+-     *            {@link #TYPE_NOTIFICATION}, or {@link #TYPE_ALARM}.
+-     *
+-     * @return The Uri of the installed ringtone, which may be the Uri of {@code fileUri} if it is
+-     *         already in ringtone storage.
+-     *
+-     * @throws FileNotFoundexception if an appropriate unique filename to save the new ringtone file
+-     *         as cannot be found, for example if the unique name is too long.
+-     * @throws IllegalArgumentException if {@code fileUri} does not point to an existing audio
+-     *         file, or if the {@code type} is not one of the accepted ringtone types.
+-     * @throws IOException if the audio file failed to copy to ringtone storage; for example, if
+-     *         external storage was not available, or if the file was copied but the media scanner
+-     *         did not recognize it as a ringtone.
+-     *
+-     * @hide
+-     */
+-    @WorkerThread
+-    public Uri addCustomExternalRingtone(@NonNull final Uri fileUri, final int type)
+-            throws FileNotFoundException, IllegalArgumentException, IOException {
+-        if (!Environment.getExternalStorageState().equals(Environment.MEDIA_MOUNTED)) {
+-            throw new IOException("External storage is not mounted. Unable to install ringtones.");
+-        }
+-
+-        // Consistency-check: are we actually being asked to install an audio file?
+-        final String mimeType = mContext.getContentResolver().getType(fileUri);
+-        if(mimeType == null ||
+-                !(mimeType.startsWith("audio/") || mimeType.equals("application/ogg"))) {
+-            throw new IllegalArgumentException("Ringtone file must have MIME type \"audio/*\"."
+-                    + " Given file has MIME type \"" + mimeType + "\"");
+-        }
+-
+-        // Choose a directory to save the ringtone. Only one type of installation at a time is
+-        // allowed. Throws IllegalArgumentException if anything else is given.
+-        final String subdirectory = getExternalDirectoryForType(type);
+-
+-        // Find a filename. Throws FileNotFoundException if none can be found.
+-        final File outFile = Utils.getUniqueExternalFile(mContext, subdirectory,
+-                FileUtils.buildValidFatFilename(Utils.getFileDisplayNameFromUri(mContext, fileUri)),
+-                        mimeType);
+-
+-        // Copy contents to external ringtone storage. Throws IOException if the copy fails.
+-        try (final InputStream input = mContext.getContentResolver().openInputStream(fileUri);
+-                final OutputStream output = new FileOutputStream(outFile)) {
+-            FileUtils.copy(input, output);
+-        }
+-
+-        // Tell MediaScanner about the new file. Wait for it to assign a {@link Uri}.
+-        return MediaStore.scanFile(mContext.getContentResolver(), outFile);
+-    }
+-
+-    private static final String getExternalDirectoryForType(final int type) {
+-        switch (type) {
+-            case TYPE_RINGTONE:
+-                return Environment.DIRECTORY_RINGTONES;
+-            case TYPE_NOTIFICATION:
+-                return Environment.DIRECTORY_NOTIFICATIONS;
+-            case TYPE_ALARM:
+-                return Environment.DIRECTORY_ALARMS;
+-            default:
+-                throw new IllegalArgumentException("Unsupported ringtone type: " + type);
+-        }
+-    }
+-
+-    private static String getSettingForType(int type) {
+-        if ((type & TYPE_RINGTONE) != 0) {
+-            return Settings.System.RINGTONE;
+-        } else if ((type & TYPE_NOTIFICATION) != 0) {
+-            return Settings.System.NOTIFICATION_SOUND;
+-        } else if ((type & TYPE_ALARM) != 0) {
+-            return Settings.System.ALARM_ALERT;
+-        } else {
+-            return null;
+-        }
+-    }
+-
+-    private static String getRingtoneSettingForPhoneAccountHandle(
+-            PhoneAccountHandle phoneAccountHandle) {
+-        return (phoneAccountHandle == null || !Flags.supportPerPhoneAccountRingtone())
+-                ? Settings.System.RINGTONE
+-                : Settings.System.RINGTONE
+-                        + RINGTONE_DELIMITER_FOR_PHONE_ACCOUNT_HANDLE
+-                        + phoneAccountHandle.getId();
+-    }
+-
+-    /** @hide */
+-    public static Uri getCacheForType(int type) {
+-        return getCacheForType(type, UserHandle.getCallingUserId());
+-    }
+-
+-    /** @hide */
+-    public static Uri getCacheForType(int type, int userId) {
+-        if ((type & TYPE_RINGTONE) != 0) {
+-            return ContentProvider.maybeAddUserId(Settings.System.RINGTONE_CACHE_URI, userId);
+-        } else if ((type & TYPE_NOTIFICATION) != 0) {
+-            return ContentProvider.maybeAddUserId(Settings.System.NOTIFICATION_SOUND_CACHE_URI,
+-                    userId);
+-        } else if ((type & TYPE_ALARM) != 0) {
+-            return ContentProvider.maybeAddUserId(Settings.System.ALARM_ALERT_CACHE_URI, userId);
+-        }
++    public static Uri getDefaultUri(int type) {
++        if ((type & TYPE_RINGTONE) != 0) return Settings.System.DEFAULT_RINGTONE_URI;
++        if ((type & TYPE_NOTIFICATION) != 0) return Settings.System.DEFAULT_NOTIFICATION_URI;
++        if ((type & TYPE_ALARM) != 0) return Settings.System.DEFAULT_ALARM_ALERT_URI;
+@@ -1242,269 +185,3 @@
+-    private static Uri getRingtoneCacheForPhoneAccountHandle(int userId,
+-            PhoneAccountHandle phoneAccountHandle) {
+-        Uri uri = (phoneAccountHandle == null || !Flags.supportPerPhoneAccountRingtone())
+-                ? Settings.System.RINGTONE_CACHE_URI
+-                : Settings.System.getUriFor(Settings.System.RINGTONE_CACHE
+-                        + RINGTONE_DELIMITER_FOR_PHONE_ACCOUNT_HANDLE
+-                        + phoneAccountHandle.getId());
+-        return ContentProvider.maybeAddUserId(uri, userId);
+-    }
+-
+-    /**
+-     * Returns whether the given {@link Uri} is one of the default ringtones.
+-     *
+-     * @param ringtoneUri The ringtone {@link Uri} to be checked.
+-     * @return Whether the {@link Uri} is a default.
+-     */
+-    public static boolean isDefault(Uri ringtoneUri) {
+-        return getDefaultType(ringtoneUri) != -1;
+-    }
+-
+-    /**
+-     * Returns the type of a default {@link Uri}.
+-     *
+-     * @param defaultRingtoneUri The default {@link Uri}. For example,
+-     *            {@link System#DEFAULT_RINGTONE_URI},
+-     *            {@link System#DEFAULT_NOTIFICATION_URI}, or
+-     *            {@link System#DEFAULT_ALARM_ALERT_URI}.
+-     * @return The type of the defaultRingtoneUri, or -1.
+-     */
+-    public static int getDefaultType(Uri defaultRingtoneUri) {
+-        defaultRingtoneUri = ContentProvider.getUriWithoutUserId(defaultRingtoneUri);
+-        if (defaultRingtoneUri == null) {
+-            return -1;
+-        }
+-
+-        if (Flags.enableRingtoneHapticsCustomization()
+-                && Utils.hasVibrationParameter(defaultRingtoneUri)) {
+-            // skip to check TYPE_ALARM because the customized haptic hasn't enabled in alarm
+-            if (defaultRingtoneUri.toString()
+-                    .contains(Settings.System.DEFAULT_RINGTONE_URI.toString())) {
+-                return TYPE_RINGTONE;
+-            } else if (defaultRingtoneUri.toString()
+-                    .contains(Settings.System.DEFAULT_NOTIFICATION_URI.toString())) {
+-                return TYPE_NOTIFICATION;
+-            } else if (defaultRingtoneUri.toString()
+-                    .contains(Settings.System.DEFAULT_ALARM_ALERT_URI.toString())) {
+-                return TYPE_ALARM;
+-            }
+-        }
+-
+-        if (Flags.supportPerPhoneAccountRingtone() && defaultRingtoneUri.toString()
+-                .contains(Settings.System.DEFAULT_RINGTONE_URI.toString())) {
+-            return TYPE_RINGTONE;
+-        }
+-
+-        if (defaultRingtoneUri.equals(Settings.System.DEFAULT_RINGTONE_URI)) {
+-            return TYPE_RINGTONE;
+-        } else if (defaultRingtoneUri.equals(Settings.System.DEFAULT_NOTIFICATION_URI)) {
+-            return TYPE_NOTIFICATION;
+-        } else if (defaultRingtoneUri.equals(Settings.System.DEFAULT_ALARM_ALERT_URI)) {
+-            return TYPE_ALARM;
+-        } else {
+-            return -1;
+-        }
+-    }
+-
+-    /**
+-     * Returns the {@link Uri} for the default ringtone of a particular type.
+-     * Rather than returning the actual ringtone's sound {@link Uri}, this will
+-     * return the symbolic {@link Uri} which will resolved to the actual sound
+-     * when played.
+-     *
+-     * @param type The ringtone type whose default should be returned.
+-     * @return The {@link Uri} of the default ringtone for the given type.
+-     */
+-    public static Uri getDefaultUri(int type) {
+-        if ((type & TYPE_RINGTONE) != 0) {
+-            return Settings.System.DEFAULT_RINGTONE_URI;
+-        } else if ((type & TYPE_NOTIFICATION) != 0) {
+-            return Settings.System.DEFAULT_NOTIFICATION_URI;
+-        } else if ((type & TYPE_ALARM) != 0) {
+-            return Settings.System.DEFAULT_ALARM_ALERT_URI;
+-        } else {
+-            return null;
+-        }
+-    }
+-
+-    /**
+-     * Opens a raw file descriptor to read the data under the given default URI.
+-     *
+-     * @param context the Context to use when resolving the Uri.
+-     * @param uri The desired default URI to open.
+-     * @return a new AssetFileDescriptor pointing to the file. You own this descriptor
+-     * and are responsible for closing it when done. This value may be {@code null}.
+-     * @throws FileNotFoundException if the provided URI could not be opened.
+-     * @see #getDefaultUri
+-     */
+-    public static @Nullable AssetFileDescriptor openDefaultRingtoneUri(
+-            @NonNull Context context, @NonNull Uri uri) throws FileNotFoundException {
+-        // Try cached ringtone first since the actual provider may not be
+-        // encryption aware, or it may be stored on CE media storage
+-        final int type = getDefaultType(uri);
+-        final Uri cacheUri = getCacheForType(type, context.getUserId());
+-        final Uri actualUri = getActualDefaultRingtoneUri(context, type);
+-        final ContentResolver resolver = context.getContentResolver();
+-
+-        AssetFileDescriptor afd = null;
+-        if (cacheUri != null) {
+-            afd = resolver.openAssetFileDescriptor(cacheUri, "r");
+-            if (afd != null) {
+-                return afd;
+-            }
+-        }
+-        if (actualUri != null) {
+-            afd = resolver.openAssetFileDescriptor(actualUri, "r");
+-        }
+-        return afd;
+-    }
+-
+-    /**
+-     * Returns if the {@link Ringtone} at the given position in the
+-     * {@link Cursor} contains haptic channels.
+-     *
+-     * @param position The position (in the {@link Cursor}) of the ringtone.
+-     * @return true if the ringtone contains haptic channels.
+-     */
+-    public boolean hasHapticChannels(int position) {
+-        return AudioManager.hasHapticChannels(mContext, getRingtoneUri(position));
+-    }
+-
+-    /**
+-     * Returns if the {@link Ringtone} from a given sound URI contains
+-     * haptic channels or not. As this function doesn't has a context
+-     * to resolve the uri, the result may be wrong if the uri cannot be
+-     * resolved correctly.
+-     * Use {@link #hasHapticChannels(int)} or {@link #hasHapticChannels(Context, Uri)}
+-     * instead when possible.
+-     *
+-     * @param ringtoneUri The {@link Uri} of a sound or ringtone.
+-     * @return true if the ringtone contains haptic channels.
+-     */
+-    public static boolean hasHapticChannels(@NonNull Uri ringtoneUri) {
+-        return AudioManager.hasHapticChannels(null, ringtoneUri);
+-    }
+-
+-    /**
+-     * Returns if the {@link Ringtone} from a given sound URI contains haptics channels or not.
+-     *
+-     * @param context the {@link android.content.Context} to use when resolving the Uri.
+-     * @param ringtoneUri the {@link Uri} of a sound or ringtone.
+-     * @return true if the ringtone contains haptic channels.
+-     */
+-    public static boolean hasHapticChannels(@NonNull Context context, @NonNull Uri ringtoneUri) {
+-        return AudioManager.hasHapticChannels(context, ringtoneUri);
+-    }
+-
+-    /**
+-     * Attempts to create a context for the given user.
+-     *
+-     * @return created context, or null if package does not exist
+-     * @hide
+-     */
+-    private static Context createPackageContextAsUser(Context context, int userId) {
+-        try {
+-            return context.createPackageContextAsUser(context.getPackageName(), 0 /* flags */,
+-                    UserHandle.of(userId));
+-        } catch (NameNotFoundException e) {
+-            Log.e(TAG, "Unable to create package context", e);
+-            return null;
+-        }
+-    }
+-
+-    /**
+-     * Ensure that ringtones have been set at least once on this device. This
+-     * should be called after the device has finished scanned all media on
+-     * {@link MediaStore#VOLUME_INTERNAL}, so that default ringtones can be
+-     * configured.
+-     *
+-     * @hide
+-     */
+-    @SystemApi
+-    @RequiresPermission(android.Manifest.permission.WRITE_SETTINGS)
+-    public static void ensureDefaultRingtones(@NonNull Context context) {
+-        for (int type : new int[] {
+-                TYPE_RINGTONE,
+-                TYPE_NOTIFICATION,
+-                TYPE_ALARM,
+-        }) {
+-            // Skip if we've already defined it at least once, so we don't
+-            // overwrite the user changing to null
+-            final String setting = getDefaultRingtoneSetting(type);
+-            if (Settings.System.getInt(context.getContentResolver(), setting, 0) != 0) {
+-                continue;
+-            }
+-
+-            // Try finding the scanned ringtone
+-            Uri ringtoneUri = computeDefaultRingtoneUri(context, type);
+-            if (ringtoneUri != null) {
+-                RingtoneManager.setActualDefaultRingtoneUri(context, type, ringtoneUri);
+-                Settings.System.putInt(context.getContentResolver(), setting, 1);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * @param type the type of ringtone (e.g {@link #TYPE_RINGTONE})
+-     * @return the system default URI if found, null otherwise.
+-     */
+-    private static Uri computeDefaultRingtoneUri(@NonNull Context context, int type) {
+-        // Try finding the scanned ringtone
+-        final String filename = getDefaultRingtoneFilename(type);
+-        final String whichAudio = getQueryStringForType(type);
+-        final String where = MediaColumns.DISPLAY_NAME + "=? AND " + whichAudio + "=?";
+-        final Uri baseUri = MediaStore.Audio.Media.INTERNAL_CONTENT_URI;
+-        try (Cursor cursor = context.getContentResolver().query(baseUri,
+-                new String[] { MediaColumns._ID },
+-                where,
+-                new String[] { filename, "1" }, null)) {
+-            if (cursor.moveToFirst()) {
+-                final Uri ringtoneUri = context.getContentResolver().canonicalizeOrElse(
+-                        ContentUris.withAppendedId(baseUri, cursor.getLong(0)));
+-                return ringtoneUri;
+-            }
+-        }
+-
+-        return null;
+-    }
+-
+-    private static String getDefaultRingtoneSetting(int type) {
+-        switch (type) {
+-            case TYPE_RINGTONE: return "ringtone_set";
+-            case TYPE_NOTIFICATION: return "notification_sound_set";
+-            case TYPE_ALARM: return "alarm_alert_set";
+-            default: throw new IllegalArgumentException();
+-        }
+-    }
+-
+-    private static String getDefaultRingtoneFilename(int type) {
+-        switch (type) {
+-            case TYPE_RINGTONE: return SystemProperties.get("ro.config.ringtone");
+-            case TYPE_NOTIFICATION: return SystemProperties.get("ro.config.notification_sound");
+-            case TYPE_ALARM: return SystemProperties.get("ro.config.alarm_alert");
+-            default: throw new IllegalArgumentException();
+-        }
+-    }
+-
+-    private static String getQueryStringForType(int type) {
+-        switch (type) {
+-            case TYPE_RINGTONE: return MediaStore.Audio.AudioColumns.IS_RINGTONE;
+-            case TYPE_NOTIFICATION: return MediaStore.Audio.AudioColumns.IS_NOTIFICATION;
+-            case TYPE_ALARM: return MediaStore.Audio.AudioColumns.IS_ALARM;
+-            default: throw new IllegalArgumentException();
+-        }
+-    }
+-
+-    private static boolean muteHapticChannelForVibration(Context context, Uri ringtoneUri) {
+-        final Uri vibrationUri = Utils.getVibrationUri(ringtoneUri);
+-        // No vibration is specified
+-        if (vibrationUri == null) {
+-            return false;
+-        }
+-        // The user specified the synchronized pattern
+-        if (Objects.equals(vibrationUri.toString(), Utils.SYNCHRONIZED_VIBRATION)) {
+-            return false;
+-        }
+-        return Flags.enableRingtoneHapticsCustomization()
+-                && Utils.isRingtoneVibrationSettingsSupported(context)
+-                && hasHapticChannels(ringtoneUri);
+-    }
++    public boolean hasHapticChannels(int position) { return false; }
++    public static boolean hasHapticChannels(Uri uri) { return false; }
++    public static boolean hasHapticChannels(Context context, Uri uri) { return false; }
+--- a/frameworks/base/media/java/android/media/Ringtone.java
++++ b/frameworks/base/media/java/android/media/Ringtone.java
+@@ -19 +19,3 @@
+-import static android.media.Utils.parseVibrationEffect;
++import android.content.Context;
++import android.net.Uri;
++import java.io.IOException;
+@@ -21,24 +23,9 @@
+-import android.annotation.FlaggedApi;
+-import android.annotation.Nullable;
+-import android.annotation.SystemApi;
+-import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.ContentProvider;
+-import android.content.ContentResolver;
+-import android.content.Context;
+-import android.content.res.AssetFileDescriptor;
+-import android.content.res.Resources.NotFoundException;
+-import android.database.Cursor;
+-import android.media.audio.Flags;
+-import android.media.audiofx.HapticGenerator;
+-import android.net.Uri;
+-import android.os.Binder;
+-import android.os.Build;
+-import android.os.RemoteException;
+-import android.os.Trace;
+-import android.os.VibrationAttributes;
+-import android.os.VibrationEffect;
+-import android.os.Vibrator;
+-import android.provider.MediaStore;
+-import android.provider.MediaStore.MediaColumns;
+-import android.provider.Settings;
+-import android.util.Log;
++/** In-process ringtone playback through the embedded media player. */
++public class Ringtone {
++    private final Context context;
++    private Uri uri;
++    private MediaPlayer player;
++    private int streamType = AudioManager.STREAM_RING;
++    private AudioAttributes attributes;
++    private boolean looping;
++    private float volume = 1;
+@@ -46,75 +32,0 @@
+-import com.android.internal.annotations.VisibleForTesting;
+-import com.android.internal.util.VibrationStatsWriter;
+-
+-import java.io.IOException;
+-import java.util.ArrayList;
+-
+-/**
+- * Ringtone provides a quick method for playing a ringtone, notification, or
+- * other similar types of sounds.
+- * <p>
+- * For ways of retrieving {@link Ringtone} objects or to show a ringtone
+- * picker, see {@link RingtoneManager}.
+- *
+- * @see RingtoneManager
+- */
+-public class Ringtone {
+-    private static final String TAG = "Ringtone";
+-    private static final boolean LOGD = true;
+-
+-    private static final String[] MEDIA_COLUMNS = new String[] {
+-        MediaStore.Audio.Media._ID,
+-        MediaStore.Audio.Media.TITLE
+-    };
+-    /** Selection that limits query results to just audio files */
+-    private static final String MEDIA_SELECTION = MediaColumns.MIME_TYPE + " LIKE 'audio/%' OR "
+-            + MediaColumns.MIME_TYPE + " IN ('application/ogg', 'application/x-flac')";
+-
+-    // keep references on active Ringtones until stopped or completion listener called.
+-    private static final ArrayList<Ringtone> sActiveRingtones = new ArrayList<Ringtone>();
+-
+-    private static final VibrationAttributes VIBRATION_ATTRIBUTES =
+-            new VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_RINGTONE).build();
+-
+-    private static final int VIBRATION_LOOP_DELAY_MS = 200;
+-
+-    private final Context mContext;
+-    private final AudioManager mAudioManager;
+-    private VolumeShaper.Configuration mVolumeShaperConfig;
+-    private VolumeShaper mVolumeShaper;
+-
+-    /**
+-     * Flag indicating if we're allowed to fall back to remote playback using
+-     * {@link #mRemotePlayer}. Typically this is false when we're the remote
+-     * player and there is nobody else to delegate to.
+-     */
+-    private final boolean mAllowRemote;
+-    private final IRingtonePlayer mRemotePlayer;
+-    private final Binder mRemoteToken;
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private MediaPlayer mLocalPlayer;
+-    private final MyOnCompletionListener mCompletionListener = new MyOnCompletionListener();
+-    private HapticGenerator mHapticGenerator;
+-
+-    @UnsupportedAppUsage
+-    private Uri mUri;
+-    private String mTitle;
+-
+-    private AudioAttributes mAudioAttributes = new AudioAttributes.Builder()
+-            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+-            .build();
+-    private boolean mPreferBuiltinDevice;
+-    // playback properties, use synchronized with mPlaybackSettingsLock
+-    private boolean mIsLooping = false;
+-    private float mVolume = 1.0f;
+-    private boolean mHapticGeneratorEnabled = false;
+-    private final Object mPlaybackSettingsLock = new Object();
+-    private final Vibrator mVibrator;
+-    private final boolean mRingtoneVibrationSupported;
+-    private VibrationEffect mVibrationEffect;
+-    private boolean mIsVibrating;
+-
+-    /** @hide */
+-    @UnsupportedAppUsage
+@@ -122,7 +34,2 @@
+-        mContext = context;
+-        mAudioManager = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
+-        mAllowRemote = allowRemote;
+-        mRemotePlayer = allowRemote ? mAudioManager.getRingtonePlayer() : null;
+-        mRemoteToken = allowRemote ? new Binder() : null;
+-        mVibrator = mContext.getSystemService(Vibrator.class);
+-        mRingtoneVibrationSupported = Utils.isRingtoneVibrationSettingsSupported(mContext);
++        this.context = context;
++        setStreamType(AudioManager.STREAM_RING);
+@@ -131,12 +38,3 @@
+-    /**
+-     * Sets the stream type where this ringtone will be played.
+-     *
+-     * @param streamType The stream, see {@link AudioManager}.
+-     * @deprecated use {@link #setAudioAttributes(AudioAttributes)}
+-     */
+-    @Deprecated
+-    public void setStreamType(int streamType) {
+-        PlayerBase.deprecateStreamTypeForPlayback(streamType, "Ringtone", "setStreamType()");
+-        setAudioAttributes(new AudioAttributes.Builder()
+-                .setInternalLegacyStreamType(streamType)
+-                .build());
++    public void setUri(Uri uri) {
++        stop();
++        this.uri = uri;
+@@ -145,10 +43,3 @@
+-    /**
+-     * Gets the stream type where this ringtone will be played.
+-     *
+-     * @return The stream type, see {@link AudioManager}.
+-     * @deprecated use of stream types is deprecated, see
+-     *     {@link #setAudioAttributes(AudioAttributes)}
+-     */
+-    @Deprecated
+-    public int getStreamType() {
+-        return AudioAttributes.toLegacyStreamType(mAudioAttributes);
++    public void setStreamType(int streamType) {
++        this.streamType = streamType;
++        setAudioAttributes(new AudioAttributes.Builder().setLegacyStreamType(streamType).build());
+@@ -157,11 +48,6 @@
+-    /**
+-     * Sets the {@link AudioAttributes} for this ringtone.
+-     * @param attributes the non-null attributes characterizing this ringtone.
+-     */
+-    public void setAudioAttributes(AudioAttributes attributes)
+-            throws IllegalArgumentException {
+-        setAudioAttributesField(attributes);
+-        // The audio attributes have to be set before the media player is prepared.
+-        // Re-initialize it.
+-        setUri(mUri, mVolumeShaperConfig);
+-        createLocalMediaPlayer();
++    public int getStreamType() { return streamType; }
++
++    public void setAudioAttributes(AudioAttributes attributes) {
++        if (attributes == null) throw new IllegalArgumentException("AudioAttributes must not be null");
++        this.attributes = attributes;
++        stop();
+@@ -170,10 +56,5 @@
+-    /**
+-     * Same as {@link #setAudioAttributes(AudioAttributes)} except this one does not create
+-     * the media player.
+-     * @hide
+-     */
+-    public void setAudioAttributesField(@Nullable AudioAttributes attributes) {
+-        if (attributes == null) {
+-            throw new IllegalArgumentException("Invalid null AudioAttributes for Ringtone");
+-        }
+-        mAudioAttributes = attributes;
++    public AudioAttributes getAudioAttributes() { return attributes; }
++
++    public void setLooping(boolean looping) {
++        this.looping = looping;
++        if (player != null) player.setLooping(looping);
+@@ -182,16 +63,5 @@
+-    /**
+-     * Finds the output device of type {@link AudioDeviceInfo#TYPE_BUILTIN_SPEAKER}. This device is
+-     * the one on which outgoing audio for SIM calls is played.
+-     *
+-     * @param audioManager the audio manage.
+-     * @return the {@link AudioDeviceInfo} corresponding to the builtin device, or {@code null} if
+-     *     none can be found.
+-     */
+-    private AudioDeviceInfo getBuiltinDevice(AudioManager audioManager) {
+-        AudioDeviceInfo[] deviceList = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+-        for (AudioDeviceInfo device : deviceList) {
+-            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+-                return device;
+-            }
+-        }
+-        return null;
++    public boolean isLooping() { return looping; }
++
++    public void setVolume(float volume) {
++        this.volume = Math.min(1f, Math.max(0f, volume));
++        if (player != null) player.setVolume(this.volume, this.volume);
+@@ -200,11 +70,6 @@
+-    /**
+-     * Sets the preferred device of the ringtong playback to the built-in device.
+-     *
+-     * @hide
+-     */
+-    public boolean preferBuiltinDevice(boolean enable) {
+-        mPreferBuiltinDevice = enable;
+-        if (mLocalPlayer == null) {
+-            return true;
+-        }
+-        return mLocalPlayer.setPreferredDevice(getBuiltinDevice(mAudioManager));
++    public float getVolume() { return volume; }
++    public boolean setHapticGeneratorEnabled(boolean enabled) { return false; }
++    public boolean isHapticGeneratorEnabled() { return false; }
++
++    public String getTitle(Context context) {
++        return uri == null ? "" : uri.getLastPathSegment();
+@@ -213,11 +78,4 @@
+-    /**
+-     * Creates a local media player for the ringtone using currently set attributes.
+-     * @return true if media player creation succeeded or is deferred,
+-     * false if it did not succeed and can't be tried remotely.
+-     * @hide
+-     */
+-    public boolean createLocalMediaPlayer() {
+-        Trace.beginSection("createLocalMediaPlayer");
+-        if (mUri == null) {
+-            Log.e(TAG, "Could not create media player as no URI was provided.");
+-            return mAllowRemote && mRemotePlayer != null;
++    public void play() {
++        Uri source = uri;
++        if (RingtoneManager.isDefault(source)) {
++            source = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.getDefaultType(source));
+@@ -225,3 +83,3 @@
+-        destroyLocalPlayer();
+-        // try opening uri locally before delegating to remote player
+-        mLocalPlayer = new MediaPlayer();
++        if (source == null) return;
++        stop();
++        MediaPlayer candidate = new MediaPlayer();
+@@ -229,81 +87,9 @@
+-            mLocalPlayer.setDataSource(mContext, mUri);
+-            mLocalPlayer.setAudioAttributes(mAudioAttributes);
+-            mLocalPlayer.setPreferredDevice(
+-                    mPreferBuiltinDevice ? getBuiltinDevice(mAudioManager) : null);
+-            synchronized (mPlaybackSettingsLock) {
+-                applyPlaybackProperties_sync();
+-            }
+-            if (mVolumeShaperConfig != null) {
+-                mVolumeShaper = mLocalPlayer.createVolumeShaper(mVolumeShaperConfig);
+-            }
+-            mLocalPlayer.prepare();
+-
+-        } catch (SecurityException | IOException e) {
+-            destroyLocalPlayer();
+-            if (!mAllowRemote) {
+-                Log.w(TAG, "Remote playback not allowed: " + e);
+-            }
+-        }
+-
+-        if (LOGD) {
+-            if (mLocalPlayer != null) {
+-                Log.d(TAG, "Successfully created local player");
+-            } else {
+-                Log.d(TAG, "Problem opening; delegating to remote player");
+-            }
+-        }
+-        Trace.endSection();
+-        return mLocalPlayer != null || (mAllowRemote && mRemotePlayer != null);
+-    }
+-
+-    /**
+-     * Same as AudioManager.hasHapticChannels except it assumes an already created ringtone.
+-     * If the ringtone has not been created, it will load based on URI provided
+-     * and if not URI has been set, it will assume no haptic channels are present.
+-     * @hide
+-     */
+-    @FlaggedApi(com.android.media.flags.Flags.FLAG_RELEASE_RINGTONE_AS_API)
+-    @SystemApi
+-    public boolean hasHapticChannels() {
+-        // FIXME: support remote player, or internalize haptic channels support and remove entirely.
+-        try {
+-            android.os.Trace.beginSection("Ringtone.hasHapticChannels");
+-            if (mLocalPlayer != null) {
+-                for(MediaPlayer.TrackInfo trackInfo : mLocalPlayer.getTrackInfo()) {
+-                    if (trackInfo.hasHapticChannels()) {
+-                        return true;
+-                    }
+-                }
+-            }
+-        } finally {
+-            android.os.Trace.endSection();
+-        }
+-        return false;
+-    }
+-
+-    /**
+-     * Returns whether a local player has been created for this ringtone.
+-     * @hide
+-     */
+-    @VisibleForTesting
+-    public boolean hasLocalPlayer() {
+-        return mLocalPlayer != null;
+-    }
+-
+-    /**
+-     * Returns the {@link AudioAttributes} used by this object.
+-     * @return the {@link AudioAttributes} that were set with
+-     *     {@link #setAudioAttributes(AudioAttributes)} or the default attributes if none were set.
+-     */
+-    public AudioAttributes getAudioAttributes() {
+-        return mAudioAttributes;
+-    }
+-
+-    /**
+-     * Sets the player to be looping or non-looping.
+-     * @param looping whether to loop or not.
+-     */
+-    public void setLooping(boolean looping) {
+-        synchronized (mPlaybackSettingsLock) {
+-            mIsLooping = looping;
+-            applyPlaybackProperties_sync();
++            candidate.setAudioAttributes(attributes);
++            candidate.setDataSource(context, source);
++            candidate.setLooping(looping);
++            candidate.setVolume(volume, volume);
++            candidate.prepare();
++            candidate.start();
++            player = candidate;
++        } catch (IOException | RuntimeException e) {
++            candidate.release();
+@@ -313,9 +99 @@
+-    /**
+-     * Returns whether the looping mode was enabled on this player.
+-     * @return true if this player loops when playing.
+-     */
+-    public boolean isLooping() {
+-        synchronized (mPlaybackSettingsLock) {
+-            return mIsLooping;
+-        }
+-    }
++    public boolean isPlaying() { return player != null && player.isPlaying(); }
+@@ -323,279 +100,0 @@
+-    /**
+-     * Sets the volume on this player.
+-     * @param volume a raw scalar in range 0.0 to 1.0, where 0.0 mutes this player, and 1.0
+-     *   corresponds to no attenuation being applied.
+-     */
+-    public void setVolume(float volume) {
+-        synchronized (mPlaybackSettingsLock) {
+-            if (volume < 0.0f) { volume = 0.0f; }
+-            if (volume > 1.0f) { volume = 1.0f; }
+-            mVolume = volume;
+-            applyPlaybackProperties_sync();
+-        }
+-    }
+-
+-    /**
+-     * Returns the volume scalar set on this player.
+-     * @return a value between 0.0f and 1.0f.
+-     */
+-    public float getVolume() {
+-        synchronized (mPlaybackSettingsLock) {
+-            return mVolume;
+-        }
+-    }
+-
+-    /**
+-     * Enable or disable the {@link android.media.audiofx.HapticGenerator} effect. The effect can
+-     * only be enabled on devices that support the effect.
+-     *
+-     * @return true if the HapticGenerator effect is successfully enabled. Otherwise, return false.
+-     * @see android.media.audiofx.HapticGenerator#isAvailable()
+-     */
+-    public boolean setHapticGeneratorEnabled(boolean enabled) {
+-        if (!HapticGenerator.isAvailable()) {
+-            return false;
+-        }
+-        synchronized (mPlaybackSettingsLock) {
+-            mHapticGeneratorEnabled = enabled;
+-            applyPlaybackProperties_sync();
+-        }
+-        return true;
+-    }
+-
+-    /**
+-     * Return whether the {@link android.media.audiofx.HapticGenerator} effect is enabled or not.
+-     * @return true if the HapticGenerator is enabled.
+-     */
+-    public boolean isHapticGeneratorEnabled() {
+-        synchronized (mPlaybackSettingsLock) {
+-            return mHapticGeneratorEnabled;
+-        }
+-    }
+-
+-    /**
+-     * Must be called synchronized on mPlaybackSettingsLock
+-     */
+-    private void applyPlaybackProperties_sync() {
+-        if (mLocalPlayer != null) {
+-            mLocalPlayer.setVolume(mVolume);
+-            mLocalPlayer.setLooping(mIsLooping);
+-            if (mHapticGenerator == null && mHapticGeneratorEnabled) {
+-                mHapticGenerator = HapticGenerator.create(mLocalPlayer.getAudioSessionId());
+-            }
+-            if (mHapticGenerator != null) {
+-                mHapticGenerator.setEnabled(mHapticGeneratorEnabled);
+-            }
+-        } else if (mAllowRemote && (mRemotePlayer != null)) {
+-            try {
+-                mRemotePlayer.setPlaybackProperties(
+-                        mRemoteToken, mVolume, mIsLooping, mHapticGeneratorEnabled);
+-            } catch (RemoteException e) {
+-                Log.w(TAG, "Problem setting playback properties: ", e);
+-            }
+-        } else {
+-            Log.w(TAG,
+-                    "Neither local nor remote player available when applying playback properties");
+-        }
+-    }
+-
+-    /**
+-     * Returns a human-presentable title for ringtone. Looks in media
+-     * content provider. If not in either, uses the filename
+-     *
+-     * @param context A context used for querying.
+-     */
+-    public String getTitle(Context context) {
+-        if (mTitle != null) return mTitle;
+-        return mTitle = getTitle(context, mUri, true /*followSettingsUri*/, mAllowRemote);
+-    }
+-
+-    /**
+-     * @hide
+-     */
+-    public static String getTitle(
+-            Context context, Uri uri, boolean followSettingsUri, boolean allowRemote) {
+-        ContentResolver res = context.getContentResolver();
+-
+-        String title = null;
+-
+-        if (uri != null) {
+-            String authority = ContentProvider.getAuthorityWithoutUserId(uri.getAuthority());
+-
+-            if (Settings.AUTHORITY.equals(authority)) {
+-                if (followSettingsUri) {
+-                    Uri actualUri = RingtoneManager.getActualUriFromSettingsUri(context, uri);
+-                    String actualTitle = getTitle(
+-                            context, actualUri, false /*followSettingsUri*/, allowRemote);
+-                    title = context
+-                            .getString(com.android.internal.R.string.ringtone_default_with_actual,
+-                                    actualTitle);
+-                }
+-            } else {
+-                Cursor cursor = null;
+-                try {
+-                    if (MediaStore.AUTHORITY.equals(authority)) {
+-                        final String mediaSelection = allowRemote ? null : MEDIA_SELECTION;
+-                        cursor = res.query(uri, MEDIA_COLUMNS, mediaSelection, null, null);
+-                        if (cursor != null && cursor.getCount() == 1) {
+-                            cursor.moveToFirst();
+-                            return cursor.getString(1);
+-                        }
+-                        // missing cursor is handled below
+-                    }
+-                } catch (SecurityException e) {
+-                    IRingtonePlayer mRemotePlayer = null;
+-                    if (allowRemote) {
+-                        AudioManager audioManager =
+-                                (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+-                        mRemotePlayer = audioManager.getRingtonePlayer();
+-                    }
+-                    if (mRemotePlayer != null) {
+-                        try {
+-                            title = mRemotePlayer.getTitle(uri);
+-                        } catch (RemoteException re) {
+-                        }
+-                    }
+-                } finally {
+-                    if (cursor != null) {
+-                        cursor.close();
+-                    }
+-                    cursor = null;
+-                }
+-                if (title == null) {
+-                    title = uri.getLastPathSegment();
+-                }
+-            }
+-        } else {
+-            title = context.getString(com.android.internal.R.string.ringtone_silent);
+-        }
+-
+-        if (title == null) {
+-            title = context.getString(com.android.internal.R.string.ringtone_unknown);
+-            if (title == null) {
+-                title = "";
+-            }
+-        }
+-
+-        return title;
+-    }
+-
+-    /**
+-     * Set {@link Uri} to be used for ringtone playback.
+-     * {@link IRingtonePlayer}.
+-     *
+-     * @hide
+-     */
+-    @UnsupportedAppUsage
+-    public void setUri(Uri uri) {
+-        setUri(uri, null);
+-    }
+-
+-    /**
+-     * @hide
+-     */
+-    public void setVolumeShaperConfig(@Nullable VolumeShaper.Configuration volumeShaperConfig) {
+-        mVolumeShaperConfig = volumeShaperConfig;
+-    }
+-
+-    /**
+-     * Set {@link Uri} to be used for ringtone playback. Attempts to open
+-     * locally, otherwise will delegate playback to remote
+-     * {@link IRingtonePlayer}. Add {@link VolumeShaper} if required.
+-     *
+-     * @hide
+-     */
+-    public void setUri(Uri uri, @Nullable VolumeShaper.Configuration volumeShaperConfig) {
+-        mVolumeShaperConfig = volumeShaperConfig;
+-        mUri = uri;
+-        if (mUri == null) {
+-            destroyLocalPlayer();
+-        }
+-        if (Flags.enableRingtoneHapticsCustomization()
+-                && mRingtoneVibrationSupported && mUri != null) {
+-            mVibrationEffect = parseVibrationEffect(mVibrator, Utils.getVibrationUri(mUri));
+-            if (mVibrationEffect != null) {
+-                mVibrationEffect =
+-                        mVibrationEffect.applyRepeatingIndefinitely(true, VIBRATION_LOOP_DELAY_MS);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * Returns the {@link VibrationEffect} has been created for this ringtone.
+-     * @hide
+-     */
+-    @VisibleForTesting
+-    public VibrationEffect getVibrationEffect() {
+-        return mVibrationEffect;
+-    }
+-
+-    /** @hide */
+-    @UnsupportedAppUsage
+-    public Uri getUri() {
+-        return mUri;
+-    }
+-
+-    /**
+-     * Plays the ringtone.
+-     */
+-    public void play() {
+-        if (mLocalPlayer != null) {
+-            // Play ringtones if stream volume is over 0 or if it is a haptic-only ringtone
+-            // (typically because ringer mode is vibrate).
+-            if (mAudioManager.getStreamVolume(AudioAttributes.toLegacyStreamType(mAudioAttributes))
+-                    != 0) {
+-                startLocalPlayer();
+-            } else if (!mAudioAttributes.areHapticChannelsMuted() && hasHapticChannels()) {
+-                // is haptic only ringtone
+-                startLocalPlayer();
+-            }
+-        } else if (mAllowRemote && (mRemotePlayer != null) && (mUri != null)) {
+-            final Uri canonicalUri = mUri.getCanonicalUri();
+-            final boolean looping;
+-            final float volume;
+-            synchronized (mPlaybackSettingsLock) {
+-                looping = mIsLooping;
+-                volume = mVolume;
+-            }
+-            try {
+-                mRemotePlayer.playWithVolumeShaping(mRemoteToken, canonicalUri, mAudioAttributes,
+-                        volume, looping, mVolumeShaperConfig);
+-            } catch (RemoteException e) {
+-                if (!playFallbackRingtone()) {
+-                    Log.w(TAG, "Problem playing ringtone: " + e);
+-                }
+-            }
+-        } else {
+-            if (!playFallbackRingtone()) {
+-                Log.w(TAG, "Neither local nor remote playback available");
+-            }
+-        }
+-        if (Flags.enableRingtoneHapticsCustomization() && mRingtoneVibrationSupported) {
+-            playVibration();
+-            // Note that statsd only allows to log metrics for UIDs in [SYSTEM_UID, SHELL_UID)
+-            // and apps in allowed list (e.g. SystemUI). For ringtone haptics customization, statsd
+-            // will log only when the ringtone vibration triggered by Telecom (shared SYSTEM_UID)
+-            // or SystemUI.
+-            getVibrationStatsWriter().logCustomVibrationPatternEventIfNeeded(
+-                    VibrationStatsWriter.VIBRATION_PATTERN_PLAYED,
+-                    RingtoneManager.TYPE_RINGTONE, mUri);
+-        }
+-    }
+-
+-    /** @hide */
+-    @VisibleForTesting
+-    public VibrationStatsWriter getVibrationStatsWriter() {
+-        return VibrationStatsWriter.getInstance(mContext);
+-    }
+-
+-    private void playVibration() {
+-        if (mVibrationEffect == null) {
+-            return;
+-        }
+-        mIsVibrating = true;
+-        mVibrator.vibrate(mVibrationEffect, VIBRATION_ATTRIBUTES);
+-    }
+-
+-    /**
+-     * Stops a playing ringtone.
+-     */
+@@ -603,134 +102,3 @@
+-        if (mLocalPlayer != null) {
+-            destroyLocalPlayer();
+-        } else if (mAllowRemote && (mRemotePlayer != null)) {
+-            try {
+-                mRemotePlayer.stop(mRemoteToken);
+-            } catch (RemoteException e) {
+-                Log.w(TAG, "Problem stopping ringtone: " + e);
+-            }
+-        }
+-        if (Flags.enableRingtoneHapticsCustomization()
+-                && mRingtoneVibrationSupported && mIsVibrating) {
+-            mVibrator.cancel();
+-            mIsVibrating = false;
+-        }
+-    }
+-
+-    private void destroyLocalPlayer() {
+-        if (mLocalPlayer != null) {
+-            if (mHapticGenerator != null) {
+-                mHapticGenerator.release();
+-                mHapticGenerator = null;
+-            }
+-            mLocalPlayer.setOnCompletionListener(null);
+-            mLocalPlayer.reset();
+-            mLocalPlayer.release();
+-            mLocalPlayer = null;
+-            mVolumeShaper = null;
+-            synchronized (sActiveRingtones) {
+-                sActiveRingtones.remove(this);
+-            }
+-        }
+-    }
+-
+-    private void startLocalPlayer() {
+-        if (mLocalPlayer == null) {
+-            return;
+-        }
+-        synchronized (sActiveRingtones) {
+-            sActiveRingtones.add(this);
+-        }
+-        mLocalPlayer.setOnCompletionListener(mCompletionListener);
+-        mLocalPlayer.start();
+-        if (mVolumeShaper != null) {
+-            mVolumeShaper.apply(VolumeShaper.Operation.PLAY);
+-        }
+-    }
+-
+-    /**
+-     * Whether this ringtone is currently playing.
+-     *
+-     * @return True if playing, false otherwise.
+-     */
+-    public boolean isPlaying() {
+-        if (mLocalPlayer != null) {
+-            return mLocalPlayer.isPlaying();
+-        } else if (mAllowRemote && (mRemotePlayer != null)) {
+-            try {
+-                return mRemotePlayer.isPlaying(mRemoteToken);
+-            } catch (RemoteException e) {
+-                Log.w(TAG, "Problem checking ringtone: " + e);
+-                return false;
+-            }
+-        } else {
+-            Log.w(TAG, "Neither local nor remote playback available");
+-            return false;
+-        }
+-    }
+-
+-    private boolean playFallbackRingtone() {
+-        int streamType = AudioAttributes.toLegacyStreamType(mAudioAttributes);
+-        if (mAudioManager.getStreamVolume(streamType) == 0) {
+-            return false;
+-        }
+-        int ringtoneType = RingtoneManager.getDefaultType(mUri);
+-        if (ringtoneType != -1 &&
+-                RingtoneManager.getActualDefaultRingtoneUri(mContext, ringtoneType) == null) {
+-            Log.w(TAG, "not playing fallback for " + mUri);
+-            return false;
+-        }
+-        // Default ringtone, try fallback ringtone.
+-        try {
+-            AssetFileDescriptor afd = mContext.getResources().openRawResourceFd(
+-                    com.android.internal.R.raw.fallbackring);
+-            if (afd == null) {
+-                Log.e(TAG, "Could not load fallback ringtone");
+-                return false;
+-            }
+-            mLocalPlayer = new MediaPlayer();
+-            if (afd.getDeclaredLength() < 0) {
+-                mLocalPlayer.setDataSource(afd.getFileDescriptor());
+-            } else {
+-                mLocalPlayer.setDataSource(afd.getFileDescriptor(),
+-                        afd.getStartOffset(),
+-                        afd.getDeclaredLength());
+-            }
+-            mLocalPlayer.setAudioAttributes(mAudioAttributes);
+-            synchronized (mPlaybackSettingsLock) {
+-                applyPlaybackProperties_sync();
+-            }
+-            if (mVolumeShaperConfig != null) {
+-                mVolumeShaper = mLocalPlayer.createVolumeShaper(mVolumeShaperConfig);
+-            }
+-            mLocalPlayer.prepare();
+-            startLocalPlayer();
+-            afd.close();
+-        } catch (IOException ioe) {
+-            destroyLocalPlayer();
+-            Log.e(TAG, "Failed to open fallback ringtone");
+-            return false;
+-        } catch (NotFoundException nfe) {
+-            Log.e(TAG, "Fallback ringtone does not exist");
+-            return false;
+-        }
+-        return true;
+-    }
+-
+-    void setTitle(String title) {
+-        mTitle = title;
+-    }
+-
+-    @Override
+-    protected void finalize() {
+-        if (mLocalPlayer != null) {
+-            mLocalPlayer.release();
+-        }
+-    }
+-
+-    class MyOnCompletionListener implements MediaPlayer.OnCompletionListener {
+-        @Override
+-        public void onCompletion(MediaPlayer mp) {
+-            synchronized (sActiveRingtones) {
+-                sActiveRingtones.remove(Ringtone.this);
+-            }
+-            mp.setOnCompletionListener(null); // Help the Java GC: break the refcount cycle.
++        if (player != null) {
++            player.release();
++            player = null;

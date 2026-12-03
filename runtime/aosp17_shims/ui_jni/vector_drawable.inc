@@ -472,8 +472,8 @@ void RasterizeVector(JNIEnv* env, const CanvasTarget& destination, VectorTree& t
     PaintData paint;
     paint.color = Opacity(0xffffffffu, tree.alpha);
     paint.flags = tree.antialias ? PaintData::kFilterBitmap : 0;
-    paint.color_matrix = FindColorMatrix(state, filter);
-    if (paint.color_matrix) paint.color_filter = filter;
+    paint.color_transform = FindColorFilter(state, filter);
+    if (paint.color_transform) paint.color_filter = filter;
     const CanvasPaint filtered(destination, &paint);
     PaintBitmap(destination, cache, std::numeric_limits<jlong>::min() + id,
                 {0, 0, float(width), float(height)}, bounds, *filtered);

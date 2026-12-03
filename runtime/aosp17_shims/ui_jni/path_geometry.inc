@@ -38,6 +38,73 @@ void PathGeometry::Close() {
     needs_move = true;
 }
 
+PathGeometry RoundedPath(const PathGeometry& path, float radius) {
+    using Point = std::array<float, 2>;
+    struct Segment {
+        wa_path_verb_t verb;
+        Point from, to;
+        bool IsLine() const { return verb.command == WA_PATH_LINE; }
+    };
+    const auto trim = [radius](Point from, Point to) -> Point {
+        const double length = std::hypot(double(to[0]) - from[0], double(to[1]) - from[1]);
+        const auto fraction = length > 0 ? std::min(0.5, radius / length) : 0.0;
+        return {float(std::lerp(from[0], to[0], fraction)), float(std::lerp(from[1], to[1], fraction))};
+    };
+    PathGeometry result;
+    result.fill = path.fill;
+    std::vector<Segment> segments;
+    const auto emit_contour = [&](bool closed) {
+        if (segments.empty()) return;
+        const auto start = segments.front().from;
+        const auto end = segments.back().to;
+        if (closed && end != start) segments.push_back({{WA_PATH_LINE, {}}, end, start});
+        const bool round_start = closed && segments.front().IsLine() && segments.back().IsLine();
+        const auto entry = round_start ? trim(start, segments.front().to) : start;
+        result.Move(entry[0], entry[1]);
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const auto& segment = segments[i];
+            const auto& [x, y] = segment.to;
+            const auto& p = segment.verb.points;
+            if (segment.IsLine()) {
+                if (i > 0 && segments[i - 1].IsLine()) {
+                    const auto [cx, cy] = segment.from;
+                    const auto [tx, ty] = trim(segment.from, segment.to);
+                    result.Quad(cx, cy, tx, ty);
+                }
+                const bool round_end = i + 1 < segments.size() ? segments[i + 1].IsLine() : round_start;
+                const auto [tx, ty] = round_end ? trim(segment.to, segment.from) : segment.to;
+                result.Line(tx, ty);
+            } else if (segment.verb.command == WA_PATH_QUAD) {
+                result.Quad(p[0], p[1], x, y);
+            } else {
+                result.Cubic(p[0], p[1], p[2], p[3], x, y);
+            }
+        }
+        if (round_start) result.Quad(start[0], start[1], entry[0], entry[1]);
+        if (closed) result.Close();
+        segments.clear();
+    };
+    Point current{}, start{};
+    for (const auto& verb : path.verbs) {
+        const auto& p = verb.points;
+        if (verb.command == WA_PATH_MOVE) {
+            emit_contour(false);
+            current = start = {p[0], p[1]};
+        } else if (verb.command == WA_PATH_CLOSE) {
+            emit_contour(true);
+            current = start;
+        } else {
+            const size_t endpoint = verb.command == WA_PATH_LINE ? 0 : verb.command == WA_PATH_QUAD ? 2 : 4;
+            const Point end{p[endpoint], p[endpoint + 1]};
+            if (verb.command != WA_PATH_LINE || current != end) segments.push_back({verb, current, end});
+            current = end;
+        }
+    }
+    emit_contour(false);
+    result.clip = path.clip;
+    return result;
+}
+
 void PathGeometry::Rect(wa_rect_t rect, jint direction) {
     if (!HasArea(rect)) return;
     const bool first = verbs.empty();

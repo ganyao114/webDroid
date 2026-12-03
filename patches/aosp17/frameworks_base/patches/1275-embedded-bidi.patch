@@ -1,0 +1,506 @@
+--- a/libcore/ojluni/src/main/java/java/text/Bidi.java
++++ b/libcore/ojluni/src/main/java/java/text/Bidi.java
+@@ -90,29 +90,5 @@
+-    // BEGIN Android-added: translateConstToIcu(int).
+-    private static int translateConstToIcu(int javaInt) {
+-        switch (javaInt) {
+-            case DIRECTION_DEFAULT_LEFT_TO_RIGHT:
+-                return android.icu.text.Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT;
+-            case DIRECTION_DEFAULT_RIGHT_TO_LEFT:
+-                return android.icu.text.Bidi.DIRECTION_DEFAULT_RIGHT_TO_LEFT;
+-            case DIRECTION_LEFT_TO_RIGHT:
+-                return android.icu.text.Bidi.DIRECTION_LEFT_TO_RIGHT;
+-            case DIRECTION_RIGHT_TO_LEFT:
+-                return android.icu.text.Bidi.DIRECTION_RIGHT_TO_LEFT;
+-            // If the parameter was unrecognized use LEFT_TO_RIGHT.
+-            default:
+-                return android.icu.text.Bidi.DIRECTION_LEFT_TO_RIGHT;
+-        }
+-    }
+-    // END Android-added: translateConstToIcu(int).
+-
+-    // Android-changed: use ICU Bidi class instead of BidiBase.
+-    private final android.icu.text.Bidi bidiBase;
+-
+-    /**
+-     * Create Bidi from the given paragraph of text and base direction.
+-     * @param paragraph a paragraph of text
+-     * @param flags a collection of flags that control the algorithm.  The
+-     * algorithm understands the flags DIRECTION_LEFT_TO_RIGHT, DIRECTION_RIGHT_TO_LEFT,
+-     * DIRECTION_DEFAULT_LEFT_TO_RIGHT, and DIRECTION_DEFAULT_RIGHT_TO_LEFT.
+-     * Other values are reserved.
+-     */
++    private final char[] text;
++    private final byte[] levels;
++    private final int baseLevel;
++    private final int[] starts;
++
+@@ -120,34 +96,3 @@
+-        if (paragraph == null) {
+-            throw new IllegalArgumentException("paragraph is null");
+-        }
+-
+-        // Android-changed: use ICU Bidi class instead of BidiBase.
+-        bidiBase = new android.icu.text.Bidi(paragraph.toCharArray(), 0, null, 0,
+-                                             paragraph.length(), translateConstToIcu(flags));
+-    }
+-
+-    /**
+-     * Create Bidi from the given paragraph of text.
+-     * <p>
+-     * The RUN_DIRECTION attribute in the text, if present, determines the base
+-     * direction (left-to-right or right-to-left).  If not present, the base
+-     * direction is computes using the Unicode Bidirectional Algorithm, defaulting to left-to-right
+-     * if there are no strong directional characters in the text.  This attribute, if
+-     * present, must be applied to all the text in the paragraph.
+-     * <p>
+-     * The BIDI_EMBEDDING attribute in the text, if present, represents embedding level
+-     * information.  Negative values from -1 to -62 indicate overrides at the absolute value
+-     * of the level.  Positive values from 1 to 62 indicate embeddings.  Where values are
+-     * zero or not defined, the base embedding level as determined by the base direction
+-     * is assumed.
+-     * <p>
+-     * The NUMERIC_SHAPING attribute in the text, if present, converts European digits to
+-     * other decimal digits before running the bidi algorithm.  This attribute, if present,
+-     * must be applied to all the text in the paragraph.
+-     *
+-     * @param paragraph a paragraph of text with optional character and paragraph attribute information
+-     *
+-     * @see java.awt.font.TextAttribute#BIDI_EMBEDDING
+-     * @see java.awt.font.TextAttribute#NUMERIC_SHAPING
+-     * @see java.awt.font.TextAttribute#RUN_DIRECTION
+-     */
++        this(paragraph.toCharArray(), null, flags);
++    }
++
+@@ -155,148 +100,95 @@
+-        if (paragraph == null) {
+-            throw new IllegalArgumentException("paragraph is null");
+-        }
+-
+-        // Android-changed: change from BidiBase to ICU Bidi class.
+-        this.bidiBase = new android.icu.text.Bidi(paragraph);
+-    }
+-
+-    /**
+-     * Create Bidi from the given text, embedding, and direction information.
+-     * The embeddings array may be null.  If present, the values represent embedding level
+-     * information.  Negative values from -1 to -61 indicate overrides at the absolute value
+-     * of the level.  Positive values from 1 to 61 indicate embeddings.  Where values are
+-     * zero, the base embedding level as determined by the base direction is assumed.
+-     * @param text an array containing the paragraph of text to process.
+-     * @param textStart the index into the text array of the start of the paragraph.
+-     * @param embeddings an array containing embedding values for each character in the paragraph.
+-     * This can be null, in which case it is assumed that there is no external embedding information.
+-     * @param embStart the index into the embedding array of the start of the paragraph.
+-     * @param paragraphLength the length of the paragraph in the text and embeddings arrays.
+-     * @param flags a collection of flags that control the algorithm.  The
+-     * algorithm understands the flags DIRECTION_LEFT_TO_RIGHT, DIRECTION_RIGHT_TO_LEFT,
+-     * DIRECTION_DEFAULT_LEFT_TO_RIGHT, and DIRECTION_DEFAULT_RIGHT_TO_LEFT.
+-     * Other values are reserved.
+-     */
+-    public Bidi(char[] text, int textStart, byte[] embeddings, int embStart, int paragraphLength, int flags) {
+-        if (text == null) {
+-            throw new IllegalArgumentException("text is null");
+-        }
+-        if (paragraphLength < 0) {
+-            throw new IllegalArgumentException("bad length: " + paragraphLength);
+-        }
+-        if (textStart < 0 || paragraphLength > text.length - textStart) {
+-            throw new IllegalArgumentException("bad range: " + textStart +
+-                                               " length: " + paragraphLength +
+-                                               " for text of length: " + text.length);
+-        }
+-        if (embeddings != null && (embStart < 0 || paragraphLength > embeddings.length - embStart)) {
+-            throw new IllegalArgumentException("bad range: " + embStart +
+-                                               " length: " + paragraphLength +
+-                                               " for embeddings of length: " + text.length);
+-        }
+-
+-        // Android-changed: use ICU Bidi class instead of BidiBase.
+-        bidiBase = new android.icu.text.Bidi(text, textStart, embeddings, embStart,
+-                                             paragraphLength, translateConstToIcu(flags));
+-    }
+-
+-    // Android-added: private constructor based on ICU Bidi object.
+-    private Bidi(android.icu.text.Bidi bidiBase) {
+-        this.bidiBase = bidiBase;
+-    }
+-
+-    /**
+-     * Create a Bidi object representing the bidi information on a line of text within
+-     * the paragraph represented by the current Bidi.  This call is not required if the
+-     * entire paragraph fits on one line.
+-     *
+-     * @param lineStart the offset from the start of the paragraph to the start of the line.
+-     * @param lineLimit the offset from the start of the paragraph to the limit of the line.
+-     * @return a {@code Bidi} object
+-     */
+-    public Bidi createLineBidi(int lineStart, int lineLimit) {
+-        // BEGIN Android-changed: add explict argument checks and use ICU Bidi class.
+-        /*
+-        AttributedString astr = new AttributedString("");
+-        Bidi newBidi = new Bidi(astr.getIterator());
+-
+-        return bidiBase.setLine(this, bidiBase, newBidi, newBidi.bidiBase, lineStart, lineLimit);
+-        */
+-        if (lineStart < 0 || lineLimit < 0 || lineStart > lineLimit || lineLimit > getLength()) {
+-            throw new IllegalArgumentException("Invalid ranges (start=" + lineStart + ", " +
+-                                               "limit=" + lineLimit + ", length=" + getLength() + ")");
+-        }
+-
+-        // In the special case where the start and end positions are the same, we return a new bidi
+-        // instance which is empty. Note that the default constructor for an empty ICU4J bidi
+-        // instance is not the same as passing in empty values. This way allows one to call
+-        // .getLength() for example and return a correct value instead of an IllegalStateException
+-        // being thrown, which happens in the case of using the empty constructor.
+-        if (lineStart == lineLimit) {
+-            return new Bidi(new android.icu.text.Bidi(new char[] {}, 0, new byte[] {}, 0, 0,
+-                                                      translateConstToIcu(DIRECTION_LEFT_TO_RIGHT)));
+-         }
+-
+-        return new Bidi(bidiBase.createLineBidi(lineStart, lineLimit));
+-        // END Android-changed: add explict argument checks and use ICU Bidi class.
+-    }
+-
+-    /**
+-     * Return true if the line is not left-to-right or right-to-left.  This means it either has mixed runs of left-to-right
+-     * and right-to-left text, or the base direction differs from the direction of the only run of text.
+-     *
+-     * @return true if the line is not left-to-right or right-to-left.
+-     */
+-    public boolean isMixed() {
+-        return bidiBase.isMixed();
+-    }
+-
+-    /**
+-     * Return true if the line is all left-to-right text and the base direction is left-to-right.
+-     *
+-     * @return true if the line is all left-to-right text and the base direction is left-to-right
+-     */
+-    public boolean isLeftToRight() {
+-        return bidiBase.isLeftToRight();
+-    }
+-
+-    /**
+-     * Return true if the line is all right-to-left text, and the base direction is right-to-left.
+-     * @return true if the line is all right-to-left text, and the base direction is right-to-left
+-     */
+-    public boolean isRightToLeft() {
+-        return bidiBase.isRightToLeft();
+-    }
+-
+-    /**
+-     * Return the length of text in the line.
+-     * @return the length of text in the line
+-     */
+-    public int getLength() {
+-        return bidiBase.getLength();
+-    }
+-
+-    /**
+-     * Return true if the base direction is left-to-right.
+-     * @return true if the base direction is left-to-right
+-     */
+-    public boolean baseIsLeftToRight() {
+-        return bidiBase.baseIsLeftToRight();
+-    }
+-
+-    /**
+-     * Return the base level (0 if left-to-right, 1 if right-to-left).
+-     * @return the base level
+-     */
+-    public int getBaseLevel() {
+-        return bidiBase.getParaLevel();
+-    }
+-
+-    /**
+-     * Return the resolved level of the character at offset.  If offset is
+-     * {@literal <} 0 or &ge; the length of the line, return the base direction
+-     * level.
+-     *
+-     * @param offset the index of the character for which to return the level
+-     * @return the resolved level of the character at offset
+-     */
++        this(copy(paragraph), null, DIRECTION_DEFAULT_LEFT_TO_RIGHT);
++    }
++
++    public Bidi(char[] text, int textStart, byte[] embeddings, int embStart, int length, int flags) {
++        this(slice(text, textStart, length), embeddings == null ? null
++                : slice(embeddings, embStart, length), flags);
++    }
++
++    private Bidi(char[] text, byte[] embeddings, int flags) {
++        this.text = text;
++        levels = new byte[text.length];
++        int direction = switch (flags) {
++            case DIRECTION_RIGHT_TO_LEFT -> -1;
++            case DIRECTION_DEFAULT_LEFT_TO_RIGHT -> 2;
++            case DIRECTION_DEFAULT_RIGHT_TO_LEFT -> -2;
++            default -> 1;
++        };
++        baseLevel = resolveLevels(direction, text, levels) == -1 ? 1 : 0;
++        if (embeddings != null) {
++            for (int i = 0; i < embeddings.length; i++) {
++                int level = embeddings[i];
++                if (level < 0) {
++                    levels[i] = (byte) Math.min(61, -level);
++                } else if (level > 0 && level <= 61) {
++                    levels[i] = (byte) (level + ((level ^ levels[i]) & 1));
++                }
++            }
++        }
++        starts = runStarts(levels);
++    }
++
++    private static native int resolveLevels(int direction, char[] text, byte[] levels);
++
++    private Bidi(int baseLevel, char[] text, byte[] levels) {
++        this.text = text;
++        this.levels = levels;
++        this.baseLevel = baseLevel;
++        this.starts = runStarts(levels);
++    }
++
++    private static char[] copy(AttributedCharacterIterator paragraph) {
++        char[] text = new char[paragraph.getEndIndex() - paragraph.getBeginIndex()];
++        int index = 0;
++        for (char ch = paragraph.first(); index < text.length; ch = paragraph.next()) {
++            text[index++] = ch;
++        }
++        return text;
++    }
++
++    private static char[] slice(char[] data, int start, int length) {
++        checkRange(data.length, start, length);
++        return java.util.Arrays.copyOfRange(data, start, start + length);
++    }
++
++    private static byte[] slice(byte[] data, int start, int length) {
++        checkRange(data.length, start, length);
++        return java.util.Arrays.copyOfRange(data, start, start + length);
++    }
++
++    private static void checkRange(int size, int start, int length) {
++        if (start < 0 || length < 0 || start > size - length) {
++            throw new IllegalArgumentException("Invalid bidi range");
++        }
++    }
++
++    private static int[] runStarts(byte[] levels) {
++        int count = 1;
++        for (int i = 1; i < levels.length; i++) {
++            if (levels[i] != levels[i - 1]) count++;
++        }
++        int[] starts = new int[count];
++        int next = 1;
++        for (int i = 1; i < levels.length; i++) {
++            if (levels[i] != levels[i - 1]) starts[next++] = i;
++        }
++        return starts;
++    }
++
++    public Bidi createLineBidi(int start, int limit) {
++        if (start == 0 && limit == text.length) return this;
++        checkRange(text.length, start, limit - start);
++        byte[] line = slice(levels, start, limit - start);
++        for (int i = limit - 1; i >= start && Character.isWhitespace(text[i]); i--) {
++            line[i - start] = (byte) baseLevel;
++        }
++        return new Bidi(baseLevel, slice(text, start, limit - start), line);
++    }
++
++    public boolean isMixed() { return !isLeftToRight() && !isRightToLeft(); }
++    public boolean isLeftToRight() { return starts.length == 1 && baseLevel == 0 && getLevelAt(0) == 0; }
++    public boolean isRightToLeft() { return starts.length == 1 && baseLevel == 1 && getLevelAt(0) == 1; }
++    public int getLength() { return levels.length; }
++    public boolean baseIsLeftToRight() { return baseLevel == 0; }
++    public int getBaseLevel() { return baseLevel; }
++
+@@ -304,75 +196,8 @@
+-        // BEGIN Android-changed: return base level on out of range offset argument.
+-        try {
+-            return bidiBase.getLevelAt(offset);
+-        } catch (IllegalArgumentException e) {
+-            return getBaseLevel();
+-        }
+-        // END Android-changed: return base level on out of range offset argument.
+-    }
+-
+-    /**
+-     * Return the number of level runs.
+-     * @return the number of level runs
+-     */
+-    public int getRunCount() {
+-        // Android-changed: ICU treats the empty string as having 0 runs, we see it as 1 empty run.
+-        int runCount = bidiBase.countRuns();
+-        return (runCount == 0 ? 1 : runCount);
+-    }
+-
+-    /**
+-     * Return the level of the nth logical run in this line.
+-     * @param run the index of the run, between 0 and {@code getRunCount()}
+-     * @return the level of the run
+-     */
+-    public int getRunLevel(int run) {
+-        // Android-added: Tolerate calls with run == getRunCount() for backwards compatibility.
+-        if (run == getRunCount()) {
+-            return getBaseLevel();
+-        }
+-        // Android-changed: ICU treats the empty string as having 0 runs, we see it as 1 empty run.
+-        return (bidiBase.countRuns() == 0 ? bidiBase.getBaseLevel() : bidiBase.getRunLevel(run));
+-    }
+-
+-    /**
+-     * Return the index of the character at the start of the nth logical run in this line, as
+-     * an offset from the start of the line.
+-     * @param run the index of the run, between 0 and {@code getRunCount()}
+-     * @return the start of the run
+-     */
+-    public int getRunStart(int run) {
+-        // Android-added: Tolerate calls with run == getRunCount() for backwards compatibility.
+-        if (run == getRunCount()) {
+-            return getBaseLevel();
+-        }
+-        // Android-changed: ICU treats the empty string as having 0 runs, we see it as 1 empty run.
+-        return (bidiBase.countRuns() == 0 ? 0 : bidiBase.getRunStart(run));
+-    }
+-
+-    /**
+-     * Return the index of the character past the end of the nth logical run in this line, as
+-     * an offset from the start of the line.  For example, this will return the length
+-     * of the line for the last run on the line.
+-     * @param run the index of the run, between 0 and {@code getRunCount()}
+-     * @return limit the limit of the run
+-     */
+-    public int getRunLimit(int run) {
+-        // Android-added: Tolerate calls with run == getRunCount() for backwards compatibility.
+-        if (run == getRunCount()) {
+-            return getBaseLevel();
+-        }
+-        // Android-changed: ICU treats the empty string as having 0 runs, we see it as 1 empty run.
+-        return (bidiBase.countRuns() == 0 ? bidiBase.getLength() : bidiBase.getRunLimit(run));
+-    }
+-
+-    /**
+-     * Return true if the specified text requires bidi analysis.  If this returns false,
+-     * the text will display left-to-right.  Clients can then avoid constructing a Bidi object.
+-     * Text in the Arabic Presentation Forms area of Unicode is presumed to already be shaped
+-     * and ordered for display, and so will not cause this function to return true.
+-     *
+-     * @param text the text containing the characters to test
+-     * @param start the start of the range of characters to test
+-     * @param limit the limit of the range of characters to test
+-     * @return true if the range of characters requires bidi analysis
+-     */
++        return offset >= 0 && offset < levels.length ? levels[offset] : baseLevel;
++    }
++
++    public int getRunCount() { return starts.length; }
++    public int getRunLevel(int run) { return run < 0 || run >= starts.length ? baseLevel : getLevelAt(starts[run]); }
++    public int getRunStart(int run) { return starts[run]; }
++    public int getRunLimit(int run) { return run == starts.length - 1 ? levels.length : starts[run + 1]; }
++
+@@ -380,24 +205,16 @@
+-        // Android-added: Check arguments to throw correct exception.
+-        if (0 > start || start > limit || limit > text.length) {
+-            throw new IllegalArgumentException("Value start " + start +
+-                                               " is out of range 0 to " + limit);
+-        }
+-        return android.icu.text.Bidi.requiresBidi(text, start, limit);
+-    }
+-
+-    /**
+-     * Reorder the objects in the array into visual order based on their levels.
+-     * This is a utility function to use when you have a collection of objects
+-     * representing runs of text in logical order, each run containing text
+-     * at a single level.  The elements at {@code index} from
+-     * {@code objectStart} up to {@code objectStart + count}
+-     * in the objects array will be reordered into visual order assuming
+-     * each run of text has the level indicated by the corresponding element
+-     * in the levels array (at {@code index - objectStart + levelStart}).
+-     *
+-     * @param levels an array representing the bidi level of each object
+-     * @param levelStart the start position in the levels array
+-     * @param objects the array of objects to be reordered into visual order
+-     * @param objectStart the start position in the objects array
+-     * @param count the number of objects to reorder
+-     */
++        checkRange(text.length, start, limit - start);
++        for (int i = start; i < limit;) {
++            int point = Character.codePointAt(text, i, limit);
++            byte direction = Character.getDirectionality(point);
++            if (direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT
++                    || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
++                    || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING
++                    || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE
++                    || direction == Character.DIRECTIONALITY_ARABIC_NUMBER) {
++                return true;
++            }
++            i += Character.charCount(point);
++        }
++        return false;
++    }
++
+@@ -405,25 +222,27 @@
+-        // BEGIN Android-added: Check arguments to throw correct exception.
+-        if (0 > levelStart || levels.length <= levelStart) {
+-            throw new IllegalArgumentException("Value levelStart " +
+-                      levelStart + " is out of range 0 to " +
+-                      (levels.length-1));
+-        }
+-        if (0 > objectStart || objects.length <= objectStart) {
+-            throw new IllegalArgumentException("Value objectStart " +
+-                      levelStart + " is out of range 0 to " +
+-                      (objects.length-1));
+-        }
+-        if (0 > count || objects.length < (objectStart+count)) {
+-            throw new IllegalArgumentException("Value count " +
+-                      levelStart + " is out of range 0 to " +
+-                      (objects.length - objectStart));
+-        }
+-        // END Android-added: Check arguments to throw correct exception.
+-
+-        // Android-changed: use ICU Bidi class instead of BidiBase.
+-        android.icu.text.Bidi.reorderVisually(levels, levelStart, objects, objectStart, count);
+-    }
+-
+-    /**
+-     * Display the bidi internal state, used in debugging.
+-     */
++        checkRange(levels.length, levelStart, count);
++        checkRange(objects.length, objectStart, count);
++        int minOdd = 126;
++        int max = 0;
++        for (int i = 0; i < count; i++) {
++            int level = levels[levelStart + i];
++            if ((level & 1) != 0) minOdd = Math.min(minOdd, level);
++            max = Math.max(max, level);
++        }
++        for (int level = max; level >= minOdd; level--) {
++            for (int i = 0; i < count;) {
++                if (levels[levelStart + i] < level) {
++                    i++;
++                    continue;
++                }
++                int start = i++;
++                while (i < count && levels[levelStart + i] >= level) i++;
++                for (int left = objectStart + start, right = objectStart + i - 1; left < right; left++, right--) {
++                    Object value = objects[left];
++                    objects[left] = objects[right];
++                    objects[right] = value;
++                }
++            }
++        }
++    }
++
++    @Override
+@@ -431,6 +250,2 @@
+-        // Android-changed: construct String representation from ICU Bidi object values.
+-        return getClass().getName()
+-            + "[direction: " + bidiBase.getDirection() + " baseLevel: " + bidiBase.getBaseLevel()
+-            + " length: " + bidiBase.getLength() + " runs: " + bidiBase.getRunCount() + "]";
+-    }
+-
++        return "Bidi[length=" + levels.length + ", baseLevel=" + baseLevel + ", runs=" + starts.length + "]";
++    }

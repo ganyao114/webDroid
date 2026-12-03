@@ -504,6 +504,7 @@ jobject WrapFont(JNIEnv* env, jclass, jlong handle) {
 
 void RegisterTextLayout(interp::Vm& vm) {
     using namespace text_layout;
+    RegisterIfDeclared(vm, "java/text/Bidi", Method<BidiLevels>(vm, "resolveLevels", "(I[C[B)I"));
     if (!vm.HasClass("Landroid/graphics/text/MeasuredText;")) return;
     Register(vm, "android/graphics/text/MeasuredText",
              Method<BuildMeasuredText>(vm, "nBuildMeasuredText",

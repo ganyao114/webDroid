@@ -1,8 +1,12 @@
 namespace {
 
 using ShaderPeer = std::shared_ptr<const ShaderData>;
-using DashPeer = std::shared_ptr<const DashPathData>;
-using ColorMatrixPeer = std::shared_ptr<ColorMatrix>;
+using ColorFilterPeer = std::shared_ptr<ColorFilterData>;
+
+jlong StorePathEffect(State& state, PathEffectData data) {
+    return Peers<PathEffectPeer, &State::path_effects>(state).Insert(
+        std::make_shared<const PathEffectData>(std::move(data)));
+}
 
 jlong CreateDashPathEffect(JNIEnv* env, jclass, jfloatArray intervals, jfloat phase) {
     return CallSafely(env, [&]() -> jlong {
@@ -21,12 +25,38 @@ jlong CreateDashPathEffect(JNIEnv* env, jclass, jfloatArray intervals, jfloat ph
         if (period == 0) return 0;
         data.phase = std::fmod(double(phase), period);
         if (data.phase < 0) data.phase += period;
-        return Peers<DashPeer, &State::dash_effects>(*state).Insert(std::make_shared<DashPathData>(std::move(data)));
+        return StorePathEffect(*state, {std::move(data), true});
+    });
+}
+
+jlong CreateCornerPathEffect(JNIEnv* env, jclass, jfloat radius) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !(radius > 0) || !std::isfinite(radius)) return 0;
+        return StorePathEffect(*state, {CornerPathData{radius}, false});
+    });
+}
+
+template <bool Compose>
+jlong CreateCombinedPathEffect(JNIEnv* env, jclass, jlong a, jlong b) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !state->path_effects) return 0;
+        const auto* first = state->path_effects->Find(a);
+        const auto* second = state->path_effects->Find(b);
+        if (!first || !second) {
+            const auto* effect = first ? first : second;
+            return effect ? state->path_effects->Insert(*effect) : 0;
+        }
+        const size_t operations = 1 + (*first)->operations + (*second)->operations;
+        if (operations > 256) return 0;
+        return StorePathEffect(*state, {CombinedPathData{*first, *second, Compose},
+                                       (*first)->has_dash || (*second)->has_dash, operations});
     });
 }
 
 void ReleasePathEffect(JNIEnv* env, jclass, jlong handle) {
-    if (auto* state = GetState(env); state && state->dash_effects) state->dash_effects->Erase(handle);
+    if (auto* state = GetState(env); state && state->path_effects) state->path_effects->Erase(handle);
 }
 
 jlong StoreShader(State& state, ShaderData shader) {
@@ -143,6 +173,12 @@ jlong CreateBlendFilter(JNIEnv*, jclass, jint color, jint mode) {
     return jlong(uint32_t(mode + 1)) << 32 | uint32_t(color);
 }
 
+jlong StoreColorFilter(State& state, ColorFilterData data) {
+    // Blend filters use positive handles and Java Paint reserves -1 to invalidate its cache.
+    return ~Peers<ColorFilterPeer, &State::color_filters>(state).Insert(
+        std::make_shared<ColorFilterData>(std::move(data)));
+}
+
 jlong CreateColorMatrixFilter(JNIEnv* env, jclass, jfloatArray values) {
     return CallSafely(env, [&]() -> jlong {
         auto* state = GetState(env);
@@ -150,22 +186,21 @@ jlong CreateColorMatrixFilter(JNIEnv* env, jclass, jfloatArray values) {
         ColorMatrix matrix;
         env->GetFloatArrayRegion(values, 0, matrix.size(), matrix.data());
         if (env->ExceptionCheck()) return 0;
-        // Blend filters use positive handles and Java Paint reserves -1 to invalidate its cache.
-        return ~Peers<ColorMatrixPeer, &State::color_matrices>(*state).Insert(
-            std::make_shared<ColorMatrix>(matrix));
+        return StoreColorFilter(*state, {matrix});
     });
 }
 
-ColorMatrixPeer FindColorMatrix(State& state, jlong handle) {
-    if (handle >= -1 || !state.color_matrices) return {};
-    const auto* peer = state.color_matrices->Find(~handle);
+ColorFilterPeer FindColorFilter(State& state, jlong handle) {
+    if (handle >= -1 || !state.color_filters) return {};
+    const auto* peer = state.color_filters->Find(~handle);
     return peer ? *peer : nullptr;
 }
 
 void UpdateColorMatrixFilter(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     auto* state = GetState(env);
     if (!state) return;
-    const auto matrix = FindColorMatrix(*state, handle);
+    const auto filter = FindColorFilter(*state, handle);
+    auto* matrix = filter ? std::get_if<ColorMatrix>(&filter->data) : nullptr;
     if (!matrix) {
         Throw(env, "java/lang/IllegalStateException", "Invalid native color matrix handle");
         return;
@@ -175,15 +210,32 @@ void UpdateColorMatrixFilter(JNIEnv* env, jclass, jlong handle, jfloatArray valu
     if (!env->ExceptionCheck()) *matrix = update;
 }
 
+jlong CreateLightingFilter(JNIEnv* env, jclass, jint multiply, jint add) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        return state ? StoreColorFilter(*state, {LightingColorData{uint32_t(multiply), uint32_t(add)}}) : 0;
+    });
+}
+
+template <uint32_t LightingColorData::*Member>
+void UpdateLightingFilter(JNIEnv* env, jclass, jlong handle, jint value) {
+    auto* state = GetState(env);
+    if (!state) return;
+    const auto filter = FindColorFilter(*state, handle);
+    auto* lighting = filter ? std::get_if<LightingColorData>(&filter->data) : nullptr;
+    if (lighting) lighting->*Member = uint32_t(value);
+    else Throw(env, "java/lang/IllegalStateException", "Invalid native lighting filter handle");
+}
+
 jlong SetPaintColorFilter(JNIEnv* env, jclass, jlong paint, jlong handle) {
     auto* target = Paint(env, paint);
     if (!target) return 0;
-    auto matrix = FindColorMatrix(*GetState(env), handle);
-    if (handle < 0 && !matrix) {
-        Throw(env, "java/lang/IllegalStateException", "Invalid native color matrix handle");
+    auto filter = FindColorFilter(*GetState(env), handle);
+    if (handle < 0 && !filter) {
+        Throw(env, "java/lang/IllegalStateException", "Invalid native color filter handle");
         return 0;
     }
-    target->color_matrix = std::move(matrix);
+    target->color_transform = std::move(filter);
     return std::exchange(target->color_filter, handle);
 }
 
@@ -321,9 +373,19 @@ uint32_t BlendColor(uint32_t tint, uint32_t color, jint mode) {
 }
 
 uint32_t FilterColor(const PaintData& paint, uint32_t color) {
-    if (paint.color_matrix) {
+    if (paint.color_transform) {
+        const auto& data = paint.color_transform->data;
+        if (const auto* lighting = std::get_if<LightingColorData>(&data)) {
+            const auto channel = [&](unsigned shift) {
+                const auto src = (color >> shift) & 255;
+                const auto mul = (lighting->multiply >> shift) & 255;
+                const auto add = (lighting->add >> shift) & 255;
+                return std::min(255u, src * mul / 255 + add) << shift;
+            };
+            return (color & 0xff000000u) | channel(16) | channel(8) | channel(0);
+        }
         const double r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255, a = color >> 24;
-        const auto& matrix = *paint.color_matrix;
+        const auto& matrix = std::get<ColorMatrix>(data);
         const auto channel = [&](size_t row) -> uint32_t {
             const double value = matrix[row] * r + matrix[row + 1] * g + matrix[row + 2] * b +
                                  matrix[row + 3] * a + matrix[row + 4];
@@ -336,12 +398,17 @@ uint32_t FilterColor(const PaintData& paint, uint32_t color) {
 }
 
 void RetainColorFilter(JNIEnv* env, jclass type, jobject owner, jlong handle) {
-    if (handle < -1) RetainPeer<ColorMatrixPeer, &State::color_matrices>(env, type, owner, ~handle);
+    if (handle < -1) RetainPeer<ColorFilterPeer, &State::color_filters>(env, type, owner, ~handle);
 }
 
 void RegisterPaintEffects(interp::Vm& vm) {
     if (vm.HasClass("Landroid/graphics/DashPathEffect;"))
         Register(vm, "android/graphics/DashPathEffect", Method<CreateDashPathEffect>(vm, "nativeCreate", "([FF)J"));
+    RegisterIfDeclared(vm, "android/graphics/CornerPathEffect", Method<CreateCornerPathEffect>(vm, "nativeCreate", "(F)J"));
+    RegisterIfDeclared(vm, "android/graphics/ComposePathEffect",
+        Method<CreateCombinedPathEffect<true>>(vm, "nativeCreate", "(JJ)J"));
+    RegisterIfDeclared(vm, "android/graphics/SumPathEffect",
+        Method<CreateCombinedPathEffect<false>>(vm, "nativeCreate", "(JJ)J"));
     if (vm.HasClass("Landroid/graphics/PathEffect;"))
         RegisterIfDeclared(vm, "android/graphics/PathEffect",
             Method<ReleasePathEffect>(vm, "nativeDestructor", "(J)V"));
@@ -351,6 +418,12 @@ void RegisterPaintEffects(interp::Vm& vm) {
     constexpr auto color_matrix = "android/graphics/ColorMatrixColorFilter";
     RegisterIfDeclared(vm, color_matrix, Method<CreateColorMatrixFilter>(vm, "nativeColorMatrixFilter", "([F)J"));
     RegisterIfDeclared(vm, color_matrix, Method<UpdateColorMatrixFilter>(vm, "nativeSetColorMatrix", "(J[F)V"));
+    constexpr auto lighting = "android/graphics/LightingColorFilter";
+    RegisterIfDeclared(vm, lighting, Method<CreateLightingFilter>(vm, "native_CreateLightingFilter", "(II)J"));
+    RegisterIfDeclared(vm, lighting,
+        Method<UpdateLightingFilter<&LightingColorData::multiply>>(vm, "native_SetLightingFilterMul", "(JI)V"));
+    RegisterIfDeclared(vm, lighting,
+        Method<UpdateLightingFilter<&LightingColorData::add>>(vm, "native_SetLightingFilterAdd", "(JI)V"));
     if (RegisterIfDeclared(vm, "android/graphics/Color", Method<RgbToHsv>(vm, "nativeRGBToHSV", "(III[F)V")))
         Register(vm, "android/graphics/Color", Method<HsvToColor>(vm, "nativeHSVToColor", "(I[F)I"));
     if (vm.HasClass("Landroid/graphics/Shader;")) {

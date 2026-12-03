@@ -110,6 +110,25 @@ struct DashPathData {
     double phase = 0;
 };
 
+struct CornerPathData { float radius; };
+
+using PathEffectPeer = std::shared_ptr<const PathEffectData>;
+struct CombinedPathData {
+    PathEffectPeer first, second;
+    bool compose;
+};
+
+struct PathEffectData {
+    std::variant<DashPathData, CornerPathData, CombinedPathData> data;
+    bool has_dash;
+    size_t operations = 1;
+};
+
+struct LightingColorData { uint32_t multiply, add; };
+struct ColorFilterData {
+    std::variant<ColorMatrix, LightingColorData> data;
+};
+
 inline uint32_t TypefaceFace(jlong typeface) {
     const auto custom = static_cast<uint32_t>(uint64_t(typeface) >> 17);
     return custom ? custom : static_cast<uint32_t>(typeface >> 12) & 3u;
@@ -128,8 +147,8 @@ struct PaintData {
     uint32_t shadow_color = 0;
     jlong shader_handle = 0, color_filter = 0, mask_filter = 0, path_effect = 0, typeface = 0;
     std::shared_ptr<const ShaderData> shader;
-    std::shared_ptr<const DashPathData> dash_effect;
-    std::shared_ptr<const ColorMatrix> color_matrix;
+    PathEffectPeer effect;
+    std::shared_ptr<const ColorFilterData> color_transform;
     std::string features;
     FontVariation variation;
 
@@ -165,6 +184,8 @@ struct PathGeometry {
     wa_rect_t Bounds() const;
     bool Empty() const;
 };
+
+PathGeometry RoundedPath(const PathGeometry& path, float radius);
 
 inline std::vector<float> RasterPathValues(const PathGeometry& path) {
     std::vector<float> values;

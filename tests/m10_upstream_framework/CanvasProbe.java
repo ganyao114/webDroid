@@ -4,12 +4,18 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.ComposePathEffect;
+import android.graphics.CornerPathEffect;
+import android.graphics.DashPathEffect;
+import android.graphics.LightingColorFilter;
 import android.graphics.Paint;
 import android.graphics.PaintFlagsDrawFilter;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.graphics.SumPathEffect;
 
 import java.util.Arrays;
 
@@ -206,5 +212,79 @@ public final class CanvasProbe {
         canvas.drawBitmap(source, 6, 1, paint);
         filter.setColorMatrix(null);
         canvas.drawRect(9, 0, 12, 3, paint);
+    }
+
+    public static void lightingColorFilter() {
+        Bitmap target = bitmap(6, 3);
+        Canvas canvas = new Canvas(target);
+        drawLighting(canvas);
+        check(target.getPixel(1, 1) == 0x801c42ff, "Lighting filter lost alpha or failed to clamp blue");
+        check(target.getPixel(3, 1) == 0x801c42ff, "Bitmap draw did not apply the lighting filter");
+        check(target.getPixel(5, 1) == 0x80016666, "Lighting updates did not reach a copied Paint");
+    }
+
+    public static void drawLighting(Canvas canvas) {
+        Paint paint = new Paint();
+        paint.setColor(0x803264c8);
+        LightingColorFilter filter = new LightingColorFilter(0x008080ff, 0xcc031080);
+        paint.setColorFilter(filter);
+        canvas.drawRect(0, 0, 2, 2, paint);
+        Bitmap source = bitmap(1, 1);
+        source.setPixel(0, 0, 0x803264c8);
+        Paint copy = new Paint(paint);
+        copy.setAlpha(255);
+        canvas.drawBitmap(source, 3, 1, copy);
+        copy.setAlpha(128);
+        filter.setColorMultiply(0xff00ff7f);
+        filter.setColorAdd(0x80010203);
+        canvas.drawRect(4, 0, 6, 2, copy);
+        check(source.getPixel(0, 0) == 0x803264c8, "Lighting filter modified the source bitmap");
+    }
+
+    public static void pathEffects() {
+        Bitmap target = bitmap(28, 26);
+        Canvas canvas = new Canvas(target);
+        Paint paint = new Paint();
+        paint.setColor(0x80336699);
+        paint.setPathEffect(new CornerPathEffect(8));
+        canvas.drawRect(3, 3, 20, 20, paint);
+        check(target.getPixel(3, 3) == 0 && target.getPixel(11, 3) == 0x80336699
+                && target.getPixel(10, 10) == 0x80336699, "Corner effect did not round a closed fill");
+
+        target.eraseColor(0);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2);
+        Path elbow = new Path();
+        elbow.moveTo(2, 10);
+        elbow.lineTo(10, 10);
+        elbow.lineTo(10, 22);
+        paint.setPathEffect(new ComposePathEffect(new CornerPathEffect(5),
+                new DashPathEffect(new float[] {12, 100}, 0)));
+        canvas.drawPath(elbow, paint);
+        int[] composed = pixels(target);
+        Path expected = new Path();
+        expected.moveTo(2, 10);
+        expected.lineTo(6, 10);
+        expected.quadTo(10, 10, 10, 12);
+        expected.lineTo(10, 14);
+        target.eraseColor(0);
+        paint.setPathEffect(null);
+        canvas.drawPath(expected, paint);
+        check(Arrays.equals(composed, pixels(target)), "Composition did not apply the outer effect after the inner one");
+
+        target.eraseColor(0);
+        paint.setPathEffect(new SumPathEffect(new DashPathEffect(new float[] {6, 6}, 0),
+                new DashPathEffect(new float[] {6, 6}, 3)));
+        canvas.drawLine(2, 6, 26, 6, paint);
+        check(target.getPixel(3, 6) == 0x80336699 && target.getPixel(6, 6) == 0x80336699
+                && target.getPixel(9, 6) == 0 && target.getPixel(12, 6) == 0x80336699,
+                "Sum did not combine both dash paths into a single stroke");
+    }
+
+    public static void recordEffects(Canvas canvas) {
+        drawLighting(canvas);
+        Paint paint = new Paint();
+        paint.setPathEffect(new CornerPathEffect(3));
+        canvas.drawRect(0, 4, 10, 14, paint);
     }
 }

@@ -347,6 +347,8 @@ void VerifyCanvasRaster(Vm& vm) {
     vm.CallStatic(probe, "offscreenText", "()V");
     vm.CallStatic(probe, "colorMatrix", "()V");
     vm.CallStatic(probe, "drawFilter", "()V");
+    vm.CallStatic(probe, "lightingColorFilter", "()V");
+    vm.CallStatic(probe, "pathEffects", "()V");
 
     const auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
         vm.CallStatic(probe, "recordColorMatrix", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
@@ -389,7 +391,49 @@ void VerifyCanvasRaster(Vm& vm) {
         offset += header.byte_size;
     }
     Require(rects == 2 && texts == 1 && bitmaps == 1, "Color matrix recording dropped a draw operation");
-    std::cout << "Verified bitmap text, draw flags and color matrices through upstream graphics JNI\n";
+
+    const auto effects = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
+        vm.CallStatic(probe, "recordEffects", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
+    });
+    Require(effects && effects->layer_count == 1, "Missing the effects display-list layer");
+    const auto* layer = wa_sf_frame_layers(effects.get());
+    const auto* records = wa_sf_frame_list(effects.get(), layer);
+    Require(records != nullptr, "Missing the effects display list");
+    size_t lighting_rects = 0, lighting_bitmaps = 0, rounded_paths = 0;
+    for (size_t offset = 0; offset < layer->list_size;) {
+        const auto header = ReadRecord<wa_canvas_record_t>(records, layer->list_size, offset);
+        Require(header.byte_size >= sizeof(header) && header.byte_size <= layer->list_size - offset,
+                "Invalid recorded effect");
+        const auto* record = records + offset;
+        if (header.opcode == WA_CANVAS_DRAW_RECT) {
+            const auto rect = ReadRecord<wa_canvas_rect_draw_t>(record, header.byte_size, sizeof(header));
+            Require(rect.paint.argb == (lighting_rects++ == 0 ? 0x801c42ff : 0x80016666),
+                    "Lighting parameters were not captured at draw time");
+        } else if (header.opcode == WA_CANVAS_DRAW_BITMAP) {
+            const auto bitmap = ReadRecord<wa_canvas_bitmap_t>(record, header.byte_size, sizeof(header));
+            auto* store = wa_sf_bitmaps(surface.get());
+            const auto release_bitmap = [store](const wa_bitmap_view_t* bitmap) { wa_bitmap_release(store, bitmap); };
+            const std::unique_ptr<const wa_bitmap_view_t, decltype(release_bitmap)> image(
+                wa_bitmap_acquire(store, bitmap.bitmap_id), release_bitmap);
+            Require(image && bitmap.dst.l <= 3 && bitmap.dst.r > 3 && bitmap.dst.t <= 1 && bitmap.dst.b > 1,
+                    "Missing the recorded lighting bitmap");
+            const auto x = static_cast<size_t>(3 - bitmap.dst.l);
+            const auto y = static_cast<size_t>(1 - bitmap.dst.t);
+            const std::array<uint8_t, 4> expected{28, 66, 255, 128};
+            Require(x < image->width && y < image->height &&
+                    std::memcmp(wa_bitmap_pixels(image.get()) + y * image->stride + x * 4,
+                                expected.data(), expected.size()) == 0, "Recorded bitmap lost its lighting filter");
+            ++lighting_bitmaps;
+        } else if (header.opcode == WA_CANVAS_DRAW_PATH) {
+            const auto path = ReadRecord<wa_canvas_path_t>(record, header.byte_size, sizeof(header));
+            Require(path.verb_count >= 9, "Recorded rounded rectangle lost its corner segments");
+            ++rounded_paths;
+        }
+        offset += header.byte_size;
+    }
+    Require(lighting_rects == 2 && lighting_bitmaps == 1 && rounded_paths == 1,
+            "The display list dropped an effects draw operation");
+    std::cout << "Verified bitmap and recorded draws with upstream color filters and path effects\n";
 }
 
 void ReadFrameworkResources(Vm& vm, const char* framework_res) {

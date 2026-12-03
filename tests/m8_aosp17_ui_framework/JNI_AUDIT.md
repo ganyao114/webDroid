@@ -11,6 +11,12 @@ and Adler-32. These Java implementations reuse the registered bitmap, audio,
 and ZIP backends. Capture and platform buffer queues are unavailable and report
 their existing API error states. They introduce no JNI exceptions to the audit.
 
+The SDK probes exercise the registered DEX loader and bidi analysis against a
+separately compiled DEX payload and mixed-direction text. The graphics probes
+check lighting and path effects on bitmaps and inspect their display-list draws.
+The Release smoke test checked 948 native declarations and reported 99 documented
+unavailable methods, zero unexpected unbound methods, and zero duplicate DEX classes.
+
 The expanded graphics sources retain their AOSP native declarations for hardware
 recording canvases, meshes, and additional image decoders, filters, and effects.
 [`unavailable_graphics_natives.inc`](unavailable_graphics_natives.inc) lists the
@@ -108,6 +114,18 @@ nativeGetNativeFinalizer()J
 nativeCreate(JJJI)J
 ```
 
+### `android.graphics.ComposePathEffect` and `android.graphics.SumPathEffect`
+
+```text
+nativeCreate(JJ)J
+```
+
+### `android.graphics.CornerPathEffect`
+
+```text
+nativeCreate(F)J
+```
+
 ### `android.graphics.DrawFilter`
 
 ```text
@@ -135,6 +153,14 @@ nativeReset(JII)V
 nativeSetKeyFrame(JII[F[F)V
 nativeSetRepeatMirror(JFZ)V
 nativeTimeToValues(JI[F)I
+```
+
+### `android.graphics.LightingColorFilter`
+
+```text
+native_CreateLightingFilter(II)J
+native_SetLightingFilterAdd(JI)V
+native_SetLightingFilterMul(JI)V
 ```
 
 ### `android.graphics.Paint`
@@ -287,3 +313,33 @@ zeroize([C)V
 nDecStrong(J)V
 nIncStrong(J)V
 ```
+
+### `dalvik.system.DexFile`
+
+```text
+openEmbeddedDex(Ljava/lang/String;[B)[Ljava/lang/String;
+```
+
+### `java.text.Bidi`
+
+```text
+resolveLevels(I[C[B)I
+```
+
+## APK class coverage
+
+`tools/aosp/audit_apk_classes.py` compared the `a0ed542` Release Host profile
+with the expanded profile using the SDK 36 API JAR. Both runs examined the
+same APKs and counted APK type references with Dalvik annotations excluded.
+The unresolved totals also include framework references, reflection strings,
+manifest components, and inflater candidates.
+
+| APK | DEX classes | Layouts | Unresolved groups | Missing APK type IDs | Missing public SDK type IDs | Missing standard Android layout classes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `douyin_arm64.apk` | 570,034 | 15,761 | 1,532 → 1,484 | 373 → 338 | 332 → 297 | 0 → 0 |
+| `weixin8080_arm64.apk` | 255,001 | 7,139 | 1,414 → 1,361 | 368 → 333 | 354 → 319 | 0 → 0 |
+
+`DexClassLoader` and `DexFile` register guest DEX files with the VM's shared
+class namespace. JAR readers support unsigned archives and reject signed JAR
+verification requests with `SecurityException`. The embedded socket channel
+uses blocking I/O. Date and time rules and locale data come from the build JDK.

@@ -79,7 +79,8 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name == "Ljava/util/zip/CRC32;" || name == "Ljava/util/zip/Deflater;" ||
                 name == "Landroid/net/LocalSocketImpl;";
             const bool ui_bridge = name == "Landroid/content/pm/PackageManager;" ||
-                name == "Landroid/media/AudioTrack;" || name == "Landroid/app/Activity;";
+                name == "Landroid/media/AudioTrack;" || name == "Landroid/app/Activity;" ||
+                name == "Ldalvik/system/DexFile;" || name == "Ljava/text/Bidi;";
             const bool local_apis = name.starts_with("Landroid/media/AudioRecord") ||
                 name.starts_with("Landroid/media/ImageReader") ||
                 name.starts_with("Landroid/media/MediaExtractor") ||

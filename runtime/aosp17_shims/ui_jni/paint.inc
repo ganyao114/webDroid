@@ -183,9 +183,9 @@ jlong PaintExchange(JNIEnv* env, jclass, jlong id, jlong value) {
 jlong SetPaintPathEffect(JNIEnv* env, jclass, jlong id, jlong handle) {
     auto* paint = Paint(env, id);
     if (!paint) return 0;
-    const auto* effect = handle ? Peer<std::shared_ptr<const DashPathData>, &State::dash_effects>(env, handle) : nullptr;
+    const auto* effect = handle ? Peer<PathEffectPeer, &State::path_effects>(env, handle) : nullptr;
     if (env->ExceptionCheck()) return 0;
-    paint->dash_effect = effect ? *effect : nullptr;
+    paint->effect = effect ? *effect : nullptr;
     return std::exchange(paint->path_effect, handle);
 }
 template <jint Mask>

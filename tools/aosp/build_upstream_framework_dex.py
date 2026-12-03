@@ -34,6 +34,11 @@ JAVA_BASE_ADAPTERS = {
     Path("java/util/Collections.java"): Path("java/util/EmbeddedSynchronizedCollections.java"),
 }
 THREAD_SOURCE = (JAVA_BASE / "java/lang/Thread.java").as_posix()
+CHARACTER_SOURCE = (JAVA_BASE / "java/lang/Character.java").as_posix()
+BOOT_FRAGMENTS = {
+    THREAD_SOURCE: ("Thread", ("State",)),
+    CHARACTER_SOURCE: ("Character", ("Subset", "UnicodeBlock")),
+}
 SPARSE_LIBCORE_ROOTS = (JAVA_BASE, LIBCORE_LUNI, LIBCORE_JSON, LIBCORE_DALVIK, LIBCORE_XML)
 SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/graphics/java",
                           "frameworks/base/media/java", "frameworks/base/location/java",
@@ -640,13 +645,18 @@ def javac(args, files, classes, classpath, *options, sourcepath=(), debug_info="
             "-classpath", os.pathsep.join(map(str, classpath)), "-d", classes, "@" + str(sources))
 
 
-def thread_state_source(upstream):
-    # Keep Thread in the VM boot namespace and compile its self-contained enum
-    # with the original enclosing type and binary name.
-    enum = re.search(rb"^    public enum State \{\n.*?^    \}", upstream, re.MULTILINE | re.DOTALL)
-    if enum is None:
-        raise ValueError(f"{THREAD_SOURCE}: missing Thread.State enum")
-    return b"package java.lang;\npublic class Thread {\n" + enum[0] + b"\n}\n"
+def boot_fragment_source(name, upstream):
+    outer, members = BOOT_FRAGMENTS[name]
+    declarations = []
+    for member in members:
+        pattern = rb"^    public (?:enum|static (?:final )?class) " + member.encode() + rb"\b[^\n]*\{\n.*?^    \}"
+        declaration = re.search(pattern, upstream, re.MULTILINE | re.DOTALL)
+        if declaration is None:
+            raise ValueError(f"{name}: missing {outer}.{member}")
+        declarations.append(declaration[0])
+    imports = "import java.util.HashMap;\nimport java.util.Locale;\nimport java.util.Map;\n" if outer == "Character" else ""
+    header = f"package java.lang;\n{imports}public class {outer} {{\n"
+    return header.encode() + b"\n".join(declarations) + b"\n}\n"
 
 
 def compatibility_source_path(args, stage, inputs, primary_sources):
@@ -913,13 +923,13 @@ def build(args, stage):
     staged = defaultdict(list)
     java_base = stage / "java-base"
     java_xml = stage / "java-xml"
-    thread_state = stage / "thread-state"
+    boot_fragments = stage / "boot-fragments"
     for group in PROGRAM_GROUPS:
         for name in sorted(groups[group]):
             data = java[name]
-            if name == THREAD_SOURCE:
-                data = thread_state_source(data)
-                staged["thread-state"].append(stage_java(thread_state, "java/lang/Thread.java", data))
+            if name in BOOT_FRAGMENTS:
+                data = boot_fragment_source(name, data)
+                staged["boot-fragments"].append(stage_java(boot_fragments, java_base_path(name), data))
             elif group == "java-base":
                 staged[group].append(stage_java(java_base, java_base_path(name), data))
             elif group == "java-xml":
@@ -933,8 +943,9 @@ def build(args, stage):
                       "sha256": originals[name], "compiled_sha256": digest(data),
                       "patches": applied, "added": sum(p["added"] for p in applied.values()),
                       "removed": sum(p["removed"] for p in applied.values())}
-            if name == THREAD_SOURCE:
-                record.update(kind="source_fragment", emitted_classes=["java.lang.Thread$State"])
+            if name in BOOT_FRAGMENTS:
+                outer, members = BOOT_FRAGMENTS[name]
+                record.update(kind="source_fragment", emitted_classes=[f"java.lang.{outer}${member}" for member in members])
             records.append(record)
 
     aconfig = {}
@@ -1048,6 +1059,17 @@ def build(args, stage):
             staged["java-base"].append(file)
             generated.append({"path": file.relative_to(number_sources).as_posix(),
                               "generator": "cldr_number_data", "sha256": digest(file.read_bytes())})
+    if (JAVA_BASE / "java/time/zone/IcuZoneRulesProvider.java").as_posix() in java:
+        date_data = COMPATIBILITY / "GenerateDateTimeData.java"
+        java_launcher = args.javac.with_name("java")
+        inputs.update((date_data, java_launcher))
+        toolchain["java"] = java_launcher
+        run(java_launcher, "-Djava.locale.providers=CLDR", date_data, java_base)
+        for relative in ("sun/util/locale/provider/DateTimeLocaleData.java", "java/time/zone/EmbeddedTzdb.java",
+                         "java/time/chrono/EmbeddedHijrahConfig.java"):
+            file = java_base / relative
+            staged["java-base"].append(file)
+            generated.append({"path": relative, "generator": "jdk_date_time_data", "sha256": digest(file.read_bytes())})
     provider_dir = COMPATIBILITY / "provider"
     runtime_sources = []
     for path in sorted(provider_dir.rglob("*.java")):
@@ -1060,12 +1082,17 @@ def build(args, stage):
     javac(args, [*staged["java-base"], boot_thread_context], core_library, sdk_classpath,
           "--patch-module", f"java.base={java_base_inputs}", debug_info="none")
     (core_library / (thread_api + ".class")).unlink()
-    if staged["thread-state"]:
-        classes = stage / "thread-state-classes"
-        # Java 8 classfiles do not require D8 to read the enclosing class as a nestmate.
-        javac(args, staged["thread-state"], classes, [], debug_info="none", release=8)
-        state_class = "java/lang/Thread$State.class"
-        (classes / state_class).replace(core_library / state_class)
+    if staged["boot-fragments"]:
+        classes = stage / "boot-fragment-classes"
+        # Keep the enclosing classes in the VM boot namespace. Java 8 classfiles
+        # do not require D8 to read them as nestmates.
+        javac(args, staged["boot-fragments"], classes, [], debug_info="none", release=8)
+        for name, (outer, members) in BOOT_FRAGMENTS.items():
+            if name not in java:
+                continue
+            for member in members:
+                nested = f"java/lang/{outer}${member}.class"
+                (classes / nested).replace(core_library / nested)
     java_xml_inputs = os.pathsep.join(map(str, (java_xml, annotations, framework)))
     javac(args, staged["java-xml"], xml_library, sdk_classpath,
           "--patch-module", f"java.xml={java_xml_inputs}", debug_info="none")

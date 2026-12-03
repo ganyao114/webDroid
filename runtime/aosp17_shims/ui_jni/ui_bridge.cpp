@@ -6,6 +6,7 @@
 
 #include <androidfw/AssetManager2.h>
 #include <androidfw/ResourceTypes.h>
+#include <dex/dex_file-inl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,46 @@ namespace wa::ui_jni::detail {
 
 namespace wa::ui_jni::detail {
 namespace {
+
+jobjectArray OpenEmbeddedDex(JNIEnv* env, jclass, jstring path, jbyteArray data) {
+    return CallSafely(env, [&]() -> jobjectArray {
+        auto location = Utf8(env, path);
+        std::vector<uint8_t> bytes(env->GetArrayLength(data));
+        env->GetByteArrayRegion(data, 0, bytes.size(), reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return nullptr;
+        auto& linker = interp::JniBridge::From(env).Vm().linker;
+        const auto before = linker.LoadedDexFiles().size();
+        try {
+            linker.LoadDexFile(std::move(location), std::move(bytes), /*fallback=*/true);
+        } catch (const std::runtime_error& error) {
+            Throw(env, "java/io/IOException", error.what());
+            return nullptr;
+        }
+        std::vector<std::string> names;
+        for (const auto& dex : linker.LoadedDexFiles().subspan(before)) {
+            for (uint32_t i = 0; i < dex->NumClassDefs(); ++i) {
+                const auto descriptor = dex->GetTypeDescriptorView(dex->GetClassDef(i).class_idx_);
+                auto& name = names.emplace_back(descriptor.substr(1, descriptor.size() - 2));
+                std::ranges::replace(name, '/', '.');
+            }
+        }
+        std::ranges::sort(names);
+        const auto duplicates = std::ranges::unique(names);
+        names.erase(duplicates.begin(), duplicates.end());
+        const auto string_class = env->FindClass("java/lang/String");
+        if (!string_class) return nullptr;
+        auto array = env->NewObjectArray(names.size(), string_class, nullptr);
+        if (!array) return nullptr;
+        for (size_t i = 0; i < names.size(); ++i) {
+            auto name = env->NewStringUTF(names[i].c_str());
+            if (!name) return nullptr;
+            env->SetObjectArrayElement(array, i, name);
+            env->DeleteLocalRef(name);
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        return array;
+    });
+}
 
 thread_local std::unordered_map<JNIEnv*, State*> bindings;
 thread_local State* last_binding = nullptr;
@@ -738,6 +779,8 @@ void UiBridge::RegisterNatives(interp::Vm& vm) {
     detail::RegisterTextUtilities(vm);
     detail::RegisterHostAllocationRegistry(vm);
     detail::RegisterLauncherDragCollections(vm);
+    detail::RegisterIfDeclared(vm, "dalvik/system/DexFile", Method<detail::OpenEmbeddedDex>(vm,
+        "openEmbeddedDex", "(Ljava/lang/String;[B)[Ljava/lang/String;"));
     detail::bindings.emplace(env, state_.get());
     state_->env = env;
     state_->vm = &vm;

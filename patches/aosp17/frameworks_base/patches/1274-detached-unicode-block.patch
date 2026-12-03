@@ -1,0 +1,11 @@
+--- a/libcore/ojluni/src/main/java/java/lang/Character.java
++++ b/libcore/ojluni/src/main/java/java/lang/Character.java
+@@ -736 +736 @@
+-        private static Map<String, UnicodeBlock> map = HashMap.newHashMap(NUM_ENTITIES);
++        private static Map<String, UnicodeBlock> map = new HashMap<>(NUM_ENTITIES);
+@@ -1333 +1333 @@
+-        @Deprecated(since="1.5")
++        @Deprecated
+@@ -4539 +4539 @@
+-            if (!isValidCodePoint(codePoint)) {
++            if (codePoint < 0 || codePoint > 0x10ffff) {

@@ -1,0 +1,951 @@
+--- a/libcore/ojluni/src/main/java/java/util/jar/JarFile.java
++++ b/libcore/ojluni/src/main/java/java/util/jar/JarFile.java
+@@ -30 +29,0 @@
+-import java.lang.ref.SoftReference;
+@@ -33 +31,0 @@
+-import java.util.stream.StreamSupport;
+@@ -35,7 +32,0 @@
+-import java.security.CodeSigner;
+-import java.security.cert.Certificate;
+-import java.security.AccessController;
+-import sun.misc.IOUtils;
+-import sun.security.action.GetPropertyAction;
+-import sun.security.util.ManifestEntryVerifier;
+-import sun.security.util.SignatureFileVerifier;
+@@ -70,2 +60,0 @@
+-    // Android-changed: Hold the Manifest via a hard reference. http://b/28692091
+-    // private SoftReference<Manifest> manRef;
+@@ -73,17 +62,3 @@
+-    private JarEntry manEntry;
+-    private JarVerifier jv;
+-    private boolean jvInitialized;
+-    private boolean verify;
+-
+-    // indicates if Class-Path attribute present (only valid if hasCheckedSpecialAttributes true)
+-    private boolean hasClassPathAttribute;
+-    // true if manifest checked for special attributes
+-    private volatile boolean hasCheckedSpecialAttributes;
+-
+-    // Android-removed: SharedSecrets.setJavaUtilJarAccess
+-    /*
+-    // Set up JavaUtilJarAccess in SharedSecrets
+-    static {
+-        SharedSecrets.setJavaUtilJarAccess(new JavaUtilJarAccessImpl());
+-    }
+-    */
++    private boolean manifestRead;
++    private final boolean verify;
++    private boolean checkedSignatures;
+@@ -196,26 +171,10 @@
+-    public Manifest getManifest() throws IOException {
+-        return getManifestFromReference();
+-    }
+-
+-    // BEGIN Android-changed: Fix JarFile to be thread safe. http://b/27826114
+-    // A volatile field might also work instead of synchronized. http://b/81505612
+-    // private Manifest getManifestFromReference() throws IOException {
+-    private synchronized Manifest getManifestFromReference() throws IOException {
+-    // END Android-changed: Fix JarFile to be thread safe. http://b/27826114
+-        // Android-changed: Hold the Manifest via a hard reference. http://b/28692091
+-        // Manifest man = manRef != null ? manRef.get() : null;
+-        Manifest man = manifest;
+-        if (man == null) {
+-
+-            JarEntry manEntry = getManEntry();
+-
+-            // If found then load the manifest
+-            if (manEntry != null) {
+-                if (verify) {
+-                    byte[] b = getBytes(manEntry);
+-                    man = new Manifest(new ByteArrayInputStream(b));
+-                    if (!jvInitialized) {
+-                        jv = new JarVerifier(manEntry.getName(), b);
+-                    }
+-                } else {
+-                    man = new Manifest(super.getInputStream(manEntry));
++    public synchronized Manifest getManifest() throws IOException {
++        if (manifestRead) return manifest;
++        ZipEntry entry = super.getEntry(MANIFEST_NAME);
++        if (entry == null) {
++            Enumeration<? extends ZipEntry> entries = super.entries();
++            while (entries.hasMoreElements()) {
++                ZipEntry candidate = entries.nextElement();
++                if (MANIFEST_NAME.equalsIgnoreCase(candidate.getName())) {
++                    entry = candidate;
++                    break;
+@@ -223,23 +182,11 @@
+-                // Android-changed: Hold the Manifest via a hard reference. http://b/28692091
+-                // manRef = new SoftReference<>(man);
+-                manifest = man;
+-            }
+-        }
+-        return man;
+-    }
+-
+-    private native String[] getMetaInfEntryNames();
+-
+-    /**
+-     * Returns the <code>JarEntry</code> for the given entry name or
+-     * <code>null</code> if not found.
+-     *
+-     * @param name the jar file entry name
+-     * @return the <code>JarEntry</code> for the given entry name or
+-     *         <code>null</code> if not found.
+-     *
+-     * @throws IllegalStateException
+-     *         may be thrown if the jar file has been closed
+-     *
+-     * @see java.util.jar.JarEntry
+-     */
++            }
++        }
++        if (entry != null) {
++            try (InputStream in = super.getInputStream(entry)) {
++                manifest = new Manifest(in, getName());
++            }
++        }
++        manifestRead = true;
++        return manifest;
++    }
++
+@@ -247,50 +194,10 @@
+-        return (JarEntry)getEntry(name);
+-    }
+-
+-    /**
+-     * Returns the <code>ZipEntry</code> for the given entry name or
+-     * <code>null</code> if not found.
+-     *
+-     * @param name the jar file entry name
+-     * @return the <code>ZipEntry</code> for the given entry name or
+-     *         <code>null</code> if not found
+-     *
+-     * @throws IllegalStateException
+-     *         may be thrown if the jar file has been closed
+-     *
+-     * @see java.util.zip.ZipEntry
+-     */
+-    public ZipEntry getEntry(String name) {
+-        ZipEntry ze = super.getEntry(name);
+-        if (ze != null) {
+-            return new JarFileEntry(ze);
+-        }
+-        return null;
+-    }
+-
+-    private class JarEntryIterator implements Enumeration<JarEntry>,
+-            Iterator<JarEntry>
+-    {
+-        final Enumeration<? extends ZipEntry> e = JarFile.super.entries();
+-
+-        public boolean hasNext() {
+-            return e.hasMoreElements();
+-        }
+-
+-        public JarEntry next() {
+-            ZipEntry ze = e.nextElement();
+-            return new JarFileEntry(ze);
+-        }
+-
+-        public boolean hasMoreElements() {
+-            return hasNext();
+-        }
+-
+-        public JarEntry nextElement() {
+-            return next();
+-        }
+-    }
+-
+-    /**
+-     * Returns an enumeration of the zip file entries.
+-     */
++        return getEntry(name);
++    }
++
++    @Override
++    public JarEntry getEntry(String name) {
++        ZipEntry entry = super.getEntry(name);
++        return entry == null ? null : new JarFileEntry(entry);
++    }
++
++    @Override
+@@ -298 +205,10 @@
+-        return new JarEntryIterator();
++        Enumeration<? extends ZipEntry> entries = super.entries();
++        return new Enumeration<JarEntry>() {
++            public boolean hasMoreElements() {
++                return entries.hasMoreElements();
++            }
++
++            public JarEntry nextElement() {
++                return new JarFileEntry(entries.nextElement());
++            }
++        };
+@@ -303,14 +219 @@
+-        return StreamSupport.stream(Spliterators.spliterator(
+-                new JarEntryIterator(), size(),
+-                Spliterator.ORDERED | Spliterator.DISTINCT |
+-                        Spliterator.IMMUTABLE | Spliterator.NONNULL), false);
+-    }
+-
+-    // Android-added: this method is from OpenJDK 17. Made public hidden to access it
+-    // in ZipFile w/o SharedSecrets.
+-    /**
+-     * Creates a ZipEntry suitable for the given ZipFile.
+-     * @hide
+-     */
+-    public JarEntry entryFor(String name) {
+-        return new JarFileEntry(name);
++        return super.stream().map(JarFileEntry::new);
+@@ -320,9 +223,5 @@
+-        JarFileEntry(ZipEntry ze) {
+-            super(ze);
+-        }
+-
+-        // Android-added: imported from OpenJDK 17 for entryFor(String) support.
+-        JarFileEntry(String name) {
+-            super(name);
+-        }
+-
++        JarFileEntry(ZipEntry entry) {
++            super(entry);
++        }
++
++        @Override
+@@ -330,306 +229,27 @@
+-            Manifest man = JarFile.this.getManifest();
+-            if (man != null) {
+-                return man.getAttributes(getName());
+-            } else {
+-                return null;
+-            }
+-        }
+-        public Certificate[] getCertificates() {
+-            try {
+-                maybeInstantiateVerifier();
+-            } catch (IOException e) {
+-                throw new RuntimeException(e);
+-            }
+-            if (certs == null && jv != null) {
+-                certs = jv.getCerts(JarFile.this, this);
+-            }
+-            return certs == null ? null : certs.clone();
+-        }
+-        public CodeSigner[] getCodeSigners() {
+-            try {
+-                maybeInstantiateVerifier();
+-            } catch (IOException e) {
+-                throw new RuntimeException(e);
+-            }
+-            if (signers == null && jv != null) {
+-                signers = jv.getCodeSigners(JarFile.this, this);
+-            }
+-            return signers == null ? null : signers.clone();
+-        }
+-    }
+-
+-    /*
+-     * Ensures that the JarVerifier has been created if one is
+-     * necessary (i.e., the jar appears to be signed.) This is done as
+-     * a quick check to avoid processing of the manifest for unsigned
+-     * jars.
+-     */
+-    private void maybeInstantiateVerifier() throws IOException {
+-        if (jv != null) {
+-            return;
+-        }
+-
+-        if (verify) {
+-            // BEGIN Android-changed: use OpenJDK 17 implementation.
+-            /*
+-            String[] names = getMetaInfEntryNames();
+-            if (names != null) {
+-                for (int i = 0; i < names.length; i++) {
+-                    String name = names[i].toUpperCase(Locale.ENGLISH);
+-                    if (name.endsWith(".DSA") ||
+-                        name.endsWith(".RSA") ||
+-                        name.endsWith(".EC") ||
+-                        name.endsWith(".SF")) {
+-                        // Assume since we found a signature-related file
+-                        // that the jar is signed and that we therefore
+-                        // need a JarVerifier and Manifest
+-                        getManifest();
+-                        return;
+-                    }
+-                }
+-            }
+-            // No signature-related files; don't instantiate a
+-            // verifier
+-            verify = false;
+-            */
+-            // Gets the manifest name, but only if there are
+-            // signature-related files. If so we can assume
+-            // that the jar is signed and that we therefore
+-            // need a JarVerifier and Manifest
+-            // String name = JUZFA.getManifestName(this, true);
+-            String name = getManifestName(true);
+-            if (name != null) {
+-                getManifest();
+-                return;
+-            }
+-            // No signature-related files; don't instantiate a
+-            // verifier
+-            verify = false;
+-            // END Android-changed: use OpenJDK 17 implementation.
+-        }
+-    }
+-
+-
+-    /*
+-     * Initializes the verifier object by reading all the manifest
+-     * entries and passing them to the verifier.
+-     */
+-    private void initializeVerifier() {
+-        ManifestEntryVerifier mev = null;
+-
+-        // Verify "META-INF/" entries...
+-        // BEGIN Android-changed: use OpenJDK17 implementation.
+-        /*
+-        try {
+-            String[] names = getMetaInfEntryNames();
+-            if (names != null) {
+-                for (int i = 0; i < names.length; i++) {
+-                    String uname = names[i].toUpperCase(Locale.ENGLISH);
+-                    if (MANIFEST_NAME.equals(uname)
+-                            || SignatureFileVerifier.isBlockOrSF(uname)) {
+-                        JarEntry e = getJarEntry(names[i]);
+-                        if (e == null) {
+-                            throw new JarException("corrupted jar file");
+-                        }
+-                        if (mev == null) {
+-                            mev = new ManifestEntryVerifier
+-                                (getManifestFromReference());
+-                        }
+-                        byte[] b = getBytes(e);
+-                        if (b != null && b.length > 0) {
+-                            jv.beginEntry(e, mev);
+-                            jv.update(b.length, b, 0, b.length, mev);
+-                            jv.update(-1, null, 0, 0, mev);
+-                        }
+-                    }
+-                }
+-            }
+-        } catch (IOException ex) {
+-            // if we had an error parsing any blocks, just
+-            // treat the jar file as being unsigned
+-            jv = null;
+-            verify = false;
+-            if (JarVerifier.debug != null) {
+-                JarVerifier.debug.println("jarfile parsing error!");
+-                ex.printStackTrace();
+-            }
+-        }
+-        */
+-        try {
+-            List<String> names = getManifestAndSignatureRelatedFiles();
+-            for (String name : names) {
+-                JarEntry e = getJarEntry(name);
+-                byte[] b;
+-                if (e == null) {
+-                    throw new JarException("corrupted jar file");
+-                }
+-                if (mev == null) {
+-                    // BEGIN Android-changed: ManifestEntryVerifier(Manifest, String) is not imported yet.
+-                    /*
+-                    mev = new ManifestEntryVerifier
+-                            (getManifestFromReference()), jv.manifestName);
+-                    */
+-                    mev = new ManifestEntryVerifier(getManifestFromReference());
+-                    // END Android-changed: ManifestEntryVerifier(Manifest, String) is not imported yet.
+-                }
+-                if (name.equalsIgnoreCase(MANIFEST_NAME)) {
+-                    b = jv.manifestRawBytes;
+-                } else {
+-                    b = getBytes(e);
+-                }
+-                if (b != null && b.length > 0) {
+-                    jv.beginEntry(e, mev);
+-                    jv.update(b.length, b, 0, b.length, mev);
+-                    jv.update(-1, null, 0, 0, mev);
+-                }
+-            }
+-        } catch (IOException | IllegalArgumentException ex) {
+-            // if we had an error parsing any blocks, just
+-            // treat the jar file as being unsigned
+-            jv = null;
+-            verify = false;
+-            if (JarVerifier.debug != null) {
+-                JarVerifier.debug.println("jarfile parsing error!");
+-                ex.printStackTrace();
+-            }
+-        }
+-        // END Android-changed: use OpenJDK17 implementation.
+-
+-        // if after initializing the verifier we have nothing
+-        // signed, we null it out.
+-
+-        if (jv != null) {
+-
+-            jv.doneWithMeta();
+-            if (JarVerifier.debug != null) {
+-                JarVerifier.debug.println("done with meta!");
+-            }
+-
+-            if (jv.nothingToVerify()) {
+-                if (JarVerifier.debug != null) {
+-                    JarVerifier.debug.println("nothing to verify!");
+-                }
+-                jv = null;
+-                verify = false;
+-            }
+-        }
+-    }
+-
+-    /*
+-     * Reads all the bytes for a given entry. Used to process the
+-     * META-INF files.
+-     */
+-    private byte[] getBytes(ZipEntry ze) throws IOException {
+-        try (InputStream is = super.getInputStream(ze)) {
+-            return IOUtils.readFully(is, (int)ze.getSize(), true);
+-        }
+-    }
+-
+-    /**
+-     * Returns an input stream for reading the contents of the specified
+-     * zip file entry.
+-     * @param ze the zip file entry
+-     * @return an input stream for reading the contents of the specified
+-     *         zip file entry
+-     * @throws ZipException if a zip file format error has occurred
+-     * @throws IOException if an I/O error has occurred
+-     * @throws SecurityException if any of the jar file entries
+-     *         are incorrectly signed.
+-     * @throws IllegalStateException
+-     *         may be thrown if the jar file has been closed
+-     */
+-    public synchronized InputStream getInputStream(ZipEntry ze)
+-        throws IOException
+-    {
+-        maybeInstantiateVerifier();
+-        if (jv == null) {
+-            return super.getInputStream(ze);
+-        }
+-        if (!jvInitialized) {
+-            initializeVerifier();
+-            jvInitialized = true;
+-            // could be set to null after a call to
+-            // initializeVerifier if we have nothing to
+-            // verify
+-            if (jv == null)
+-                return super.getInputStream(ze);
+-        }
+-
+-        // wrap a verifier stream around the real stream
+-        return new JarVerifier.VerifierStream(
+-            getManifestFromReference(),
+-            ze instanceof JarFileEntry ?
+-                    (JarEntry) ze : getJarEntry(ze.getName()),
+-            super.getInputStream(ze),
+-            jv);
+-    }
+-
+-    // Statics for hand-coded Boyer-Moore search
+-    private static final char[] CLASSPATH_CHARS = {'c','l','a','s','s','-','p','a','t','h'};
+-    // The bad character shift for "class-path"
+-    private static final int[] CLASSPATH_LASTOCC;
+-    // The good suffix shift for "class-path"
+-    private static final int[] CLASSPATH_OPTOSFT;
+-
+-    static {
+-        CLASSPATH_LASTOCC = new int[128];
+-        CLASSPATH_OPTOSFT = new int[10];
+-        CLASSPATH_LASTOCC[(int)'c'] = 1;
+-        CLASSPATH_LASTOCC[(int)'l'] = 2;
+-        CLASSPATH_LASTOCC[(int)'s'] = 5;
+-        CLASSPATH_LASTOCC[(int)'-'] = 6;
+-        CLASSPATH_LASTOCC[(int)'p'] = 7;
+-        CLASSPATH_LASTOCC[(int)'a'] = 8;
+-        CLASSPATH_LASTOCC[(int)'t'] = 9;
+-        CLASSPATH_LASTOCC[(int)'h'] = 10;
+-        for (int i=0; i<9; i++)
+-            CLASSPATH_OPTOSFT[i] = 10;
+-        CLASSPATH_OPTOSFT[9]=1;
+-    }
+-
+-    // BEGIN Android-changed: Fix JarFile to be thread safe. http://b/27826114
+-    // A volatile field might also work instead of synchronized. http://b/81505612
+-    // private JarEntry getManEntry() {
+-    private synchronized JarEntry getManEntry() {
+-    // END Android-changed: Fix JarFile to be thread safe. http://b/27826114
+-        // BEGIN Android-changed: use OpenJDK 17 implementation.
+-        /*
+-        if (manEntry == null) {
+-            // First look up manifest entry using standard name
+-            manEntry = getJarEntry(MANIFEST_NAME);
+-            if (manEntry == null) {
+-                // If not found, then iterate through all the "META-INF/"
+-                // entries to find a match.
+-                String[] names = getMetaInfEntryNames();
+-                if (names != null) {
+-                    for (int i = 0; i < names.length; i++) {
+-                        if (MANIFEST_NAME.equals(
+-                                                 names[i].toUpperCase(Locale.ENGLISH))) {
+-                            manEntry = getJarEntry(names[i]);
+-                            break;
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-        */
+-        if (manEntry == null) {
+-            // The manifest entry position is resolved during
+-            // initialization
+-            String name = getManifestName(false);
+-            if (name != null) {
+-                this.manEntry = (JarEntry)super.getEntry(name);
+-            }
+-        }
+-        // END Android-changed: use OpenJDK 17 implementation.
+-        return manEntry;
+-    }
+-
+-    /**
+-     * Returns {@code true} iff this JAR file has a manifest with the
+-     * Class-Path attribute
+-     * @hide
+-     */
+-    // Android-changed: Make hasClassPathAttribute() @hide public, for internal use.
+-    // Used by URLClassPath.JarLoader.
+-    // boolean hasClassPathAttribute() throws IOException {
++            Manifest man = getManifest();
++            return man == null ? null : man.getAttributes(getName());
++        }
++    }
++
++    static void checkSignatureEntry(String name) {
++        String upper = name.toUpperCase(Locale.ROOT);
++        if (!upper.startsWith("META-INF/")) return;
++        String file = upper.substring("META-INF/".length());
++        if (file.indexOf('/') < 0 && (file.endsWith(".SF") || file.endsWith(".RSA")
++                || file.endsWith(".DSA") || file.endsWith(".EC") || file.startsWith("SIG-"))) {
++            throw new SecurityException("Signed JAR verification is unavailable: " + name);
++        }
++    }
++
++    @Override
++    public synchronized InputStream getInputStream(ZipEntry entry) throws IOException {
++        Objects.requireNonNull(entry);
++        if (verify && !checkedSignatures) {
++            Enumeration<? extends ZipEntry> entries = super.entries();
++            while (entries.hasMoreElements()) checkSignatureEntry(entries.nextElement().getName());
++            checkedSignatures = true;
++        }
++        return super.getInputStream(entry);
++    }
++
++    /** @hide */
+@@ -637,285 +257,3 @@
+-        checkForSpecialAttributes();
+-        return hasClassPathAttribute;
+-    }
+-
+-    /**
+-     * Returns true if the pattern {@code src} is found in {@code b}.
+-     * The {@code lastOcc} and {@code optoSft} arrays are the precomputed
+-     * bad character and good suffix shifts.
+-     */
+-    private boolean match(char[] src, byte[] b, int[] lastOcc, int[] optoSft) {
+-        int len = src.length;
+-        int last = b.length - len;
+-        int i = 0;
+-        next:
+-        while (i<=last) {
+-            for (int j=(len-1); j>=0; j--) {
+-                char c = (char) b[i+j];
+-                c = (((c-'A')|('Z'-c)) >= 0) ? (char)(c + 32) : c;
+-                if (c != src[j]) {
+-                    i += Math.max(j + 1 - lastOcc[c&0x7F], optoSft[j]);
+-                    continue next;
+-                }
+-            }
+-            return true;
+-        }
+-        return false;
+-    }
+-
+-    /**
+-     * On first invocation, check if the JAR file has the Class-Path
+-     * attribute. A no-op on subsequent calls.
+-     */
+-    private void checkForSpecialAttributes() throws IOException {
+-        if (hasCheckedSpecialAttributes) return;
+-        // Android-changed: Special handling of well-known .jar files specific to OpenJDK.
+-        // if (!isKnownNotToHaveSpecialAttributes()) {
+-        {
+-            JarEntry manEntry = getManEntry();
+-            if (manEntry != null) {
+-                byte[] b = getBytes(manEntry);
+-                if (match(CLASSPATH_CHARS, b, CLASSPATH_LASTOCC, CLASSPATH_OPTOSFT))
+-                    hasClassPathAttribute = true;
+-            }
+-        }
+-        hasCheckedSpecialAttributes = true;
+-    }
+-
+-
+-    // Android-removed: Special handling of well-known .jar files specific to OpenJDK.
+-    /*
+-    private static String javaHome;
+-    private static volatile String[] jarNames;
+-    private boolean isKnownNotToHaveSpecialAttributes() {
+-        // Optimize away even scanning of manifest for jar files we
+-        // deliver which don't have a class-path attribute. If one of
+-        // these jars is changed to include such an attribute this code
+-        // must be changed.
+-        if (javaHome == null) {
+-            javaHome = AccessController.doPrivileged(
+-                new GetPropertyAction("java.home"));
+-        }
+-        if (jarNames == null) {
+-            String[] names = new String[11];
+-            String fileSep = File.separator;
+-            int i = 0;
+-            names[i++] = fileSep + "rt.jar";
+-            names[i++] = fileSep + "jsse.jar";
+-            names[i++] = fileSep + "jce.jar";
+-            names[i++] = fileSep + "charsets.jar";
+-            names[i++] = fileSep + "dnsns.jar";
+-            names[i++] = fileSep + "zipfs.jar";
+-            names[i++] = fileSep + "localedata.jar";
+-            names[i++] = fileSep = "cldrdata.jar";
+-            names[i++] = fileSep + "sunjce_provider.jar";
+-            names[i++] = fileSep + "sunpkcs11.jar";
+-            names[i++] = fileSep + "sunec.jar";
+-            jarNames = names;
+-        }
+-
+-        String name = getName();
+-        String localJavaHome = javaHome;
+-        if (name.startsWith(localJavaHome)) {
+-            String[] names = jarNames;
+-            for (int i = 0; i < names.length; i++) {
+-                if (name.endsWith(names[i])) {
+-                    return true;
+-                }
+-            }
+-        }
+-        return false;
+-    }
+-    */
+-
+-    // Android-removed: Unused method ensureInitialization().
+-    /*
+-    private synchronized void ensureInitialization() {
+-        try {
+-            maybeInstantiateVerifier();
+-        } catch (IOException e) {
+-            throw new RuntimeException(e);
+-        }
+-        if (jv != null && !jvInitialized) {
+-            initializeVerifier();
+-            jvInitialized = true;
+-        }
+-    }
+-    */
+-
+-    JarEntry newEntry(ZipEntry ze) {
+-        return new JarFileEntry(ze);
+-    }
+-
+-    // Android-removed: Unused methods entryNames(), entries2().
+-    /*
+-    Enumeration<String> entryNames(CodeSource[] cs) {
+-        ensureInitialization();
+-        if (jv != null) {
+-            return jv.entryNames(this, cs);
+-        }
+-
+-        /*
+-         * JAR file has no signed content. Is there a non-signing
+-         * code source?
+-         *
+-        boolean includeUnsigned = false;
+-        for (int i = 0; i < cs.length; i++) {
+-            if (cs[i].getCodeSigners() == null) {
+-                includeUnsigned = true;
+-                break;
+-            }
+-        }
+-        if (includeUnsigned) {
+-            return unsignedEntryNames();
+-        } else {
+-            return new Enumeration<String>() {
+-
+-                public boolean hasMoreElements() {
+-                    return false;
+-                }
+-
+-                public String nextElement() {
+-                    throw new NoSuchElementException();
+-                }
+-            };
+-        }
+-    }
+-
+-    /**
+-     * Returns an enumeration of the zip file entries
+-     * excluding internal JAR mechanism entries and including
+-     * signed entries missing from the ZIP directory.
+-     *
+-    Enumeration<JarEntry> entries2() {
+-        ensureInitialization();
+-        if (jv != null) {
+-            return jv.entries2(this, super.entries());
+-        }
+-
+-        // screen out entries which are never signed
+-        final Enumeration<? extends ZipEntry> enum_ = super.entries();
+-        return new Enumeration<JarEntry>() {
+-
+-            ZipEntry entry;
+-
+-            public boolean hasMoreElements() {
+-                if (entry != null) {
+-                    return true;
+-                }
+-                while (enum_.hasMoreElements()) {
+-                    ZipEntry ze = enum_.nextElement();
+-                    if (JarVerifier.isSigningRelated(ze.getName())) {
+-                        continue;
+-                    }
+-                    entry = ze;
+-                    return true;
+-                }
+-                return false;
+-            }
+-
+-            public JarFileEntry nextElement() {
+-                if (hasMoreElements()) {
+-                    ZipEntry ze = entry;
+-                    entry = null;
+-                    return new JarFileEntry(ze);
+-                }
+-                throw new NoSuchElementException();
+-            }
+-        };
+-    }
+-
+-    CodeSource[] getCodeSources(URL url) {
+-        ensureInitialization();
+-        if (jv != null) {
+-            return jv.getCodeSources(this, url);
+-        }
+-
+-        /*
+-         * JAR file has no signed content. Is there a non-signing
+-         * code source?
+-         *
+-        Enumeration<String> unsigned = unsignedEntryNames();
+-        if (unsigned.hasMoreElements()) {
+-            return new CodeSource[]{JarVerifier.getUnsignedCS(url)};
+-        } else {
+-            return null;
+-        }
+-    }
+-
+-    private Enumeration<String> unsignedEntryNames() {
+-        final Enumeration<JarEntry> entries = entries();
+-        return new Enumeration<String>() {
+-
+-            String name;
+-
+-            /*
+-             * Grab entries from ZIP directory but screen out
+-             * metadata.
+-             *
+-            public boolean hasMoreElements() {
+-                if (name != null) {
+-                    return true;
+-                }
+-                while (entries.hasMoreElements()) {
+-                    String value;
+-                    ZipEntry e = entries.nextElement();
+-                    value = e.getName();
+-                    if (e.isDirectory() || JarVerifier.isSigningRelated(value)) {
+-                        continue;
+-                    }
+-                    name = value;
+-                    return true;
+-                }
+-                return false;
+-            }
+-
+-            public String nextElement() {
+-                if (hasMoreElements()) {
+-                    String value = name;
+-                    name = null;
+-                    return value;
+-                }
+-                throw new NoSuchElementException();
+-            }
+-        };
+-    }
+-
+-    CodeSource getCodeSource(URL url, String name) {
+-        ensureInitialization();
+-        if (jv != null) {
+-            if (jv.eagerValidation) {
+-                CodeSource cs = null;
+-                JarEntry je = getJarEntry(name);
+-                if (je != null) {
+-                    cs = jv.getCodeSource(url, this, je);
+-                } else {
+-                    cs = jv.getCodeSource(url, name);
+-                }
+-                return cs;
+-            } else {
+-                return jv.getCodeSource(url, name);
+-            }
+-        }
+-
+-        return JarVerifier.getUnsignedCS(url);
+-    }
+-
+-    void setEagerValidation(boolean eager) {
+-        try {
+-            maybeInstantiateVerifier();
+-        } catch (IOException e) {
+-            throw new RuntimeException(e);
+-        }
+-        if (jv != null) {
+-            jv.setEagerValidation(eager);
+-        }
+-    }
+-
+-    List<Object> getManifestDigests() {
+-        ensureInitialization();
+-        if (jv != null) {
+-            return jv.getManifestDigests();
+-        }
+-        return new ArrayList<Object>();
+-    }
+-    */
++        Manifest man = getManifest();
++        return man != null && man.getMainAttributes().getValue(Attributes.Name.CLASS_PATH) != null;
++    }
+--- a/libcore/ojluni/src/main/java/java/util/jar/JarInputStream.java
++++ b/libcore/ojluni/src/main/java/java/util/jar/JarInputStream.java
+@@ -30,2 +29,0 @@
+-import sun.security.util.ManifestEntryVerifier;
+-import jdk.internal.util.jar.JarIndex;
+@@ -49,2 +46,0 @@
+-    private JarVerifier jv;
+-    private ManifestEntryVerifier mev;
+@@ -97,4 +92,0 @@
+-            if (doVerify) {
+-                jv = new JarVerifier(e.getName(), bytes);
+-                mev = new ManifestEntryVerifier(man);
+-            }
+@@ -140 +132 @@
+-        JarEntry e;
++        JarEntry entry;
+@@ -142 +134 @@
+-            e = (JarEntry)super.getNextEntry();
++            entry = (JarEntry) super.getNextEntry();
+@@ -144 +136 @@
+-                e = checkManifest(e);
++                entry = checkManifest(entry);
+@@ -148,3 +140,2 @@
+-            e = first;
+-            if (first.getName().equalsIgnoreCase(JarIndex.INDEX_NAME))
+-                tryManifest = true;
++            entry = first;
++            tryManifest = "META-INF/INDEX.LIST".equalsIgnoreCase(entry.getName());
+@@ -153,12 +144,2 @@
+-        if (jv != null && e != null) {
+-            // At this point, we might have parsed all the meta-inf
+-            // entries and have nothing to verify. If we have
+-            // nothing to verify, get rid of the JarVerifier object.
+-            if (jv.nothingToVerify() == true) {
+-                jv = null;
+-                mev = null;
+-            } else {
+-                jv.beginEntry(e, mev);
+-            }
+-        }
+-        return e;
++        if (doVerify && entry != null) JarFile.checkSignatureEntry(entry.getName());
++        return entry;
+@@ -205,10 +186 @@
+-        int n;
+-        if (first == null) {
+-            n = super.read(b, off, len);
+-        } else {
+-            n = -1;
+-        }
+-        if (jv != null) {
+-            jv.update(n, b, off, len, mev);
+-        }
+-        return n;
++        return first == null ? super.read(b, off, len) : -1;
+--- a/libcore/ojluni/src/main/java/java/util/jar/Manifest.java
++++ b/libcore/ojluni/src/main/java/java/util/jar/Manifest.java
+@@ -38 +37,0 @@
+-import sun.security.util.SecurityProperties;
+@@ -60,3 +58,0 @@
+-    // associated JarVerifier, not null when called by JarFile::getManifest.
+-    private final JarVerifier jv;
+-
+@@ -67 +62,0 @@
+-        jv = null;
+@@ -77 +72 @@
+-        this(null, is, null);
++        read(is);
+@@ -88,13 +82,0 @@
+-        this(null, is, jarFilename);
+-    }
+-
+-    /**
+-     * Constructs a new Manifest from the specified input stream
+-     * and associates it with a JarVerifier.
+-     *
+-     * @param jv the JarVerifier to use
+-     * @param is the input stream containing manifest data
+-     * @param jarFilename the name of the corresponding jar archive if available
+-     * @throws IOException if an I/O error has occurred
+-     */
+-    Manifest(JarVerifier jv, InputStream is, String jarFilename) throws IOException {
+@@ -102 +83,0 @@
+-        this.jv = jv;
+@@ -113 +93,0 @@
+-        jv = man.jv;
+@@ -173,9 +153 @@
+-        // Note: Before the verification of MANIFEST.MF/.SF/.RSA files is done,
+-        // jv.isTrustedManifestEntry() isn't able to detect MANIFEST.MF change.
+-        // Users of this method should call SharedSecrets.javaUtilJarAccess()
+-        // .ensureInitialization() first.
+-        Attributes result = getAttributes(name);
+-        if (result != null && jv != null && ! jv.isTrustedManifestEntry(name)) {
+-            throw new SecurityException("Untrusted manifest entry: " + name);
+-        }
+-        return result;
++        return getAttributes(name);
+@@ -266,2 +238 @@
+-        if (filename == null ||
+-                !SecurityProperties.INCLUDE_JAR_NAME_IN_EXCEPTIONS) {
++        if (filename == null) {
+--- a/libcore/ojluni/src/main/java/java/util/jar/Attributes.java
++++ b/libcore/ojluni/src/main/java/java/util/jar/Attributes.java
+@@ -40,3 +40 @@
+-import jdk.internal.vm.annotation.Stable;
+-
+-import sun.util.logging.PlatformLogger;
++
+@@ -423 +421 @@
+-                    PlatformLogger.getLogger("java.util.jar").warning(
++                    System.err.println(
+@@ -457 +455 @@
+-        private static @Stable Map<String, Name> KNOWN_NAMES;
++        private static Map<String, Name> KNOWN_NAMES;

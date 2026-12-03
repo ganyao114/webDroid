@@ -1,3 +1,62 @@
+PathGeometry DashedPath(const PathGeometry& path, const DashPathData& effect) {
+    PathGeometry result;
+    result.clip = path.clip;
+    const auto contours = interp::software_raster::Flatten(RasterPathValues(path), path.verbs.size());
+    for (const auto& contour : contours) {
+        if (contour.points.size() < 2) continue;
+        size_t index = 0;
+        double remaining = effect.intervals[0] - effect.phase;
+        bool started = false;
+        const auto next_interval = [&] {
+            while (remaining <= 0) {
+                index = (index + 1) % effect.intervals.size();
+                remaining += effect.intervals[index];
+            }
+        };
+        const auto edges = contour.points.size() - 1 + contour.closed;
+        for (size_t edge = 0; edge < edges; ++edge) {
+            const auto a = contour.points[edge], b = contour.points[(edge + 1) % contour.points.size()];
+            const double length = std::hypot(b.x - a.x, b.y - a.y);
+            if (!std::isfinite(length)) continue;
+            for (double position = 0; position < length;) {
+                next_interval();
+                const auto step = std::min(remaining, length - position);
+                const auto next = position + step;
+                if (next <= position || result.verbs.size() >= 32768) return result;
+                if (!(index & 1)) {
+                    if (!started) result.Move(std::lerp(a.x, b.x, position / length),
+                                              std::lerp(a.y, b.y, position / length));
+                    result.Line(std::lerp(a.x, b.x, next / length), std::lerp(a.y, b.y, next / length));
+                    started = true;
+                } else {
+                    started = false;
+                }
+                remaining -= step;
+                position = next;
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<PathGeometry> ApplyPathEffect(const PathEffectData& effect, const PathGeometry& path, bool stroke) {
+    if (const auto* corner = std::get_if<CornerPathData>(&effect.data)) return RoundedPath(path, corner->radius);
+    if (const auto* dash = std::get_if<DashPathData>(&effect.data)) {
+        if (stroke) return DashedPath(path, *dash);
+        return std::nullopt;
+    }
+    const auto& combined = std::get<CombinedPathData>(effect.data);
+    auto second = ApplyPathEffect(*combined.second, path, stroke);
+    auto first = ApplyPathEffect(*combined.first, combined.compose && second ? *second : path, stroke);
+    if (!first) return second;
+    if (!combined.compose && second) {
+        if (first->verbs.size() + second->verbs.size() > WA_SF_LAYER_LIST_CAPACITY / sizeof(uint32_t))
+            throw std::length_error("Path effect exceeds the display list capacity");
+        first->verbs.insert(first->verbs.end(), second->verbs.begin(), second->verbs.end());
+    }
+    return first;
+}
+
 void DrawDoubleRoundRects(JNIEnv* env, jlong id, wa_rect_t outer, const std::array<float, 8>& outer_radii,
                           wa_rect_t inner, const std::array<float, 8>& inner_radii, jlong paint) {
     const auto canvas = Canvas(env, id);

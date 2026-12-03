@@ -56,10 +56,13 @@ frameworks/base/core/java/com/android/internal/widget/ViewPager.java
 
 # App-facing media and framework APIs from adjacent packages.
 frameworks/base/core/java/android/app/ActivityOptions.java
+frameworks/base/core/java/android/app/Instrumentation.java
+frameworks/base/core/java/android/app/SharedElementCallback.java
 frameworks/base/core/java/android/app/ApplicationExitInfo.java
 frameworks/base/core/java/android/app/ComponentOptions.java
 frameworks/base/core/java/android/app/PictureInPictureParams.java
 frameworks/base/core/java/android/net/http/SslError.java
+frameworks/base/core/java/android/net/http/SslCertificate.java
 frameworks/base/core/java/android/os/VibrationEffect.java
 frameworks/base/core/java/android/os/VibratorInfo.java
 frameworks/base/core/java/android/os/vibrator/BasicPwleSegment.java
@@ -72,6 +75,10 @@ frameworks/base/core/java/android/os/vibrator/VibratorEnvelopeEffectInfo.java
 frameworks/base/core/java/android/os/vibrator/VibratorFrequencyProfile.java
 frameworks/base/core/java/android/os/vibrator/VibratorFrequencyProfileLegacy.java
 frameworks/base/core/java/android/view/OrientationEventListener.java
+frameworks/base/core/java/android/view/InputDevice.java
+frameworks/base/core/java/android/hardware/input/InputDeviceIdentifier.java
+frameworks/base/core/java/android/hardware/input/HostUsiVersion.java
+frameworks/base/core/java/android/view/ViewStructure.java
 frameworks/base/core/java/android/webkit/MimeTypeMap.java
 frameworks/base/graphics/java/android/view/PixelCopy.java
 
@@ -81,6 +88,7 @@ libcore/luni/src/main/java/libcore/internal/StringPool.java
 libcore/xml/src/main/java/com/android/org/kxml2/io/KXmlParser.java
 libcore/xml/src/main/java/com/android/org/kxml2/io/KXmlSerializer.java
 frameworks/base/core/java/android/content/ContentUris.java
+frameworks/base/core/java/android/content/pm/ConfigurationInfo.java
 frameworks/base/core/java/android/content/UriMatcher.java
 frameworks/base/core/java/android/content/MutableContextWrapper.java
 frameworks/base/core/java/android/app/admin/ManagedSubscriptionsPolicy.java
@@ -99,6 +107,11 @@ frameworks/base/core/java/android/database/CursorWindow.java
 frameworks/base/core/java/android/view/GestureDetector.java
 frameworks/base/core/java/android/view/ScaleGestureDetector.java
 frameworks/base/core/java/android/util/JsonWriter.java
+frameworks/base/core/java/android/util/JsonReader.java
+frameworks/base/core/java/android/util/JsonToken.java
+frameworks/base/core/java/android/util/MalformedJsonException.java
+frameworks/base/core/java/android/util/StringBuilderPrinter.java
+frameworks/base/core/java/com/android/internal/util/StringPool.java
 frameworks/base/core/java/android/util/JsonScope.java
 frameworks/base/core/java/android/os/Debug.java
 frameworks/base/core/java/android/os/Environment.java
@@ -113,6 +126,8 @@ libcore/luni/src/main/java/libcore/util/Objects.java
 frameworks/base/core/java/android/os/StatFs.java
 frameworks/base/core/java/android/webkit/URLUtil.java
 frameworks/base/core/java/android/webkit/CookieManager.java
+frameworks/base/core/java/android/webkit/CookieSyncManager.java
+frameworks/base/core/java/android/webkit/WebSyncManager.java
 frameworks/base/core/java/android/database/sqlite/SQLiteDoneException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteAccessPermException.java
 frameworks/base/core/java/android/database/sqlite/SQLiteFullException.java
@@ -328,6 +343,8 @@ frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java
 frameworks/base/core/java/android/os/AsyncTask.java
 libcore/dalvik/src/main/java/dalvik/system/ZipPathValidator.java
 libcore/dalvik/src/main/java/dalvik/system/BaseDexClassLoader.java
+libcore/dalvik/src/main/java/dalvik/system/DexClassLoader.java
+libcore/dalvik/src/main/java/dalvik/system/DexFile.java
 libcore/dalvik/src/main/java/dalvik/system/DexPathList.java
 libcore/dalvik/src/main/java/dalvik/system/PathClassLoader.java
 frameworks/base/core/java/android/os/LocaleList.java
@@ -733,6 +750,10 @@ frameworks/base/media/java/android/media/ExifInterfaceUtils.java
 frameworks/base/media/java/android/media/MediaDataSource.java
 frameworks/base/media/java/android/media/MediaDrmException.java
 frameworks/base/media/java/android/media/MediaExtractor.java
+frameworks/base/media/java/android/media/MediaScannerConnection.java
+frameworks/base/media/java/android/media/MediaMuxer.java
+frameworks/base/media/java/android/media/RingtoneManager.java
+frameworks/base/media/java/android/media/Ringtone.java
 frameworks/base/media/java/android/media/MediaMetadataRetriever.java
 frameworks/base/media/java/android/media/MediaPlayer.java
 frameworks/base/media/java/android/media/MediaSyncEvent.java
@@ -834,6 +855,12 @@ org/ccil/cowan/tagsoup/Schema.java
 # and IDN, and leave out networking and security classes that require platform
 # descriptor, name-service, or class-loading implementations.
 @package libcore/ojluni/src/main/java/java/util/zip
+libcore/ojluni/src/main/java/java/util/jar/Attributes.java
+libcore/ojluni/src/main/java/java/util/jar/JarEntry.java
+libcore/ojluni/src/main/java/java/util/jar/JarFile.java
+libcore/ojluni/src/main/java/java/util/jar/JarInputStream.java
+libcore/ojluni/src/main/java/java/util/jar/JarOutputStream.java
+libcore/ojluni/src/main/java/java/util/jar/Manifest.java
 @package libcore/ojluni/src/main/java/java/security
 @exclude libcore/ojluni/src/main/java/java/security/AccessControlContext.java
 @exclude libcore/ojluni/src/main/java/java/security/CodeSource.java
@@ -918,17 +945,19 @@ libcore/luni/src/main/java/libcore/net/http/HttpDate.java
 
 # The embedded Unicode and Formatter implementations remain on the fallback classpath.
 @exclude libcore/ojluni/src/main/java/java/util/Formatter.java
-# These ICU-backed implementations require the platform ICU runtime and locale data.
-@exclude libcore/ojluni/src/main/java/java/text/Bidi.java
+# These collation implementations require ICU locale data.
 @exclude libcore/ojluni/src/main/java/java/text/CollationElementIterator.java
-@exclude libcore/ojluni/src/main/java/java/text/DateFormatSymbols.java
 @exclude libcore/ojluni/src/main/java/java/text/IcuIteratorWrapper.java
 @exclude libcore/ojluni/src/main/java/java/text/RuleBasedCollator.java
 @exclude libcore/ojluni/src/main/java/java/text/Collator.java
 @exclude libcore/ojluni/src/main/java/java/text/Normalizer.java
 libcore/ojluni/src/main/java/java/lang/Deprecated.java
+libcore/ojluni/src/main/java/java/lang/SafeVarargs.java
+libcore/ojluni/src/main/java/java/lang/SecurityManager.java
+libcore/ojluni/src/main/java/java/lang/reflect/UndeclaredThrowableException.java
 # Compile only the nested State enum. Thread itself is a boot class.
 libcore/ojluni/src/main/java/java/lang/Thread.java
+libcore/ojluni/src/main/java/java/lang/Character.java
 
 libcore/ojluni/src/main/java/sun/util/calendar/AbstractCalendar.java
 libcore/ojluni/src/main/java/sun/util/calendar/BaseCalendar.java
@@ -1132,6 +1161,32 @@ libcore/ojluni/src/main/java/java/nio/channels/GatheringByteChannel.java
 libcore/ojluni/src/main/java/java/nio/channels/ScatteringByteChannel.java
 libcore/ojluni/src/main/java/java/nio/channels/FileChannel.java
 libcore/ojluni/src/main/java/java/nio/channels/FileLock.java
+libcore/ojluni/src/main/java/java/nio/channels/FileLockInterruptionException.java
+libcore/ojluni/src/main/java/java/nio/channels/OverlappingFileLockException.java
+libcore/ojluni/src/main/java/java/nio/channels/SocketChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/AlreadyBoundException.java
+libcore/ojluni/src/main/java/java/nio/channels/AlreadyConnectedException.java
+libcore/ojluni/src/main/java/java/nio/channels/CancelledKeyException.java
+libcore/ojluni/src/main/java/java/nio/channels/ClosedSelectorException.java
+libcore/ojluni/src/main/java/java/nio/channels/DatagramChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/IllegalBlockingModeException.java
+libcore/ojluni/src/main/java/java/nio/channels/IllegalSelectorException.java
+libcore/ojluni/src/main/java/java/nio/channels/MembershipKey.java
+libcore/ojluni/src/main/java/java/nio/channels/MulticastChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/NetworkChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/NoConnectionPendingException.java
+libcore/ojluni/src/main/java/java/nio/channels/NotYetConnectedException.java
+libcore/ojluni/src/main/java/java/nio/channels/Pipe.java
+libcore/ojluni/src/main/java/java/nio/channels/SelectableChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/SelectionKey.java
+libcore/ojluni/src/main/java/java/nio/channels/Selector.java
+libcore/ojluni/src/main/java/java/nio/channels/ServerSocketChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/UnresolvedAddressException.java
+libcore/ojluni/src/main/java/java/nio/channels/UnsupportedAddressTypeException.java
+libcore/ojluni/src/main/java/java/nio/channels/spi/AbstractSelectableChannel.java
+libcore/ojluni/src/main/java/java/nio/channels/spi/AbstractSelectionKey.java
+libcore/ojluni/src/main/java/java/nio/channels/spi/AbstractSelector.java
+libcore/ojluni/src/main/java/java/nio/channels/spi/SelectorProvider.java
 libcore/ojluni/src/main/java/java/nio/channels/NonReadableChannelException.java
 libcore/ojluni/src/main/java/java/nio/channels/NonWritableChannelException.java
 libcore/ojluni/src/main/java/java/nio/channels/Channels.java
@@ -1198,22 +1253,8 @@ libcore/ojluni/src/main/java/javax/net/ssl/TrustManagerFactory.java
 libcore/ojluni/src/main/java/javax/net/ssl/TrustManagerFactorySpi.java
 libcore/ojluni/src/main/java/javax/net/ssl/ManagerFactoryParameters.java
 
-libcore/ojluni/src/main/java/java/time/DateTimeException.java
-libcore/ojluni/src/main/java/java/time/Clock.java
-libcore/ojluni/src/main/java/java/time/Duration.java
-libcore/ojluni/src/main/java/java/time/InstantSource.java
-libcore/ojluni/src/main/java/java/time/format/DateTimeParseException.java
-libcore/ojluni/src/main/java/java/time/temporal/ChronoField.java
-libcore/ojluni/src/main/java/java/time/temporal/ChronoUnit.java
-libcore/ojluni/src/main/java/java/time/temporal/Temporal.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalAccessor.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalAdjuster.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalAmount.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalField.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalQuery.java
-libcore/ojluni/src/main/java/java/time/temporal/TemporalUnit.java
-libcore/ojluni/src/main/java/java/time/temporal/UnsupportedTemporalTypeException.java
-libcore/ojluni/src/main/java/java/time/temporal/ValueRange.java
+# Date/time values, ISO and alternative calendars, formatting, and region rules.
+@dir libcore/ojluni/src/main/java/java/time
 
 # Java certificate and trust services.
 libcore/ojluni/src/main/java/java/security/cert/CRL.java
@@ -1874,3 +1915,12 @@ patches/1264-embedded-package-launch-intent.patch
 patches/1265-embedded-translucent-activities.patch
 patches/1266-embedded-render-node-replay.patch
 patches/1267-embedded-surface-view-control.patch
+patches/1268-embedded-dex-loading.patch
+patches/1269-embedded-jar-archives.patch
+patches/1270-embedded-input-and-sdk-values.patch
+patches/1271-embedded-instrumentation-results.patch
+patches/1272-embedded-media-catalog-contracts.patch
+patches/1273-embedded-java-time-data.patch
+patches/1274-detached-unicode-block.patch
+patches/1275-embedded-bidi.patch
+patches/1276-embedded-blocking-socket-channel.patch

@@ -5,6 +5,8 @@ import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.AppOpsManager;
 import android.app.AsyncNotedAppOp;
+import android.app.Instrumentation;
+import android.app.SharedElementCallback;
 import android.app.SyncNotedAppOp;
 import android.app.job.JobInfo;
 import android.content.ComponentName;
@@ -14,6 +16,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ConfigurationInfo;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Bitmap;
@@ -29,8 +32,12 @@ import android.media.MediaDataSource;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaMuxer;
 import android.media.MediaPlayer;
+import android.media.MediaScannerConnection;
+import android.media.RingtoneManager;
 import android.net.Uri;
+import android.net.http.SslCertificate;
 import android.os.Bundle;
 import android.os.DeadObjectException;
 import android.os.DropBoxManager;
@@ -45,25 +52,39 @@ import android.preference.PreferenceScreen;
 import android.provider.ContactsContract;
 import android.provider.DocumentsContract;
 import android.transition.AutoTransition;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import android.util.JsonWriter;
+import android.util.StringBuilderPrinter;
 import android.view.ContextThemeWrapper;
+import android.view.InputDevice;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.SurfaceControl;
 import android.view.textclassifier.TextSelection;
+import android.webkit.CookieSyncManager;
 import android.webkit.MimeTypeMap;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SafeBrowsingResponse;
 import android.webkit.WebMessage;
 import android.widget.Magnifier;
 
+import dalvik.system.DexClassLoader;
+import dalvik.system.DexFile;
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.net.CookieManager;
 import java.net.InetSocketAddress;
@@ -73,9 +94,15 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileLockInterruptionException;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.channels.SocketChannel;
 import java.text.AttributedCharacterIterator;
 import java.text.AttributedString;
+import java.text.Bidi;
 import java.text.ChoiceFormat;
+import java.text.DateFormatSymbols;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.text.FieldPosition;
@@ -88,13 +115,32 @@ import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.chrono.HijrahDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.FormatStyle;
+import java.time.temporal.WeekFields;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.BitSet;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Stack;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarInputStream;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 import java.util.zip.Adler32;
 import java.util.zip.CRC32C;
 import java.util.zip.CheckedInputStream;
@@ -117,6 +163,8 @@ final class UpstreamPackagesProbe {
         verifyZip();
         verifySecurity();
         verifyNetworking();
+        verifyDateTimeAndText();
+        verifySocketChannel();
         Stack<String> stack = new Stack<>();
         stack.push("first");
         stack.push("second");
@@ -164,6 +212,8 @@ final class UpstreamPackagesProbe {
 
     static void verifyFramework(Activity activity) throws Exception {
         verifySdkContracts(activity);
+        verifyDynamicArchives(activity);
+        verifyAdditionalSdkValues(activity);
         verifyLocalProvider();
         verifyImages();
         verifyLocalMedia();
@@ -202,6 +252,209 @@ final class UpstreamPackagesProbe {
                 "javax.microedition.khronos.opengles.GL10"}) {
             check(Class.forName(name, false, activity.getClassLoader()).getName().equals(name), "Link " + name);
         }
+    }
+
+    private static void verifyDateTimeAndText() {
+        Instant instant = Instant.parse("2024-02-29T12:34:56.123Z");
+        Duration delta = Duration.parse("PT1H2M3.456S");
+        check(instant.plus(delta).minus(delta).equals(instant) && delta.toMillis() == 3723456,
+                "Instant and Duration preserve fractional seconds");
+        check(Clock.fixed(instant, ZoneOffset.UTC).instant().equals(instant)
+                && Clock.systemUTC().instant().toEpochMilli() > 0, "Fixed and system clocks provide instants");
+        LocalDateTime local = LocalDateTime.parse("2024-02-29T12:34:56");
+        check(local.plusDays(1).toLocalDate().equals(LocalDate.of(2024, 3, 1)),
+                "LocalDateTime crosses a leap-day boundary");
+        ZoneId ny = ZoneId.of("America/New_York");
+        ZonedDateTime gap = LocalDateTime.of(2024, 3, 10, 2, 30).atZone(ny);
+        check(gap.getHour() == 3 && gap.getOffset().equals(ZoneOffset.ofHours(-4)),
+                "Region rules resolve a daylight-saving gap");
+        ZonedDateTime overlap = LocalDateTime.of(2024, 11, 3, 1, 30).atZone(ny);
+        check(overlap.getOffset().equals(ZoneOffset.ofHours(-4))
+                && overlap.withLaterOffsetAtOverlap().getOffset().equals(ZoneOffset.ofHours(-5)),
+                "Region rules resolve both sides of a daylight-saving overlap");
+        check("2024 Feb 29".equals(DateTimeFormatter.ofPattern("uuuu MMM dd", Locale.US).format(local)),
+                "Localized month text participates in pattern formatting");
+        check("2/29/24".equals(DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT)
+                .withLocale(Locale.US).format(local.toLocalDate())), "Localized date patterns");
+        check(WeekFields.of(Locale.FRANCE).getMinimalDaysInFirstWeek() == 4,
+                "WeekFields resolves regional week rules");
+        LocalDate iso = LocalDate.of(2024, 2, 29);
+        check(HijrahDate.from(iso).toEpochDay() == iso.toEpochDay(), "Hijrah date data is available");
+
+        Bidi bidi = new Bidi("abc שלום", Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT);
+        check(bidi.baseIsLeftToRight() && bidi.isMixed() && bidi.getRunCount() == 2
+                && bidi.getRunStart(1) == 4 && bidi.getRunLevel(1) == 1,
+                "Bidi identifies the logical runs of mixed text");
+        Object[] visual = {"a", "b", "c"};
+        Bidi.reorderVisually(new byte[] {0, 1, 1}, 0, visual, 0, visual.length);
+        check("c".equals(visual[1]) && "b".equals(visual[2]), "Bidi visually reorders RTL runs");
+        DateFormatSymbols symbols = DateFormatSymbols.getInstance(Locale.FRANCE);
+        String[] months = symbols.getMonths();
+        check("février".equals(months[1]) && "jeudi".equals(symbols.getWeekdays()[5]),
+                "DateFormatSymbols loads French months and weekdays");
+        months[1] = "changed";
+        check("février".equals(symbols.getMonths()[1]), "DateFormatSymbols defensively copies arrays");
+        check(Character.UnicodeBlock.of('A') == Character.UnicodeBlock.BASIC_LATIN
+                && Character.UnicodeBlock.forName("Greek and Coptic") == Character.UnicodeBlock.GREEK,
+                "Unicode blocks link beside the builtin Character");
+    }
+
+    private static void verifySocketChannel() throws Exception {
+        SocketChannel channel = SocketChannel.open();
+        try {
+            check(channel.isOpen() && channel.isBlocking() && !channel.isConnected() && channel.validOps() == 13,
+                    "SocketChannel exposes a blocking stream endpoint");
+        } finally {
+            channel.close();
+        }
+        try {
+            channel.read(ByteBuffer.allocate(1));
+            throw new AssertionError("Closed SocketChannel accepted a read");
+        } catch (ClosedChannelException expected) {
+            check(new FileLockInterruptionException() instanceof IOException
+                    && new OverlappingFileLockException() instanceof IllegalStateException,
+                    "NIO lock exception hierarchy");
+        }
+    }
+
+    private static void verifyDynamicArchives(Activity activity) throws Exception {
+        var assets = activity.getAssets();
+        File directory = activity.getCacheDir();
+        File jarPath = new File(directory, "upstream-probe.jar");
+        File dexPath = new File(directory, "upstream-probe.dex");
+        String name = "org.wasmandroid.dynamic.LoadedPayload";
+        try {
+            try (InputStream input = assets.open("payload.dex"); FileOutputStream out = new FileOutputStream(dexPath)) {
+                byte[] data = new byte[1024];
+                int count;
+                while ((count = input.read(data)) != -1) out.write(data, 0, count);
+            }
+            Manifest manifest = new Manifest();
+            manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+            manifest.getMainAttributes().putValue("Probe-Title", "embedded");
+            Attributes section = new Attributes();
+            section.putValue("Content-Type", "application/dex");
+            manifest.getEntries().put("classes.dex", section);
+            try (JarOutputStream jar = new JarOutputStream(new FileOutputStream(jarPath), manifest);
+                    FileInputStream dex = new FileInputStream(dexPath)) {
+                jar.putNextEntry(new JarEntry("classes.dex"));
+                byte[] data = new byte[1024];
+                int count;
+                while ((count = dex.read(data)) != -1) jar.write(data, 0, count);
+                jar.closeEntry();
+            }
+            try (JarFile jar = new JarFile(jarPath)) {
+                JarEntry entry = jar.getJarEntry("classes.dex");
+                check(entry != null && entry.getSize() > 0
+                        && "application/dex".equals(entry.getAttributes().getValue("Content-Type"))
+                        && "embedded".equals(jar.getManifest().getMainAttributes().getValue("probe-title")),
+                        "JarFile exposes manifest attributes and entry metadata");
+                try (InputStream in = jar.getInputStream(entry)) {
+                    check(in.read() == 'd' && in.read() == 'e', "JarFile inflates DEX entry contents");
+                }
+            }
+            try (JarInputStream jar = new JarInputStream(new FileInputStream(jarPath))) {
+                check(jar.getManifest() != null && "classes.dex".equals(jar.getNextJarEntry().getName())
+                        && jar.read() == 'd', "JarInputStream reads the manifest and first payload");
+            }
+
+            ClassLoader parent = activity.getClassLoader();
+            try {
+                parent.loadClass(name);
+                throw new AssertionError("Dynamic payload leaked into the fixture class path");
+            } catch (ClassNotFoundException expected) {
+                // Confirm that the class can only be loaded after opening the archive.
+            }
+            DexClassLoader loader = new DexClassLoader(jarPath.getPath(), null, null, parent);
+            Class<?> loaded = loader.loadClass(name);
+            check(((Integer) loaded.getMethod("value").invoke(null)).intValue() == 37,
+                    "DexClassLoader executes code from a DEX-in-JAR");
+            DexFile dex = DexFile.loadDex(dexPath.getPath(), null, 0);
+            try {
+                var entries = dex.entries();
+                check(dexPath.getPath().equals(dex.getName()) && entries.hasMoreElements()
+                        && name.equals(entries.nextElement()) && !entries.hasMoreElements()
+                        && dex.loadClass(name.replace('.', '/'), loader) == loaded
+                        && dex.loadClass("java.lang.String", loader) == null,
+                        "DexFile enumerates the raw DEX and resolves its own definitions");
+            } finally {
+                dex.close();
+            }
+        } finally {
+            jarPath.delete();
+            dexPath.delete();
+        }
+    }
+
+    private static void verifyAdditionalSdkValues(Activity activity) throws Exception {
+        StringWriter json = new StringWriter();
+        try (JsonWriter writer = new JsonWriter(json)) {
+            writer.beginObject().name("message").value("line\nquoted \"value\"");
+            writer.name("skip").beginArray().value(1).nullValue().endArray();
+            writer.name("ready").value(true).endObject();
+        }
+        try (JsonReader reader = new JsonReader(new StringReader(json.toString()))) {
+            reader.beginObject();
+            check("message".equals(reader.nextName()) && reader.peek() == JsonToken.STRING
+                    && "line\nquoted \"value\"".equals(reader.nextString()), "JSON escapes round-trip");
+            check("skip".equals(reader.nextName()), "JSON reader reaches the nested array");
+            reader.skipValue();
+            check("ready".equals(reader.nextName()) && reader.nextBoolean(), "JSON reader resumes after skipping");
+            reader.endObject();
+            check(reader.peek() == JsonToken.END_DOCUMENT, "JSON reader reaches the end of the document");
+        }
+        StringBuilder lines = new StringBuilder();
+        new StringBuilderPrinter(lines).println("entry");
+        check("entry\n".contentEquals(lines), "StringBuilderPrinter appends a line break");
+
+        Date before = new Date(1700000000000L);
+        Date after = new Date(1800000000000L);
+        SslCertificate certificate = new SslCertificate("CN=example.test,O=Example", "CN=Issuer", before, after);
+        SslCertificate restored = SslCertificate.restoreState(SslCertificate.saveState(certificate));
+        check(restored != null && "example.test".equals(restored.getIssuedTo().getCName())
+                && "Issuer".equals(restored.getIssuedBy().getCName())
+                && before.equals(restored.getValidNotBeforeDate()), "SSL certificate state preserves DN and validity");
+        InputDevice keyboard = InputDevice.getDevice(-1);
+        check(keyboard != null && keyboard.isVirtual() && keyboard.supportsSource(InputDevice.SOURCE_KEYBOARD)
+                && InputDevice.getDeviceIds().length > 0, "InputDevice provides the embedded keyboard");
+
+        ConfigurationInfo config = new ConfigurationInfo();
+        config.reqGlEsVersion = 0x00030002;
+        Parcel parcel = Parcel.obtain();
+        try {
+            config.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            check("3.2".equals(ConfigurationInfo.CREATOR.createFromParcel(parcel).getGlEsVersion()),
+                    "ConfigurationInfo round-trips its GLES version");
+        } finally {
+            parcel.recycle();
+        }
+        Intent data = new Intent("org.wasmandroid.RESULT");
+        Instrumentation.ActivityResult result = new Instrumentation.ActivityResult(Activity.RESULT_OK, data);
+        check(result.getResultCode() == Activity.RESULT_OK && result.getResultData() == data,
+                "Instrumentation preserves its activity result");
+        boolean[] ready = {false};
+        new SharedElementCallback() {}.onSharedElementsArrived(List.of(), List.of(), () -> ready[0] = true);
+        check(ready[0], "SharedElementCallback signals readiness");
+        check(CookieSyncManager.createInstance(activity) == CookieSyncManager.getInstance(),
+                "CookieSyncManager retains its singleton");
+
+        MediaScannerConnection scanner = new MediaScannerConnection(activity, null);
+        scanner.connect();
+        check(scanner.isConnected(), "Media scanner connects to the embedded resolver");
+        scanner.disconnect();
+        check(!scanner.isConnected(), "Media scanner disconnects");
+        File output = new File(activity.getCacheDir(), "unavailable-muxer.mp4");
+        try {
+            new MediaMuxer(output.getPath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            throw new AssertionError("MediaMuxer opened without an encoder");
+        } catch (IOException expected) {
+            check(!output.exists(), "Unavailable MediaMuxer did not create an output file");
+        }
+        Uri notification = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        check(RingtoneManager.isDefault(notification)
+                && RingtoneManager.getDefaultType(notification) == RingtoneManager.TYPE_NOTIFICATION,
+                "RingtoneManager preserves the default notification URI contract");
     }
 
     private static void verifyDecimalFormats() throws Exception {

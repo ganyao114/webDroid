@@ -1,0 +1,140 @@
+--- a/libcore/ojluni/src/main/java/java/nio/channels/spi/SelectorProvider.java
++++ b/libcore/ojluni/src/main/java/java/nio/channels/spi/SelectorProvider.java
+@@ -31,6 +30,0 @@
+-import java.security.AccessController;
+-import java.security.PrivilegedAction;
+-import java.util.Iterator;
+-import java.util.ServiceLoader;
+-import java.util.ServiceConfigurationError;
+-import sun.security.action.GetPropertyAction;
+@@ -72,39 +66,10 @@
+-    private static SelectorProvider provider = null;
+-
+-    private static Void checkPermission() {
+-        SecurityManager sm = System.getSecurityManager();
+-        if (sm != null)
+-            sm.checkPermission(new RuntimePermission("selectorProvider"));
+-        return null;
+-    }
+-    private SelectorProvider(Void ignore) { }
+-
+-    /**
+-     * Initializes a new instance of this class.
+-     *
+-     * @throws  SecurityException
+-     *          If a security manager has been installed and it denies
+-     *          {@link RuntimePermission}{@code ("selectorProvider")}
+-     */
+-    protected SelectorProvider() {
+-        this(checkPermission());
+-    }
+-
+-    private static boolean loadProviderFromProperty() {
+-        String cn = System.getProperty("java.nio.channels.spi.SelectorProvider");
+-        if (cn == null)
+-            return false;
+-        try {
+-            @SuppressWarnings("deprecation")
+-            Object tmp = Class.forName(cn, true,
+-                                       ClassLoader.getSystemClassLoader()).newInstance();
+-            provider = (SelectorProvider)tmp;
+-            return true;
+-        } catch (ClassNotFoundException x) {
+-            throw new ServiceConfigurationError(null, x);
+-        } catch (IllegalAccessException x) {
+-            throw new ServiceConfigurationError(null, x);
+-        } catch (InstantiationException x) {
+-            throw new ServiceConfigurationError(null, x);
+-        } catch (SecurityException x) {
+-            throw new ServiceConfigurationError(null, x);
++    private static final SelectorProvider provider = new SelectorProvider() {
++        public SocketChannel openSocketChannel() { return new EmbeddedSocketChannel(this); }
++        public DatagramChannel openDatagramChannel() { throw unavailable(); }
++        public DatagramChannel openDatagramChannel(ProtocolFamily family) { throw unavailable(); }
++        public Pipe openPipe() { throw unavailable(); }
++        public AbstractSelector openSelector() { throw unavailable(); }
++        public ServerSocketChannel openServerSocketChannel() { throw unavailable(); }
++
++        private UnsupportedOperationException unavailable() {
++            return new UnsupportedOperationException("Selectable I/O is unavailable");
+@@ -112,59 +77,4 @@
+-    }
+-
+-    private static boolean loadProviderAsService() {
+-
+-        ServiceLoader<SelectorProvider> sl =
+-            ServiceLoader.load(SelectorProvider.class,
+-                               ClassLoader.getSystemClassLoader());
+-        Iterator<SelectorProvider> i = sl.iterator();
+-        for (;;) {
+-            try {
+-                if (!i.hasNext())
+-                    return false;
+-                provider = i.next();
+-                return true;
+-            } catch (ServiceConfigurationError sce) {
+-                if (sce.getCause() instanceof SecurityException) {
+-                    // Ignore the security exception, try the next provider
+-                    continue;
+-                }
+-                throw sce;
+-            }
+-        }
+-    }
+-
+-    /**
+-     * Returns the system-wide default selector provider for this invocation of
+-     * the Java virtual machine.
+-     *
+-     * <p> The first invocation of this method locates the default provider
+-     * object as follows: </p>
+-     *
+-     * <ol>
+-     *
+-     *   <li><p> If the system property
+-     *   {@code java.nio.channels.spi.SelectorProvider} is defined then it is
+-     *   taken to be the fully-qualified name of a concrete provider class.
+-     *   The class is loaded and instantiated; if this process fails then an
+-     *   unspecified error is thrown.  </p></li>
+-     *
+-     *   <li><p> If a provider class has been installed in a jar file that is
+-     *   visible to the system class loader, and that jar file contains a
+-     *   provider-configuration file named
+-     *   {@code java.nio.channels.spi.SelectorProvider} in the resource
+-     *   directory {@code META-INF/services}, then the first class name
+-     *   specified in that file is taken.  The class is loaded and
+-     *   instantiated; if this process fails then an unspecified error is
+-     *   thrown.  </p></li>
+-     *
+-     *   <li><p> Finally, if no provider has been specified by any of the above
+-     *   means then the system-default provider class is instantiated and the
+-     *   result is returned.  </p></li>
+-     *
+-     * </ol>
+-     *
+-     * <p> Subsequent invocations of this method return the provider that was
+-     * returned by the first invocation.  </p>
+-     *
+-     * @return  The system-wide default selector provider
+-     */
++    };
++
++    protected SelectorProvider() {}
++
+@@ -172,15 +82 @@
+-        synchronized (lock) {
+-            if (provider != null)
+-                return provider;
+-            return AccessController.doPrivileged(
+-                new PrivilegedAction<>() {
+-                    public SelectorProvider run() {
+-                            if (loadProviderFromProperty())
+-                                return provider;
+-                            if (loadProviderAsService())
+-                                return provider;
+-                            provider = sun.nio.ch.DefaultSelectorProvider.create();
+-                            return provider;
+-                        }
+-                    });
+-        }
++        return provider;

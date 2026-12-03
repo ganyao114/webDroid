@@ -1,0 +1,282 @@
+--- a/frameworks/base/core/java/android/view/InputDevice.java
++++ b/frameworks/base/core/java/android/view/InputDevice.java
+@@ -19,2 +18,0 @@
+-import static com.android.input.flags.Flags.FLAG_INPUT_DEVICE_PRIMARY_DIRECTIONAL_MOTION_AXIS_API;
+-import static com.android.input.flags.Flags.FLAG_INPUT_DEVICE_VIEW_BEHAVIOR_API;
+@@ -36 +33,0 @@
+-import android.hardware.input.InputManagerGlobal;
+@@ -99 +96 @@
+-    private final boolean mEnabled;
++    private boolean mEnabled;
+@@ -854 +851,11 @@
+-        return InputManagerGlobal.getInstance().getInputDevice(id);
++        if (id != KeyCharacterMap.VIRTUAL_KEYBOARD) return null;
++        return new Builder()
++                .setId(id)
++                .setName("Virtual Keyboard")
++                .setDescriptor("virtual-keyboard")
++                .setIsVirtualDevice(true)
++                .setSources(SOURCE_KEYBOARD)
++                .setKeyboardType(KEYBOARD_TYPE_ALPHABETIC)
++                .setKeyCharacterMap(KeyCharacterMap.load(id))
++                .setEnabled(true)
++                .build();
+@@ -862 +869 @@
+-        return InputManagerGlobal.getInstance().getInputDeviceIds();
++        return new int[] {KeyCharacterMap.VIRTUAL_KEYBOARD};
+@@ -1127 +1134,3 @@
+-        return InputManagerGlobal.getInstance().deviceHasKeys(mId, keys);
++        boolean[] supported = new boolean[keys.length];
++        for (int i = 0; i < keys.length; i++) supported[i] = KeyCharacterMap.deviceHasKey(keys[i]);
++        return supported;
+@@ -1174,2 +1183 @@
+-        return InputManagerGlobal.getInstance()
+-                .getKeyCodeForKeyLocation(mId, locationKeyCode);
++        return locationKeyCode;
+@@ -1283,5 +1291 @@
+-        // We query the address via a separate InputManagerGlobal API
+-        // instead of pre-populating it in this class to avoid
+-        // leaking it to apps that do not have sufficient permissions.
+-        return InputManagerGlobal.getInstance()
+-                .getInputDeviceBluetoothAddress(mId);
++        return null;
+@@ -1305,12 +1309 @@
+-        synchronized (mMotionRanges) {
+-            if (mVibrator == null) {
+-                if (mHasVibrator) {
+-                    mVibrator = InputManagerGlobal.getInstance()
+-                            .getInputDeviceVibrator(mId,
+-                            VIBRATOR_ID_ALL);
+-                } else {
+-                    mVibrator = NullVibrator.getInstance();
+-                }
+-            }
+-            return mVibrator;
+-        }
++        return NullVibrator.getInstance();
+@@ -1329,7 +1322 @@
+-        synchronized (mMotionRanges) {
+-            if (mVibratorManager == null) {
+-                mVibratorManager = InputManagerGlobal.getInstance()
+-                        .getInputDeviceVibratorManager(mId);
+-            }
+-        }
+-        return mVibratorManager;
++        throw new UnsupportedOperationException("No input-device vibrator manager");
+@@ -1348,2 +1335 @@
+-        return InputManagerGlobal.getInstance()
+-                .getInputDeviceBatteryState(mId, mHasBattery);
++        throw new UnsupportedOperationException("No input-device battery");
+@@ -1362,7 +1348 @@
+-        synchronized (mMotionRanges) {
+-            if (mLightsManager == null) {
+-                mLightsManager = InputManagerGlobal.getInstance()
+-                        .getInputDeviceLightsManager(mId);
+-            }
+-        }
+-        return mLightsManager;
++        throw new UnsupportedOperationException("No input-device lights");
+@@ -1384,7 +1364 @@
+-        synchronized (mMotionRanges) {
+-            if (mSensorManager == null) {
+-                mSensorManager = InputManagerGlobal.getInstance()
+-                        .getInputDeviceSensorManager(mId);
+-            }
+-        }
+-        return mSensorManager;
++        throw new UnsupportedOperationException("No input-device sensors");
+@@ -1409 +1383 @@
+-        InputManagerGlobal.getInstance().enableInputDevice(mId);
++        mEnabled = true;
+@@ -1420 +1394 @@
+-        InputManagerGlobal.getInstance().disableInputDevice(mId);
++        mEnabled = false;
+@@ -1469 +1442,0 @@
+-    @FlaggedApi(android.companion.virtualdevice.flags.Flags.FLAG_ASSOCIATED_DISPLAY_ID_INPUT_API)
+@@ -1609 +1581,0 @@
+-    @FlaggedApi(FLAG_INPUT_DEVICE_VIEW_BEHAVIOR_API)
+@@ -1649 +1620,0 @@
+-        @FlaggedApi(FLAG_INPUT_DEVICE_VIEW_BEHAVIOR_API)
+@@ -1669 +1639,0 @@
+-        @FlaggedApi(FLAG_INPUT_DEVICE_PRIMARY_DIRECTIONAL_MOTION_AXIS_API)
+@@ -1694 +1663,0 @@
+-        @FlaggedApi(FLAG_INPUT_DEVICE_PRIMARY_DIRECTIONAL_MOTION_AXIS_API)
+--- a/frameworks/base/core/java/android/hardware/input/HostUsiVersion.java
++++ b/frameworks/base/core/java/android/hardware/input/HostUsiVersion.java
+@@ -22 +21,0 @@
+-import com.android.internal.util.DataClass;
+@@ -34,2 +32,0 @@
+-@DataClass(genParcelable = true, genHiddenConstructor = true, genToString = true,
+-        genEqualsHashCode = true)
+@@ -81 +77,0 @@
+-    @DataClass.Generated.Member
+@@ -95 +90,0 @@
+-    @DataClass.Generated.Member
+@@ -104 +98,0 @@
+-    @DataClass.Generated.Member
+@@ -110 +103,0 @@
+-    @DataClass.Generated.Member
+@@ -122 +114,0 @@
+-    @DataClass.Generated.Member
+@@ -139 +130,0 @@
+-    @DataClass.Generated.Member
+@@ -151 +141,0 @@
+-    @DataClass.Generated.Member
+@@ -161 +150,0 @@
+-    @DataClass.Generated.Member
+@@ -166 +154,0 @@
+-    @DataClass.Generated.Member
+@@ -180 +167,0 @@
+-    @DataClass.Generated.Member
+@@ -194,5 +180,0 @@
+-    @DataClass.Generated(
+-            time = 1673884256908L,
+-            codegenVersion = "1.0.23",
+-            sourceFile = "frameworks/base/core/java/android/hardware/input/HostUsiVersion.java",
+-            inputSignatures = "private final  int mMajorVersion\nprivate final  int mMinorVersion\npublic  boolean isValid()\nclass HostUsiVersion extends java.lang.Object implements [android.os.Parcelable]\n@com.android.internal.util.DataClass(genParcelable=true, genHiddenConstructor=true, genToString=true, genEqualsHashCode=true)")
+--- a/frameworks/base/core/java/android/view/ViewStructure.java
++++ b/frameworks/base/core/java/android/view/ViewStructure.java
+@@ -19,2 +18,0 @@
+-import static android.service.autofill.Flags.FLAG_AUTOFILL_CREDMAN_DEV_INTEGRATION;
+-import static android.service.autofill.Flags.FLAG_AUTOFILL_W_METRICS;
+@@ -35 +32,0 @@
+-import android.view.View.AutofillImportance;
+@@ -102 +98,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_W_METRICS)
+@@ -117 +112,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_W_METRICS)
+@@ -414 +408,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_CREDMAN_DEV_INTEGRATION)
+@@ -429 +422,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_CREDMAN_DEV_INTEGRATION)
+@@ -483 +476 @@
+-    public void setImportantForAutofill(@AutofillImportance int mode) {}
++    public void setImportantForAutofill(int mode) {}
+@@ -604 +596,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_CREDMAN_DEV_INTEGRATION)
+@@ -612 +603,0 @@
+-    @FlaggedApi(FLAG_AUTOFILL_CREDMAN_DEV_INTEGRATION)
+--- a/frameworks/base/core/java/android/net/http/SslCertificate.java
++++ b/frameworks/base/core/java/android/net/http/SslCertificate.java
+@@ -29 +28,0 @@
+-import com.android.internal.org.bouncycastle.asn1.x509.X509Name;
+@@ -40,2 +39,5 @@
+-import java.text.ParseException;
+-import java.text.SimpleDateFormat;
++import java.time.DateTimeException;
++import java.time.Instant;
++import java.time.OffsetDateTime;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
+@@ -43 +45 @@
+-import java.util.Vector;
++import java.util.Locale;
+@@ -50,4 +52,2 @@
+-    /**
+-     * SimpleDateFormat pattern for an ISO 8601 date
+-     */
+-    private static String ISO_8601_DATE_FORMAT = "yyyy-MM-dd HH:mm:ssZ";
++    private static final DateTimeFormatter VALIDITY_FORMAT =
++            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ssxx", Locale.US);
+@@ -319 +319 @@
+-     * Parse an ISO 8601 date converting ParseExceptions to a null result;
++     * Parse an ISO 8601 date converting invalid dates to a null result.
+@@ -321,0 +322 @@
++        if (string == null || string.isEmpty()) return null;
+@@ -323,2 +324,2 @@
+-            return new SimpleDateFormat(ISO_8601_DATE_FORMAT).parse(string);
+-        } catch (ParseException e) {
++            return new Date(OffsetDateTime.parse(string, VALIDITY_FORMAT).toInstant().toEpochMilli());
++        } catch (DateTimeException | ArithmeticException e) {
+@@ -333,4 +334,2 @@
+-        if (date == null) {
+-            return "";
+-        }
+-        return new SimpleDateFormat(ISO_8601_DATE_FORMAT).format(date);
++        if (date == null) return "";
++        return VALIDITY_FORMAT.withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(date.getTime()));
+@@ -392,12 +391,17 @@
+-                try {
+-                    X509Name x509Name = new X509Name(dName);
+-
+-                    Vector val = x509Name.getValues();
+-                    Vector oid = x509Name.getOIDs();
+-
+-                    for (int i = 0; i < oid.size(); i++) {
+-                        if (oid.elementAt(i).equals(X509Name.CN)) {
+-                            if (mCName == null) {
+-                                mCName = (String) val.elementAt(i);
+-                            }
+-                            continue;
++                StringBuilder part = new StringBuilder();
++                boolean quoted = false;
++                for (int i = 0; i <= dName.length(); i++) {
++                    char ch = i == dName.length() ? ',' : dName.charAt(i);
++                    if (ch == '\\' && i + 1 < dName.length()) {
++                        part.append(dName.charAt(++i));
++                    } else if (ch == '"') {
++                        quoted = !quoted;
++                    } else if (!quoted && (ch == ',' || ch == '+' || ch == ';')) {
++                        String attribute = part.toString();
++                        int separator = attribute.indexOf('=');
++                        if (separator > 0) {
++                            String key = attribute.substring(0, separator).trim();
++                            String value = attribute.substring(separator + 1).trim();
++                            if (mCName == null && "CN".equalsIgnoreCase(key)) mCName = value;
++                            if (mOName == null && "O".equalsIgnoreCase(key)) mOName = value;
++                            if (mUName == null && "OU".equalsIgnoreCase(key)) mUName = value;
+@@ -405,14 +409,3 @@
+-
+-                        if (oid.elementAt(i).equals(X509Name.O)) {
+-                            if (mOName == null) {
+-                                mOName = (String) val.elementAt(i);
+-                                continue;
+-                            }
+-                        }
+-
+-                        if (oid.elementAt(i).equals(X509Name.OU)) {
+-                            if (mUName == null) {
+-                                mUName = (String) val.elementAt(i);
+-                                continue;
+-                            }
+-                        }
++                        part.setLength(0);
++                    } else {
++                        part.append(ch);
+@@ -420,2 +412,0 @@
+-                } catch (IllegalArgumentException ex) {
+-                    // thrown if there is an error parsing the string
+--- a/frameworks/base/core/java/android/app/SharedElementCallback.java
++++ b/frameworks/base/core/java/android/app/SharedElementCallback.java
+@@ -21 +20,0 @@
+-import android.graphics.ColorSpace;
+@@ -26 +24,0 @@
+-import android.hardware.HardwareBuffer;
+@@ -185,10 +183 @@
+-                    if (bitmap.getConfig() != Bitmap.Config.HARDWARE) {
+-                        bundle.putParcelable(BUNDLE_SNAPSHOT_BITMAP, bitmap);
+-                    } else {
+-                        HardwareBuffer hardwareBuffer = bitmap.getHardwareBuffer();
+-                        bundle.putParcelable(BUNDLE_SNAPSHOT_HARDWARE_BUFFER, hardwareBuffer);
+-                        ColorSpace cs = bitmap.getColorSpace();
+-                        if (cs != null) {
+-                            bundle.putInt(BUNDLE_SNAPSHOT_COLOR_SPACE, cs.getId());
+-                        }
+-                    }
++                    bundle.putParcelable(BUNDLE_SNAPSHOT_BITMAP, bitmap);
+@@ -237,13 +226,2 @@
+-            HardwareBuffer buffer = bundle.getParcelable(BUNDLE_SNAPSHOT_HARDWARE_BUFFER, android.hardware.HardwareBuffer.class);
+-            Bitmap bitmap = bundle.getParcelable(BUNDLE_SNAPSHOT_BITMAP, android.graphics.Bitmap.class);
+-            if (buffer == null && bitmap == null) {
+-                return null;
+-            }
+-            if (bitmap == null) {
+-                ColorSpace colorSpace = null;
+-                int colorSpaceId = bundle.getInt(BUNDLE_SNAPSHOT_COLOR_SPACE, 0);
+-                if (colorSpaceId >= 0 && colorSpaceId < ColorSpace.Named.values().length) {
+-                    colorSpace = ColorSpace.get(ColorSpace.Named.values()[colorSpaceId]);
+-                }
+-                bitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace);
+-            }
++            Bitmap bitmap = bundle.getParcelable(BUNDLE_SNAPSHOT_BITMAP, Bitmap.class);
++            if (bitmap == null) return null;
