@@ -349,28 +349,16 @@ jfloat MeasureText(JNIEnv* env, jclass, jstring text, jfloat size, jint weight, 
     });
 }
 
-uint32_t PublishBitmapPixels(State& state, std::span<const jint> argb, jint width, jint height,
-                             jlong identity, jint generation, jboolean has_alpha, uint32_t tint = 0) {
-    for (const auto& image : state.images) {
-        if (identity && image.identity == identity && image.generation == generation && image.tint == tint)
-            return image.id;
-    }
-    const size_t count = argb.size();
-    // Most drawable uploads fit in a transient buffer without extending the heap.
-    std::array<uint8_t, 32 * 1024> local;
-    std::unique_ptr<uint8_t[]> large;
-    auto* rgba = local.data();
-    if (count > local.size() / 4) {
-        large = std::make_unique_for_overwrite<uint8_t[]>(count * 4);
-        rgba = large.get();
-    }
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t color = static_cast<uint32_t>(argb[i]) | tint;
-        rgba[i * 4] = color >> 16;
-        rgba[i * 4 + 1] = color >> 8;
-        rgba[i * 4 + 2] = color;
-        rgba[i * 4 + 3] = has_alpha ? color >> 24 : 255;
-    }
+void CopyRgba(uint8_t* output, uint32_t color) {
+    output[0] = color >> 16;
+    output[1] = color >> 8;
+    output[2] = color;
+    output[3] = color >> 24;
+}
+
+uint32_t PublishRgbaPixels(State& state, const uint8_t* rgba, jint width, jint height,
+                           jlong identity = 0, jint generation = 0, uint32_t tint = 0) {
+    const size_t count = size_t(width) * height;
     auto* store = wa_sf_bitmaps(state.sf);
     // Rasterizing an unchanged drawable can give it a fresh identity or
     // generation. Keep its texture when the rendered pixels are identical.
@@ -413,6 +401,27 @@ uint32_t PublishBitmapPixels(State& state, std::span<const jint> argb, jint widt
         return 0;
     }
     return id;
+}
+
+uint32_t PublishBitmapPixels(State& state, std::span<const jint> argb, jint width, jint height,
+                             jlong identity, jint generation, jboolean has_alpha, uint32_t tint = 0) {
+    for (const auto& image : state.images) {
+        if (identity && image.identity == identity && image.generation == generation && image.tint == tint)
+            return image.id;
+    }
+    // Most drawable uploads fit in a transient buffer without extending the heap.
+    std::array<uint8_t, 32 * 1024> local;
+    std::unique_ptr<uint8_t[]> large;
+    auto* rgba = local.data();
+    if (argb.size() > local.size() / 4) {
+        large = std::make_unique_for_overwrite<uint8_t[]>(argb.size() * 4);
+        rgba = large.get();
+    }
+    for (size_t i = 0; i < argb.size(); ++i) {
+        const uint32_t color = static_cast<uint32_t>(argb[i]) | tint;
+        CopyRgba(rgba + i * 4, has_alpha ? color : color | 0xff000000u);
+    }
+    return PublishRgbaPixels(state, rgba, width, height, identity, generation, tint);
 }
 
 

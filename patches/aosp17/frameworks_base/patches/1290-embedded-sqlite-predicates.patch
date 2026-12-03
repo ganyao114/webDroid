@@ -1,0 +1,68 @@
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -2737,8 +2737,64 @@
+     }
+ 
++    // SQLiteQueryBuilder groups each trusted and caller-supplied predicate.
++    // Split conjunctions only between groups and outside SQL quotes.
++    private static String[] groupedSelectionTerms(String selection) {
++        List<String> terms = new ArrayList<>();
++        terms.add(selection);
++        for (int term = 0; term < terms.size();) {
++            String text = terms.get(term).trim();
++            List<String> conjunction = new ArrayList<>();
++            char quote = 0;
++            int depth = 0;
++            int firstClosing = -1;
++            int start = 0;
++            for (int i = 0; i < text.length(); i++) {
++                char ch = text.charAt(i);
++                if (quote != 0) {
++                    if (ch == quote) {
++                        if (i + 1 < text.length() && text.charAt(i + 1) == quote) {
++                            ++i;
++                        } else {
++                            quote = 0;
++                        }
++                    }
++                } else if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
++                    quote = ch == '[' ? ']' : ch;
++                } else if (ch == '(') {
++                    ++depth;
++                } else if (ch == ')') {
++                    if (--depth < 0) throw new SQLiteException("Unbalanced selection");
++                    if (depth == 0 && firstClosing < 0) firstClosing = i;
++                } else if (depth == 0 && i > 0 && i + 3 < text.length()
++                        && Character.isWhitespace(text.charAt(i - 1))
++                        && Character.isWhitespace(text.charAt(i + 3))
++                        && text.regionMatches(true, i, "AND", 0, 3)) {
++                    conjunction.add(text.substring(start, i));
++                    start = i + 3;
++                    i += 2;
++                }
++            }
++            if (quote != 0 || depth != 0 || text.isEmpty()) {
++                throw new SQLiteException("Invalid grouped selection");
++            }
++            if (start != 0) {
++                conjunction.add(text.substring(start));
++                terms.remove(term);
++                terms.addAll(term, conjunction);
++            } else if (text.charAt(0) == '(' && firstClosing == text.length() - 1) {
++                terms.set(term, text.substring(1, firstClosing));
++            } else {
++                terms.set(term++, text);
++            }
++        }
++        return terms.toArray(new String[0]);
++    }
++
+     private static boolean matches(Table table, ContentValues row, String selection, Object[] args) {
+         if (selection == null || selection.isEmpty()) return true;
+         int argument = 0;
+-        for (String term : selection.split("\\s+[Aa][Nn][Dd]\\s+")) {
++        String[] terms = selection.startsWith("(") ? groupedSelectionTerms(selection)
++                : selection.split("\\s+[Aa][Nn][Dd]\\s+");
++        for (String term : terms) {
+             int in = term.toUpperCase(Locale.ROOT).indexOf(" IN (");
+             if (in > 0 && term.endsWith(")")) {

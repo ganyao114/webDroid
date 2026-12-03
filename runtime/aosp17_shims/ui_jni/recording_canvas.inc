@@ -457,11 +457,12 @@ bool DrawFilterDisablesAA(const CanvasTarget& canvas, const PaintData& paint) {
 }
 
 bool NeedsPathRaster(const CanvasTarget& canvas, const PaintData& paint) {
-    return canvas.bitmap || paint.shader || !canvas.data->frame.masks.empty() || DrawFilterDisablesAA(canvas, paint);
+    return canvas.bitmap || paint.shader || paint.mask_table || !canvas.data->frame.masks.empty() ||
+        DrawFilterDisablesAA(canvas, paint);
 }
 
 void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
-    if (!HasArea(canvas.data->frame.clip)) return;
+    if (!HasArea(canvas.data->frame.clip) || (paint.mask_table && path.fill < 2 && path.Empty())) return;
     if (NeedsPathRaster(canvas, paint)) {
         RasterizePath(canvas, path, paint);
     } else if (canvas.display && !path.Empty()) {
@@ -487,7 +488,11 @@ void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const P
     }
 }
 
-std::optional<PathGeometry> ApplyPathEffect(const PathEffectData& effect, const PathGeometry& path, bool stroke);
+struct EffectPath {
+    PathGeometry geometry;
+    jint style;
+};
+std::vector<EffectPath> ApplyPathEffect(const PathEffectData& effect, const PathGeometry& path, jint style);
 
 void EmitPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
     if (!paint.effect) return EmitPlainPath(canvas, path, paint);
@@ -500,8 +505,13 @@ void EmitPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintD
         EmitPath(canvas, path, part);
         return;
     }
-    const auto geometry = ApplyPathEffect(*paint.effect, path, paint.style != 0);
-    EmitPlainPath(canvas, geometry ? *geometry : path, paint);
+    const auto paths = ApplyPathEffect(*paint.effect, path, paint.style);
+    if (paths.empty()) return EmitPlainPath(canvas, path, paint);
+    auto filtered = paint;
+    for (const auto& part : paths) {
+        filtered.style = part.style;
+        EmitPlainPath(canvas, part.geometry, filtered);
+    }
 }
 
 void MaskCanvasBitmap(JNIEnv* env, jclass, jlong bitmap_id, jlong path_id) {
@@ -751,7 +761,7 @@ void EmitText(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint,
     const auto* p = &paint;
     if (text.empty() || !(p->text_size > 0) || env->ExceptionCheck()) return;
     const bool filter_raster = paint.color_transform && (paint.shader || !canvas.data->frame.masks.empty());
-    if (canvas.bitmap || filter_raster || DrawFilterDisablesAA(canvas, paint)) {
+    if (canvas.bitmap || paint.mask_table || filter_raster || DrawFilterDisablesAA(canvas, paint)) {
         if (p->shadow_radius > 0 && p->shadow_color >> 24) {
             auto shadow = paint;
             shadow.color = p->shadow_color;
@@ -822,7 +832,7 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
     const float alpha = canvas.data->frame.alpha * (paint.color >> 24) / 255.f;
     if (canvas.bitmap) {
         RasterizeBitmap(canvas, bitmap, src, dst, paint, mask, radius);
-    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform &&
+    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform && !paint.mask_table &&
                !(canvas.data->clear_paint_flags & ~paint.flags & PaintData::kFilterBitmap)) {
         const auto handle = PublishBitmapPixels(*canvas.state, bitmap.pixels, bitmap.width, bitmap.height,
                                                 identity, bitmap.generation, bitmap.has_alpha,
@@ -840,11 +850,11 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
         else path.Rect(dst);
         auto copy = paint;
         copy.style = 0;
+        if (bitmap.config == 1) copy.mask_table.reset();
         RasterizePaintedPath(canvas, path, copy, [&](float x, float y) {
             const auto sx = std::lerp(src.l, src.r, (x - dst.l) / (dst.r - dst.l));
             const auto sy = std::lerp(src.t, src.b, (y - dst.t) / (dst.b - dst.t));
-            return Opacity(FilterColor(paint, SampleBitmap(bitmap, 0, 0,
-                paint.flags & PaintData::kFilterBitmap, sx, sy, paint.color)), alpha);
+            return Opacity(FilterColor(paint, SamplePaintBitmap(bitmap, paint, sx, sy)), alpha);
         });
     }
 }

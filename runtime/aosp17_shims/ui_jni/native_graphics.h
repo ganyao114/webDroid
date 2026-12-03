@@ -112,6 +112,15 @@ struct DashPathData {
 
 struct CornerPathData { float radius; };
 
+struct DiscretePathData { float segment_length, deviation; };
+
+enum class PathDashStyle : jint { Translate, Rotate, Morph };
+struct PathDashData {
+    std::shared_ptr<const PathGeometry> shape;
+    double advance, offset;
+    PathDashStyle style;
+};
+
 using PathEffectPeer = std::shared_ptr<const PathEffectData>;
 struct CombinedPathData {
     PathEffectPeer first, second;
@@ -119,7 +128,7 @@ struct CombinedPathData {
 };
 
 struct PathEffectData {
-    std::variant<DashPathData, CornerPathData, CombinedPathData> data;
+    std::variant<DashPathData, CornerPathData, DiscretePathData, PathDashData, CombinedPathData> data;
     bool has_dash;
     size_t operations = 1;
 };
@@ -149,6 +158,7 @@ struct PaintData {
     std::shared_ptr<const ShaderData> shader;
     PathEffectPeer effect;
     std::shared_ptr<const ColorFilterData> color_transform;
+    std::shared_ptr<const MaskTable> mask_table;
     std::string features;
     FontVariation variation;
 
@@ -159,6 +169,7 @@ struct PaintData {
         return flags & kFakeBold ? std::max(700u, weight) : weight;
     }
     bool Italic() const { return variation.italic.value_or(typeface & 1); }
+    float BlurRadius() const { return mask_filter > 0 ? std::bit_cast<float>(uint32_t(mask_filter)) : 0.f; }
 };
 
 // The display list has polynomial curves. Keep rational quadratics in the

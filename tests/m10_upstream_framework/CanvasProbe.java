@@ -10,17 +10,28 @@ import android.graphics.ColorMatrixColorFilter;
 import android.graphics.ComposePathEffect;
 import android.graphics.CornerPathEffect;
 import android.graphics.DashPathEffect;
+import android.graphics.DiscretePathEffect;
+import android.graphics.ImageFormat;
 import android.graphics.LightingColorFilter;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PaintFlagsDrawFilter;
 import android.graphics.Path;
+import android.graphics.PathDashPathEffect;
 import android.graphics.PathIterator;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.SumPathEffect;
+import android.graphics.TableMaskFilter;
+import android.graphics.YuvImage;
+import android.renderscript.Allocation;
+import android.renderscript.Element;
+import android.renderscript.RenderScript;
+import android.renderscript.RSIllegalArgumentException;
+import android.renderscript.Script;
+import android.renderscript.ScriptIntrinsicBlur;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -509,5 +520,244 @@ public final class CanvasProbe {
         Paint paint = new Paint();
         paint.setPathEffect(new CornerPathEffect(3));
         canvas.drawRect(0, 4, 10, 14, paint);
+    }
+
+    private static final class JpegOutput extends ByteArrayOutputStream {
+        int writes;
+
+        @Override
+        public void write(int value) {
+            throw new AssertionError("JPEG must use bulk stream writes");
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) {
+            ++writes;
+            super.write(bytes, offset, length);
+        }
+    }
+
+    private static byte ySample(int x, int y) {
+        int noise = (x * 13 ^ y * 11) & 31;
+        if ((x < 40 && y < 40) || (x >= 104 && y >= 88)) noise = 16;
+        return (byte) (96 + (x >= 72 ? 56 : 0) + (y >= 64 ? 24 : 0) + noise - 16);
+    }
+
+    private static void checkRgb(int color, int red, int green, int blue, String operation) {
+        check(Math.abs((color >>> 16 & 255) - red) <= 6
+                && Math.abs((color >>> 8 & 255) - green) <= 6
+                && Math.abs((color & 255) - blue) <= 6, operation);
+    }
+
+    public static void yuvJpeg() {
+        final int width = 144, height = 128;
+        for (int format : new int[] { ImageFormat.NV21, ImageFormat.YUY2 }) {
+            boolean nv21 = format == ImageFormat.NV21;
+            int stride = (nv21 ? width : width * 2) + 12;
+            int chromaStride = width + 20;
+            byte[] yuv = new byte[stride * height + (nv21 ? chromaStride * height / 2 : 0)];
+            Arrays.fill(yuv, (byte) 0xc7);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; x += 2) {
+                    byte cb = (byte) (x < 72 ? 92 : 180);
+                    byte cr = (byte) (x < 72 ? 166 : 95);
+                    int row = y * stride;
+                    if (nv21) {
+                        yuv[row + x] = ySample(x, y);
+                        yuv[row + x + 1] = ySample(x + 1, y);
+                        if (y % 2 == 0) {
+                            int chroma = stride * height + y / 2 * chromaStride + x;
+                            yuv[chroma] = cr;
+                            yuv[chroma + 1] = cb;
+                        }
+                    } else {
+                        int at = row + x * 2;
+                        yuv[at] = ySample(x, y);
+                        yuv[at + 1] = cb;
+                        yuv[at + 2] = ySample(x + 1, y);
+                        yuv[at + 3] = cr;
+                    }
+                }
+            }
+            int[] strides = nv21 ? new int[] {stride, chromaStride} : new int[] {stride};
+            YuvImage image = new YuvImage(yuv, format, width, height, strides);
+            Rect crop = new Rect(8, 8, 136, nv21 ? 120 : 121);
+            JpegOutput high = new JpegOutput();
+            check(image.compressToJpeg(crop, 100, high) && high.writes > 1, "JPEG streams through scratch chunks");
+            byte[] bytes = high.toByteArray();
+            check((bytes[0] & 255) == 255 && (bytes[1] & 255) == 216
+                    && (bytes[bytes.length - 2] & 255) == 255 && (bytes[bytes.length - 1] & 255) == 217,
+                    "JPEG start and end markers");
+            Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            check(decoded != null && decoded.getWidth() == crop.width()
+                    && decoded.getHeight() == crop.height(), "Decode the cropped JPEG dimensions");
+            checkRgb(decoded.getPixel(12, 12), 149, 81, 32, "YUV to RGB in the first chroma block");
+            checkRgb(decoded.getPixel(110, 96), 130, 182, 255, "YUV to RGB in the last chroma block");
+            JpegOutput low = new JpegOutput();
+            check(image.compressToJpeg(crop, 0, low) && low.size() < high.size(), "Quality zero produces a smaller JPEG");
+            YuvImage truncated = new YuvImage(new byte[16], format, width, height, strides);
+            check(!truncated.compressToJpeg(crop, 100, new JpegOutput()), "Reject cropped rows beyond the YUV buffer");
+        }
+    }
+
+    private static boolean hasPerturbedPixels(Bitmap target) {
+        int count = 0;
+        for (int y = 0; y < target.getHeight(); ++y) {
+            if (y >= 9 && y <= 10) continue;
+            for (int x = 2; x < target.getWidth() - 2; ++x) {
+                if (target.getPixel(x, y) != 0) ++count;
+            }
+        }
+        return count > 10;
+    }
+
+    public static void stampedPaths() {
+        Bitmap target = bitmap(48, 32);
+        Canvas canvas = new Canvas(target);
+        Paint paint = new Paint();
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2);
+        DiscretePathEffect discrete = new DiscretePathEffect(4, 4);
+        paint.setPathEffect(discrete);
+        canvas.drawLine(2, 10, 46, 10, paint);
+        int[] jitter = pixels(target);
+        check(hasPerturbedPixels(target), "Discrete effect displaces the line outside the stroke");
+        target.eraseColor(0);
+        paint.setPathEffect(new ComposePathEffect(discrete, new CornerPathEffect(2)));
+        canvas.drawLine(2, 10, 46, 10, paint);
+        check(Arrays.equals(jitter, pixels(target)), "Discrete effect is deterministic through composition");
+        target.eraseColor(0);
+        paint.setPathEffect(new SumPathEffect(discrete, new CornerPathEffect(2)));
+        canvas.drawLine(2, 10, 46, 10, paint);
+        check(hasPerturbedPixels(target) && target.getPixel(24, 10) != 0, "Sum includes the jittered and original strokes");
+
+        Path stamp = new Path();
+        stamp.addRect(0, 0, 6, 2, Path.Direction.CW);
+        paint.setStrokeWidth(8);
+        paint.setPathEffect(new PathDashPathEffect(stamp, 10, 2, PathDashPathEffect.Style.TRANSLATE));
+        stamp.reset();
+        target.eraseColor(0);
+        canvas.drawLine(10, 2, 10, 30, paint);
+        check(target.getPixel(14, 11) != 0 && target.getPixel(9, 14) == 0 && target.getPixel(14, 17) == 0,
+                "Translated stamps preserve the copied shape, phase and gaps");
+
+        stamp.addRect(0, 0, 6, 2, Path.Direction.CW);
+        target.eraseColor(0);
+        paint.setPathEffect(new PathDashPathEffect(stamp, 10, 2, PathDashPathEffect.Style.ROTATE));
+        canvas.drawLine(10, 2, 10, 30, paint);
+        check(target.getPixel(9, 14) != 0 && target.getPixel(14, 11) == 0,
+                "Rotated stamps follow the contour tangent");
+
+        stamp.reset();
+        stamp.addRect(0, 0, 10, 2, Path.Direction.CW);
+        Path corner = new Path();
+        corner.moveTo(2, 6);
+        corner.lineTo(12, 6);
+        corner.lineTo(12, 26);
+        target.eraseColor(0);
+        paint.setPathEffect(new PathDashPathEffect(stamp, 30, 22, PathDashPathEffect.Style.MORPH));
+        canvas.drawPath(corner, paint);
+        check(target.getPixel(11, 11) != 0 && target.getPixel(17, 6) == 0,
+                "Morphed stamps bend over a corner instead of extending straight");
+    }
+
+    public static void recordStamps(Canvas canvas) {
+        Paint paint = new Paint();
+        paint.setColor(0xff2e76b5);
+        paint.setPathEffect(new SumPathEffect(new DiscretePathEffect(4, 4), new CornerPathEffect(2)));
+        paint.setStrokeWidth(2);
+        paint.setStyle(Paint.Style.STROKE);
+        canvas.drawLine(4, 10, 44, 10, paint);
+        Path stamp = new Path();
+        stamp.addRect(0, 0, 5, 3, Path.Direction.CW);
+        paint.setColor(0xff7a2cb5);
+        paint.setPathEffect(new PathDashPathEffect(stamp, 10, 0, PathDashPathEffect.Style.TRANSLATE));
+        canvas.drawLine(4, 20, 34, 20, paint);
+    }
+
+    public static void tableMask() {
+        Bitmap target = bitmap(12, 8);
+        Canvas canvas = new Canvas(target);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xff295980);
+        paint.setMaskFilter(TableMaskFilter.CreateClipTable(150, 220));
+        canvas.drawRect(2.5f, 1, 8, 4, paint);
+        check(target.getPixel(2, 2) == 0 && target.getPixel(3, 2) == 0xff295980,
+                "The clip table removes low antialias coverage and keeps the interior");
+        paint.setMaskFilter(TableMaskFilter.CreateGammaTable(2));
+        canvas.drawRect(2.5f, 4, 8, 7, paint);
+        int gamma = target.getPixel(2, 5) >>> 24;
+        check(gamma >= 63 && gamma <= 65, "The gamma table remaps half coverage to a quarter");
+
+        byte[] table = new byte[256];
+        table[255] = (byte) 192;
+        table[128] = (byte) 80;
+        paint.setMaskFilter(new TableMaskFilter(table));
+        table[255] = 0;
+        canvas.drawRect(9, 1, 11, 4, new Paint(paint));
+        check(target.getPixel(9, 2) == 0xc0295980, "The paint retains the copied mask table");
+        Bitmap source = bitmap(2, 1);
+        source.setPixel(0, 0, 0x80339944);
+        source.setPixel(1, 0, 0xff339944);
+        Bitmap alpha = source.extractAlpha(paint, null);
+        check(alpha.getPixel(0, 0) >>> 24 == 80 && alpha.getPixel(1, 0) >>> 24 == 192,
+                "Alpha extraction runs source coverage through the table");
+    }
+
+    public static void gaussianBlur() {
+        Bitmap input = bitmap(48, 30);
+        input.eraseColor(0xff000000);
+        Paint white = new Paint();
+        white.setColor(0xffffffff);
+        new Canvas(input).drawRect(24, 15, 48, 30, white);
+        Bitmap output = bitmap(48, 30);
+        RenderScript rs = RenderScript.createMultiContext(null, RenderScript.ContextType.NORMAL, 0, 36);
+        Allocation in = Allocation.createFromBitmap(rs, input);
+        Allocation out = Allocation.createTyped(rs, in.getType());
+        ScriptIntrinsicBlur blur = ScriptIntrinsicBlur.create(rs, Element.U8_4(rs));
+        try {
+            blur.setRadius(Float.NaN);
+            throw new AssertionError("Reject a non-finite blur radius");
+        } catch (RSIllegalArgumentException expected) {
+            // Only positive, finite radii up to 25 are valid.
+        }
+        blur.setRadius(5);
+        blur.setInput(in);
+        blur.forEach(out);
+        out.copyTo(output);
+        int horizontal = output.getPixel(23, 25) & 255;
+        int vertical = output.getPixel(36, 14) & 255;
+        int corner = output.getPixel(23, 14) & 255;
+        check(horizontal > 85 && horizontal < 128 && vertical == horizontal
+                && corner > 28 && corner < 65
+                && output.getPixel(7, 20) == 0xff000000 && output.getPixel(42, 25) == 0xffffffff,
+                "Gaussian radius smooths both edges and preserves uniform regions");
+        check(input.getPixel(23, 25) == 0xff000000, "Blur preserves the input allocation");
+        int[] expected = pixels(output);
+        Allocation clipped = Allocation.createTyped(rs, in.getType());
+        blur.forEach(clipped, new Script.LaunchOptions().setX(22, 27).setY(17, 23));
+        clipped.copyTo(output);
+        check(output.getPixel(23, 20) >>> 24 == 255 && output.getPixel(27, 20) == 0,
+                "Launch options restrict output writes");
+        blur.forEach(in);
+        check(Arrays.equals(expected, pixels(input)), "In-place blur preserves each source row until it is consumed");
+        clipped.destroy();
+        blur.destroy();
+        out.destroy();
+        in.destroy();
+
+        Bitmap opacity = bitmap(24, 8);
+        new Canvas(opacity).drawRect(12, 0, 24, 8, white);
+        Bitmap alpha = opacity.extractAlpha();
+        Allocation mask = Allocation.createFromBitmap(rs, alpha);
+        ScriptIntrinsicBlur alphaBlur = ScriptIntrinsicBlur.create(rs, Element.U8(rs));
+        alphaBlur.setRadius(5);
+        alphaBlur.setInput(mask);
+        alphaBlur.forEach(mask);
+        check(alpha.getPixel(11, 4) >>> 24 == horizontal && alpha.getPixel(22, 4) >>> 24 == 255,
+                "The single-channel Gaussian blurs an alpha allocation");
+        alphaBlur.destroy();
+        mask.destroy();
+        rs.destroy();
     }
 }

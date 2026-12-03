@@ -8,6 +8,7 @@
 #include "native_methods.h"
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -349,6 +350,10 @@ void VerifyCanvasRaster(Vm& vm) {
     vm.CallStatic(probe, "drawFilter", "()V");
     vm.CallStatic(probe, "lightingColorFilter", "()V");
     vm.CallStatic(probe, "pathEffects", "()V");
+    vm.CallStatic(probe, "stampedPaths", "()V");
+    vm.CallStatic(probe, "tableMask", "()V");
+    vm.CallStatic(probe, "yuvJpeg", "()V");
+    vm.CallStatic(probe, "gaussianBlur", "()V");
     vm.CallStatic(probe, "bitmapRegions", "()V");
     vm.CallStatic(probe, "cameraProjection", "()V");
     // Exercise the addressed VMRuntime array on Wasm and the JNI array on the host.
@@ -357,7 +362,7 @@ void VerifyCanvasRaster(Vm& vm) {
 #endif
     vm.CallStatic(probe, "pathIterator", "()V");
 
-    const auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
+    auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
         vm.CallStatic(probe, "recordColorMatrix", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
     });
     Require(frame && frame->layer_count == 1, "Missing the color matrix display-list layer");
@@ -398,6 +403,7 @@ void VerifyCanvasRaster(Vm& vm) {
         offset += header.byte_size;
     }
     Require(rects == 2 && texts == 1 && bitmaps == 1, "Color matrix recording dropped a draw operation");
+    frame.reset();
 
     const auto effects = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
         vm.CallStatic(probe, "recordEffects", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
@@ -440,7 +446,54 @@ void VerifyCanvasRaster(Vm& vm) {
     }
     Require(lighting_rects == 2 && lighting_bitmaps == 1 && rounded_paths == 1,
             "The display list dropped an effects draw operation");
-    std::cout << "Verified bitmap and recorded draws with upstream color filters and path effects\n";
+
+    const auto stamped = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
+        vm.CallStatic(probe, "recordStamps", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
+    });
+    Require(stamped && stamped->layer_count == 1, "Missing the stamped and perturbed paths");
+    const auto* stamped_layer = wa_sf_frame_layers(stamped.get());
+    const auto* stamped_records = wa_sf_frame_list(stamped.get(), stamped_layer);
+    Require(stamped_records != nullptr, "Missing the path-effect display list");
+    size_t jittered_paths = 0, stamped_paths = 0;
+    for (size_t offset = 0; offset < stamped_layer->list_size;) {
+        const auto header = ReadRecord<wa_canvas_record_t>(stamped_records, stamped_layer->list_size, offset);
+        Require(header.byte_size >= sizeof(header) && header.byte_size <= stamped_layer->list_size - offset,
+                "Invalid stamped path record");
+        if (header.opcode == WA_CANVAS_DRAW_PATH) {
+            const auto* record = stamped_records + offset;
+            const auto path = ReadRecord<wa_canvas_path_t>(record, header.byte_size, sizeof(header));
+            size_t verb_at = sizeof(header) + sizeof(path);
+            size_t moves = 0;
+            bool jittered = false;
+            for (size_t i = 0; i < path.verb_count; ++i) {
+                const auto command = ReadRecord<uint32_t>(record, header.byte_size, verb_at);
+                constexpr std::array coordinates{0, 2, 2, 4, 6, 0};
+                Require(command >= WA_PATH_MOVE && command <= WA_PATH_CLOSE, "Invalid path command");
+                verb_at += sizeof(command);
+                if (coordinates[command] >= 2) {
+                    const auto point = ReadRecord<wa_canvas_xy_t>(record, header.byte_size, verb_at);
+                    jittered |= std::abs(point.y - 10) > 1;
+                    if (command == WA_PATH_MOVE && path.paint.argb == 0xff7a2cb5) {
+                        Require(point.x == 4 + 10 * moves && point.y == 20, "Incorrect recorded stamp placement");
+                        ++moves;
+                    }
+                }
+                verb_at += coordinates[command] * sizeof(float);
+            }
+            if (path.paint.argb == 0xff2e76b5) {
+                Require(path.paint.style == WA_PAINT_STROKE && path.verb_count >= 12 && jittered,
+                        "Recorded sum lost its perturbed stroke");
+                ++jittered_paths;
+            } else if (path.paint.argb == 0xff7a2cb5) {
+                Require(path.paint.style == WA_PAINT_FILL && path.verb_count == 15 && moves == 3,
+                        "Recorded stamps are filled copies of the stamp geometry");
+                ++stamped_paths;
+            }
+        }
+        offset += header.byte_size;
+    }
+    Require(jittered_paths == 1 && stamped_paths == 1, "Recorded path effects dropped a draw operation");
+    std::cout << "Verified JPEG decoding, Gaussian blur, alpha tables and bitmap and recorded path effects\n";
 }
 
 void ReadFrameworkResources(Vm& vm, const char* framework_res) {

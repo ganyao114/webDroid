@@ -9,13 +9,14 @@ on its framework superclass from a different shard. The audit covers
 The audit also checks asset management, local media and compositor APIs, decimal
 formatting, and Adler-32. Audio capture, sound-pool playback, DSP discovery, and
 platform buffer queues report their API error or empty states when the platform
-service is unavailable.
+service is unavailable. The audit includes the software RenderScript intrinsic.
 
 The SDK probes exercise the DEX loaders against a separately compiled payload and
 check parcelable data, file options, locale construction, and media API states.
 The graphics probes cover region pixels and metadata, camera projection,
-path iteration, lighting, and path effects. The Release smoke test checks 1,005
-JNI declarations with 70 documented unavailable methods, zero unexpected unbound
+path iteration, lighting, path effects, alpha lookup tables, YUV JPEG encoding,
+and bitmap allocation blur. The Release smoke test checks 1,006
+JNI declarations with 64 documented unavailable methods, zero unexpected unbound
 methods, and zero duplicate DEX classes.
 
 The expanded graphics sources retain their AOSP native declarations for hardware
@@ -184,6 +185,18 @@ nativeCreate(JJ)J
 
 ```text
 nativeCreate(F)J
+```
+
+### `android.graphics.DiscretePathEffect` and `android.graphics.PathDashPathEffect`
+
+The raster and recording canvases use the same contour geometry. Discrete
+effects perturb positions along each contour using a deterministic seed. Path
+dashes use a copy of the stamp path with translation, tangent rotation, or
+point-by-point deformation.
+
+```text
+DiscretePathEffect.nativeCreate(FF)J
+PathDashPathEffect.nativeCreate(JFFI)J
 ```
 
 ### `android.graphics.DrawFilter`
@@ -374,6 +387,36 @@ nDecStrong(J)V
 nIncStrong(J)V
 ```
 
+### `android.graphics.TableMaskFilter`
+
+Clip, gamma and caller-provided tables remap 8-bit raster coverage. Paint copies
+retain the table, and bitmap alpha extraction uses the same mapping.
+
+```text
+nativeNewClip(II)J
+nativeNewGamma(F)J
+nativeNewTable([B)J
+```
+
+### `android.graphics.YuvImage`
+
+NV21 and YUY2 crops use their declared row strides and plane offsets. The JPEG
+writer sends encoded bytes through the scratch array to the Java stream.
+
+```text
+nativeCompressToJpeg([BIII[I[IILjava/io/OutputStream;[B)Z
+```
+
+### `android.renderscript.ScriptIntrinsicBlur`
+
+The separable Gaussian operates on two-dimensional bitmap allocations with
+clamped edges and optional launch bounds. The renderer supports 8-bit alpha and
+four-channel RGBA allocations.
+
+```text
+nBlur(Landroid/graphics/Bitmap;Landroid/graphics/Bitmap;FIIII)V
+```
+
 ### `dalvik.system.DexFile`
 
 ```text
@@ -398,6 +441,19 @@ manifest components, and inflater candidates.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `douyin_arm64.apk` | 570,034 | 15,761 | 1,532 → 1,484 | 373 → 338 | 332 → 297 | 0 → 0 |
 | `weixin8080_arm64.apk` | 255,001 | 7,139 | 1,414 → 1,361 | 368 → 333 | 354 → 319 | 0 → 0 |
+
+The same audit compared the `9b04b09` Release Host profile with the expanded
+graphics and SDK profile.
+
+| APK | Missing APK type IDs | Missing public SDK type IDs | Missing standard Android layout classes |
+| --- | ---: | ---: | ---: |
+| `douyin_arm64.apk` | 303 → 260 | 262 → 219 | 0 → 0 |
+| `weixin8080_arm64.apk` | 300 → 256 | 286 → 242 | 0 → 0 |
+
+The database queries and date picker run in the guest. Shared memory mappings
+share a guest buffer within the process. Screen capture, DNS-SD discovery,
+speech synthesis, and camera buffer production expose their unavailable-service
+results.
 
 `DexClassLoader` and `DexFile` register guest DEX files with the VM's shared
 class namespace. JAR readers support unsigned archives and reject signed JAR

@@ -1,0 +1,4333 @@
+--- a/frameworks/base/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
++++ b/frameworks/base/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
+@@ -17,6 +17,4 @@
+ package android.accessibilityservice;
+ 
+-import static android.accessibilityservice.util.AccessibilityUtils.getFilteredHtmlText;
+-import static android.accessibilityservice.util.AccessibilityUtils.loadSafeAnimatedImage;
+ import static android.content.pm.PackageManager.FEATURE_FINGERPRINT;
+ 
+@@ -58,5 +56,4 @@
+ 
+ import com.android.internal.R;
+-import com.android.internal.compat.IPlatformCompat;
+ 
+ import org.xmlpull.v1.XmlPullParser;
+@@ -857,5 +854,5 @@
+         flags = mDynamicPropertyDefaults.mFlagsDefault;
+         mMotionEventSources = mDynamicPropertyDefaults.mMotionEventSourcesDefault;
+-        if (Flags.motionEventObserving()) {
++        if (false) {
+             mObservedMotionEventSources = mDynamicPropertyDefaults
+                     .mObservedMotionEventSourcesDefault;
+@@ -877,7 +874,6 @@
+      */
+     // LINT.IfChange(dynamic_property_update)
+-    public void updateDynamicallyConfigurableProperties(IPlatformCompat platformCompat,
+-            AccessibilityServiceInfo other) {
+-        if (isRequestAccessibilityButtonChangeEnabled(platformCompat)) {
++    public void updateDynamicallyConfigurableProperties(AccessibilityServiceInfo other) {
++        if (isRequestAccessibilityButtonChangeEnabled()) {
+             other.flags &= ~FLAG_REQUEST_ACCESSIBILITY_BUTTON;
+             other.flags |= (flags & FLAG_REQUEST_ACCESSIBILITY_BUTTON);
+@@ -891,5 +887,5 @@
+         flags = other.flags;
+         mMotionEventSources = other.mMotionEventSources;
+-        if (Flags.motionEventObserving()) {
++        if (false) {
+             setObservedMotionEventSources(other.mObservedMotionEventSources);
+         }
+@@ -899,16 +895,7 @@
+     // LINT.ThenChange(:dynamic_property_defaults)
+ 
+-    private boolean isRequestAccessibilityButtonChangeEnabled(IPlatformCompat platformCompat) {
+-        if (mResolveInfo == null) {
+-            return true;
+-        }
+-        try {
+-            if (platformCompat != null) {
+-                return platformCompat.isChangeEnabled(REQUEST_ACCESSIBILITY_BUTTON_CHANGE,
+-                        mResolveInfo.serviceInfo.applicationInfo);
+-            }
+-        } catch (RemoteException ignore) {
+-        }
+-        return mResolveInfo.serviceInfo.applicationInfo.targetSdkVersion > Build.VERSION_CODES.Q;
++    private boolean isRequestAccessibilityButtonChangeEnabled() {
++        return mResolveInfo == null
++                || mResolveInfo.serviceInfo.applicationInfo.targetSdkVersion > Build.VERSION_CODES.Q;
+     }
+ 
+@@ -1010,6 +997,5 @@
+         }
+ 
+-        return loadSafeAnimatedImage(context, mResolveInfo.serviceInfo.applicationInfo,
+-                mAnimatedImageRes);
++        return null;
+     }
+ 
+@@ -1132,5 +1118,5 @@
+      * @hide
+      */
+-    @FlaggedApi(Flags.FLAG_MOTION_EVENT_OBSERVING)
++
+     @TestApi
+     public void setObservedMotionEventSources(int observedMotionEventSources) {
+@@ -1156,5 +1142,5 @@
+      * @hide
+      */
+-    @FlaggedApi(Flags.FLAG_MOTION_EVENT_OBSERVING)
++
+     @MotionEventSources
+     @TestApi
+@@ -1264,5 +1250,5 @@
+                 mHtmlDescriptionRes, serviceInfo.applicationInfo);
+         if (htmlDescription != null) {
+-            return getFilteredHtmlText(htmlDescription.toString().trim());
++            return String.valueOf(htmlDescription.toString().trim());
+         }
+         return null;
+--- a/frameworks/base/core/java/android/app/ApplicationStartInfo.java
++++ b/frameworks/base/core/java/android/app/ApplicationStartInfo.java
+@@ -31,12 +31,6 @@
+ import android.util.ArrayMap;
+ import android.util.Xml;
+-import android.util.proto.ProtoInputStream;
+-import android.util.proto.ProtoOutputStream;
+-import android.util.proto.WireTypeMismatchException;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+-import com.android.internal.util.XmlUtils;
+-import com.android.modules.utils.TypedXmlPullParser;
+-import com.android.modules.utils.TypedXmlSerializer;
+ 
+ import org.xmlpull.v1.XmlPullParserException;
+@@ -211,21 +205,21 @@
+ 
+     /** Process was started for an activity component. */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public static final int START_COMPONENT_ACTIVITY = 1;
+ 
+     /** Process was started for a broadcast component. */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public static final int START_COMPONENT_BROADCAST = 2;
+ 
+     /** Process was started for a content provider component. */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public static final int START_COMPONENT_CONTENT_PROVIDER = 3;
+ 
+     /** Process was started for a service component. */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public static final int START_COMPONENT_SERVICE = 4;
+ 
+     /** Process was started not for one of the four standard components. */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public static final int START_COMPONENT_OTHER = 5;
+ 
+@@ -480,25 +474,5 @@
+      */
+     public void setIntent(Intent startIntent) {
+-        if (startIntent != null) {
+-            if (startIntent.canStripForHistory()) {
+-                // If maybeStripForHistory will return a lightened version, do that.
+-                mStartIntent = startIntent.maybeStripForHistory();
+-            } else if (startIntent.getExtras() != null) {
+-                // If maybeStripForHistory would not return a lightened version and extras is
+-                // non-null then extras contains un-parcelled data. Use cloneFilter to strip data
+-                // more aggressively.
+-                mStartIntent = startIntent.cloneFilter();
+-            } else {
+-                // Finally, if maybeStripForHistory would not return a lightened version and extras
+-                // is null then do a regular clone so we don't leak the intent.
+-                mStartIntent = new Intent(startIntent);
+-            }
+-
+-            // If the newly cloned intent has an original intent, clear that as we don't need it and
+-            // can't guarantee it doesn't need to be stripped as well.
+-            if (mStartIntent.getOriginalIntent() != null) {
+-                mStartIntent.setOriginalIntent(null);
+-            }
+-        }
++        if (startIntent != null) mStartIntent = startIntent.cloneFilter();
+     }
+ 
+@@ -724,5 +698,5 @@
+      * <p class="note"> Note: field will be set for any {@link #getStartupState} value.</p>
+      */
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
++
+     public @StartComponent int getStartComponent() {
+         return mStartComponent;
+@@ -836,163 +810,4 @@
+     private static final String PROTO_SERIALIZER_ATTRIBUTE_INTENT = "intent";
+ 
+-    /**
+-     * Write to a protocol buffer output stream. Protocol buffer message definition at {@link
+-     * android.app.ApplicationStartInfoProto}
+-     *
+-     * @param proto Stream to write the ApplicationStartInfo object to.
+-     * @param fieldId Field Id of the ApplicationStartInfo as defined in the parent message
+-     * @hide
+-     */
+-    // LINT.IfChange(write_proto)
+-    public void writeToProto(ProtoOutputStream proto, long fieldId,
+-            ByteArrayOutputStream byteArrayOutputStream, ObjectOutputStream objectOutputStream,
+-            TypedXmlSerializer typedXmlSerializer) throws IOException {
+-        final long token = proto.start(fieldId);
+-        proto.write(ApplicationStartInfoProto.PID, mPid);
+-        proto.write(ApplicationStartInfoProto.REAL_UID, mRealUid);
+-        proto.write(ApplicationStartInfoProto.PACKAGE_UID, mPackageUid);
+-        proto.write(ApplicationStartInfoProto.DEFINING_UID, mDefiningUid);
+-        proto.write(ApplicationStartInfoProto.PROCESS_NAME, mProcessName);
+-        proto.write(ApplicationStartInfoProto.STARTUP_STATE, mStartupState);
+-        proto.write(ApplicationStartInfoProto.REASON, mReason);
+-        if (mStartupTimestampsNs != null && mStartupTimestampsNs.size() > 0) {
+-            byteArrayOutputStream = new ByteArrayOutputStream();
+-            objectOutputStream = new ObjectOutputStream(byteArrayOutputStream);
+-            typedXmlSerializer = Xml.resolveSerializer(objectOutputStream);
+-            typedXmlSerializer.startDocument(null, true);
+-            typedXmlSerializer.startTag(null, PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMPS);
+-            for (int i = 0; i < mStartupTimestampsNs.size(); i++) {
+-                typedXmlSerializer.startTag(null, PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMP);
+-                typedXmlSerializer.attributeInt(null, PROTO_SERIALIZER_ATTRIBUTE_KEY,
+-                        mStartupTimestampsNs.keyAt(i));
+-                typedXmlSerializer.attributeLong(null, PROTO_SERIALIZER_ATTRIBUTE_TS,
+-                        mStartupTimestampsNs.valueAt(i));
+-                typedXmlSerializer.endTag(null, PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMP);
+-            }
+-            typedXmlSerializer.endTag(null, PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMPS);
+-            typedXmlSerializer.endDocument();
+-            proto.write(ApplicationStartInfoProto.STARTUP_TIMESTAMPS,
+-                    byteArrayOutputStream.toByteArray());
+-            objectOutputStream.close();
+-        }
+-        proto.write(ApplicationStartInfoProto.START_TYPE, mStartType);
+-        if (mStartIntent != null) {
+-            byteArrayOutputStream = new ByteArrayOutputStream();
+-            objectOutputStream = new ObjectOutputStream(byteArrayOutputStream);
+-            typedXmlSerializer = Xml.resolveSerializer(objectOutputStream);
+-            typedXmlSerializer.startDocument(null, true);
+-            typedXmlSerializer.startTag(null, PROTO_SERIALIZER_ATTRIBUTE_INTENT);
+-            mStartIntent.saveToXml(typedXmlSerializer);
+-            typedXmlSerializer.endTag(null, PROTO_SERIALIZER_ATTRIBUTE_INTENT);
+-            typedXmlSerializer.endDocument();
+-            proto.write(ApplicationStartInfoProto.START_INTENT,
+-                    byteArrayOutputStream.toByteArray());
+-            objectOutputStream.close();
+-        }
+-        proto.write(ApplicationStartInfoProto.LAUNCH_MODE, mLaunchMode);
+-        proto.write(ApplicationStartInfoProto.WAS_FORCE_STOPPED, mWasForceStopped);
+-        proto.write(ApplicationStartInfoProto.MONOTONIC_CREATION_TIME_MS, mMonotonicCreationTimeMs);
+-        proto.write(ApplicationStartInfoProto.START_COMPONENT, mStartComponent);
+-        proto.end(token);
+-    }
+-    // LINT.ThenChange(:read_proto)
+-
+-    /**
+-     * Read from a protocol buffer input stream. Protocol buffer message definition at {@link
+-     * android.app.ApplicationStartInfoProto}
+-     *
+-     * @param proto Stream to read the ApplicationStartInfo object from.
+-     * @param fieldId Field Id of the ApplicationStartInfo as defined in the parent message
+-     * @hide
+-     */
+-    // LINT.IfChange(read_proto)
+-    public void readFromProto(ProtoInputStream proto, long fieldId,
+-            ByteArrayInputStream byteArrayInputStream, ObjectInputStream objectInputStream,
+-            TypedXmlPullParser typedXmlPullParser)
+-            throws IOException, WireTypeMismatchException, ClassNotFoundException {
+-        final long token = proto.start(fieldId);
+-        while (proto.nextField() != ProtoInputStream.NO_MORE_FIELDS) {
+-            switch (proto.getFieldNumber()) {
+-                case (int) ApplicationStartInfoProto.PID:
+-                    mPid = proto.readInt(ApplicationStartInfoProto.PID);
+-                    break;
+-                case (int) ApplicationStartInfoProto.REAL_UID:
+-                    mRealUid = proto.readInt(ApplicationStartInfoProto.REAL_UID);
+-                    break;
+-                case (int) ApplicationStartInfoProto.PACKAGE_UID:
+-                    mPackageUid = proto.readInt(ApplicationStartInfoProto.PACKAGE_UID);
+-                    break;
+-                case (int) ApplicationStartInfoProto.DEFINING_UID:
+-                    mDefiningUid = proto.readInt(ApplicationStartInfoProto.DEFINING_UID);
+-                    break;
+-                case (int) ApplicationStartInfoProto.PROCESS_NAME:
+-                    mProcessName = intern(proto.readString(ApplicationStartInfoProto.PROCESS_NAME));
+-                    break;
+-                case (int) ApplicationStartInfoProto.STARTUP_STATE:
+-                    mStartupState = proto.readInt(ApplicationStartInfoProto.STARTUP_STATE);
+-                    break;
+-                case (int) ApplicationStartInfoProto.REASON:
+-                    mReason = proto.readInt(ApplicationStartInfoProto.REASON);
+-                    break;
+-                case (int) ApplicationStartInfoProto.STARTUP_TIMESTAMPS:
+-                    byteArrayInputStream = new ByteArrayInputStream(proto.readBytes(
+-                            ApplicationStartInfoProto.STARTUP_TIMESTAMPS));
+-                    objectInputStream = new ObjectInputStream(byteArrayInputStream);
+-                    mStartupTimestampsNs = new ArrayMap<Integer, Long>();
+-                    try {
+-                        typedXmlPullParser = Xml.resolvePullParser(objectInputStream);
+-                        XmlUtils.beginDocument(typedXmlPullParser,
+-                                PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMPS);
+-                        int depth = typedXmlPullParser.getDepth();
+-                        while (XmlUtils.nextElementWithin(typedXmlPullParser, depth)) {
+-                            if (PROTO_SERIALIZER_ATTRIBUTE_TIMESTAMP.equals(
+-                                    typedXmlPullParser.getName())) {
+-                                int key = typedXmlPullParser.getAttributeInt(null,
+-                                        PROTO_SERIALIZER_ATTRIBUTE_KEY);
+-                                long ts = typedXmlPullParser.getAttributeLong(null,
+-                                        PROTO_SERIALIZER_ATTRIBUTE_TS);
+-                                mStartupTimestampsNs.put(key, ts);
+-                            }
+-                        }
+-                    } catch (XmlPullParserException e) {
+-                        // Timestamps lost
+-                    }
+-                    objectInputStream.close();
+-                    break;
+-                case (int) ApplicationStartInfoProto.START_TYPE:
+-                    mStartType = proto.readInt(ApplicationStartInfoProto.START_TYPE);
+-                    break;
+-                case (int) ApplicationStartInfoProto.START_INTENT:
+-                    byteArrayInputStream = new ByteArrayInputStream(proto.readBytes(
+-                            ApplicationStartInfoProto.START_INTENT));
+-                    objectInputStream = new ObjectInputStream(byteArrayInputStream);
+-                    try {
+-                        typedXmlPullParser = Xml.resolvePullParser(objectInputStream);
+-                        XmlUtils.beginDocument(typedXmlPullParser,
+-                                PROTO_SERIALIZER_ATTRIBUTE_INTENT);
+-                        mStartIntent = Intent.restoreFromXml(typedXmlPullParser);
+-                    } catch (XmlPullParserException e) {
+-                        // Intent lost
+-                    }
+-                    objectInputStream.close();
+-                    break;
+-                case (int) ApplicationStartInfoProto.LAUNCH_MODE:
+-                    mLaunchMode = proto.readInt(ApplicationStartInfoProto.LAUNCH_MODE);
+-                    break;
+-                case (int) ApplicationStartInfoProto.WAS_FORCE_STOPPED:
+-                    mWasForceStopped = proto.readBoolean(
+-                            ApplicationStartInfoProto.WAS_FORCE_STOPPED);
+-                    break;
+-                case (int) ApplicationStartInfoProto.MONOTONIC_CREATION_TIME_MS:
+-                    mMonotonicCreationTimeMs = proto.readLong(
+-                            ApplicationStartInfoProto.MONOTONIC_CREATION_TIME_MS);
+-                    break;
+-                case (int) ApplicationStartInfoProto.START_COMPONENT:
+-                    mStartComponent = proto.readInt(ApplicationStartInfoProto.START_COMPONENT);
+-                    break;
+-            }
+-        }
+-        proto.end(token);
+-    }
+     // LINT.ThenChange(:write_proto)
+ 
+@@ -1019,5 +834,5 @@
+                 .append(" launchMode=").append(mLaunchMode)
+                 .append(" wasForceStopped=").append(mWasForceStopped);
+-        if (Flags.appStartInfoComponent()) {
++        {
+             sb.append(" startComponent=").append(startComponentToString(mStartComponent));
+         }
+@@ -1066,5 +881,4 @@
+     }
+ 
+-    @FlaggedApi(Flags.FLAG_APP_START_INFO_COMPONENT)
+     private static String startComponentToString(@StartComponent int startComponent) {
+         return switch (startComponent) {
+--- a/frameworks/base/core/java/android/content/AttributionSource.java
++++ b/frameworks/base/core/java/android/content/AttributionSource.java
+@@ -24,5 +24,4 @@
+ import android.annotation.TestApi;
+ import android.app.ActivityThread;
+-import android.app.AppGlobals;
+ import android.os.Binder;
+ import android.os.Build;
+@@ -32,5 +31,4 @@
+ import android.os.Process;
+ import android.os.UserHandle;
+-import android.permission.PermissionManager;
+ import android.permission.flags.Flags;
+ import android.ravenwood.annotation.RavenwoodKeepWholeClass;
+@@ -38,5 +36,4 @@
+ import android.util.Log;
+ 
+-import com.android.internal.annotations.Immutable;
+ 
+ import java.util.Arrays;
+@@ -91,5 +88,4 @@
+  * permission protected APIs since some app in the chain may not have the permission.
+  */
+-@Immutable
+ @RavenwoodKeepWholeClass
+ public final class AttributionSource implements Parcelable {
+@@ -169,5 +165,5 @@
+     /** @hide */
+     @TestApi
+-    @FlaggedApi(Flags.FLAG_DEVICE_AWARE_PERMISSION_APIS_ENABLED)
++
+     public AttributionSource(int uid, int pid, @Nullable String packageName,
+             @Nullable String attributionTag, @NonNull IBinder token,
+@@ -188,23 +184,4 @@
+     AttributionSource(@NonNull Parcel in) {
+         this(AttributionSourceState.CREATOR.createFromParcel(in));
+-
+-        if (!Binder.isDirectlyHandlingTransaction()) {
+-            throw new SecurityException("AttributionSource should be unparceled during a binder "
+-                    + "transaction for proper verification.");
+-        }
+-
+-        // Since we just unpacked this object as part of it transiting a Binder
+-        // call, this is the perfect time to enforce that its UID and PID can be trusted
+-        enforceCallingUid();
+-
+-        // If this object is being constructed as part of a oneway Binder call, getCallingPid will
+-        // return 0 instead of the true PID. In that case, invalidate the PID by setting it to
+-        // INVALID_PID (-1).
+-        final int callingPid = Binder.getCallingPid();
+-        if (callingPid == 0) {
+-            mAttributionSourceState.pid = Process.INVALID_PID;
+-        }
+-
+-        enforceCallingPid();
+     }
+ 
+@@ -277,30 +254,6 @@
+      */
+     public static @NonNull AttributionSource myAttributionSource() {
+-
+-        final AttributionSource globalSource = ActivityThread.currentAttributionSource();
+-        if (globalSource != null) {
+-            if (globalSource.getDeviceId() != Context.DEVICE_ID_DEFAULT) {
+-                Log.w(TAG,
+-                        "Avoid using myAttributionSource() to fetch an attributionSource with a "
+-                                + "non-default device Id");
+-                return globalSource.withDeviceId(Context.DEVICE_ID_DEFAULT);
+-            }
+-            return globalSource;
+-        }
+-
+-        int uid = Process.myUid();
+-        if (uid == Process.ROOT_UID) {
+-            uid = Process.SYSTEM_UID;
+-        }
+-        try {
+-            return new AttributionSource.Builder(uid)
+-                .setPid(Process.myPid())
+-                .setDeviceId(Context.DEVICE_ID_DEFAULT)
+-                .setPackageName(AppGlobals.getPackageManager().getPackagesForUid(uid)[0])
+-                .build();
+-        } catch (Exception ignored) {
+-        }
+-
+-        throw new IllegalStateException("Failed to resolve AttributionSource");
++        return new Builder(Process.myUid()).setPid(Process.myPid())
++                .setPackageName(ActivityThread.currentPackageName()).build();
+     }
+ 
+@@ -496,7 +449,5 @@
+      */
+     public boolean isTrusted(@NonNull Context context) {
+-        return mAttributionSourceState.token != null
+-                && context.getSystemService(PermissionManager.class)
+-                        .isRegisteredAttributionSource(this);
++        return false;
+     }
+ 
+@@ -556,5 +507,5 @@
+      * This device ID is used for permissions checking during attribution source validation.
+      */
+-    @FlaggedApi(Flags.FLAG_DEVICE_AWARE_PERMISSION_APIS_ENABLED)
++
+     public int getDeviceId() {
+         return mAttributionSourceState.deviceId;
+@@ -751,5 +702,5 @@
+          * @return the builder
+          */
+-        @FlaggedApi(Flags.FLAG_DEVICE_AWARE_PERMISSION_APIS_ENABLED)
++
+         public @NonNull Builder setDeviceId(int deviceId) {
+             checkNotUsed();
+@@ -771,5 +722,5 @@
+          * The next app to receive the permission protected data.
+          */
+-        @FlaggedApi(Flags.FLAG_SET_NEXT_ATTRIBUTION_SOURCE)
++
+         public @NonNull Builder setNextAttributionSource(@NonNull AttributionSource value) {
+             checkNotUsed();
+--- a/frameworks/base/core/java/android/app/ComponentCaller.java
++++ b/frameworks/base/core/java/android/app/ComponentCaller.java
+@@ -37,5 +37,5 @@
+  * @see Activity#getInitialCaller()
+  */
+-@FlaggedApi(android.security.Flags.FLAG_CONTENT_URI_PERMISSION_APIS)
++
+ public final class ComponentCaller {
+     private final IBinder mActivityToken;
+@@ -83,5 +83,5 @@
+      */
+     public int getUid() {
+-        return ActivityClient.getInstance().getActivityCallerUid(mActivityToken, mCallerToken);
++        return Process.INVALID_UID;
+     }
+ 
+@@ -121,5 +121,5 @@
+     @Nullable
+     public String getPackage() {
+-        return ActivityClient.getInstance().getActivityCallerPackage(mActivityToken, mCallerToken);
++        return null;
+     }
+ 
+@@ -155,7 +155,6 @@
+      */
+     @PackageManager.PermissionResult
+-    public int checkContentUriPermission(@NonNull Uri uri, @Intent.AccessUriMode int modeFlags) {
+-        return ActivityClient.getInstance().checkActivityCallerContentUriPermission(mActivityToken,
+-                mCallerToken, uri, modeFlags);
++    public int checkContentUriPermission(@NonNull Uri uri, int modeFlags) {
++        return PackageManager.PERMISSION_DENIED;
+     }
+ 
+--- a/frameworks/base/core/java/android/database/CrossProcessCursorWrapper.java
++++ b/frameworks/base/core/java/android/database/CrossProcessCursorWrapper.java
+@@ -45,17 +45,17 @@
+     @Override
+     public void fillWindow(int position, CursorWindow window) {
+-        if (mCursor instanceof CrossProcessCursor) {
+-            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)mCursor;
++        if (getWrappedCursor() instanceof CrossProcessCursor) {
++            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)getWrappedCursor();
+             crossProcessCursor.fillWindow(position, window);
+             return;
+         }
+ 
+-        DatabaseUtils.cursorFillWindow(mCursor, position, window);
++        DatabaseUtils.cursorFillWindow(getWrappedCursor(), position, window);
+     }
+ 
+     @Override
+     public CursorWindow getWindow() {
+-        if (mCursor instanceof CrossProcessCursor) {
+-            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)mCursor;
++        if (getWrappedCursor() instanceof CrossProcessCursor) {
++            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)getWrappedCursor();
+             return crossProcessCursor.getWindow();
+         }
+@@ -66,6 +66,6 @@
+     @Override
+     public boolean onMove(int oldPosition, int newPosition) {
+-        if (mCursor instanceof CrossProcessCursor) {
+-            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)mCursor;
++        if (getWrappedCursor() instanceof CrossProcessCursor) {
++            final CrossProcessCursor crossProcessCursor = (CrossProcessCursor)getWrappedCursor();
+             return crossProcessCursor.onMove(oldPosition, newPosition);
+         }
+--- a/frameworks/base/core/java/android/content/pm/FeatureInfo.java
++++ b/frameworks/base/core/java/android/content/pm/FeatureInfo.java
+@@ -19,5 +19,4 @@
+ import android.os.Parcel;
+ import android.os.Parcelable;
+-import android.util.proto.ProtoOutputStream;
+ 
+ /**
+@@ -115,15 +114,4 @@
+     }
+ 
+-    /** @hide */
+-    public void dumpDebug(ProtoOutputStream proto, long fieldId) {
+-        long token = proto.start(fieldId);
+-        if (name != null) {
+-            proto.write(FeatureInfoProto.NAME, name);
+-        }
+-        proto.write(FeatureInfoProto.VERSION, version);
+-        proto.write(FeatureInfoProto.GLES_VERSION, getGlEsVersion());
+-        proto.write(FeatureInfoProto.FLAGS, flags);
+-        proto.end(token);
+-    }
+ 
+     public static final @android.annotation.NonNull Creator<FeatureInfo> CREATOR = new Creator<FeatureInfo>() {
+--- a/packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdServiceInfo.java
++++ b/packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdServiceInfo.java
+@@ -17,5 +17,4 @@
+ package android.net.nsd;
+ 
+-import static com.android.net.module.util.HexDump.toHexString;
+ 
+ import android.annotation.FlaggedApi;
+@@ -31,6 +30,4 @@
+ import android.util.Log;
+ 
+-import com.android.net.flags.Flags;
+-import com.android.net.module.util.InetAddressUtils;
+ 
+ import java.io.UnsupportedEncodingException;
+@@ -209,5 +206,5 @@
+      * "MyHost.local.".
+      */
+-    @FlaggedApi(Flags.FLAG_IPV6_OVER_BLE)
++
+     @Nullable
+     public String getHostname() {
+@@ -234,5 +231,5 @@
+      * @hide
+      */
+-    @FlaggedApi(com.android.tethering.flags.Flags.FLAG_NSD_MDNS_SCAN_OFFLOAD)
++
+     @SystemApi
+     public void setHostname(@Nullable String hostname) {
+@@ -377,5 +374,5 @@
+      * @param value the raw bytes of the attribute value, or null for an attribute with no value
+      */
+-    @FlaggedApi(com.android.tethering.flags.Flags.FLAG_NSD_MDNS_SCAN_OFFLOAD)
++
+     public void setAttribute(@NonNull String key, @Nullable byte[] value) {
+         if (TextUtils.isEmpty(key)) {
+@@ -559,5 +556,5 @@
+      * case-insensitive value.
+      */
+-    @FlaggedApi(Flags.FLAG_NSD_SUBTYPES_SUPPORT_ENABLED)
++
+     public void setSubtypes(@NonNull Set<String> subtypes) {
+         mSubtypes.clear();
+@@ -572,5 +569,5 @@
+      * service.
+      */
+-    @FlaggedApi(Flags.FLAG_NSD_SUBTYPES_SUPPORT_ENABLED)
++
+     @NonNull
+     public Set<String> getSubtypes() {
+@@ -648,5 +645,5 @@
+ 
+         if (containsNonPrintableChars(txtValue)) {
+-            return "0x" + toHexString(txtValue);
++            return "0x" + java.util.HexFormat.of().formatHex(txtValue);
+         }
+ 
+@@ -698,5 +695,8 @@
+         dest.writeInt(mHostAddresses.size());
+         for (InetAddress address : mHostAddresses) {
+-            InetAddressUtils.parcelInetAddress(dest, address, flags);
++            dest.writeByteArray(address.getAddress());
++            if (address instanceof java.net.Inet6Address) {
++                dest.writeInt(((java.net.Inet6Address) address).getScopeId());
++            }
+         }
+         dest.writeString(mHostname);
+@@ -730,5 +730,5 @@
+                 int size = in.readInt();
+                 for (int i = 0; i < size; i++) {
+-                    info.mHostAddresses.add(InetAddressUtils.unparcelInetAddress(in));
++                    info.mHostAddresses.add(readAddress(in));
+                 }
+                 info.mHostname = in.readString();
+@@ -743,3 +743,15 @@
+             }
+         };
++
++    private static InetAddress readAddress(Parcel source) {
++        byte[] bytes = source.createByteArray();
++        try {
++            if (bytes.length == 16) {
++                return java.net.Inet6Address.getByAddress(null, bytes, source.readInt());
++            }
++            return InetAddress.getByAddress(bytes);
++        } catch (java.net.UnknownHostException error) {
++            throw new android.os.BadParcelableException(error);
++        }
++    }
+ }
+--- a/frameworks/base/core/java/android/content/pm/PermissionInfo.java
++++ b/frameworks/base/core/java/android/content/pm/PermissionInfo.java
+@@ -32,5 +32,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.internal.util.CollectionUtils;
+ import com.android.internal.util.Parcelling;
+ import com.android.internal.util.Parcelling.BuiltIn.ForStringSet;
+@@ -442,5 +441,5 @@
+      * running in the Private Compute Core restricted environment.
+      */
+-    @FlaggedApi(android.app.privatecompute.flags.Flags.FLAG_ENABLE_PCC_FRAMEWORK_SUPPORT)
++
+     public static final int FLAG_ALLOWED_IN_PRIVATE_COMPUTE_CORE = 1 << 5;
+ 
+@@ -530,5 +529,5 @@
+      */
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
++
+     public static final int NO_TARGET_SDK_VERSION = Integer.MAX_VALUE;
+ 
+@@ -542,5 +541,5 @@
+     @SuppressLint("MutableBareField")
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_PURPOSE_ENABLED)
++
+     public int requiresPurposeTargetSdkVersion = NO_TARGET_SDK_VERSION;
+ 
+@@ -554,5 +553,5 @@
+     @SuppressLint("MutableBareField")
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
++
+     public int requiresGeneralPurposeTargetSdkVersion = NO_TARGET_SDK_VERSION;
+ 
+@@ -566,5 +565,5 @@
+     @SuppressLint("MutableBareField")
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
++
+     public int requiresPurposeStringTargetSdkVersion = NO_TARGET_SDK_VERSION;
+ 
+@@ -578,5 +577,5 @@
+     @SuppressLint("MutableBareField")
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_PURPOSE_ENABLED)
++
+     public @NonNull Map<String, ValidPurposeInfo> validPurposes = Collections.emptyMap();
+ 
+@@ -590,5 +589,5 @@
+     @SuppressLint("MutableBareField")
+     @SystemApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
++
+     public @NonNull Map<String, ValidGeneralPurposeInfo> validGeneralPurposes =
+             Collections.emptyMap();
+@@ -918,10 +917,8 @@
+     private void readValidPurposes(@NonNull Parcel in) {
+         final Bundle bundle = in.readBundle(ValidPurposeInfo.class.getClassLoader());
+-        Map<String, ValidPurposeInfo> purposes = Collections.emptyMap();
++        Map<String, ValidPurposeInfo> purposes = new java.util.HashMap<>();
+         // Null case handling not required as null bundles are not written.
+         for (String key : bundle.keySet()) {
+-            purposes =
+-                    CollectionUtils.add(
+-                            purposes, key, bundle.getParcelable(key, ValidPurposeInfo.class));
++            purposes.put(key, bundle.getParcelable(key, ValidPurposeInfo.class));
+         }
+         validPurposes = purposes;
+@@ -930,5 +927,5 @@
+     private void readValidGeneralPurposes(@NonNull Parcel in) {
+         final Bundle bundle = in.readBundle(ValidGeneralPurposeInfo.class.getClassLoader());
+-        Map<String, ValidGeneralPurposeInfo> purposes = Collections.emptyMap();
++        Map<String, ValidGeneralPurposeInfo> purposes = new java.util.HashMap<>();
+         if (bundle == null) {
+             validGeneralPurposes = purposes;
+@@ -936,5 +933,5 @@
+         }
+         for (String key : bundle.keySet()) {
+-            purposes = CollectionUtils.add(purposes, key, bundle.getParcelable(
++            purposes.put(key, bundle.getParcelable(
+                     key, ValidGeneralPurposeInfo.class));
+         }
+--- a/frameworks/base/core/java/android/database/sqlite/SQLiteQueryBuilder.java
++++ b/frameworks/base/core/java/android/database/sqlite/SQLiteQueryBuilder.java
+@@ -567,18 +567,7 @@
+         }
+         if (isStrict()) {
+-            // Validate the user-supplied selection to detect syntactic anomalies
+-            // in the selection string that could indicate a SQL injection attempt.
+-            // The idea is to ensure that the selection clause is a valid SQL expression
+-            // by compiling it twice: once wrapped in parentheses and once as
+-            // originally specified. An attacker cannot create an expression that
+-            // would escape the SQL expression while maintaining balanced parentheses
+-            // in both the wrapped and original forms.
+-
+-            // NOTE: The ordering of the below operations is important; we must
+-            // execute the wrapped query to ensure the untrusted clause has been
+-            // fully isolated.
+-
+-            // Validate the unwrapped query
+-            db.validateSql(unwrappedSql, cancellationSignal); // will throw if query is invalid
++            // Reject statement separators before passing the grouped expression to
++            // the embedded database's predicate parser.
++            SQLiteTokenizer.tokenize(unwrappedSql, SQLiteTokenizer.OPTION_NONE, ignored -> {});
+ 
+             // Execute wrapped query for extra protection
+@@ -682,5 +671,5 @@
+ 
+             // Validate the unwrapped query
+-            db.validateSql(unwrappedSql, null); // will throw if query is invalid
++            SQLiteTokenizer.tokenize(unwrappedSql, SQLiteTokenizer.OPTION_NONE, ignored -> {});
+ 
+             // Execute wrapped query for extra protection
+@@ -754,5 +743,5 @@
+ 
+             // Validate the unwrapped query
+-            db.validateSql(unwrappedSql, null); // will throw if query is invalid
++            SQLiteTokenizer.tokenize(unwrappedSql, SQLiteTokenizer.OPTION_NONE, ignored -> {});
+ 
+             // Execute wrapped query for extra protection
+--- a/frameworks/base/core/java/android/os/SharedMemory.java
++++ b/frameworks/base/core/java/android/os/SharedMemory.java
+@@ -17,13 +17,8 @@
+ package android.os;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+-import android.compat.annotation.UnsupportedAppUsage;
+ import android.system.ErrnoException;
+-import android.system.Os;
+ import android.system.OsConstants;
+-
+-import dalvik.system.VMRuntime;
+ 
+ import java.io.Closeable;
+@@ -31,318 +26,131 @@
+ import java.io.IOException;
+ import java.nio.ByteBuffer;
+-import java.nio.DirectByteBuffer;
+-import java.nio.NioUtils;
++import java.nio.ByteOrder;
++import java.util.Objects;
+ 
+-import sun.misc.Cleaner;
++/** An in-process shared memory region with independent buffer mappings. */
++public final class SharedMemory implements Parcelable, Closeable {
++    private static final int READ = OsConstants.PROT_READ;
++    private static final int WRITE = OsConstants.PROT_WRITE;
++    private final int mSize;
++    private ByteBuffer mMemory;
++    private int mProtection = READ | WRITE;
+ 
+-/**
+- * SharedMemory enables the creation, mapping, and protection control over anonymous shared memory.
+- */
+-public final class SharedMemory implements Parcelable, Closeable {
+-
+-    private final FileDescriptor mFileDescriptor;
+-    private final int mSize;
+-    private final MemoryRegistration mMemoryRegistration;
+-    private Cleaner mCleaner;
+-
+-    private SharedMemory(FileDescriptor fd) {
+-        // This constructor is only used internally so it should be impossible to hit any of the
+-        // exceptions unless something goes horribly wrong.
+-        if (fd == null) {
+-            throw new IllegalArgumentException(
+-                    "Unable to create SharedMemory from a null FileDescriptor");
+-        }
+-        if (!fd.valid()) {
+-            throw new IllegalArgumentException(
+-                    "Unable to create SharedMemory from closed FileDescriptor");
+-        }
+-        mFileDescriptor = fd;
+-        mSize = nGetSize(mFileDescriptor);
+-        if (mSize <= 0) {
+-            throw new IllegalArgumentException("FileDescriptor is not a valid ashmem fd");
+-        }
+-
+-        mMemoryRegistration = new MemoryRegistration(mSize);
+-        mCleaner = Cleaner.create(mFileDescriptor,
+-                new Closer(mFileDescriptor.getInt$(), mMemoryRegistration));
++    private SharedMemory(int size) {
++        if (size <= 0) throw new IllegalArgumentException("Size must be positive");
++        mSize = size;
++        mMemory = ByteBuffer.allocateDirect(size);
+     }
+ 
+-    /**
+-     * Creates an anonymous SharedMemory instance with the provided debug name and size. The name
+-     * is only used for debugging purposes and can help identify what the shared memory is used
+-     * for when inspecting memory maps for the processes that have mapped this SharedMemory
+-     * instance.
+-     *
+-     * @param name The debug name to use for this SharedMemory instance. This can be null, however
+-     *             a debug name is recommended to help identify memory usage when using tools
+-     *             such as lsof or examining /proc/[pid]/maps
+-     * @param size The size of the shared memory to create. Must be greater than 0.
+-     * @return A SharedMemory instance of the requested size
+-     * @throws ErrnoException if the requested allocation fails.
+-     */
+-    public static @NonNull SharedMemory create(@Nullable String name, int size)
+-            throws ErrnoException {
+-        if (size <= 0) {
+-            throw new IllegalArgumentException("Size must be greater than zero");
+-        }
+-        return new SharedMemory(nCreate(name, size));
++    public static @NonNull SharedMemory create(@Nullable String name, int size) throws ErrnoException {
++        return new SharedMemory(size);
++    }
++
++    public static @NonNull SharedMemory fromFileDescriptor(@NonNull ParcelFileDescriptor fd) {
++        Objects.requireNonNull(fd);
++        throw new UnsupportedOperationException("SharedMemory file descriptors require a platform backend");
+     }
+ 
+     private void checkOpen() {
+-        if (!mFileDescriptor.valid()) {
+-            throw new IllegalStateException("SharedMemory is closed");
++        if (mMemory == null) throw new IllegalStateException("SharedMemory is closed");
++    }
++
++    private static void checkProtection(int protection) {
++        if ((protection & ~(READ | WRITE | OsConstants.PROT_EXEC)) != 0) {
++            throw new IllegalArgumentException("Invalid memory protection");
+         }
+     }
+ 
+-    /**
+-     * Creates an instance from existing shared memory passed as {@link ParcelFileDescriptor}.
+-     *
+-     * <p> The {@code fd} should be a shared memory created from
+-       {@code SharedMemory or ASharedMemory}. This can be useful when shared memory is passed as
+-       file descriptor through JNI or binder service implemented in cpp.
+-     * <p> Note that newly created {@code SharedMemory} takes ownership of passed {@code fd} and
+-     * the original {@code fd} becomes detached (Check {@link ParcelFileDescriptor#detachFd()}).
+-     * If the caller wants to use the file descriptor after the call, the caller should duplicate
+-     * the file descriptor (Check {@link ParcelFileDescriptor#dup()}) and pass the duped version
+-     * instead.
+-     *
+-     * @param fd File descriptor of shared memory passed as {@link ParcelFileDescriptor}.
+-     */
+-    public static @NonNull SharedMemory fromFileDescriptor(@NonNull ParcelFileDescriptor fd) {
+-        FileDescriptor f = new FileDescriptor();
+-        f.setInt$(fd.detachFd());
+-        return new SharedMemory(f);
++    public synchronized boolean setProtect(int protection) {
++        checkOpen();
++        checkProtection(protection);
++        if ((protection & ~mProtection) != 0) return false;
++        mProtection = protection;
++        return true;
+     }
+ 
+-    private static final int PROT_MASK = OsConstants.PROT_READ | OsConstants.PROT_WRITE
+-            | OsConstants.PROT_EXEC | OsConstants.PROT_NONE;
+-
+-    private static void validateProt(int prot) {
+-        if ((prot & ~PROT_MASK) != 0) {
+-            throw new IllegalArgumentException("Invalid prot value");
+-        }
++    public synchronized boolean isRegionReadOnly() {
++        checkOpen();
++        return (mProtection & WRITE) == 0;
+     }
+ 
+-    /**
+-     * Sets the protection on the shared memory to the combination specified in prot, which
+-     * is either a bitwise-or'd combination of {@link android.system.OsConstants#PROT_READ},
+-     * {@link android.system.OsConstants#PROT_WRITE}, {@link android.system.OsConstants#PROT_EXEC}
+-     * from {@link android.system.OsConstants}, or {@link android.system.OsConstants#PROT_NONE},
+-     * to remove all further access.
+-     *
+-     * Note that protection can only ever be removed, not added. By default shared memory
+-     * is created with protection set to PROT_READ | PROT_WRITE | PROT_EXEC. The protection
+-     * passed here also only applies to any mappings created after calling this method. Existing
+-     * mmaps of the shared memory retain whatever protection they had when they were created.
+-     *
+-     * A common usage of this is to share a read-only copy of the data with something else. To do
+-     * that first create the read/write mapping with PROT_READ | PROT_WRITE,
+-     * then call setProtect(PROT_READ) to remove write capability, then send the SharedMemory
+-     * to another process. That process will only be able to mmap with PROT_READ.
+-     *
+-     * @param prot Any bitwise-or'ed combination of
+-     *                  {@link android.system.OsConstants#PROT_READ},
+-     *                  {@link android.system.OsConstants#PROT_WRITE}, and
+-     *                  {@link android.system.OsConstants#PROT_EXEC}; or
+-     *                  {@link android.system.OsConstants#PROT_NONE}
+-     * @return Whether or not the requested protection was applied. Returns true on success,
+-     * false if the requested protection was broader than the existing protection.
+-     */
+-    public boolean setProtect(int prot) {
+-        checkOpen();
+-        validateProt(prot);
+-        int errno = nSetProt(mFileDescriptor, prot);
+-        return errno == 0;
+-    }
+-
+-    /**
+-     * Returns whether any future mappings of this SharedMemory region will be read-only. Note that
+-     * existing writable mappings of this region may exist, and that the region being read only
+-     * also does not say anything about its executable state.
+-
+-     * @return true if the shared memory region is read-only, false otherwise.
+-     * @throws IllegalStateException if the shared memory is closed or could not be examined.
+-     */
+-    @FlaggedApi(com.android.libcore.Flags.FLAG_ENABLE_PCC_FRAMEWORK_SUPPORT)
+-    public boolean isRegionReadOnly() {
+-        checkOpen();
+-        try {
+-            int seals = Os.fcntlInt(mFileDescriptor, OsConstants.F_GET_SEALS, 0);
+-            if (seals >= 0) {
+-                return (seals & (OsConstants.F_SEAL_WRITE | OsConstants.F_SEAL_FUTURE_WRITE)) != 0;
+-            }
+-        } catch (ErrnoException e) {
+-            // Ignore and try fallback
+-        }
+-
+-        try {
+-            int prot = Os.ioctlRet(mFileDescriptor, OsConstants.ASHMEM_GET_PROT_MASK);
+-            return (prot & OsConstants.PROT_WRITE) == 0;
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException(
+-                    "SharedMemory could not be examined for read only status", e);
+-        }
+-    }
+-
+-    /**
+-     * Returns the backing {@link FileDescriptor} for this SharedMemory object. The SharedMemory
+-     * instance retains ownership of the FileDescriptor.
+-     *
+-     * This FileDescriptor is interoperable with the ASharedMemory NDK APIs.
+-     *
+-     * @return Returns the FileDescriptor associated with this object.
+-     *
+-     * @hide Exists only for MemoryFile interop
+-     */
+-    public @NonNull FileDescriptor getFileDescriptor() {
+-        return mFileDescriptor;
+-    }
+-
+-    /**
+-     * Returns the backing native fd int for this SharedMemory object. The SharedMemory
+-     * instance retains ownership of the fd.
+-     *
+-     * This fd is interoperable with the ASharedMemory NDK APIs.
+-     *
+-     * @return Returns the native fd associated with this object, or -1 if it is already closed.
+-     *
+-     * @hide Exposed for native ASharedMemory_dupFromJava()
+-     */
+-    @UnsupportedAppUsage(trackingBug = 171971817)
+-    public int getFd() {
+-        return mFileDescriptor.getInt$();
+-    }
+-
+-    /**
+-     * @return The size of the SharedMemory region.
+-     */
+-    public int getSize() {
++    public synchronized int getSize() {
+         checkOpen();
+         return mSize;
+     }
+ 
+-    /**
+-     * Creates a read/write mapping of the entire shared memory region. This requires the the
+-     * protection level of the shared memory is at least PROT_READ|PROT_WRITE or the map will fail.
+-     *
+-     * Use {@link #map(int, int, int)} to have more control over the mapping if desired.
+-     * This is equivalent to map(OsConstants.PROT_READ | OsConstants.PROT_WRITE, 0, getSize())
+-     *
+-     * @return A ByteBuffer mapping
+-     * @throws ErrnoException if the mmap call failed.
+-     */
+-    public @NonNull ByteBuffer mapReadWrite() throws ErrnoException {
+-        return map(OsConstants.PROT_READ | OsConstants.PROT_WRITE, 0, mSize);
++    public ByteBuffer mapReadWrite() throws ErrnoException {
++        return map(READ | WRITE, 0, mSize);
+     }
+ 
+-    /**
+-     * Creates a read-only mapping of the entire shared memory region. This requires the the
+-     * protection level of the shared memory is at least PROT_READ or the map will fail.
+-     *
+-     * Use {@link #map(int, int, int)} to have more control over the mapping if desired.
+-     * This is equivalent to map(OsConstants.PROT_READ, 0, getSize())
+-     *
+-     * @return A ByteBuffer mapping
+-     * @throws ErrnoException if the mmap call failed.
+-     */
+-    public @NonNull ByteBuffer mapReadOnly() throws ErrnoException {
+-        return map(OsConstants.PROT_READ, 0, mSize);
++    public ByteBuffer mapReadOnly() throws ErrnoException {
++        return map(READ, 0, mSize);
+     }
+ 
+-    /**
+-     * Creates an mmap of the SharedMemory with the specified prot, offset, and length. This will
+-     * always produce a new ByteBuffer window to the backing shared memory region. Every call
+-     * to map() may be paired with a call to {@link #unmap(ByteBuffer)} when the ByteBuffer
+-     * returned by map() is no longer needed.
+-     *
+-     * @param prot A bitwise-or'd combination of PROT_READ, PROT_WRITE, PROT_EXEC, or PROT_NONE.
+-     * @param offset The offset into the shared memory to begin mapping. Must be >= 0 and less than
+-     *         getSize().
+-     * @param length The length of the region to map. Must be > 0 and offset + length must not
+-     *         exceed getSize().
+-     * @return A ByteBuffer mapping.
+-     * @throws ErrnoException if the mmap call failed.
+-     */
+-    public @NonNull ByteBuffer map(int prot, int offset, int length) throws ErrnoException {
++    public synchronized ByteBuffer map(int protection, int offset, int length) throws ErrnoException {
+         checkOpen();
+-        validateProt(prot);
+-        if (offset < 0) {
+-            throw new IllegalArgumentException("Offset must be >= 0");
++        checkProtection(protection);
++        if (offset < 0 || length <= 0 || offset > mSize - length) {
++            throw new IllegalArgumentException("Invalid SharedMemory mapping range");
+         }
+-        if (length <= 0) {
+-            throw new IllegalArgumentException("Length must be > 0");
++        if ((protection & ~mProtection) != 0 || (protection & READ) == 0) {
++            throw new ErrnoException("mmap", OsConstants.EACCES);
+         }
+-        if (offset + length > mSize) {
+-            throw new IllegalArgumentException("offset + length must not exceed getSize()");
+-        }
+-        long address = Os.mmap(0, length, prot, OsConstants.MAP_SHARED, mFileDescriptor, offset);
+-        boolean readOnly = (prot & OsConstants.PROT_WRITE) == 0;
+-        Runnable unmapper = new Unmapper(address, length, mMemoryRegistration.acquire());
+-        return new DirectByteBuffer(length, address, mFileDescriptor, unmapper, readOnly);
++        ByteBuffer view = mMemory.duplicate();
++        view.limit(offset + length);
++        view.position(offset);
++        view = view.slice();
++        if ((protection & WRITE) == 0) view = view.asReadOnlyBuffer();
++        return view.order(ByteOrder.nativeOrder());
+     }
+ 
+-    /**
+-     * Unmaps a buffer previously returned by {@link #map(int, int, int)}. This will immediately
+-     * release the backing memory of the ByteBuffer, invalidating all references to it. Only
+-     * call this method if there are no duplicates of the ByteBuffer in use and don't
+-     * access the ByteBuffer after calling this method.
+-     *
+-     * @param buffer The buffer to unmap
+-     */
+     public static void unmap(@NonNull ByteBuffer buffer) {
+-        if (buffer instanceof DirectByteBuffer) {
+-            NioUtils.freeDirectBuffer(buffer);
+-        } else {
+-            throw new IllegalArgumentException(
+-                    "ByteBuffer wasn't created by #map(int, int, int); can't unmap");
+-        }
++        if (!buffer.isDirect()) throw new IllegalArgumentException("Expected a direct memory mapping");
++        // Mappings share a VM-owned buffer. Releasing the last view frees the storage.
++        buffer.limit(0);
+     }
+ 
+-    /**
+-     * Close the backing {@link FileDescriptor} of this SharedMemory instance. Note that all
+-     * open mappings of the shared memory will remain valid and may continue to be used. The
+-     * shared memory will not be freed until all file descriptor handles are closed and all
+-     * memory mappings are unmapped.
+-     */
++    /** @hide */
++    public FileDescriptor getFileDescriptor() {
++        throw new UnsupportedOperationException("SharedMemory has VM-owned storage");
++    }
++
++    /** @hide */
++    public int getFd() {
++        return -1;
++    }
++
++    /** @hide */
++    public ParcelFileDescriptor getFdDup() throws IOException {
++        throw new IOException("SharedMemory has VM-owned storage");
++    }
++
+     @Override
+-    public void close() {
+-        mFileDescriptor.setInt$(-1);
+-        if (mCleaner != null) {
+-            mCleaner.clean();
+-            mCleaner = null;
+-        }
++    public synchronized void close() {
++        mMemory = null;
+     }
+ 
+     @Override
+     public int describeContents() {
+-        return CONTENTS_FILE_DESCRIPTOR;
++        return 0;
+     }
+ 
+     @Override
+-    public void writeToParcel(@NonNull Parcel dest, int flags) {
++    public synchronized void writeToParcel(Parcel dest, int flags) {
+         checkOpen();
+-        dest.writeFileDescriptor(mFileDescriptor);
++        byte[] bytes = new byte[mSize];
++        mMemory.duplicate().get(bytes);
++        dest.writeByteArray(bytes);
++        dest.writeInt(mProtection);
+     }
+ 
+-    /**
+-     * Returns a dup'd ParcelFileDescriptor from the SharedMemory FileDescriptor.
+-     * This obeys standard POSIX semantics, where the
+-     * new file descriptor shared state such as file position with the
+-     * original file descriptor.
+-     * TODO: propose this method as a public or system API for next release to achieve parity with
+-     *  NDK ASharedMemory_dupFromJava.
+-     *
+-     * @hide
+-     */
+-    public ParcelFileDescriptor getFdDup() throws IOException {
+-        return ParcelFileDescriptor.dup(mFileDescriptor);
+-    }
+-
+-    public static final @android.annotation.NonNull Parcelable.Creator<SharedMemory> CREATOR =
+-            new Parcelable.Creator<SharedMemory>() {
++    public static final Parcelable.Creator<SharedMemory> CREATOR = new Parcelable.Creator<>() {
+         @Override
+         public SharedMemory createFromParcel(Parcel source) {
+-            FileDescriptor descriptor = source.readRawFileDescriptor();
+-            return new SharedMemory(descriptor);
++            byte[] bytes = source.createByteArray();
++            SharedMemory memory = new SharedMemory(bytes.length);
++            memory.mMemory.duplicate().put(bytes);
++            memory.setProtect(source.readInt());
++            return memory;
+         }
+ 
+@@ -352,90 +160,3 @@
+         }
+     };
+-
+-    /**
+-     * Cleaner that closes the FD
+-     */
+-    private static final class Closer implements Runnable {
+-        private int mFd;
+-        private MemoryRegistration mMemoryReference;
+-
+-        private Closer(int fd, MemoryRegistration memoryReference) {
+-            mFd = fd;
+-            mMemoryReference = memoryReference;
+-        }
+-
+-        @Override
+-        public void run() {
+-            try {
+-                FileDescriptor fd = new FileDescriptor();
+-                fd.setInt$(mFd);
+-                Os.close(fd);
+-            } catch (ErrnoException e) { /* swallow error */ }
+-            mMemoryReference.release();
+-            mMemoryReference = null;
+-        }
+-    }
+-
+-    /**
+-     * Cleaner that munmap regions
+-     */
+-    private static final class Unmapper implements Runnable {
+-        private long mAddress;
+-        private int mSize;
+-        private MemoryRegistration mMemoryReference;
+-
+-        private Unmapper(long address, int size, MemoryRegistration memoryReference) {
+-            mAddress = address;
+-            mSize = size;
+-            mMemoryReference = memoryReference;
+-        }
+-
+-        @Override
+-        public void run() {
+-            try {
+-                Os.munmap(mAddress, mSize);
+-            } catch (ErrnoException e) { /* swallow exception */ }
+-            mMemoryReference.release();
+-            mMemoryReference = null;
+-        }
+-    }
+-
+-    /**
+-     * Helper class that ensures that the native allocation pressure against the VM heap stays
+-     * active until the FD is closed as well as all mappings from that FD are closed.
+-     */
+-    private static final class MemoryRegistration {
+-        private int mSize;
+-        private int mReferenceCount;
+-
+-        private MemoryRegistration(int size) {
+-            // Round up to the nearest page size
+-            final int PAGE_SIZE = OsConstants._SC_PAGE_SIZE;
+-            if (PAGE_SIZE > 0) {
+-                final int remainder = size % PAGE_SIZE;
+-                if (remainder != 0) {
+-                    size += PAGE_SIZE - remainder;
+-                }
+-            }
+-            mSize = size;
+-            mReferenceCount = 1;
+-            VMRuntime.getRuntime().registerNativeAllocation(mSize);
+-        }
+-
+-        public synchronized MemoryRegistration acquire() {
+-            mReferenceCount++;
+-            return this;
+-        }
+-
+-        public synchronized void release() {
+-            mReferenceCount--;
+-            if (mReferenceCount == 0) {
+-                VMRuntime.getRuntime().registerNativeFree(mSize);
+-            }
+-        }
+-    }
+-
+-    private static native FileDescriptor nCreate(String name, int size) throws ErrnoException;
+-    private static native int nGetSize(FileDescriptor fd);
+-    private static native int nSetProt(FileDescriptor fd, int prot);
+ }
+--- a/frameworks/base/core/java/android/provider/Telephony.java
++++ b/frameworks/base/core/java/android/provider/Telephony.java
+@@ -40,5 +40,4 @@
+ import android.database.ContentObserver;
+ import android.database.Cursor;
+-import android.database.sqlite.SqliteWrapper;
+ import android.database.sqlite.SQLiteDatabase;
+ import android.database.sqlite.SQLiteQueryBuilder;
+@@ -49,15 +48,11 @@
+ import android.os.UserHandle;
+ import android.telephony.CarrierConfigManager;
+-import android.telephony.Rlog;
+ import android.telephony.ServiceState;
+ import android.telephony.SmsMessage;
+ import android.telephony.SubscriptionManager;
+ import android.telephony.TelephonyManager;
+-import android.telephony.UiccAccessRule;
+ import android.text.TextUtils;
+ import android.util.Patterns;
+ 
+-import com.android.internal.telephony.SmsApplication;
+-import com.android.internal.telephony.flags.Flags;
+ 
+ import java.lang.annotation.Retention;
+@@ -141,305 +136,4 @@
+     }
+ 
+-    /**
+-     * Constants related to read restriction of messages stored in sms and pdu tables. Messages can
+-     * be marked as restricted by the message creator if it's granted the
+-     * {@link AppOpsManager#OP_WRITE_RESTRICTED_MESSAGES} app op. A restricted message can be
+-     * accessed only by an app with a {@link AppOpsManager#OP_READ_RESTRICTED_MESSAGES} app op.
+-     * @hide
+-     */
+-    @SystemApi
+-    @FlaggedApi(Flags.FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES)
+-    public static final class ReadRestriction {
+-
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private ReadRestriction() {}
+-
+-        /**
+-         * Column that specifies read access restriction for the message. The message can be marked
+-         * as restricted by the message creator if it's granted the
+-         * {@link AppOpsManager#OP_WRITE_RESTRICTED_MESSAGES} app op.
+-         * <P>Type: INTEGER</P>
+-         * @hide
+-         */
+-        @TestApi
+-        @FlaggedApi(Flags.FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES)
+-        public static final String READ_RESTRICTION_COLUMN_NAME = "read_restriction";
+-
+-        /**
+-         * Mask for the message read restriction information.
+-         * @hide
+-         */
+-        public static final int READ_RESTRICTION_MASK = 0xFF0000;
+-
+-        /**
+-         * Bit shift for the read restriction information.
+-         * @hide
+-         */
+-        public static final int READ_RESTRICTION_SHIFT = 16;
+-
+-        /**
+-         * Bit values for the read restriction column that can be set within the
+-         * {@link #READ_RESTRICTION_MASK} in the {@link #READ_RESTRICTION_COLUMN_NAME}.
+-         * @hide
+-         */
+-        @TestApi
+-        @FlaggedApi(Flags.FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES)
+-        public static final class ReadRestrictionValues {
+-            /**
+-             * Not instantiable.
+-             * @hide
+-             */
+-            private ReadRestrictionValues() {}
+-
+-            /**
+-             * The message is restricted and can be accessed only by apps with a read restricted
+-             * messages app op.
+-             * @hide
+-             */
+-            @TestApi
+-            @FlaggedApi(Flags.FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES)
+-            public static final int READ_RESTRICTION_RESTRICTED = 1 << READ_RESTRICTION_SHIFT;
+-        }
+-
+-        /**
+-         * Verifies that the client has permission to write restricted messages and appends the
+-         * {@code ReadRestriction#READ_RESTRICTION_COLUMN_NAME} value into the {@code values}, so
+-         * that it can be persisted in either sms or pdu table.
+-         *
+-         * @hide
+-         */
+-        public static void setReadRestrictionValueOnInsert(
+-                @NonNull Context context,
+-                @NonNull ContentValues values,
+-                @NonNull String callerPackageName,
+-                boolean canWriteRestrictedMessages) {
+-            if (!Flags.secureAccessToRestrictedRcsMessages()) {
+-                return;
+-            }
+-            if (values.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
+-                throw new UnsupportedOperationException(
+-                        "Read restriction column cannot be set by the client.");
+-            }
+-            boolean isRestricted = values.containsKey(ReadRestriction.RESTRICTED)
+-                    ? values.getAsBoolean(ReadRestriction.RESTRICTED)
+-                    : shouldBeRestrictedByDefault(callerPackageName, context);
+-            values.remove(ReadRestriction.RESTRICTED);
+-            values.put(ReadRestriction.READ_RESTRICTION_COLUMN_NAME, isRestricted
+-                    ? ReadRestriction.ReadRestrictionValues.READ_RESTRICTION_RESTRICTED : 0);
+-        }
+-
+-        private static boolean shouldBeRestrictedByDefault(String callerPackageName,
+-                Context context) {
+-            return Flags.messagePromotion()
+-                    // TODO(b/473718205): Replace getDefaultSmsPackage with a cached value.
+-                    && !Objects.equals(callerPackageName, Sms.getDefaultSmsPackage(context));
+-        };
+-
+-        /**
+-         * Verifies that the client has permission to update the read restriction value for the
+-         * message to be updated and appends the
+-         * {@code ReadRestriction#READ_RESTRICTION_COLUMN_NAME} value into the {@code values}, so
+-         * that it can be persisted in either sms or pdu table. A message can be only be updated to
+-         * an unrestricted state.
+-         *
+-         * @hide
+-         */
+-        public static void setReadRestrictionValueOnUpdate(ContentValues values,
+-                boolean canWriteRestrictedMessages) {
+-            if (!Flags.secureAccessToRestrictedRcsMessages()) {
+-                return;
+-            }
+-            if (values.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
+-                throw new UnsupportedOperationException(
+-                        "Read restriction column cannot be updated by the client.");
+-            }
+-            if (!values.containsKey(ReadRestriction.RESTRICTED)) {
+-                return;
+-            }
+-            if (!canWriteRestrictedMessages) {
+-                throw new UnsupportedOperationException(
+-                        "Client does not have permission to write restricted messages.");
+-            }
+-            if (values.getAsBoolean(ReadRestriction.RESTRICTED)) {
+-                throw new UnsupportedOperationException(
+-                        "Message cannot be updated to restricted after it is inserted.");
+-            }
+-            values.put(ReadRestriction.READ_RESTRICTION_COLUMN_NAME, 0);
+-            values.remove(ReadRestriction.RESTRICTED);
+-        }
+-
+-        /**
+-         * Appends the {@link #RESTRICTED} column value to the query builder to make sure only apps
+-         * with appropriate permissions can access restricted messages. Otherwise, the restricted
+-         * messages will be filtered out. If the view name is null, the query uses
+-         * {@link #RESTRICTED} as the column name.
+-         *
+-         * If the flag {@link Flags#FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES} is disabled,
+-         * the query will not be modified, because the client can read all messages.
+-         *
+-         * @param qb The SQLiteQueryBuilder to construct the query with.
+-         * @param restrictedViewName The name of the view to query. If null, the query will just use
+-         * the restricted column name. Selected view must contain the {@link #RESTRICTED} column.
+-         * The accepted values are: "pdu_restricted", "sms_restricted", "pdu_baseline",
+-         * "sms_baseline".
+-         * @param canReadRestrictedMessages Whether the caller can read restricted messages. If
+-         * false, the restricted messages will be filtered out.
+-         * @hide
+-         */
+-        public static void appendRestrictedToQuery(@NonNull SQLiteQueryBuilder qb,
+-                @Nullable String restrictedViewName, boolean canReadRestrictedMessages) {
+-            if (Flags.secureAccessToRestrictedRcsMessages() && !canReadRestrictedMessages) {
+-                final String restrictedColumnName = restrictedViewName == null
+-                        ? RESTRICTED
+-                        : (restrictedViewName + "." + RESTRICTED);
+-                qb.appendWhereStandalone(restrictedColumnName + " = 0");
+-            }
+-        }
+-
+-        /**
+-         * Appends the {@link #RESTRICTED} column value to the query builder
+-         * to filter out restricted messages if the caller does not have the
+-         * {@link AppOpsManager#OP_READ_RESTRICTED_MESSAGES} app op.
+-         *
+-         * If the flag {@link Flags#FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES} is disabled,
+-         * the query will not be modified, because the client can read all messages.
+-         *
+-         * @param qb The SQLiteQueryBuilder to construct the query with.
+-         * @param joinAssignmentClause Join assignment clause to join a table with the view that has
+-         * the {@link #RESTRICTED} column "pdu_baseline._id=part.mid"
+-         * @param restrictedViewName The name of the view to query. Selected view must contain the
+-         * {@link #RESTRICTED} column. The accepted values are: "pdu_restricted", "sms_restricted",
+-         * "pdu_baseline" and "sms_baseline".
+-         * @param canReadRestrictedMessages Whether the caller can read restricted messages. If
+-         * false, the restricted messages will be filtered out.
+-         * @hide
+-         */
+-        public static void appendRestrictedToQuery(@NonNull SQLiteQueryBuilder qb,
+-                @NonNull String joinAssignmentClause,
+-                @NonNull String restrictedViewName,
+-                boolean canReadRestrictedMessages) {
+-            if (Flags.secureAccessToRestrictedRcsMessages() && !canReadRestrictedMessages) {
+-                final String restrictedColumnName = restrictedViewName + "." + RESTRICTED;
+-                String whereClause = "EXISTS (SELECT 1 FROM " + restrictedViewName
+-                    + " WHERE " + joinAssignmentClause + " AND " + restrictedColumnName + " = 0)";
+-                qb.appendWhereStandalone(whereClause);
+-            }
+-        }
+-
+-        /**
+-         * Appends the {@link #READ_RESTRICTION_COLUMN_NAME} column value to the query builder
+-         * to filter out restricted messages if the caller does not have the
+-         * {@link AppOpsManager#OP_READ_RESTRICTED_MESSAGES} app op.
+-         *
+-         * If the flag {@link Flags#FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES} is disabled,
+-         * the query will not be modified, because the client can read all messages.
+-         *
+-         * @param qb The SQLiteQueryBuilder to construct the query with.
+-         * @param tableName The name of the table to query. If null, the query will just use the
+-         * {@link #READ_RESTRICTION_COLUMN_NAME} column name. Selected table must contain the
+-         * {@link #READ_RESTRICTION_COLUMN_NAME} column. The accepted values are: "pdu", "sms",
+-         * "threads", "canonical_addresses".
+-         * @param canReadRestrictedMessages Whether the caller can read restricted messages. If
+-         * false, the restricted messages will be filtered out.
+-         * @hide
+-         */
+-        public static void appendReadRestrictionToQuery(@NonNull SQLiteQueryBuilder qb,
+-                @Nullable String tableName, boolean canReadRestrictedMessages) {
+-            if (Flags.secureAccessToRestrictedRcsMessages() && !canReadRestrictedMessages) {
+-                final String readRestrictionColumnName = tableName == null
+-                        ? READ_RESTRICTION_COLUMN_NAME
+-                        : (tableName + "." + READ_RESTRICTION_COLUMN_NAME);
+-                final int readRestrictionMask = ReadRestrictionValues.READ_RESTRICTION_RESTRICTED;
+-                qb.appendWhereStandalone(readRestrictionColumnName + " & " + readRestrictionMask
+-                        + " = 0");
+-            }
+-        }
+-
+-        /**
+-         * Unrestricts a message by setting the {@link #RESTRICTED} column to false.
+-         *
+-         * If the flag {@link Flags#FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES} is disabled, this
+-         * method will result in a no-op.
+-         *
+-         * @param contentResolver The content resolver to use for the update operation.
+-         * @param messageUri The URI of the message to unrestrict.
+-         * @hide
+-         */
+-        public static void unrestrictMessage(ContentResolver contentResolver, Uri messageUri) {
+-            if (Flags.secureAccessToRestrictedRcsMessages()) {
+-                if (messageUri == null) {
+-                    Rlog.v(TAG, "Message URI is null, cannot unrestrict message.");
+-                    return;
+-                }
+-                ContentValues values = new ContentValues();
+-                values.put(ReadRestriction.RESTRICTED, false);
+-                if (contentResolver.update(messageUri, values, null) == 1) {
+-                    Rlog.v(TAG, "Successfully updated message to unrestricted: " + messageUri);
+-                } else {
+-                    Rlog.v(TAG, "Failed to update message to unrestricted: " + messageUri);
+-                }
+-            }
+-        }
+-
+-        /**
+-         * Performs database update when {@link #READ_RESTRICTED_COLUMN_NAME} is modified.
+-         *
+-         * Enforces that only one row can be updated at a time when the {@link
+-         * #READ_RESTRICTION_COLUMN_NAME} column is modified.
+-         *
+-         * @param db The database to execute the update on.
+-         * @param table The table to update.
+-         * @param values The values to update.
+-         * @param whereClause The where clause to use for the update.
+-         * @param whereArgs The where arguments to use for the update.
+-         * @return The number of rows updated.
+-         * @hide
+-         */
+-        public static int performReadRestrictionDatabaseUpdate(SQLiteDatabase db,
+-            String table,
+-            ContentValues values,
+-            String whereClause,
+-            String[] whereArgs) {
+-            if (!Flags.secureAccessToRestrictedRcsMessages()) {
+-                return 0;
+-            }
+-            int updatedRowsCount = 0;
+-            db.beginTransaction();
+-            try {
+-                updatedRowsCount = db.update(table, values, whereClause, whereArgs);
+-                if (updatedRowsCount > 1) {
+-                    throw new UnsupportedOperationException(
+-                        "Updating more than one row with READ_RESTRICTION column is forbidden.");
+-                }
+-                db.setTransactionSuccessful();
+-            } finally {
+-                db.endTransaction();
+-            }
+-            return updatedRowsCount;
+-        }
+-
+-        /**
+-         * Specifies if the message is restricted.
+-         *
+-         * This column can be set to {@code true} only when a new sms or pdu message is inserted and
+-         * the writer has the {@link AppOpsManager#OP_WRITE_RESTRICTED_MESSAGES} app op. Otherwise
+-         * it is set to {@code false}.
+-         *
+-         * A restricted message is only visible to the apps with a
+-         * {@link AppOpsManager#OP_READ_RESTRICTED_MESSAGES} app op.
+-         *
+-         * This column is present in the following views: "sms_all", "sms_restricted", "pdu_all" and
+-         * "pdu_restricted".
+-         *
+-         * <p>Type: BOOLEAN</p>
+-         * @hide
+-         */
+-        @SystemApi
+-        @FlaggedApi(Flags.FLAG_SECURE_ACCESS_TO_RESTRICTED_RCS_MESSAGES)
+-        public static final String RESTRICTED = "restricted";
+-    }
+ 
+     /**
+@@ -638,5 +332,5 @@
+          * @hide
+          */
+-        @FlaggedApi(com.android.internal.telephony.flags.Flags.FLAG_REDACT_OTP_SMS_API)
++
+         @TestApi
+         public static final String CONTAINS_OTP = "contains_otp";
+@@ -646,5 +340,5 @@
+          * @hide
+          */
+-        @FlaggedApi(com.android.internal.telephony.flags.Flags.FLAG_REDACT_OTP_SMS_API)
++
+         @TestApi
+         public static final int OTP_TYPE_NONE = 0;
+@@ -654,5 +348,5 @@
+          * @hide
+          */
+-        @FlaggedApi(com.android.internal.telephony.flags.Flags.FLAG_REDACT_OTP_SMS_API)
++
+         @TestApi
+         public static final int OTP_TYPE_CONTAINS_OTP = 1;
+@@ -662,5 +356,5 @@
+          * @hide
+          */
+-        @FlaggedApi(com.android.internal.telephony.flags.Flags.FLAG_REDACT_OTP_SMS_API)
++
+         @TestApi
+         public static final int OTP_TYPE_PENDING = 2;
+@@ -676,5 +370,5 @@
+          * @hide
+          */
+-        @FlaggedApi(android.view.flags.Flags.FLAG_REDACT_OTP_APP_COMPAT_API)
++
+         @TestApi
+         public static final int OTP_SUBTYPE_SMS_RETRIEVER_OTP = 1 << OTP_SUBTYPE_SHIFT;
+@@ -684,5 +378,5 @@
+          * @hide
+          */
+-        @FlaggedApi(android.view.flags.Flags.FLAG_REDACT_OTP_APP_COMPAT_API)
++
+         @TestApi
+         public static final int OTP_SUBTYPE_WEB_OTP = 2 << OTP_SUBTYPE_SHIFT;
+@@ -696,5 +390,5 @@
+          * @hide
+          */
+-        public static final String READ_RESTRICTION = ReadRestriction.READ_RESTRICTION_COLUMN_NAME;
++        public static final String READ_RESTRICTION = "read_restriction";
+ 
+         /**
+@@ -711,5 +405,5 @@
+          * <P>Type: TEXT</P>
+          */
+-        @FlaggedApi(Flags.FLAG_MESSAGE_PROMOTION)
++
+         // TODO(b/478827787): Suppress the IntentName lint check because TRANSACTION_ID is a column
+         //  name, not an Intent action.
+@@ -829,8 +523,4 @@
+          */
+         public static String getDefaultSmsPackage(Context context) {
+-            ComponentName component = SmsApplication.getDefaultSmsApplication(context, false);
+-            if (component != null) {
+-                return component.getPackageName();
+-            }
+             return null;
+         }
+@@ -854,9 +544,5 @@
+          */
+         public static boolean isOtpRedactionEnabled(Context context) {
+-            if (!Flags.redactOtpSms()) {
+-                return false;
+-            }
+-            DevicePolicyManager dpm = context.getSystemService(DevicePolicyManager.class);
+-            return dpm == null || !dpm.isDeviceManaged();
++            return false;
+         }
+ 
+@@ -908,5 +594,5 @@
+                 Uri uri, String address, String body, String subject,
+                 Long date, boolean read, boolean deliveryReport) {
+-            return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++            return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                     resolver, uri, address, body, subject, date, read, deliveryReport, -1L);
+         }
+@@ -954,5 +640,5 @@
+                 Uri uri, String address, String body, String subject,
+                 Long date, boolean read, boolean deliveryReport, long threadId) {
+-            return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++            return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                     resolver, uri, address, body, subject,
+                     date, read, deliveryReport, threadId);
+@@ -980,5 +666,5 @@
+                 Long date, boolean read, boolean deliveryReport, long threadId) {
+             ContentValues values = new ContentValues(8);
+-            Rlog.v(TAG,"Telephony addMessageToUri sub id: " + subId);
++            android.util.Log.v(TAG,"Telephony addMessageToUri sub id: " + subId);
+ 
+             values.put(SUBSCRIPTION_ID, subId);
+@@ -1043,5 +729,5 @@
+             values.put(ERROR_CODE, error);
+ 
+-            return 1 == SqliteWrapper.update(context, context.getContentResolver(),
++            return 1 == context.getContentResolver().update(
+                             uri, values, null, null);
+         }
+@@ -1098,5 +784,5 @@
+                     String address, String body, String subject, Long date,
+                     boolean read) {
+-                return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++                return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                         resolver, CONTENT_URI, address, body, subject, date, read, false);
+             }
+@@ -1159,5 +845,5 @@
+             public static Uri addMessage(ContentResolver resolver,
+                     String address, String body, String subject, Long date) {
+-                return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++                return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                         resolver, CONTENT_URI, address, body, subject, date, true, false);
+             }
+@@ -1206,5 +892,5 @@
+             public static Uri addMessage(ContentResolver resolver,
+                     String address, String body, String subject, Long date) {
+-                return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++                return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                         resolver, CONTENT_URI, address, body, subject, date, true, false);
+             }
+@@ -1273,5 +959,5 @@
+                     String address, String body, String subject, Long date,
+                     boolean deliveryReport, long threadId) {
+-                return addMessageToUri(SubscriptionManager.getDefaultSmsSubscriptionId(),
++                return addMessageToUri(SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+                         resolver, CONTENT_URI, address, body, subject, date,
+                         true, deliveryReport, threadId);
+@@ -1852,34 +1538,6 @@
+              */
+             public static SmsMessage[] getMessagesFromIntent(Intent intent) {
+-                Object[] messages;
+-                try {
+-                    messages = (Object[]) intent.getSerializableExtra("pdus");
+-                } catch (ClassCastException e) {
+-                    Rlog.e(TAG, "getMessagesFromIntent: " + e);
+-                    return null;
+-                }
+-
+-                if (messages == null) {
+-                    Rlog.e(TAG, "pdus does not exist in the intent");
+-                    return null;
+-                }
+-
+-                String format = intent.getStringExtra("format");
+-                int subId = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+-                        SubscriptionManager.INVALID_SUBSCRIPTION_ID);
+-                if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+-                    Rlog.v(TAG, "getMessagesFromIntent with valid subId : " + subId);
+-                } else {
+-                    Rlog.v(TAG, "getMessagesFromIntent");
+-                }
+-
+-                int pduCount = messages.length;
+-                SmsMessage[] msgs = new SmsMessage[pduCount];
+-
+-                for (int i = 0; i < pduCount; i++) {
+-                    byte[] pdu = (byte[]) messages[i];
+-                    msgs[i] = SmsMessage.createFromPdu(pdu, format);
+-                }
+-                return msgs;
++                // PDU decoding requires a telephony implementation.
++                return null;
+             }
+         }
+@@ -2517,5 +2175,5 @@
+          * @hide
+          */
+-        public static final String READ_RESTRICTION = ReadRestriction.READ_RESTRICTION_COLUMN_NAME;
++        public static final String READ_RESTRICTION = "read_restriction";
+ 
+         /**
+@@ -2557,5 +2215,5 @@
+          * @hide
+          */
+-        public static final String READ_RESTRICTION = ReadRestriction.READ_RESTRICTION_COLUMN_NAME;
++        public static final String READ_RESTRICTION = "read_restriction";
+     }
+ 
+@@ -2643,5 +2301,5 @@
+          * @hide
+          */
+-        public static final String READ_RESTRICTION = ReadRestriction.READ_RESTRICTION_COLUMN_NAME;
++        public static final String READ_RESTRICTION = "read_restriction";
+     }
+ 
+@@ -2725,7 +2383,7 @@
+ 
+             Uri uri = uriBuilder.build();
+-            //if (DEBUG) Rlog.v(TAG, "getOrCreateThreadId uri: " + uri);
+-
+-            Cursor cursor = SqliteWrapper.query(context, context.getContentResolver(),
++            //if (DEBUG) android.util.Log.v(TAG, "getOrCreateThreadId uri: " + uri);
++
++            Cursor cursor = context.getContentResolver().query(
+                     uri, ID_PROJECTION, null, null, null);
+             if (cursor != null) {
+@@ -2734,5 +2392,5 @@
+                         return cursor.getLong(0);
+                     } else {
+-                        Rlog.e(TAG, "getOrCreateThreadId returned no rows!");
++                        android.util.Log.e(TAG, "getOrCreateThreadId returned no rows!");
+                     }
+                 } finally {
+@@ -2741,5 +2399,5 @@
+             }
+ 
+-            Rlog.e(TAG, "getOrCreateThreadId failed with " + recipients.size() + " recipients");
++            android.util.Log.e(TAG, "getOrCreateThreadId failed with " + recipients.size() + " recipients");
+             throw new IllegalArgumentException("Unable to find or allocate a thread ID.");
+         }
+@@ -3427,2410 +3085,3 @@
+         }
+     }
+-
+-    /**
+-     * Carriers class contains information about APNs, including MMSC information.
+-     */
+-    public static final class Carriers implements BaseColumns {
+-
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private Carriers() {}
+-
+-        /**
+-         * The {@code content://} style URL for this table.
+-         * For MSIM, this will return APNs for the default subscription
+-         * {@link SubscriptionManager#getDefaultSubscriptionId()}. To specify subId for MSIM,
+-         * use {@link Uri#withAppendedPath(Uri, String)} to append with subscription id.
+-         */
+-        @NonNull
+-        public static final Uri CONTENT_URI = Uri.parse("content://telephony/carriers");
+-
+-        /**
+-         * The {@code content://} style URL for this table. Used for APN query based on current
+-         * subscription. Instead of specifying carrier matching information in the selection,
+-         * this API will return all matching APNs from current subscription carrier and queries
+-         * will be applied on top of that. If there is no match for MVNO (Mobile Virtual Network
+-         * Operator) APNs, return APNs from its MNO (based on mccmnc) instead. For MSIM, this will
+-         * return APNs for the default subscription
+-         * {@link SubscriptionManager#getDefaultSubscriptionId()}. To specify subId for MSIM,
+-         * use {@link Uri#withAppendedPath(Uri, String)} to append with subscription id.
+-         */
+-        @NonNull
+-        public static final Uri SIM_APN_URI = Uri.parse(
+-                "content://telephony/carriers/sim_apn_list");
+-
+-        /**
+-         * The {@code content://} style URL to be called from DevicePolicyManagerService,
+-         * can manage DPC-owned APNs.
+-         * @hide
+-         */
+-        public static final @NonNull Uri DPC_URI = Uri.parse("content://telephony/carriers/dpc");
+-
+-        /**
+-         * The {@code content://} style URL to be called from Telephony to query APNs.
+-         * When DPC-owned APNs are enforced, only DPC-owned APNs are returned, otherwise only
+-         * non-DPC-owned APNs are returned. For MSIM, this will return APNs for the default
+-         * subscription {@link SubscriptionManager#getDefaultSubscriptionId()}. To specify subId
+-         * for MSIM, use {@link Uri#withAppendedPath(Uri, String)} to append with subscription id.
+-         * @hide
+-         */
+-        public static final Uri FILTERED_URI = Uri.parse("content://telephony/carriers/filtered");
+-
+-        /**
+-         * The {@code content://} style URL to be called from DevicePolicyManagerService
+-         * or Telephony to manage whether DPC-owned APNs are enforced.
+-         * @hide
+-         */
+-        public static final Uri ENFORCE_MANAGED_URI = Uri.parse(
+-                "content://telephony/carriers/enforce_managed");
+-
+-        /**
+-         * The {@code content://} style URL for the perferred APN used for internet.
+-         *
+-         * @hide
+-         */
+-        public static final Uri PREFERRED_APN_URI = Uri.parse(
+-                "content://telephony/carriers/preferapn/subId");
+-
+-        /**
+-         * The {@code content://} style URL for the perferred APN set id.
+-         *
+-         * @hide
+-         */
+-        public static final Uri PREFERRED_APN_SET_URI = Uri.parse(
+-                "content://telephony/carriers/preferapnset/subId");
+-
+-        /**
+-         * The id of preferred APN.
+-         *
+-         * @see #PREFERRED_APN_URI
+-         * @hide
+-         */
+-        public static final String APN_ID = "apn_id";
+-
+-        /**
+-         * The column name for ENFORCE_MANAGED_URI, indicates whether DPC-owned APNs are enforced.
+-         * @hide
+-         */
+-        public static final String ENFORCE_KEY = "enforced";
+-
+-        /**
+-         * The default sort order for this table.
+-         */
+-        public static final String DEFAULT_SORT_ORDER = "name ASC";
+-
+-        /**
+-         * Entry name.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String NAME = "name";
+-
+-        /**
+-         * APN name.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String APN = "apn";
+-
+-        /**
+-         * Proxy address.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String PROXY = "proxy";
+-
+-        /**
+-         * Proxy port.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String PORT = "port";
+-
+-        /**
+-         * MMS proxy address.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String MMSPROXY = "mmsproxy";
+-
+-        /**
+-         * MMS proxy port.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String MMSPORT = "mmsport";
+-
+-        /**
+-         * Server address.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String SERVER = "server";
+-
+-        /**
+-         * APN username.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String USER = "user";
+-
+-        /**
+-         * APN password.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String PASSWORD = "password";
+-
+-        /**
+-         * MMSC URL.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String MMSC = "mmsc";
+-
+-        /**
+-         * Mobile Country Code (MCC).
+-         * <P>Type: TEXT</P>
+-         * @deprecated Use {@link #SIM_APN_URI} to query APN instead, this API will return
+-         * matching APNs based on current subscription carrier, thus no need to specify MCC and
+-         * other carrier matching information. In the future, Android will not support MCC for
+-         * APN query.
+-         */
+-        public static final String MCC = "mcc";
+-
+-        /**
+-         * Mobile Network Code (MNC).
+-         * <P>Type: TEXT</P>
+-         * @deprecated Use {@link #SIM_APN_URI} to query APN instead, this API will return
+-         * matching APNs based on current subscription carrier, thus no need to specify MNC and
+-         * other carrier matching information. In the future, Android will not support MNC for
+-         * APN query.
+-         */
+-        public static final String MNC = "mnc";
+-
+-        /**
+-         * Numeric operator ID (as String). Usually {@code MCC + MNC}.
+-         * <P>Type: TEXT</P>
+-         * @deprecated Use {@link #SIM_APN_URI} to query APN instead, this API will return
+-         * matching APNs based on current subscription carrier, thus no need to specify Numeric
+-         * and other carrier matching information. In the future, Android will not support Numeric
+-         * for APN query.
+-         */
+-        public static final String NUMERIC = "numeric";
+-
+-        /**
+-         * Authentication type.
+-         * <P>Type:  INTEGER</P>
+-         */
+-        public static final String AUTH_TYPE = "authtype";
+-
+-        /**
+-         * Comma-delimited list of APN types.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String TYPE = "type";
+-
+-        /**
+-         * The protocol to use to connect to this APN.
+-         *
+-         * One of the {@code PDP_type} values in TS 27.007 section 10.1.1.
+-         * For example: {@code IP}, {@code IPV6}, {@code IPV4V6}, or {@code PPP}.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String PROTOCOL = "protocol";
+-
+-        /**
+-         * The protocol to use to connect to this APN when roaming.
+-         * The syntax is the same as protocol.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String ROAMING_PROTOCOL = "roaming_protocol";
+-
+-        /**
+-         * Is this the current APN?
+-         * <P>Type: INTEGER (boolean)</P>
+-         */
+-        public static final String CURRENT = "current";
+-
+-        /**
+-         * Is this APN enabled?
+-         * <P>Type: INTEGER (boolean)</P>
+-         */
+-        public static final String CARRIER_ENABLED = "carrier_enabled";
+-
+-        /**
+-         * Radio Access Technology info.
+-         * To check what values are allowed, refer to {@link android.telephony.ServiceState}.
+-         * This should be spread to other technologies,
+-         * but is currently only used for LTE (14) and eHRPD (13).
+-         * <P>Type: INTEGER</P>
+-         * @deprecated this column is no longer supported, use {@link #NETWORK_TYPE_BITMASK} instead
+-         */
+-        @Deprecated
+-        public static final String BEARER = "bearer";
+-
+-        /**
+-         * Radio Access Technology bitmask.
+-         * To check what values can be contained, refer to {@link android.telephony.ServiceState}.
+-         * 0 indicates all techs otherwise first bit refers to RAT/bearer 1, second bit refers to
+-         * RAT/bearer 2 and so on.
+-         * Bitmask for a radio tech R is (1 << (R - 1))
+-         * <P>Type: INTEGER</P>
+-         * @hide
+-         * @deprecated this column is no longer supported, use {@link #NETWORK_TYPE_BITMASK} instead
+-         */
+-        @Deprecated
+-        public static final String BEARER_BITMASK = "bearer_bitmask";
+-
+-        /**
+-         * Radio technology (network type) bitmask.
+-         * To check what values can be contained, refer to the NETWORK_TYPE_ constants in
+-         * {@link android.telephony.TelephonyManager}.
+-         * Bitmask for a radio tech R is (1 << (R - 1))
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String NETWORK_TYPE_BITMASK = "network_type_bitmask";
+-
+-        /**
+-         * Lingering radio technology (network type) bitmask.
+-         * To check what values can be contained, refer to the NETWORK_TYPE_ constants in
+-         * {@link android.telephony.TelephonyManager}.
+-         * Bitmask for a radio tech R is (1 << (R - 1))
+-         * <P>Type: INTEGER (long)</P>
+-         * @hide
+-         */
+-        public static final String LINGERING_NETWORK_TYPE_BITMASK =
+-                "lingering_network_type_bitmask";
+-
+-        /**
+-         * Sets whether the PDU session brought up by this APN should always be on.
+-         * See 3GPP TS 23.501 section 5.6.13
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String ALWAYS_ON = "always_on";
+-
+-        /**
+-         * The infrastructure bitmask which the APN can be used on. For example, some APNs can only
+-         * be used when the device is on cellular, on satellite, or both. The default value is
+-         * 3 (INFRASTRUCTURE_CELLULAR | INFRASTRUCTURE_SATELLITE).
+-         *
+-         * <P>Type: INTEGER</P>
+-         * @hide
+-         */
+-        public static final String INFRASTRUCTURE_BITMASK = "infrastructure_bitmask";
+-
+-        /**
+-         * Indicating if the APN is used for eSIM bootsrap provisioning. The default value is 0 (Not
+-         * used for eSIM bootstrap provisioning).
+-         *
+-         * <P>Type: INTEGER</P>
+-         * @hide
+-         */
+-        public static final String ESIM_BOOTSTRAP_PROVISIONING = "esim_bootstrap_provisioning";
+-
+-        /**
+-         * MVNO type:
+-         * {@code SPN (Service Provider Name), IMSI, GID (Group Identifier Level 1)}.
+-         * <P>Type: TEXT</P>
+-         * @deprecated Use {@link #SIM_APN_URI} to query APN instead, this API will return
+-         * matching APNs based on current subscription carrier, thus no need to specify MVNO_TYPE
+-         * and other carrier matching information. In the future, Android will not support MVNO_TYPE
+-         * for APN query.
+-         */
+-        public static final String MVNO_TYPE = "mvno_type";
+-
+-        /**
+-         * MVNO data.
+-         * Use the following examples.
+-         * <ul>
+-         *     <li>SPN: A MOBILE, BEN NL, ...</li>
+-         *     <li>IMSI: 302720x94, 2060188, ...</li>
+-         *     <li>GID: 4E, 33, ...</li>
+-         * </ul>
+-         * <P>Type: TEXT</P>
+-         * @deprecated Use {@link #SIM_APN_URI} to query APN instead, this API will return
+-         * matching APNs based on current subscription carrier, thus no need to specify
+-         * MVNO_MATCH_DATA and other carrier matching information. In the future, Android will not
+-         * support MVNO_MATCH_DATA for APN query.
+-         */
+-        public static final String MVNO_MATCH_DATA = "mvno_match_data";
+-
+-        /**
+-         * The subscription to which the APN belongs to
+-         * <p>Type: INTEGER (long) </p>
+-         */
+-        public static final String SUBSCRIPTION_ID = "sub_id";
+-
+-        /**
+-         * The profile_id to which the APN saved in modem.
+-         * <p>Type: INTEGER</p>
+-         *@hide
+-         */
+-        public static final String PROFILE_ID = "profile_id";
+-
+-        /**
+-         * If set to {@code true}, then the APN setting will persist to the modem.
+-         * <p>Type: INTEGER (boolean)</p>
+-         *@hide
+-         */
+-        @SystemApi
+-        public static final String MODEM_PERSIST = "modem_cognitive";
+-
+-        /**
+-         * The max number of connections of this APN.
+-         * <p>Type: INTEGER</p>
+-         *@hide
+-         */
+-        @SystemApi
+-        public static final String MAX_CONNECTIONS = "max_conns";
+-
+-        /**
+-         * The wait time for retrying the APN, in milliseconds.
+-         * <p>Type: INTEGER</p>
+-         *@hide
+-         */
+-        @SystemApi
+-        public static final String WAIT_TIME_RETRY = "wait_time";
+-
+-        /**
+-         * The max number of seconds this APN will support its maximum number of connections
+-         * as defined in {@link #MAX_CONNECTIONS}.
+-         * <p>Type: INTEGER</p>
+-         *@hide
+-         */
+-        @SystemApi
+-        public static final String TIME_LIMIT_FOR_MAX_CONNECTIONS = "max_conns_time";
+-
+-        /**
+-         * The MTU (maximum transmit unit) size of the mobile interface to which the APN is
+-         * connected, in bytes.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         * @deprecated use {@link #MTU_V4} or {@link #MTU_V6} instead
+-         */
+-        @SystemApi
+-        @Deprecated
+-        public static final String MTU = "mtu";
+-
+-        /**
+-         * The MTU (maximum transmit unit) size of the mobile interface for IPv4 to which the APN is
+-         * connected, in bytes.
+-         * <p>Type: INTEGER </p>
+-         */
+-        public static final String MTU_V4 = "mtu_v4";
+-
+-        /**
+-         * The MTU (maximum transmit unit) size of the mobile interface for IPv6 to which the APN is
+-         * connected, in bytes.
+-         * <p>Type: INTEGER </p>
+-         */
+-        public static final String MTU_V6 = "mtu_v6";
+-
+-        /**
+-         * APN edit status. APN could be added/edited/deleted by a user or carrier.
+-         * see all possible returned APN edit status.
+-         * <ul>
+-         *     <li>{@link #UNEDITED}</li>
+-         *     <li>{@link #USER_EDITED}</li>
+-         *     <li>{@link #USER_DELETED}</li>
+-         *     <li>{@link #CARRIER_EDITED}</li>
+-         *     <li>{@link #CARRIER_DELETED}</li>
+-         * </ul>
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final String EDITED_STATUS = "edited";
+-
+-        /**
+-         * {@code true} if this APN visible to the user, {@code false} otherwise.
+-         * <p>Type: INTEGER (boolean)</p>
+-         */
+-        public static final String USER_VISIBLE = "user_visible";
+-
+-        /**
+-         * {@code true} if the user allowed to edit this APN, {@code false} otherwise.
+-         * <p>Type: INTEGER (boolean)</p>
+-         */
+-        public static final String USER_EDITABLE = "user_editable";
+-
+-        /**
+-         * Integer value denoting an invalid APN id
+-         * @hide
+-         */
+-        public static final int INVALID_APN_ID = -1;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} indicates that this APN has not been edited or
+-         * fails to edit.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @EditStatus int UNEDITED = 0;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} indicates that this APN has been edited by users.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @EditStatus int USER_EDITED = 1;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} indicates that this APN has been deleted by users.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @EditStatus int USER_DELETED = 2;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} is an intermediate value used to indicate that an
+-         * entry deleted by the user is still present in the new APN database and therefore must
+-         * remain tagged as user deleted rather than completely removed from the database.
+-         * @hide
+-         */
+-        public static final int USER_DELETED_BUT_PRESENT_IN_XML = 3;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} indicates that this APN has been edited by
+-         * carriers.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @EditStatus int CARRIER_EDITED = 4;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} indicates that this APN has been deleted by
+-         * carriers. CARRIER_DELETED values are currently not used as there is no use case.
+-         * If they are used, delete() will have to change accordingly. Currently it is hardcoded to
+-         * USER_DELETED.
+-         * <p>Type: INTEGER </p>
+-         * @hide
+-         */
+-        public static final @EditStatus int CARRIER_DELETED = 5;
+-
+-        /**
+-         * {@link #EDITED_STATUS APN edit status} is an intermediate value used to indicate that an
+-         * entry deleted by the carrier is still present in the new APN database and therefore must
+-         * remain tagged as user deleted rather than completely removed from the database.
+-         * @hide
+-         */
+-        public static final int CARRIER_DELETED_BUT_PRESENT_IN_XML = 6;
+-
+-        /**
+-         * The owner of the APN.
+-         * <p>Type: INTEGER</p>
+-         * @hide
+-         */
+-        public static final String OWNED_BY = "owned_by";
+-
+-        /**
+-         * Possible value for the OWNED_BY field.
+-         * APN is owned by DPC.
+-         * @hide
+-         */
+-        public static final int OWNED_BY_DPC = 0;
+-
+-        /**
+-         * Possible value for the OWNED_BY field.
+-         * APN is owned by other sources.
+-         * @hide
+-         */
+-        public static final int OWNED_BY_OTHERS = 1;
+-
+-        /**
+-         * The APN set id. When the user manually selects an APN or the framework sets an APN as
+-         * preferred, the device can only use APNs with the same set id as the selected APN.
+-         * <p>Type: INTEGER</p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final String APN_SET_ID = "apn_set_id";
+-
+-        /**
+-         * Possible value for the {@link #APN_SET_ID} field. By default APNs are added to set 0.
+-         * <p>Type: INTEGER</p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final int NO_APN_SET_ID = 0;
+-
+-        /**
+-         * Possible value for the {@link #APN_SET_ID} field.
+-         * APNs with MATCH_ALL_APN_SET_ID will be used regardless of any set ids of
+-         * the selected APN.
+-         * <p>Type: INTEGER</p>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final int MATCH_ALL_APN_SET_ID = -1;
+-
+-        /**
+-         * A unique carrier id associated with this APN {@link TelephonyManager#getSimCarrierId()}
+-         * In case of matching carrier information, this should be used by default instead of
+-         * those fields of {@link #MCC}, {@link #MNC}, {@link #NUMERIC}, {@link #MVNO_TYPE},
+-         * {@link #MVNO_MATCH_DATA}, etc.
+-         * <p>Type: STRING</p>
+-         */
+-        public static final String CARRIER_ID = "carrier_id";
+-
+-        /**
+-         * The skip 464xlat flag. Flag works as follows.
+-         * {@link #SKIP_464XLAT_DEFAULT}: the APN will skip only APN is IMS and no internet.
+-         * {@link #SKIP_464XLAT_DISABLE}: the APN will NOT skip 464xlat
+-         * {@link #SKIP_464XLAT_ENABLE}: the APN will skip 464xlat
+-         * <p>Type: INTEGER</p>
+-         *
+-         * @hide
+-         */
+-        public static final String SKIP_464XLAT = "skip_464xlat";
+-
+-        /**
+-         * Possible value for the {@link #SKIP_464XLAT} field.
+-         * <p>Type: INTEGER</p>
+-         *
+-         * @hide
+-         */
+-        public static final int SKIP_464XLAT_DEFAULT = -1;
+-
+-        /**
+-         * Possible value for the {@link #SKIP_464XLAT} field.
+-         * <p>Type: INTEGER</p>
+-         *
+-         * @hide
+-         */
+-        public static final int SKIP_464XLAT_DISABLE = 0;
+-
+-        /**
+-         * Possible value for the {@link #SKIP_464XLAT} field.
+-         * <p>Type: INTEGER</p>
+-         *
+-         * @hide
+-         */
+-        public static final int SKIP_464XLAT_ENABLE = 1;
+-
+-
+-        /** @hide */
+-        @IntDef({
+-                UNEDITED,
+-                USER_EDITED,
+-                USER_DELETED,
+-                CARRIER_DELETED,
+-                CARRIER_EDITED,
+-        })
+-        @Retention(RetentionPolicy.SOURCE)
+-        public @interface EditStatus {}
+-
+-        /**
+-         * Compat framework change ID for the APN db read permission change.
+-         *
+-         * In API level 30 and beyond, accessing the APN database will require the
+-         * {@link android.Manifest.permission#WRITE_APN_SETTINGS} permission. This change ID tracks
+-         * apps that are affected because they don't hold this permission.
+-         * @hide
+-         */
+-        @ChangeId
+-        @EnabledAfter(targetSdkVersion = android.os.Build.VERSION_CODES.Q)
+-        public static final long APN_READING_PERMISSION_CHANGE_ID = 124107808L;
+-    }
+-
+-    /**
+-     * Contains received cell broadcast messages. More details are available in 3GPP TS 23.041.
+-     * @hide
+-     */
+-    @SystemApi
+-    public static final class CellBroadcasts implements BaseColumns {
+-
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private CellBroadcasts() {}
+-
+-        /**
+-         * The {@code content://} URI for this table.
+-         * Only privileged framework components running on phone or network stack uid can
+-         * query or modify this table.
+-         */
+-        @NonNull
+-        public static final Uri CONTENT_URI = Uri.parse("content://cellbroadcasts");
+-
+-        /**
+-         * The {@code content://} URI for query cellbroadcast message history.
+-         * query results include following entries
+-         * <ul>
+-         *     <li>{@link #_ID}</li>
+-         *     <li>{@link #SLOT_INDEX}</li>
+-         *     <li>{@link #GEOGRAPHICAL_SCOPE}</li>
+-         *     <li>{@link #PLMN}</li>
+-         *     <li>{@link #LAC}</li>
+-         *     <li>{@link #CID}</li>
+-         *     <li>{@link #SERIAL_NUMBER}</li>
+-         *     <li>{@link #SERVICE_CATEGORY}</li>
+-         *     <li>{@link #LANGUAGE_CODE}</li>
+-         *     <li>{@link #MESSAGE_BODY}</li>
+-         *     <li>{@link #DELIVERY_TIME}</li>
+-         *     <li>{@link #MESSAGE_READ}</li>
+-         *     <li>{@link #MESSAGE_FORMAT}</li>
+-         *     <li>{@link #MESSAGE_PRIORITY}</li>
+-         *     <li>{@link #ETWS_WARNING_TYPE}</li>
+-         *     <li>{@link #CMAS_MESSAGE_CLASS}</li>
+-         *     <li>{@link #CMAS_CATEGORY}</li>
+-         *     <li>{@link #CMAS_RESPONSE_TYPE}</li>
+-         *     <li>{@link #CMAS_SEVERITY}</li>
+-         *     <li>{@link #CMAS_URGENCY}</li>
+-         *     <li>{@link #CMAS_CERTAINTY}</li>
+-         * </ul>
+-         */
+-        @RequiresPermission(Manifest.permission.READ_CELL_BROADCASTS)
+-        @NonNull
+-        public static final Uri MESSAGE_HISTORY_URI = Uri.parse("content://cellbroadcasts/history");
+-
+-        /**
+-         * The authority for the legacy cellbroadcast provider.
+-         * This is used for OEM data migration. OEMs want to migrate message history or
+-         * sharepreference data to mainlined cellbroadcastreceiver app, should have a
+-         * contentprovider with authority: cellbroadcast-legacy. Mainlined cellbroadcastreceiver
+-         * will interact with this URI to retrieve data and persists to mainlined cellbroadcast app.
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @NonNull String AUTHORITY_LEGACY = "cellbroadcast-legacy";
+-
+-        /**
+-         * A content:// style uri to the authority for the legacy cellbroadcast provider.
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @NonNull Uri AUTHORITY_LEGACY_URI =
+-                Uri.parse("content://cellbroadcast-legacy");
+-
+-        /**
+-         * Method name to {@link android.content.ContentProvider#call(String, String, Bundle)}
+-         * for {@link #AUTHORITY_LEGACY}. Used to query cellbroadcast {@link Preference},
+-         * containing following supported entries
+-         * <ul>
+-         *     <li>{@link #ENABLE_AREA_UPDATE_INFO_PREF}</li>
+-         *     <li>{@link #ENABLE_TEST_ALERT_PREF}</li>
+-         *     <li>{@link #ENABLE_STATE_LOCAL_TEST_PREF}</li>
+-         *     <li>{@link #ENABLE_PUBLIC_SAFETY_PREF}</li>
+-         *     <li>{@link #ENABLE_CMAS_AMBER_PREF}</li>
+-         *     <li>{@link #ENABLE_CMAS_SEVERE_THREAT_PREF}</li>
+-         *     <li>{@link #ENABLE_CMAS_EXTREME_THREAT_PREF}</li>
+-         *     <li>{@link #ENABLE_CMAS_PRESIDENTIAL_PREF}</li>
+-         *     <li>{@link #ENABLE_ALERT_VIBRATION_PREF}</li>
+-         *     <li>{@link #ENABLE_EMERGENCY_PERF}</li>
+-         *     <li>{@link #ENABLE_CMAS_IN_SECOND_LANGUAGE_PREF}</li>
+-         * </ul>
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final @NonNull String CALL_METHOD_GET_PREFERENCE = "get_preference";
+-
+-        /**
+-         * Arg name to {@link android.content.ContentProvider#call(String, String, Bundle)}
+-         * for {@link #AUTHORITY_LEGACY}.
+-         * Contains all supported shared preferences for cellbroadcast.
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final class Preference {
+-            /**
+-             * Not Instantiatable.
+-             * @hide
+-             */
+-            private Preference() {}
+-
+-            /** Preference to enable area update info alert */
+-            public static final @NonNull String ENABLE_AREA_UPDATE_INFO_PREF =
+-                    "enable_area_update_info_alerts";
+-
+-            /** Preference to enable test alert */
+-            public static final @NonNull String ENABLE_TEST_ALERT_PREF =
+-                    "enable_test_alerts";
+-
+-            /** Preference to enable state local test alert */
+-            public static final @NonNull String ENABLE_STATE_LOCAL_TEST_PREF
+-                    = "enable_state_local_test_alerts";
+-
+-            /** Preference to enable public safety alert */
+-            public static final @NonNull String ENABLE_PUBLIC_SAFETY_PREF
+-                    = "enable_public_safety_messages";
+-
+-            /** Preference to enable amber alert */
+-            public static final @NonNull String ENABLE_CMAS_AMBER_PREF
+-                    = "enable_cmas_amber_alerts";
+-
+-            /** Preference to enable severe threat alert */
+-            public static final @NonNull String ENABLE_CMAS_SEVERE_THREAT_PREF
+-                    = "enable_cmas_severe_threat_alerts";
+-
+-            /** Preference to enable extreme threat alert */
+-            public static final @NonNull String ENABLE_CMAS_EXTREME_THREAT_PREF =
+-                    "enable_cmas_extreme_threat_alerts";
+-
+-            /** Preference to enable presidential alert */
+-            public static final @NonNull String ENABLE_CMAS_PRESIDENTIAL_PREF =
+-                    "enable_cmas_presidential_alerts";
+-
+-            /** Preference to enable alert vibration */
+-            public static final @NonNull String ENABLE_ALERT_VIBRATION_PREF =
+-                    "enable_alert_vibrate";
+-
+-            /** Preference to enable emergency alert */
+-            public static final @NonNull String ENABLE_EMERGENCY_PERF =
+-                    "enable_emergency_alerts";
+-
+-            /** Preference to enable receive alerts in second language */
+-            public static final @NonNull String ENABLE_CMAS_IN_SECOND_LANGUAGE_PREF =
+-                    "receive_cmas_in_second_language";
+-        }
+-
+-        /**
+-         * The subscription which received this cell broadcast message.
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String SUBSCRIPTION_ID = "sub_id";
+-
+-        /**
+-         * The slot which received this cell broadcast message.
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String SLOT_INDEX = "slot_index";
+-
+-        /**
+-         * Message geographical scope. Valid values are:
+-         * <ul>
+-         * <li>{@link android.telephony.SmsCbMessage#GEOGRAPHICAL_SCOPE_CELL_WIDE}. meaning the
+-         * message is for the radio service cell</li>
+-         * <li>{@link android.telephony.SmsCbMessage#GEOGRAPHICAL_SCOPE_CELL_WIDE_IMMEDIATE},
+-         * meaning the message is for the radio service cell and immediately displayed</li>
+-         * <li>{@link android.telephony.SmsCbMessage#GEOGRAPHICAL_SCOPE_PLMN_WIDE}, meaning the
+-         * message is for the PLMN (i.e. MCC/MNC)</li>
+-         * <li>{@link android.telephony.SmsCbMessage#GEOGRAPHICAL_SCOPE_LOCATION_AREA_WIDE},
+-         * meaning the message is for the location area (in GSM) or service area (in UMTS)</li>
+-         * </ul>
+-         *
+-         * <p>A message meant for a particular scope is automatically dismissed when the device
+-         * exits that scope.</p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String GEOGRAPHICAL_SCOPE = "geo_scope";
+-
+-        /**
+-         * Message serial number.
+-         * <p>
+-         * A 16-bit integer which identifies a particular CBS (cell
+-         * broadcast short message service) message. The core network is responsible for
+-         * allocating this value, and the value may be managed cyclically (3GPP TS 23.041 section
+-         * 9.2.1) once the serial message has been incremented a sufficient number of times.
+-         * </p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String SERIAL_NUMBER = "serial_number";
+-
+-        /**
+-         * PLMN (i.e. MCC/MNC) of broadcast sender. {@code SERIAL_NUMBER + PLMN + LAC + CID}
+-         * uniquely identifies a broadcast for duplicate detection purposes.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String PLMN = "plmn";
+-
+-        /**
+-         * Location area code (LAC).
+-         * <p>Code representing location area (GSM) or service area (UMTS) of broadcast sender.
+-         * Unused for CDMA. Only included if Geographical Scope of message is not PLMN wide (01).
+-         * This value is sent by the network based on the cell tower.
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String LAC = "lac";
+-
+-        /**
+-         * Cell ID of message sender (GSM/UMTS). Unused for CDMA. Only included when the
+-         * Geographical Scope of message is cell wide (00 or 11).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CID = "cid";
+-
+-        /**
+-         * Service category which represents the general topic of the message.
+-         * <p>
+-         * For GSM/UMTS: message identifier (see 3GPP TS 23.041 section 9.4.1.2.2)
+-         * For CDMA: a 16-bit CDMA service category (see 3GPP2 C.R1001-D section 9.3)
+-         * </p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String SERVICE_CATEGORY = "service_category";
+-
+-        /**
+-         * Message language code. (See 3GPP TS 23.041 section 9.4.1.2.3 for details).
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String LANGUAGE_CODE = "language";
+-
+-        /**
+-         * Dats coding scheme of the message.
+-         * <p>
+-         * The data coding scheme (dcs) value defined in 3GPP TS 23.038 section 4
+-         * </p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String DATA_CODING_SCHEME = "dcs";
+-
+-        /**
+-         * Message body.
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String MESSAGE_BODY = "body";
+-
+-        /**
+-         * Message delivery time.
+-         * <p>This value is a system timestamp using {@link System#currentTimeMillis}</p>
+-         * <P>Type: INTEGER (long)</P>
+-         */
+-        public static final String DELIVERY_TIME = "date";
+-
+-        /**
+-         * Has the message been viewed?
+-         * <P>Type: INTEGER (boolean)</P>
+-         */
+-        public static final String MESSAGE_READ = "read";
+-
+-        /**
+-         * Message format ({@link android.telephony.SmsCbMessage#MESSAGE_FORMAT_3GPP} or
+-         * {@link android.telephony.SmsCbMessage#MESSAGE_FORMAT_3GPP2}).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String MESSAGE_FORMAT = "format";
+-
+-        /**
+-         * Message priority.
+-         * <p>This includes
+-         * <ul>
+-         * <li>{@link android.telephony.SmsCbMessage#MESSAGE_PRIORITY_NORMAL}</li>
+-         * <li>{@link android.telephony.SmsCbMessage#MESSAGE_PRIORITY_INTERACTIVE}</li>
+-         * <li>{@link android.telephony.SmsCbMessage#MESSAGE_PRIORITY_URGENT}</li>
+-         * <li>{@link android.telephony.SmsCbMessage#MESSAGE_PRIORITY_EMERGENCY}</li>
+-         * </p>
+-         * </ul>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String MESSAGE_PRIORITY = "priority";
+-
+-        /**
+-         * ETWS (Earthquake and Tsunami Warning System) warning type (ETWS alerts only).
+-         * <p>See {@link android.telephony.SmsCbEtwsInfo}</p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String ETWS_WARNING_TYPE = "etws_warning_type";
+-
+-        /**
+-         * ETWS (Earthquake and Tsunami Warning System, Japan only) primary message or not. The
+-         * primary message is sent as soon as the emergency occurs. It does not provide any
+-         * information except the emergency type (e.g. earthquake, tsunami). The ETWS secondary
+-         * message is sent afterwards and provides the details of the emergency.
+-         *
+-         * <p>See {@link android.telephony.SmsCbEtwsInfo}</p>
+-         * <P>Type: BOOLEAN</P>
+-         */
+-        public static final String ETWS_IS_PRIMARY = "etws_is_primary";
+-
+-        /**
+-         * CMAS (Commercial Mobile Alert System) message class (CMAS alerts only).
+-         * <p>See {@link android.telephony.SmsCbCmasInfo}</p>
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_MESSAGE_CLASS = "cmas_message_class";
+-
+-        /**
+-         * CMAS category (CMAS alerts only).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_CATEGORY = "cmas_category";
+-
+-        /**
+-         * CMAS response type (CMAS alerts only).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_RESPONSE_TYPE = "cmas_response_type";
+-
+-        /**
+-         * CMAS severity (CMAS alerts only).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_SEVERITY = "cmas_severity";
+-
+-        /**
+-         * CMAS urgency (CMAS alerts only).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_URGENCY = "cmas_urgency";
+-
+-        /**
+-         * CMAS certainty (CMAS alerts only).
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String CMAS_CERTAINTY = "cmas_certainty";
+-
+-        /** The default sort order for this table. */
+-        public static final String DEFAULT_SORT_ORDER = DELIVERY_TIME + " DESC";
+-
+-        /**
+-         * The timestamp in millisecond, reported by {@link System#currentTimeMillis()}, when the
+-         * device received the message.
+-         * <P>Type: BIGINT</P>
+-         */
+-        public static final String RECEIVED_TIME = "received_time";
+-
+-        /**
+-         * The timestamp in millisecond, reported by {@link System#currentTimeMillis()}, when
+-         * location was checked last time. Note this is only applicable to geo-targeting message.
+-         * For non geo-targeting message. the field will be set to -1.
+-         * <P>Type: BIGINT</P>
+-         */
+-        public static final String LOCATION_CHECK_TIME = "location_check_time";
+-        /**
+-         * Indicates that whether the message has been broadcasted to the application.
+-         * <P>Type: BOOLEAN</P>
+-         */
+-        // TODO: deprecate this in S.
+-        public static final String MESSAGE_BROADCASTED = "message_broadcasted";
+-
+-        /**
+-         * Indicates that whether the message has been displayed to the user.
+-         * <P>Type: BOOLEAN</P>
+-         */
+-        public static final String MESSAGE_DISPLAYED = "message_displayed";
+-
+-        /**
+-         * The Warning Area Coordinates Elements. This element is used for geo-fencing purpose.
+-         *
+-         * The geometry and its coordinates are separated vertical bar, the first item is the
+-         * geometry type and the remaining items are the parameter of this geometry.
+-         *
+-         * Only circle and polygon are supported. The coordinates are represented in Horizontal
+-         * coordinates format.
+-         *
+-         * Coordinate encoding:
+-         * "latitude, longitude"
+-         * where -90.00000 <= latitude <= 90.00000 and -180.00000 <= longitude <= 180.00000
+-         *
+-         * Polygon encoding:
+-         * "polygon|lat1,lng1|lat2,lng2|...|latn,lngn"
+-         * lat1,lng1 ... latn,lngn are the vertices coordinate of the polygon.
+-         *
+-         * Circle encoding:
+-         * "circle|lat,lng|radius".
+-         * lat,lng is the center of the circle. The unit of circle's radius is meter.
+-         *
+-         * Example:
+-         * "circle|0,0|100" mean a circle which center located at (0,0) and its radius is 100 meter.
+-         * "polygon|0,1.5|0,1|1,1|1,0" mean a polygon has vertices (0,1.5),(0,1),(1,1),(1,0).
+-         *
+-         * There could be more than one geometry store in this field, they are separated by a
+-         * semicolon.
+-         *
+-         * Example:
+-         * "circle|0,0|100;polygon|0,0|0,1.5|1,1|1,0;circle|100.123,100|200.123"
+-         *
+-         * <P>Type: TEXT</P>
+-         */
+-        public static final String GEOMETRIES = "geometries";
+-
+-        /**
+-         * Geo-Fencing Maximum Wait Time in second. The range of the time is [0, 255]. A device
+-         * shall allow to determine its position meeting operator policy. If the device is unable to
+-         * determine its position meeting operator policy within the GeoFencing Maximum Wait Time,
+-         * it shall present the alert to the user and discontinue further positioning determination
+-         * for the alert.
+-         *
+-         * <P>Type: INTEGER</P>
+-         */
+-        public static final String MAXIMUM_WAIT_TIME = "maximum_wait_time";
+-
+-        /**
+-         * Query columns for instantiating com.android.cellbroadcastreceiver.CellBroadcastMessage.
+-         * @hide
+-         */
+-        @NonNull
+-        public static final String[] QUERY_COLUMNS = {
+-                _ID,
+-                GEOGRAPHICAL_SCOPE,
+-                PLMN,
+-                LAC,
+-                CID,
+-                SERIAL_NUMBER,
+-                SERVICE_CATEGORY,
+-                LANGUAGE_CODE,
+-                MESSAGE_BODY,
+-                DELIVERY_TIME,
+-                MESSAGE_READ,
+-                MESSAGE_FORMAT,
+-                MESSAGE_PRIORITY,
+-                ETWS_WARNING_TYPE,
+-                CMAS_MESSAGE_CLASS,
+-                CMAS_CATEGORY,
+-                CMAS_RESPONSE_TYPE,
+-                CMAS_SEVERITY,
+-                CMAS_URGENCY,
+-                CMAS_CERTAINTY
+-        };
+-    }
+-
+-    /**
+-     * Constants for interfacing with the ServiceStateProvider and the different fields of the
+-     * {@link ServiceState} class accessible through the provider.
+-     */
+-    public static final class ServiceStateTable {
+-
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private ServiceStateTable() {}
+-
+-        /**
+-         * The authority string for the ServiceStateProvider
+-         */
+-        public static final String AUTHORITY = "service-state";
+-
+-        /**
+-         * The {@code content://} style URL for the ServiceStateProvider
+-         */
+-        public static final Uri CONTENT_URI = Uri.parse("content://service-state/");
+-
+-        /**
+-         * Generates a content {@link Uri} used to receive updates on a specific field in the
+-         * ServiceState provider.
+-         * <p>
+-         * Use this {@link Uri} with a {@link ContentObserver} to be notified of changes to the
+-         * {@link ServiceState} while your app is running.
+-         * You can also use a {@link android.app.job.JobService} to
+-         * ensure your app is notified of changes to the {@link Uri} even when it is not running.
+-         * Note, however, that using a {@link android.app.job.JobService}
+-         * does not guarantee timely delivery of
+-         * updates to the {@link Uri}.
+-         *
+-         * @param subscriptionId the subscriptionId to receive updates on
+-         * @param field the ServiceState field to receive updates on
+-         * @return the Uri used to observe {@link ServiceState} changes
+-         */
+-        public static Uri getUriForSubscriptionIdAndField(int subscriptionId, String field) {
+-            return CONTENT_URI.buildUpon().appendEncodedPath(String.valueOf(subscriptionId))
+-                    .appendEncodedPath(field).build();
+-        }
+-
+-        /**
+-         * Generates a content {@link Uri} used to receive updates on every field in the
+-         * ServiceState provider.
+-         * <p>
+-         * Use this {@link Uri} with a {@link ContentObserver} to be notified of changes to the
+-         * {@link ServiceState} while your app is running.  You can also use a
+-         * {@link android.app.job.JobService} to
+-         * ensure your app is notified of changes to the {@link Uri} even when it is not running.
+-         * Note, however, that using a {@link android.app.job.JobService}
+-         * does not guarantee timely delivery of
+-         * updates to the {@link Uri}.
+-         *
+-         * @param subscriptionId the subscriptionId to receive updates on
+-         * @return the Uri used to observe {@link ServiceState} changes
+-         */
+-        public static Uri getUriForSubscriptionId(int subscriptionId) {
+-            return CONTENT_URI.buildUpon().appendEncodedPath(String.valueOf(subscriptionId)).build();
+-        }
+-
+-        /**
+-         * An integer value indicating the current voice service state.
+-         * <p>
+-         * Valid values: {@link ServiceState#STATE_IN_SERVICE},
+-         * {@link ServiceState#STATE_OUT_OF_SERVICE}, {@link ServiceState#STATE_EMERGENCY_ONLY},
+-         * {@link ServiceState#STATE_POWER_OFF}.
+-         * <p>
+-         * This is the same as {@link ServiceState#getState()}.
+-         */
+-        public static final String VOICE_REG_STATE = "voice_reg_state";
+-
+-        /**
+-         * An integer value indicating the current data service state.
+-         * <p>
+-         * Valid values: {@link ServiceState#STATE_IN_SERVICE},
+-         * {@link ServiceState#STATE_OUT_OF_SERVICE}, {@link ServiceState#STATE_EMERGENCY_ONLY},
+-         * {@link ServiceState#STATE_POWER_OFF}.
+-         */
+-        public static final String DATA_REG_STATE = "data_reg_state";
+-
+-        /**
+-         * The current registered operator numeric id.
+-         * <p>
+-         * In GSM/UMTS, numeric format is 3 digit country code plus 2 or 3 digit
+-         * network code.
+-         * <p>
+-         * This is the same as {@link ServiceState#getOperatorNumeric()}.
+-         */
+-        public static final String VOICE_OPERATOR_NUMERIC = "voice_operator_numeric";
+-
+-        /**
+-         * The current network selection mode.
+-         * <p>
+-         * This is the same as {@link ServiceState#getIsManualSelection()}.
+-         */
+-        public static final String IS_MANUAL_NETWORK_SELECTION = "is_manual_network_selection";
+-
+-        /**
+-         * The current data network type.
+-         * <p>
+-         * This is the same as {@link TelephonyManager#getDataNetworkType()}.
+-         */
+-        public static final String DATA_NETWORK_TYPE = "data_network_type";
+-
+-        /**
+-         * An integer value indicating the current duplex mode if the radio technology is LTE,
+-         * LTE-CA or NR.
+-         * <p>
+-         * Valid values: {@link ServiceState#DUPLEX_MODE_UNKNOWN},
+-         * {@link ServiceState#DUPLEX_MODE_FDD}, {@link ServiceState#DUPLEX_MODE_TDD}.
+-         * <p>
+-         * This is the same as {@link ServiceState#getDuplexMode()}.
+-         */
+-        public static final String DUPLEX_MODE = "duplex_mode";
+-    }
+-
+-    /**
+-     * Contains carrier identification information for the current subscriptions.
+-     */
+-    public static final class CarrierId implements BaseColumns {
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private CarrierId() {}
+-
+-        /**
+-         * The {@code content://} style URI for this provider.
+-         */
+-        public static final Uri CONTENT_URI = Uri.parse("content://carrier_id");
+-
+-        /**
+-         * The authority string for the CarrierId Provider
+-         * @hide
+-         */
+-        public static final String AUTHORITY = "carrier_id";
+-
+-
+-        /**
+-         * Generates a content {@link Uri} used to receive updates on carrier identity change
+-         * on the given subscriptionId
+-         * <p>
+-         * Use this {@link Uri} with a {@link ContentObserver} to be notified of changes to the
+-         * carrier identity {@link TelephonyManager#getSimCarrierId()}
+-         * while your app is running. You can also use a {@link android.app.job.JobService}
+-         * to ensure your app
+-         * is notified of changes to the {@link Uri} even when it is not running.
+-         * Note, however, that using a {@link android.app.job.JobService} does not guarantee
+-         * timely delivery of updates to the {@link Uri}.
+-         *
+-         * @param subscriptionId the subscriptionId to receive updates on
+-         * @return the Uri used to observe carrier identity changes
+-         */
+-        public static Uri getUriForSubscriptionId(int subscriptionId) {
+-            return CONTENT_URI.buildUpon().appendEncodedPath(
+-                    String.valueOf(subscriptionId)).build();
+-        }
+-
+-        /**
+-         * Generates a content {@link Uri} used to receive updates on specific carrier identity
+-         * change on the given subscriptionId returned by
+-         * {@link TelephonyManager#getSimSpecificCarrierId()}.
+-         * @see TelephonyManager#ACTION_SUBSCRIPTION_SPECIFIC_CARRIER_IDENTITY_CHANGED
+-         * <p>
+-         * Use this {@link Uri} with a {@link ContentObserver} to be notified of changes to the
+-         * specific carrier identity {@link TelephonyManager#getSimSpecificCarrierId()}
+-         * while your app is running. You can also use a {@link android.app.job.JobService}
+-         * to ensure your app
+-         * is notified of changes to the {@link Uri} even when it is not running.
+-         * Note, however, that using a {@link android.app.job.JobService} does not guarantee timely
+-         * delivery of updates to the {@link Uri}.
+-         *
+-         * @param subscriptionId the subscriptionId to receive updates on
+-         * @return the Uri used to observe specific carrier identity changes
+-         */
+-        @NonNull
+-        public static Uri getSpecificCarrierIdUriForSubscriptionId(int subscriptionId) {
+-            return Uri.withAppendedPath(Uri.withAppendedPath(CONTENT_URI, "specific"),
+-                    String.valueOf(subscriptionId));
+-        }
+-
+-        /**
+-         * A user facing carrier name.
+-         * @see TelephonyManager#getSimCarrierIdName()
+-         * <P>Type: TEXT </P>
+-         */
+-        public static final String CARRIER_NAME = "carrier_name";
+-
+-        /**
+-         * A unique carrier id
+-         * @see TelephonyManager#getSimCarrierId()
+-         * <P>Type: INTEGER </P>
+-         */
+-        public static final String CARRIER_ID = "carrier_id";
+-
+-        /**
+-         * A fine-grained carrier id.
+-         * The specific carrier ID would be used for configuration purposes, but apps wishing to
+-         * know about the carrier itself should use the regular carrier ID returned by
+-         * {@link TelephonyManager#getSimCarrierId()}.
+-         *
+-         * @see TelephonyManager#getSimSpecificCarrierId()
+-         * This is not a database column, only used to notify content observers for
+-         * {@link #getSpecificCarrierIdUriForSubscriptionId(int)}
+-         */
+-        public static final String SPECIFIC_CARRIER_ID = "specific_carrier_id";
+-
+-        /**
+-         * A user facing carrier name for specific carrier id {@link #SPECIFIC_CARRIER_ID}.
+-         * @see TelephonyManager#getSimSpecificCarrierIdName()
+-         * This is not a database column, only used to notify content observers for
+-         * {@link #getSpecificCarrierIdUriForSubscriptionId(int)}
+-         */
+-        public static final String SPECIFIC_CARRIER_ID_NAME = "specific_carrier_id_name";
+-
+-        /**
+-         * A unique parent carrier id. The parent-child
+-         * relationship can be used to further differentiate a single carrier by different networks,
+-         * by prepaid v.s. postpaid. It's an optional field.
+-         * A carrier id with a valid parent_carrier_id is considered fine-grained specific carrier
+-         * ID, will not be returned as {@link #CARRIER_ID} but {@link #SPECIFIC_CARRIER_ID}.
+-         * <P>Type: INTEGER </P>
+-         * @hide
+-         */
+-        public static final String PARENT_CARRIER_ID = "parent_carrier_id";
+-
+-        /**
+-         * Contains mappings between matching rules with carrier id for all carriers.
+-         * @hide
+-         */
+-        public static final class All implements BaseColumns {
+-
+-            /**
+-             * Not instantiable.
+-             * @hide
+-             */
+-            private All() {
+-            }
+-
+-            /**
+-             * Numeric operator ID (as String). {@code MCC + MNC}
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String MCCMNC = "mccmnc";
+-
+-            /**
+-             * Group id level 1 (as String).
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String GID1 = "gid1";
+-
+-            /**
+-             * Group id level 2 (as String).
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String GID2 = "gid2";
+-
+-            /**
+-             * Public Land Mobile Network name.
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String PLMN = "plmn";
+-
+-            /**
+-             * Prefix xpattern of IMSI (International Mobile Subscriber Identity).
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String IMSI_PREFIX_XPATTERN = "imsi_prefix_xpattern";
+-
+-            /**
+-             * Service Provider Name.
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String SPN = "spn";
+-
+-            /**
+-             * Prefer APN name.
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String APN = "apn";
+-
+-            /**
+-             * Prefix of Integrated Circuit Card Identifier.
+-             * <P>Type: TEXT </P>
+-             */
+-            public static final String ICCID_PREFIX = "iccid_prefix";
+-
+-            /**
+-             * Certificate for carrier privilege access rules.
+-             * <P>Type: TEXT in hex string </P>
+-             */
+-            public static final String PRIVILEGE_ACCESS_RULE = "privilege_access_rule";
+-
+-            /**
+-             * The {@code content://} URI for this table.
+-             */
+-            @NonNull
+-            public static final Uri CONTENT_URI = Uri.parse("content://carrier_id/all");
+-        }
+-    }
+-
+-    /**
+-     * Contains SIM Information
+-     * @hide
+-     */
+-    public static final class SimInfo {
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private SimInfo() {}
+-
+-        /**
+-         * The {@code content://} style URI for this provider.
+-         * @hide
+-         */
+-        @NonNull
+-        public static final Uri CONTENT_URI = Uri.parse("content://telephony/siminfo");
+-
+-        /**
+-         * TelephonyProvider unique key column name is the subscription id.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_UNIQUE_KEY_SUBSCRIPTION_ID = "_id";
+-
+-        /**
+-         * TelephonyProvider column name for a unique identifier for the subscription within the
+-         * specific subscription type. For example, it contains SIM ICC Identifier subscriptions
+-         * on Local SIMs. and Mac-address for Remote-SIM Subscriptions for Bluetooth devices.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ICC_ID = "icc_id";
+-
+-        /**
+-         * TelephonyProvider column name for user SIM_SlOT_INDEX
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SIM_SLOT_INDEX = "sim_id";
+-
+-        /**
+-         * SIM is not inserted
+-         * @hide
+-         */
+-        public static final int SIM_NOT_INSERTED = -1;
+-
+-        /**
+-         * TelephonyProvider column name Subscription-type.
+-         * <P>Type: INTEGER (int)</P> {@link #SUBSCRIPTION_TYPE_LOCAL_SIM} for Local-SIM
+-         * Subscriptions, {@link #SUBSCRIPTION_TYPE_REMOTE_SIM} for Remote-SIM Subscriptions.
+-         * Default value is 0.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SUBSCRIPTION_TYPE = "subscription_type";
+-
+-        /**
+-         * This constant is to designate a subscription as a Local-SIM Subscription.
+-         * <p> A Local-SIM can be a physical SIM inserted into a sim-slot in the device, or eSIM on
+-         * the device.
+-         * </p>
+-         *
+-         * @hide
+-         */
+-        public static final int SUBSCRIPTION_TYPE_LOCAL_SIM = 0;
+-
+-        /**
+-         * This constant is to designate a subscription as a Remote-SIM Subscription.
+-         * <p>
+-         * A Remote-SIM subscription is for a SIM on a phone connected to this device via some
+-         * connectivity mechanism, for example bluetooth. Similar to Local SIM, this subscription
+-         * can be used for SMS, Voice and data by proxying data through the connected device.
+-         * Certain data of the SIM, such as IMEI, are not accessible for Remote SIMs.
+-         * </p>
+-         *
+-         * <p>
+-         * A Remote-SIM is available only as long the phone stays connected to this device.
+-         * When the phone disconnects, Remote-SIM subscription is removed from this device and is
+-         * no longer known. All data associated with the subscription, such as stored SMS, call
+-         * logs, contacts etc, are removed from this device.
+-         * </p>
+-         *
+-         * <p>
+-         * If the phone re-connects to this device, a new Remote-SIM subscription is created for
+-         * the phone. The Subscription Id associated with the new subscription is different from
+-         * the Subscription Id of the previous Remote-SIM subscription created (and removed) for the
+-         * phone; i.e., new Remote-SIM subscription treats the reconnected phone as a Remote-SIM
+-         * that was never seen before.
+-         * </p>
+-         *
+-         * @hide
+-         */
+-        public static final int SUBSCRIPTION_TYPE_REMOTE_SIM = 1;
+-
+-        /**
+-         * TelephonyProvider column name data_enabled_override_rules.
+-         * It's a list of rules for overriding data enabled settings. The syntax is
+-         * For example, "mms=nonDefault" indicates enabling data for mms in non-default
+-         * subscription.
+-         * "default=nonDefault&inVoiceCall" indicates enabling data for internet in non-default
+-         * subscription and while is in voice call.
+-         *
+-         * Default value is empty string.
+-         * @deprecated This column is no longer supported. Use
+-         * {@link #COLUMN_ENABLED_MOBILE_DATA_POLICIES} instead.
+-         * @hide
+-         */
+-        @Deprecated
+-        public static final String COLUMN_DATA_ENABLED_OVERRIDE_RULES =
+-                "data_enabled_override_rules";
+-
+-        /**
+-         * TelephonyProvider column name enabled_mobile_data_policies.
+-         * A list of mobile data policies, each of which represented by an integer and joint by ",".
+-         *
+-         * Default value is empty string.
+-         * @hide
+-         */
+-        public static final String COLUMN_ENABLED_MOBILE_DATA_POLICIES =
+-                "enabled_mobile_data_policies";
+-
+-        /**
+-         * TelephonyProvider column name for user displayed name.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_DISPLAY_NAME = "display_name";
+-
+-        /**
+-         * TelephonyProvider column name for the service provider name for the SIM.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_CARRIER_NAME = "carrier_name";
+-
+-        /**
+-         * TelephonyProvider column name for source of the user displayed name.
+-         * <P>Type: INT (int)</P> with one of the NAME_SOURCE_XXXX values below
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_NAME_SOURCE = "name_source";
+-
+-        /**
+-         * The name source is unknown.
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_UNKNOWN = -1;
+-
+-        /**
+-         * The name_source is from the carrier id.
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_CARRIER_ID = 0;
+-
+-        /**
+-         * The name_source is from SIM EF_SPN.
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_SIM_SPN = 1;
+-
+-        /**
+-         * The name_source is from user input
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_USER_INPUT = 2;
+-
+-        /**
+-         * The name_source is carrier (carrier app, carrier config, etc.)
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_CARRIER = 3;
+-
+-        /**
+-         * The name_source is from SIM EF_PNN.
+-         * @hide
+-         */
+-        public static final int NAME_SOURCE_SIM_PNN = 4;
+-
+-        /**
+-         * TelephonyProvider column name for the color of a SIM.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_COLOR = "color";
+-
+-        /**
+-         * The default color of a SIM
+-         * @hide
+-         */
+-        public static final int COLOR_DEFAULT = 0;
+-
+-        /**
+-         * TelephonyProvider column name for the phone number of a SIM.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_NUMBER = "number";
+-
+-        /**
+-         * TelephonyProvider column name for the number display format of a SIM.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_DISPLAY_NUMBER_FORMAT = "display_number_format";
+-
+-        /**
+-         * TelephonyProvider column name for the default display format of a SIM
+-         * @hide
+-         */
+-        public static final int DISPLAY_NUMBER_DEFAULT = 1;
+-
+-        /**
+-         * TelephonyProvider column name for whether data roaming is enabled.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_DATA_ROAMING = "data_roaming";
+-
+-        /**
+-         * Indicates that data roaming is enabled for a subscription
+-         * @hide
+-         */
+-        public static final int DATA_ROAMING_ENABLE = 1;
+-
+-        /**
+-         * Indicates that data roaming is disabled for a subscription
+-         * @hide
+-         */
+-        public static final int DATA_ROAMING_DISABLE = 0;
+-
+-        /**
+-         * TelephonyProvider column name for subscription carrier id.
+-         * @see TelephonyManager#getSimCarrierId()
+-         * <p>Type: INTEGER (int) </p>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_CARRIER_ID = "carrier_id";
+-
+-        /**
+-         * A comma-separated list of EHPLMNs associated with the subscription
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_EHPLMNS = "ehplmns";
+-
+-        /**
+-         * A comma-separated list of HPLMNs associated with the subscription
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_HPLMNS = "hplmns";
+-
+-        /**
+-         * TelephonyProvider column name for the MCC associated with a SIM, stored as a string.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_MCC_STRING = "mcc_string";
+-
+-        /**
+-         * TelephonyProvider column name for the MNC associated with a SIM, stored as a string.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_MNC_STRING = "mnc_string";
+-
+-        /**
+-         * TelephonyProvider column name for the MCC associated with a SIM.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_MCC = "mcc";
+-
+-        /**
+-         * TelephonyProvider column name for the MNC associated with a SIM.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_MNC = "mnc";
+-
+-        /**
+-         * TelephonyProvider column name for the iso country code associated with a SIM.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ISO_COUNTRY_CODE = "iso_country_code";
+-
+-        /**
+-         * TelephonyProvider column name for the sim provisioning status associated with a SIM.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SIM_PROVISIONING_STATUS = "sim_provisioning_status";
+-
+-        /**
+-         * The sim is provisioned
+-         * @hide
+-         */
+-        public static final int SIM_PROVISIONED = 0;
+-
+-        /**
+-         * TelephonyProvider column name for whether a subscription is embedded (that is, present on
+-         * an eSIM).
+-         * <p>Type: INTEGER (int), 1 for embedded or 0 for non-embedded.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_EMBEDDED = "is_embedded";
+-
+-        /**
+-         * TelephonyProvider column name for SIM card identifier. For UICC card it is the ICCID of
+-         * the current enabled profile on the card, while for eUICC card it is the EID of the card.
+-         * <P>Type: TEXT (String)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_CARD_ID = "card_id";
+-
+-        /**
+-         * TelephonyProvider column name for the encoded {@link UiccAccessRule}s from
+-         * {@link UiccAccessRule#encodeRules}. Only present if {@link #COLUMN_IS_EMBEDDED} is 1.
+-         * <p>TYPE: BLOB
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ACCESS_RULES = "access_rules";
+-
+-        /**
+-         * TelephonyProvider column name for the encoded {@link UiccAccessRule}s from
+-         * {@link UiccAccessRule#encodeRules} but for the rules that come from CarrierConfigs.
+-         * Only present if there are access rules in CarrierConfigs
+-         * <p>TYPE: BLOB
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ACCESS_RULES_FROM_CARRIER_CONFIGS =
+-                "access_rules_from_carrier_configs";
+-
+-        /**
+-         * TelephonyProvider column name identifying whether an embedded subscription is on a
+-         * removable card. Such subscriptions are marked inaccessible as soon as the current card
+-         * is removed. Otherwise, they will remain accessible unless explicitly deleted. Only
+-         * present if {@link #COLUMN_IS_EMBEDDED} is 1.
+-         * <p>TYPE: INTEGER (int), 1 for removable or 0 for non-removable.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_REMOVABLE = "is_removable";
+-
+-        /**
+-         * TelephonyProvider column name for extreme threat in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_EXTREME_THREAT_ALERT =
+-                "enable_cmas_extreme_threat_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for severe threat in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_SEVERE_THREAT_ALERT =
+-                "enable_cmas_severe_threat_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for amber alert in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_AMBER_ALERT = "enable_cmas_amber_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for emergency alert in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_EMERGENCY_ALERT = "enable_emergency_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for alert sound duration in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_ALERT_SOUND_DURATION = "alert_sound_duration";
+-
+-        /**
+-         * TelephonyProvider column name for alert reminder interval in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_ALERT_REMINDER_INTERVAL = "alert_reminder_interval";
+-
+-        /**
+-         * TelephonyProvider column name for enabling vibrate in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_ALERT_VIBRATE = "enable_alert_vibrate";
+-
+-        /**
+-         * TelephonyProvider column name for enabling alert speech in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_ALERT_SPEECH = "enable_alert_speech";
+-
+-        /**
+-         * TelephonyProvider column name for ETWS test alert in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_ETWS_TEST_ALERT = "enable_etws_test_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for enable channel50 alert in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_CHANNEL_50_ALERT = "enable_channel_50_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for CMAS test alert in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_CMAS_TEST_ALERT = "enable_cmas_test_alerts";
+-
+-        /**
+-         * TelephonyProvider column name for Opt out dialog in CB settings
+-         * @hide
+-         */
+-        public static final String COLUMN_CB_OPT_OUT_DIALOG = "show_cmas_opt_out_dialog";
+-
+-        /**
+-         * TelephonyProvider column name for enable Volte.
+-         *
+-         * If this setting is not initialized (set to -1)  then we use the Carrier Config value
+-         * {@link CarrierConfigManager#KEY_ENHANCED_4G_LTE_ON_BY_DEFAULT_BOOL}.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ENHANCED_4G_MODE_ENABLED = "volte_vt_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for enable VT (Video Telephony over IMS)
+-         * @hide
+-         */
+-        public static final String COLUMN_VT_IMS_ENABLED = "vt_ims_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for enable Wifi calling
+-         * @hide
+-         */
+-        public static final String COLUMN_WFC_IMS_ENABLED = "wfc_ims_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for Wifi calling mode
+-         * @hide
+-         */
+-        public static final String COLUMN_WFC_IMS_MODE = "wfc_ims_mode";
+-
+-        /**
+-         * TelephonyProvider column name for Wifi calling mode in roaming
+-         * @hide
+-         */
+-        public static final String COLUMN_WFC_IMS_ROAMING_MODE = "wfc_ims_roaming_mode";
+-
+-        /**
+-         * TelephonyProvider column name for enable Wifi calling in roaming
+-         * @hide
+-         */
+-        public static final String COLUMN_WFC_IMS_ROAMING_ENABLED = "wfc_ims_roaming_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for determining if the user has enabled IMS RCS User
+-         * Capability Exchange (UCE) for this subscription.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IMS_RCS_UCE_ENABLED = "ims_rcs_uce_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for determining if the user has enabled cross SIM calling
+-         * for this subscription.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_CROSS_SIM_CALLING_ENABLED = "cross_sim_calling_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for whether a subscription is opportunistic, that is,
+-         * whether the network it connects to is limited in functionality or coverage.
+-         * For example, CBRS.
+-         * <p>Type: INTEGER (int), 1 for opportunistic or 0 for non-opportunistic.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_OPPORTUNISTIC = "is_opportunistic";
+-
+-        /**
+-         * TelephonyProvider column name for group ID. Subscriptions with same group ID
+-         * are considered bundled together, and should behave as a single subscription at
+-         * certain scenarios.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_GROUP_UUID = "group_uuid";
+-
+-        /**
+-         * TelephonyProvider column name for group owner. It's the package name who created
+-         * the subscription group.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_GROUP_OWNER = "group_owner";
+-
+-        /**
+-         * TelephonyProvider column name for whether a subscription is metered or not, that is,
+-         * whether the network it connects to charges for subscription or not. For example, paid
+-         * CBRS or unpaid.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_METERED = "is_metered";
+-
+-        /**
+-         * TelephonyProvider column name for the profile class of a subscription
+-         * Only present if {@link #COLUMN_IS_EMBEDDED} is 1.
+-         * <P>Type: INTEGER (int)</P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_PROFILE_CLASS = "profile_class";
+-
+-        /**
+-         * TelephonyProvider column name for the port index of the active UICC port.
+-         * <P>Type: INTEGER (int)</P>
+-         * @hide
+-         */
+-        public static final String COLUMN_PORT_INDEX = "port_index";
+-
+-        /**
+-         * A testing profile can be pre-loaded or downloaded onto
+-         * the eUICC and provides connectivity to test equipment
+-         * for the purpose of testing the device and the eUICC. It
+-         * is not intended to store any operator credentials.
+-         *
+-         * @hide
+-         */
+-        public static final int PROFILE_CLASS_TESTING = 0;
+-
+-        /**
+-         * A provisioning profile is pre-loaded onto the eUICC and
+-         * provides connectivity to a mobile network solely for the
+-         * purpose of provisioning profiles.
+-         *
+-         * @hide
+-         */
+-        public static final int PROFILE_CLASS_PROVISIONING = 1;
+-
+-        /**
+-         * An operational profile can be pre-loaded or downloaded
+-         * onto the eUICC and provides services provided by the
+-         * operator.
+-         *
+-         * @hide
+-         */
+-        public static final int PROFILE_CLASS_OPERATIONAL = 2;
+-
+-        /**
+-         * The profile class is unset. This occurs when profile class
+-         * info is not available. The subscription either has no profile
+-         * metadata or the profile metadata did not encode profile class.
+-         *
+-         * @hide
+-         */
+-        public static final int PROFILE_CLASS_UNSET = -1;
+-
+-        /**
+-         * IMSI (International Mobile Subscriber Identity).
+-         * <P>Type: TEXT </P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IMSI = "imsi";
+-
+-        /**
+-         * Whether uicc applications is set to be enabled or disabled. By default it's enabled.
+-         * @hide
+-         */
+-        public static final String COLUMN_UICC_APPLICATIONS_ENABLED = "uicc_applications_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for allowed network types. Indicate which network types
+-         * are allowed. Default is -1.
+-         * <P>Type: BIGINT (long) </P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ALLOWED_NETWORK_TYPES = "allowed_network_types";
+-
+-        /**
+-         * TelephonyProvider column name for allowed network types with all of reasons. Indicate
+-         * which network types are allowed for
+-         * {@link TelephonyManager#ALLOWED_NETWORK_TYPES_REASON_USER},
+-         * {@link TelephonyManager#ALLOWED_NETWORK_TYPES_REASON_POWER},
+-         * {@link TelephonyManager#ALLOWED_NETWORK_TYPES_REASON_CARRIER},
+-         * {@link TelephonyManager#ALLOWED_NETWORK_TYPES_REASON_ENABLE_2G}.
+-         * <P>Type: TEXT </P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_ALLOWED_NETWORK_TYPES_FOR_REASONS =
+-                "allowed_network_types_for_reasons";
+-
+-        /**
+-         * TelephonyProvider column name for RCS configuration.
+-         * <p>TYPE: BLOB
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_RCS_CONFIG = "rcs_config";
+-
+-        /**
+-         * TelephonyProvider column name for device to device sharing status.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_D2D_STATUS_SHARING = "d2d_sharing_status";
+-
+-        /**
+-         * TelephonyProvider column name for VoIMS provisioning. Default is 0.
+-         * <P>Type: INTEGER </P>
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_VOIMS_OPT_IN_STATUS = "voims_opt_in_status";
+-
+-        /**
+-         * TelephonyProvider column name for information selected contacts that allow device to
+-         * device sharing.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_D2D_STATUS_SHARING_SELECTED_CONTACTS =
+-                "d2d_sharing_contacts";
+-
+-        /**
+-        * TelephonyProvider column name for NR Advanced calling
+-        * Determines if the user has enabled VoNR settings for this subscription.
+-        *
+-        * @hide
+-        */
+-        public static final String COLUMN_NR_ADVANCED_CALLING_ENABLED =
+-                "nr_advanced_calling_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for the phone number from source CARRIER
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_PHONE_NUMBER_SOURCE_CARRIER =
+-                "phone_number_source_carrier";
+-
+-        /**
+-         * TelephonyProvider column name for the phone number from source IMS
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_PHONE_NUMBER_SOURCE_IMS =
+-                "phone_number_source_ims";
+-
+-        /**
+-         * TelephonyProvider column name for the phone number from source TS43
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_PHONE_NUMBER_SOURCE_TS43 =
+-                "phone_number_source_ts43";
+-
+-        /**
+-         * TelephonyProvider column name for last used TP - message Reference
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_TP_MESSAGE_REF = "tp_message_ref";
+-
+-        /**
+-         * TelephonyProvider column name for the device's preferred usage setting.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_USAGE_SETTING = "usage_setting";
+-
+-        /**
+-         * TelephonyProvider column name for user handle associated with this sim.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_USER_HANDLE = "user_handle";
+-
+-        /**
+-         * TelephonyProvider column name for satellite enabled.
+-         * By default, it's disabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENABLED = "satellite_enabled";
+-
+-        /**
+-         * TelephonyProvider column name for satellite attach enabled for carrier. The value of this
+-         * column is set based on user settings.
+-         * By default, it's enabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ATTACH_ENABLED_FOR_CARRIER =
+-                "satellite_attach_enabled_for_carrier";
+-
+-        /**
+-         * TelephonyProvider column name to identify eSIM profile of a non-terrestrial network.
+-         * By default, it's disabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_ONLY_NTN = "is_only_ntn";
+-
+-        /**
+-         * TelephonyProvider column name for transferred status
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_TRANSFER_STATUS = "transfer_status";
+-
+-        /**
+-         * TelephonyProvider column name to indicate the service capability bitmasks.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SERVICE_CAPABILITIES = "service_capabilities";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement status. The value of this column
+-         * is set based on entitlement query result for satellite configuration.
+-         * By default, it's disabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_STATUS =
+-                "satellite_entitlement_status";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement plmns. The value of this
+-         * column is set based on entitlement query result for satellite configuration.
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_PLMNS =
+-                "satellite_entitlement_plmns";
+-
+-        /**
+-         * TelephonyProvider column name to indicate the satellite ESOS supported. The value of this
+-         * column is set based on {@link CarrierConfigManager#KEY_SATELLITE_ESOS_SUPPORTED_BOOL}.
+-         * By default, it's disabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ESOS_SUPPORTED = "satellite_esos_supported";
+-
+-        /**
+-         * TelephonyProvider column name for satellite provisioned status. The value of this
+-         * column is set based on whether carrier roaming or OEM-enabled NB-IOT satellite service is
+-         * provisioned or not. By default, it's disabled.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_SATELLITE_PROVISIONED_FOR_NON_IP_DATAGRAM =
+-                "is_satellite_provisioned_for_non_ip_datagram";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement barred plmns list separated by
+-         * comma [,]. The value of this column is set based on entitlement query result for
+-         * satellite configuration. Ex : 31026,302820,40445
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_BARRED_PLMNS =
+-                "satellite_entitlement_barred_plmns";
+-
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement data plan for plmns which is
+-         * built in Json format in Key:Value pair. The value  of this column is set based on
+-         * entitlement query result for satellite configuration.
+-         * Ex : {"302820":0,"31026":1, "40445":0}
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_DATA_PLAN_PLMNS =
+-                "satellite_entitlement_data_plan_plmns";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement service type map which is
+-         * built in Json format in Key:Value pair. The value of this column is set based on
+-         * entitlement query result for satellite configuration.
+-         * Ex : {"302820":[1,3],"31026":[2,3],"40445":[1,3]}
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_SERVICE_TYPE_MAP =
+-                "satellite_entitlement_service_type_map";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement data service policy type map
+-         * which is built in Json format in Key:Value pair. The value of this column is set based
+-         * on entitlement query result for satellite configuration.
+-         * Ex : {"302820":2, "31026":1}
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_DATA_SERVICE_POLICY =
+-                "satellite_entitlement_data_service_policy";
+-
+-        /**
+-         * TelephonyProvider column name for satellite entitlement voice service policy  type map
+-         * which is built in Json format in Key:Value pair. The value of this column is set
+-         * based on entitlement query result for satellite configuration.
+-         * Ex : {"302820":2, "31026":1}.
+-         * By default, it's empty.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_SATELLITE_ENTITLEMENT_VOICE_SERVICE_POLICY =
+-                "satellite_entitlement_voice_service_policy";
+-
+-        /**
+-         * TelephonyProvider column name for whether a subscription is for private network.
+-         * <p>Type: INTEGER (int), 1 for private network or 0 for not.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_IS_PRIVATE_NETWORK = "is_private_network";
+-
+-        /**
+-         * TelephonyProvider column name for the maximum downstream bandwidth for streaming
+-         * applications, in kilobits per second (Kbps).
+-         * <p>
+-         * This value indicates the data rate that the carrier has allocated for streaming services
+-         * under this plan. Streaming applications can use this information to select an appropriate
+-         * media quality that avoids buffering.
+-         * <p>
+-         * For example, a value of {@code 2000} represents a 2000 Kbps (2 Mbps) connection.
+-         * <p>
+-         * The value may be {@link android.telephony.SubscriptionPlan#BITRATE_UNKNOWN} if this
+-         * information is not available from the carrier or not applicable to the plan.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_STREAMING_APP_MAX_DOWNLINK_KBPS =
+-                "streaming_app_max_downlink_kbps";
+-
+-        /**
+-         * TelephonyProvider column name for the maximum upstream bitrate for streaming
+-         * applications on this subscription plan, in Kilobits per second (Kbps).
+-         * <p>
+-         * This value represents the data rate that the carrier has allocated for streaming
+-         * applications to upload data. It can be used by streaming apps to select an appropriate
+-         * media quality for outgoing streams, helping to avoid buffering or connection issues.
+-         * <p>
+-         * For example, a 1000 Kbps connection would be represented as {@code 1000}.
+-         * <p>
+-         * The value may be {@link android.telephony.SubscriptionPlan#BITRATE_UNKNOWN} if this
+-         * information is not available from the carrier or not applicable to the plan.
+-         *
+-         * @hide
+-         */
+-        public static final String COLUMN_STREAMING_APP_MAX_UPLINK_KBPS =
+-                "streaming_app_max_uplink_kbps";
+-
+-        /** All columns in {@link SimInfo} table. */
+-        private static final List<String> ALL_COLUMNS = List.of(
+-                COLUMN_UNIQUE_KEY_SUBSCRIPTION_ID,
+-                COLUMN_ICC_ID,
+-                COLUMN_SIM_SLOT_INDEX,
+-                COLUMN_DISPLAY_NAME,
+-                COLUMN_CARRIER_NAME,
+-                COLUMN_NAME_SOURCE,
+-                COLUMN_COLOR,
+-                COLUMN_NUMBER,
+-                COLUMN_DISPLAY_NUMBER_FORMAT,
+-                COLUMN_DATA_ROAMING,
+-                COLUMN_MCC,
+-                COLUMN_MNC,
+-                COLUMN_MCC_STRING,
+-                COLUMN_MNC_STRING,
+-                COLUMN_EHPLMNS,
+-                COLUMN_HPLMNS,
+-                COLUMN_SIM_PROVISIONING_STATUS,
+-                COLUMN_IS_EMBEDDED,
+-                COLUMN_CARD_ID,
+-                COLUMN_ACCESS_RULES,
+-                COLUMN_ACCESS_RULES_FROM_CARRIER_CONFIGS,
+-                COLUMN_IS_REMOVABLE,
+-                COLUMN_CB_EXTREME_THREAT_ALERT,
+-                COLUMN_CB_SEVERE_THREAT_ALERT,
+-                COLUMN_CB_AMBER_ALERT,
+-                COLUMN_CB_EMERGENCY_ALERT,
+-                COLUMN_CB_ALERT_SOUND_DURATION,
+-                COLUMN_CB_ALERT_REMINDER_INTERVAL,
+-                COLUMN_CB_ALERT_VIBRATE,
+-                COLUMN_CB_ALERT_SPEECH,
+-                COLUMN_CB_ETWS_TEST_ALERT,
+-                COLUMN_CB_CHANNEL_50_ALERT,
+-                COLUMN_CB_CMAS_TEST_ALERT,
+-                COLUMN_CB_OPT_OUT_DIALOG,
+-                COLUMN_ENHANCED_4G_MODE_ENABLED,
+-                COLUMN_VT_IMS_ENABLED,
+-                COLUMN_WFC_IMS_ENABLED,
+-                COLUMN_WFC_IMS_MODE,
+-                COLUMN_WFC_IMS_ROAMING_MODE,
+-                COLUMN_WFC_IMS_ROAMING_ENABLED,
+-                COLUMN_IS_OPPORTUNISTIC,
+-                COLUMN_GROUP_UUID,
+-                COLUMN_IS_METERED,
+-                COLUMN_ISO_COUNTRY_CODE,
+-                COLUMN_CARRIER_ID,
+-                COLUMN_PROFILE_CLASS,
+-                COLUMN_SUBSCRIPTION_TYPE,
+-                COLUMN_GROUP_OWNER,
+-                COLUMN_DATA_ENABLED_OVERRIDE_RULES,
+-                COLUMN_ENABLED_MOBILE_DATA_POLICIES,
+-                COLUMN_IMSI,
+-                COLUMN_UICC_APPLICATIONS_ENABLED,
+-                COLUMN_ALLOWED_NETWORK_TYPES,
+-                COLUMN_IMS_RCS_UCE_ENABLED,
+-                COLUMN_CROSS_SIM_CALLING_ENABLED,
+-                COLUMN_RCS_CONFIG,
+-                COLUMN_ALLOWED_NETWORK_TYPES_FOR_REASONS,
+-                COLUMN_D2D_STATUS_SHARING,
+-                COLUMN_VOIMS_OPT_IN_STATUS,
+-                COLUMN_D2D_STATUS_SHARING_SELECTED_CONTACTS,
+-                COLUMN_NR_ADVANCED_CALLING_ENABLED,
+-                COLUMN_PHONE_NUMBER_SOURCE_CARRIER,
+-                COLUMN_PHONE_NUMBER_SOURCE_IMS,
+-                COLUMN_PHONE_NUMBER_SOURCE_TS43,
+-                COLUMN_PORT_INDEX,
+-                COLUMN_USAGE_SETTING,
+-                COLUMN_TP_MESSAGE_REF,
+-                COLUMN_USER_HANDLE,
+-                COLUMN_SATELLITE_ENABLED,
+-                COLUMN_SATELLITE_ATTACH_ENABLED_FOR_CARRIER,
+-                COLUMN_IS_ONLY_NTN,
+-                COLUMN_SERVICE_CAPABILITIES,
+-                COLUMN_TRANSFER_STATUS,
+-                COLUMN_SATELLITE_ENTITLEMENT_STATUS,
+-                COLUMN_SATELLITE_ENTITLEMENT_PLMNS,
+-                COLUMN_SATELLITE_ESOS_SUPPORTED,
+-                COLUMN_IS_SATELLITE_PROVISIONED_FOR_NON_IP_DATAGRAM,
+-                COLUMN_SATELLITE_ENTITLEMENT_BARRED_PLMNS,
+-                COLUMN_SATELLITE_ENTITLEMENT_DATA_PLAN_PLMNS,
+-                COLUMN_SATELLITE_ENTITLEMENT_SERVICE_TYPE_MAP,
+-                COLUMN_SATELLITE_ENTITLEMENT_DATA_SERVICE_POLICY,
+-                COLUMN_SATELLITE_ENTITLEMENT_VOICE_SERVICE_POLICY,
+-                COLUMN_IS_PRIVATE_NETWORK,
+-                COLUMN_STREAMING_APP_MAX_DOWNLINK_KBPS,
+-                COLUMN_STREAMING_APP_MAX_UPLINK_KBPS
+-        );
+-
+-        /**
+-         * @return All columns in {@link SimInfo} table.
+-         *
+-         * @hide
+-         */
+-        @NonNull
+-        public static List<String> getAllColumns() {
+-            return ALL_COLUMNS;
+-        }
+-    }
+-
+-    /**
+-     * Stores incoming satellite datagrams.
+-     * @hide
+-     */
+-    public static final class SatelliteDatagrams {
+-        /**
+-         * Not instantiable.
+-         * @hide
+-         */
+-        private SatelliteDatagrams() {}
+-
+-        /**
+-         * Provider name for Satellite Datagrams table.
+-         */
+-        public static final String PROVIDER_NAME = "satellite";
+-
+-        /**
+-         * Table name for Satellite Datagrams table.
+-         */
+-        public static final String TABLE_NAME = "incoming_datagrams";
+-
+-        /**
+-         * URL for satellite incoming datagrams table.
+-         */
+-        private static final String URL = "content://" + PROVIDER_NAME + "/" + TABLE_NAME;
+-
+-        /**
+-         * The {@code content://} style URI for this provider.
+-         * @hide
+-         */
+-        public static final Uri CONTENT_URI = Uri.parse(URL);
+-
+-        /**
+-         * SatelliteProvider unique key column name is the datagram id.
+-         * <P>Type: INTEGER (int)</P>
+-         * @hide
+-         */
+-        public static final String COLUMN_UNIQUE_KEY_DATAGRAM_ID = "datagram_id";
+-
+-        /**
+-         * SatelliteProvider column name for storing datagram.
+-         * <p>TYPE: BLOB
+-         * @hide
+-         */
+-        public static final String COLUMN_DATAGRAM = "datagram";
+-
+-        /** All columns in {@link SatelliteDatagrams} table. */
+-        private static final List<String> ALL_COLUMNS = List.of(
+-                COLUMN_UNIQUE_KEY_DATAGRAM_ID,
+-                COLUMN_DATAGRAM
+-        );
+-
+-        /**
+-         * @return All columns in {@link SatelliteDatagrams} table.
+-         * @hide
+-         */
+-        @NonNull
+-        public static List<String> getAllColumns() {
+-            return ALL_COLUMNS;
+-        }
+-    }
+ }
+--- a/frameworks/base/core/java/android/os/VibratorManager.java
++++ b/frameworks/base/core/java/android/os/VibratorManager.java
+@@ -23,5 +23,4 @@
+ import android.app.ActivityThread;
+ import android.content.Context;
+-import android.os.vibrator.VendorVibrationSession;
+ import android.util.Log;
+ import android.view.HapticFeedbackConstants;
+@@ -164,5 +163,5 @@
+      * @hide
+      */
+-    public void performHapticFeedback(int constant, @VibrationAttributes.Usage int usage,
++    public void performHapticFeedback(int constant, int usage,
+             String reason, @HapticFeedbackConstants.Flags int flags,
+             @HapticFeedbackConstants.PrivateFlags int privFlags) {
+@@ -208,52 +207,39 @@
+ 
+ 
+-    /**
+-     * Starts a vibration session on given vibrators.
+-     *
+-     * @param vibratorIds The vibrators that will be controlled by this session.
+-     * @param attrs       The {@link VibrationAttributes} corresponding to the vibrations that will
+-     *                    be performed in the session. This will be used to decide the priority of
+-     *                    this session against other system vibrations.
+-     * @param reason      The description for this session, used for debugging purposes.
+-     * @param cancellationSignal A signal to cancel the session before it starts.
+-     * @param executor    The executor for the session callbacks.
+-     * @param callback    The {@link VendorVibrationSession.Callback} for the started session.
+-     * @see Vibrator#startVendorSession
+-     * @hide
+-     */
+-    @RequiresPermission(allOf = {
+-            android.Manifest.permission.VIBRATE,
+-            android.Manifest.permission.VIBRATE_VENDOR_EFFECTS,
+-            android.Manifest.permission.START_VIBRATION_SESSIONS,
+-    })
+-    public void startVendorSession(@NonNull int[] vibratorIds, @NonNull VibrationAttributes attrs,
+-            @Nullable String reason, @Nullable CancellationSignal cancellationSignal,
+-            @NonNull Executor executor, @NonNull VendorVibrationSession.Callback callback) {
+-        Log.w(TAG, "startVendorSession is not supported");
+-    }
+-
+-    /**
+-     * Asynchronously starts a new haptic generator session.
+-     *
+-     * <p>A haptic generator session allows an application to convert a {@link VibrationEffect}
+-     * into a stream of haptic PCM data. This is useful for creating precisely synchronized
+-     * audio-coupled haptic experiences.
+-     *
+-     * @param config   The configuration for the haptic generator session.
+-     * @param executor The executor on which to invoke the callback.
+-     * @param callback The callback that will receive the
+-     *                 {@link android.os.vibrator.HapticGeneratorSession} on success,
+-     *                 or an {@link Exception} on failure.
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.USE_VIBRATOR_HAPTIC_GENERATOR)
+-    public void startHapticGeneratorSession(
+-            int vibratorId,
+-            @Nullable android.os.vibrator.HapticGeneratorSession.Config config,
+-            @NonNull Executor executor,
+-            @NonNull OutcomeReceiver<android.os.vibrator.HapticGeneratorSession, Exception>
+-                    callback) {
+-        Log.w(TAG, "startHapticGeneratorSession is not supported");
+-        executor.execute(() -> callback.onError(new UnsupportedOperationException()));
++
++    /** @hide */
++    public static VibratorManager getEmbeddedManager() {
++        return Embedded.INSTANCE;
++    }
++
++    private static final class Embedded extends VibratorManager {
++        static final VibratorManager INSTANCE = new Embedded();
++
++        @Override
++        public int[] getVibratorIds() {
++            return new int[0];
++        }
++
++        @Override
++        public Vibrator getVibrator(int id) {
++            return NullVibrator.getInstance();
++        }
++
++        @Override
++        public Vibrator getDefaultVibrator() {
++            return NullVibrator.getInstance();
++        }
++
++        @Override
++        public void vibrate(int uid, String opPkg, CombinedVibration effect, String reason,
++                VibrationAttributes attributes) {
++            java.util.Objects.requireNonNull(effect);
++        }
++
++        @Override
++        public void cancel() {}
++
++        @Override
++        public void cancel(int usageFilter) {}
+     }
+ }

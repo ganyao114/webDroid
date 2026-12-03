@@ -188,6 +188,15 @@ jlong SetPaintPathEffect(JNIEnv* env, jclass, jlong id, jlong handle) {
     paint->effect = effect ? *effect : nullptr;
     return std::exchange(paint->path_effect, handle);
 }
+
+jlong SetPaintMaskFilter(JNIEnv* env, jclass, jlong id, jlong handle) {
+    auto* paint = Paint(env, id);
+    if (!paint) return 0;
+    const auto* table = handle < 0 ? Peer<std::shared_ptr<const MaskTable>, &State::mask_tables>(env, ~handle) : nullptr;
+    if (env->ExceptionCheck()) return 0;
+    paint->mask_table = table ? *table : nullptr;
+    return std::exchange(paint->mask_filter, handle);
+}
 template <jint Mask>
 void PaintFlag(JNIEnv* env, jclass, jlong id, jboolean value) {
     if (auto* p = Paint(env, id)) p->flags = value ? p->flags | Mask : p->flags & ~Mask;
@@ -724,7 +733,7 @@ void RegisterPaint(interp::Vm& vm) {
              Method<PaintHasShadow>(vm, "nHasShadowLayer", "(J)Z"),
              Method<SetPaintShader>(vm, "nSetShader", "(JJ)J"),
              Method<SetPaintColorFilter>(vm, "nSetColorFilter", "(JJ)J"),
-             Method<PaintExchange<&PaintData::mask_filter>>(vm, "nSetMaskFilter", "(JJ)J"),
+             Method<SetPaintMaskFilter>(vm, "nSetMaskFilter", "(JJ)J"),
              Method<SetPaintPathEffect>(vm, "nSetPathEffect", "(JJ)J"),
              Method<PaintTypeface>(vm, "nSetTypeface", "(JJ)V"),
              Method<PaintSet<&PaintData::blend, jint>>(vm, "nSetXfermode", "(JI)V"),

@@ -1,0 +1,209 @@
+--- a/frameworks/base/core/java/android/content/Context.java
++++ b/frameworks/base/core/java/android/content/Context.java
+@@ -1353,5 +1353,8 @@
+      */
+     public @NonNull AttributionSource getAttributionSource() {
+-        return null;
++        return new AttributionSource.Builder(android.os.Process.myUid())
++                .setPackageName(getPackageName())
++                .setAttributionTag(getAttributionTag())
++                .build();
+     }
+ 
+@@ -5042,7 +5045,11 @@
+     }
+ 
+-    static Object getEmbeddedFallbackSystemService(String name) {
++    Object getEmbeddedFallbackSystemService(String name) {
+         // A device without a vibration backend still provides a Vibrator.
+-        return VIBRATOR_SERVICE.equals(name) ? android.os.NullVibrator.getInstance() : null;
++        if (VIBRATOR_SERVICE.equals(name)) return android.os.NullVibrator.getInstance();
++        if (VIBRATOR_MANAGER_SERVICE.equals(name)) return android.os.VibratorManager.getEmbeddedManager();
++        if (MEDIA_PROJECTION_SERVICE.equals(name)) return new android.media.projection.MediaProjectionManager(this);
++        if (NSD_SERVICE.equals(name)) return new android.net.nsd.NsdManager(this);
++        return null;
+     }
+ 
+@@ -5055,4 +5062,7 @@
+     public String getSystemServiceName(Class<?> type) {
+         if (type == android.os.Vibrator.class) return VIBRATOR_SERVICE;
++        if (type == android.os.VibratorManager.class) return VIBRATOR_MANAGER_SERVICE;
++        if (type == android.media.projection.MediaProjectionManager.class) return MEDIA_PROJECTION_SERVICE;
++        if (type == android.net.nsd.NsdManager.class) return NSD_SERVICE;
+         if (type == android.view.LayoutInflater.class) return LAYOUT_INFLATER_SERVICE;
+         if (type == android.content.pm.LauncherApps.class) return LAUNCHER_APPS_SERVICE;
+--- a/frameworks/base/media/java/android/media/projection/MediaProjectionConfig.java
++++ b/frameworks/base/media/java/android/media/projection/MediaProjectionConfig.java
+@@ -29,5 +29,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.media.projection.flags.Flags;
+ 
+ import java.lang.annotation.Retention;
+@@ -47,5 +46,5 @@
+      * Bitmask for setting whether this configuration is for projecting the whole display.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public static final int PROJECTION_SOURCE_DISPLAY = 1 << 1;
+ 
+@@ -60,5 +59,5 @@
+      * Bitmask for setting whether this configuration is for projecting the a single application.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public static final int PROJECTION_SOURCE_APP = 1 << 3;
+ 
+@@ -67,5 +66,5 @@
+      * application.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public static final int PROJECTION_SOURCE_APP_CONTENT = 1 << 4;
+ 
+@@ -154,5 +153,5 @@
+     @Deprecated // Remove when FLAG_APP_CONTENT_SHARING is removed
+     private MediaProjectionConfig(@CaptureRegion int captureRegion) {
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             throw new UnsupportedOperationException(
+                     "Flag FLAG_APP_CONTENT_SHARING enabled. This method must not be called.");
+@@ -174,5 +173,5 @@
+             @Nullable String requesterHint, int displayId, int initialSelection,
+             boolean ownAppContentProvided, boolean isAudioRequested) {
+-        if (!Flags.appContentSharing()) {
++        if (!false) {
+             throw new UnsupportedOperationException(
+                     "Flag FLAG_APP_CONTENT_SHARING disabled. This method must not be called");
+@@ -195,5 +194,5 @@
+     @NonNull
+     public static MediaProjectionConfig createConfigForDefaultDisplay() {
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             return new Builder().setSourceEnabled(PROJECTION_SOURCE_DISPLAY, true).build();
+         } else {
+@@ -215,5 +214,5 @@
+     @NonNull
+     public static MediaProjectionConfig createConfigForUserChoice() {
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             return new MediaProjectionConfig.Builder().build();
+         } else {
+@@ -257,5 +256,5 @@
+     @Override
+     public String toString() {
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             return ("MediaProjectionConfig{mInitialSelection=%d, mDisplayToCapture=%d, "
+                     + "mProjectionSource=%s, mRequesterHint='%s'}").formatted(mInitialSelection,
+@@ -296,5 +295,5 @@
+      * to the user.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public @MediaProjectionSource int getProjectionSources() {
+         return mProjectionSources;
+@@ -312,5 +311,5 @@
+      * @see Builder#setAudioRequested(boolean)
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public boolean isAudioRequested() {
+         return mAudioRequested;
+@@ -322,5 +321,5 @@
+         if (o == null || getClass() != o.getClass()) return false;
+         MediaProjectionConfig that = (MediaProjectionConfig) o;
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             return mDisplayToCapture == that.mDisplayToCapture
+                     && mProjectionSources == that.mProjectionSources
+@@ -337,5 +336,5 @@
+     public int hashCode() {
+         int _hash = 1;
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             return Objects.hash(mDisplayToCapture, mProjectionSources, mInitialSelection,
+                     mRequesterHint, mAudioRequested);
+@@ -350,5 +349,5 @@
+     public void writeToParcel(@NonNull android.os.Parcel dest, int flags) {
+         dest.writeInt(mDisplayToCapture);
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             dest.writeInt(mProjectionSources);
+             dest.writeString(mRequesterHint);
+@@ -369,5 +368,5 @@
+     /* package-private */ MediaProjectionConfig(@NonNull android.os.Parcel in) {
+         mDisplayToCapture = in.readInt();
+-        if (Flags.appContentSharing()) {
++        if (false) {
+             mProjectionSources = in.readInt();
+             mRequesterHint = in.readString();
+@@ -404,5 +403,5 @@
+      *                         bitmask of multiple sources.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public boolean isSourceEnabled(@MediaProjectionSource int projectionSource) {
+         return (mProjectionSources & projectionSource) > 0;
+@@ -412,5 +411,5 @@
+      * Returns a bit mask of one, and only one, of the projection type flag.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     @MediaProjectionSource
+     public int getInitiallySelectedSource() {
+@@ -432,5 +431,5 @@
+      * @see #PROJECTION_SOURCE_APP_CONTENT
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     public boolean isOwnAppContentProvided() {
+         return mOwnAppContentProvided;
+@@ -448,5 +447,5 @@
+      * @return the hint to be displayed if set, null otherwise.
+      */
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
++
+     @Nullable
+     public CharSequence getRequesterHint() {
+@@ -462,5 +461,4 @@
+     }
+ 
+-    @FlaggedApi(Flags.FLAG_APP_CONTENT_SHARING)
+     public static final class Builder {
+         private int mOptions = 0;
+@@ -473,5 +471,5 @@
+ 
+         public Builder() {
+-            if (!Flags.appContentSharing()) {
++            if (!false) {
+                 throw new UnsupportedOperationException("Flag FLAG_APP_CONTENT_SHARING disabled");
+             }
+--- a/frameworks/base/core/java/android/content/pm/ValidGeneralPurposeInfo.java
++++ b/frameworks/base/core/java/android/content/pm/ValidGeneralPurposeInfo.java
+@@ -33,5 +33,4 @@
+ @DataClass(genConstructor = false, genParcelable = true, genEqualsHashCode = true)
+ @SystemApi
+-@FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
+ public final class ValidGeneralPurposeInfo implements Parcelable {
+     /**
+@@ -53,5 +52,4 @@
+      */
+     @TestApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_MANIFEST_ENABLED)
+     public ValidGeneralPurposeInfo(
+             @NonNull String name,
+--- a/frameworks/base/core/java/android/content/pm/ValidPurposeInfo.java
++++ b/frameworks/base/core/java/android/content/pm/ValidPurposeInfo.java
+@@ -33,5 +33,4 @@
+ @DataClass(genConstructor = false, genParcelable = true, genEqualsHashCode = true)
+ @SystemApi
+-@FlaggedApi(android.permission.flags.Flags.FLAG_PPD_PURPOSE_ENABLED)
+ public final class ValidPurposeInfo implements Parcelable {
+     /**
+@@ -53,5 +52,4 @@
+      */
+     @TestApi
+-    @FlaggedApi(android.permission.flags.Flags.FLAG_PPD_PURPOSE_ENABLED)
+     public ValidPurposeInfo(
+             @NonNull String name,

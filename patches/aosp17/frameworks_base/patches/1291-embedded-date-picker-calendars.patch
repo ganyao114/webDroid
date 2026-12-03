@@ -1,0 +1,211 @@
+--- a/frameworks/base/core/java/android/widget/CalendarView.java
++++ b/frameworks/base/core/java/android/widget/CalendarView.java
+@@ -31,6 +31,6 @@
+ import android.graphics.Rect;
+ import android.graphics.drawable.Drawable;
+-import android.icu.util.Calendar;
+-import android.icu.util.TimeZone;
++import java.util.Calendar;
++import java.util.TimeZone;
+ import android.util.AttributeSet;
+ import android.util.Log;
+--- a/frameworks/base/core/java/android/widget/CalendarViewLegacyDelegate.java
++++ b/frameworks/base/core/java/android/widget/CalendarViewLegacyDelegate.java
+@@ -26,6 +26,5 @@
+ import android.graphics.Rect;
+ import android.graphics.drawable.Drawable;
+-import android.icu.util.Calendar;
+-import android.text.format.DateUtils;
++import java.util.Calendar;
+ import android.util.AttributeSet;
+ import android.util.DisplayMetrics;
+@@ -40,4 +39,6 @@
+ 
+ import java.util.Locale;
++import java.text.DateFormatSymbols;
++import java.text.SimpleDateFormat;
+ 
+ /**
+@@ -721,8 +722,7 @@
+         for (int i = mFirstDayOfWeek, count = mFirstDayOfWeek + mDaysPerWeek; i < count; i++) {
+             int calendarDay = (i > Calendar.SATURDAY) ? i - Calendar.SATURDAY : i;
+-            mDayNamesShort[i - mFirstDayOfWeek] = DateUtils.getDayOfWeekString(calendarDay,
+-                    DateUtils.LENGTH_SHORTEST);
+-            mDayNamesLong[i - mFirstDayOfWeek] = DateUtils.getDayOfWeekString(calendarDay,
+-                    DateUtils.LENGTH_LONG);
++            DateFormatSymbols symbols = DateFormatSymbols.getInstance(mCurrentLocale);
++            mDayNamesShort[i - mFirstDayOfWeek] = symbols.getShortWeekdays()[calendarDay];
++            mDayNamesLong[i - mFirstDayOfWeek] = symbols.getWeekdays()[calendarDay];
+         }
+ 
+@@ -931,8 +931,5 @@
+         mCurrentMonthDisplayed = calendar.get(Calendar.MONTH);
+         mAdapter.setFocusMonth(mCurrentMonthDisplayed);
+-        final int flags = DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_NO_MONTH_DAY
+-                | DateUtils.FORMAT_SHOW_YEAR;
+-        final long millis = calendar.getTimeInMillis();
+-        String newMonthName = DateUtils.formatDateRange(mContext, millis, millis, flags);
++        String newMonthName = new SimpleDateFormat("MMMM y", mCurrentLocale).format(calendar.getTime());
+         mMonthName.setText(newMonthName);
+         mMonthName.invalidate();
+--- a/frameworks/base/core/java/android/widget/CalendarViewMaterialDelegate.java
++++ b/frameworks/base/core/java/android/widget/CalendarViewMaterialDelegate.java
+@@ -20,5 +20,5 @@
+ import android.content.Context;
+ import android.graphics.Rect;
+-import android.icu.util.Calendar;
++import java.util.Calendar;
+ import android.util.AttributeSet;
+ import android.widget.DayPickerView.OnDaySelectedListener;
+--- a/frameworks/base/core/java/android/widget/DatePicker.java
++++ b/frameworks/base/core/java/android/widget/DatePicker.java
+@@ -25,6 +25,6 @@
+ import android.content.res.Configuration;
+ import android.content.res.TypedArray;
+-import android.icu.util.Calendar;
+-import android.icu.util.TimeZone;
++import java.util.Calendar;
++import java.util.TimeZone;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+--- a/frameworks/base/core/java/android/widget/DatePickerCalendarDelegate.java
++++ b/frameworks/base/core/java/android/widget/DatePickerCalendarDelegate.java
+@@ -23,7 +23,7 @@
+ import android.content.res.Resources;
+ import android.content.res.TypedArray;
+-import android.icu.text.DateFormat;
+-import android.icu.text.DisplayContext;
+-import android.icu.util.Calendar;
++import java.text.DateFormat;
++import java.text.SimpleDateFormat;
++import java.util.Calendar;
+ import android.os.Parcelable;
+ import android.util.AttributeSet;
+@@ -317,12 +317,8 @@
+         }
+ 
+-        // Update the date formatter.
+-        mMonthDayFormat = DateFormat.getInstanceForSkeleton("EMMMd", locale);
+-        // The use of CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE instead of
+-        // CAPITALIZATION_FOR_STANDALONE is to address
+-        // https://unicode-org.atlassian.net/browse/ICU-21631
+-        // TODO(b/229287642): Switch back to CAPITALIZATION_FOR_STANDALONE
+-        mMonthDayFormat.setContext(DisplayContext.CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE);
+-        mYearFormat = DateFormat.getInstanceForSkeleton("y", locale);
++        String pattern = ((SimpleDateFormat) DateFormat.getDateInstance(DateFormat.SHORT, locale)).toPattern();
++        char[] order = android.text.format.DateFormat.getDateFormatOrder(pattern);
++        mMonthDayFormat = new SimpleDateFormat(order[0] == 'd' ? "EEE, d MMM" : "EEE, MMM d", locale);
++        mYearFormat = new SimpleDateFormat("y", locale);
+ 
+         // Update the header text.
+--- a/frameworks/base/core/java/android/widget/DatePickerSpinnerDelegate.java
++++ b/frameworks/base/core/java/android/widget/DatePickerSpinnerDelegate.java
+@@ -21,5 +21,5 @@
+ import android.content.res.Configuration;
+ import android.content.res.TypedArray;
+-import android.icu.util.Calendar;
++import java.util.Calendar;
+ import android.os.Build;
+ import android.os.Parcelable;
+@@ -412,5 +412,5 @@
+ 
+         mNumberOfMonths = mTempDate.getActualMaximum(Calendar.MONTH) + 1;
+-        mShortMonths = new DateFormatSymbols().getShortMonths();
++        mShortMonths = new DateFormatSymbols(locale).getShortMonths();
+ 
+         if (usingNumericMonths()) {
+@@ -458,5 +458,6 @@
+         // We use numeric spinners for year and day, but textual months. Ask icu4c what
+         // order the user's locale uses for that combination. http://b/7207103.
+-        String pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "yyyyMMMdd");
++        String pattern = ((SimpleDateFormat) java.text.DateFormat.getDateInstance(
++                java.text.DateFormat.SHORT, mCurrentLocale)).toPattern();
+         char[] order = DateFormat.getDateFormatOrder(pattern);
+         final int spinnerCount = order.length;
+--- a/frameworks/base/core/java/android/widget/DayPickerPagerAdapter.java
++++ b/frameworks/base/core/java/android/widget/DayPickerPagerAdapter.java
+@@ -25,5 +25,5 @@
+ import android.content.res.TypedArray;
+ import android.graphics.Rect;
+-import android.icu.util.Calendar;
++import java.util.Calendar;
+ import android.util.SparseArray;
+ import android.view.LayoutInflater;
+--- a/frameworks/base/core/java/android/widget/DayPickerView.java
++++ b/frameworks/base/core/java/android/widget/DayPickerView.java
+@@ -22,5 +22,5 @@
+ import android.content.res.TypedArray;
+ import android.graphics.Rect;
+-import android.icu.util.Calendar;
++import java.util.Calendar;
+ import android.util.AttributeSet;
+ import android.util.MathUtils;
+--- a/frameworks/base/core/java/android/widget/SimpleMonthView.java
++++ b/frameworks/base/core/java/android/widget/SimpleMonthView.java
+@@ -32,9 +32,8 @@
+ import android.graphics.Rect;
+ import android.graphics.Typeface;
+-import android.icu.text.DateFormatSymbols;
+-import android.icu.text.DisplayContext;
+-import android.icu.text.RelativeDateTimeFormatter;
+-import android.icu.text.SimpleDateFormat;
+-import android.icu.util.Calendar;
++import java.text.SimpleDateFormat;
++import java.time.DayOfWeek;
++import java.time.format.TextStyle;
++import java.util.Calendar;
+ import android.os.Bundle;
+ import android.text.TextPaint;
+@@ -71,5 +70,4 @@
+     private static final int DEFAULT_WEEK_START = Calendar.SUNDAY;
+ 
+-    private static final String MONTH_YEAR_FORMAT = "MMMMy";
+ 
+     private static final int SELECTED_HIGHLIGHT_ALPHA = 0xB0;
+@@ -190,21 +188,15 @@
+ 
+     private void updateMonthYearLabel() {
+-        final String format = DateFormat.getBestDateTimePattern(mLocale, MONTH_YEAR_FORMAT);
+-        final SimpleDateFormat formatter = new SimpleDateFormat(format, mLocale);
+-        // The use of CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE instead of
+-        // CAPITALIZATION_FOR_STANDALONE is to address
+-        // https://unicode-org.atlassian.net/browse/ICU-21631
+-        // TODO(b/229287642): Switch back to CAPITALIZATION_FOR_STANDALONE
+-        formatter.setContext(DisplayContext.CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE);
++        String pattern = ((SimpleDateFormat) java.text.DateFormat.getDateInstance(
++                java.text.DateFormat.SHORT, mLocale)).toPattern();
++        char[] order = DateFormat.getDateFormatOrder(pattern);
++        SimpleDateFormat formatter = new SimpleDateFormat(order[0] == 'y' ? "y MMMM" : "MMMM y", mLocale);
+         mMonthYearLabel = formatter.format(mCalendar.getTime());
+     }
+ 
+     private void updateDayOfWeekLabels() {
+-        // Use tiny (e.g. single-character) weekday names from ICU. The indices
+-        // for this list correspond to Calendar days, e.g. SUNDAY is index 1.
+-        final String[] tinyWeekdayNames = DateFormatSymbols.getInstance(mLocale)
+-            .getWeekdays(DateFormatSymbols.FORMAT, DateFormatSymbols.NARROW);
+         for (int i = 0; i < DAYS_IN_WEEK; i++) {
+-            mDayOfWeekLabels[i] = tinyWeekdayNames[(mWeekStart + i - 1) % DAYS_IN_WEEK + 1];
++            int isoDay = (mWeekStart + i + 5) % DAYS_IN_WEEK + 1;
++            mDayOfWeekLabels[i] = DayOfWeek.of(isoDay).getDisplayName(TextStyle.NARROW, mLocale);
+         }
+     }
+@@ -1114,9 +1106,4 @@
+             node.setText(getDayText(virtualViewId));
+             node.setContentDescription(getDayDescription(virtualViewId));
+-            if (virtualViewId == mToday) {
+-                RelativeDateTimeFormatter fmt = RelativeDateTimeFormatter.getInstance();
+-                node.setStateDescription(fmt.format(RelativeDateTimeFormatter.Direction.THIS,
+-                        RelativeDateTimeFormatter.AbsoluteUnit.DAY));
+-            }
+             if (virtualViewId == mActivatedDay) {
+                 node.setSelected(true);
+--- a/frameworks/base/core/java/android/widget/YearPickerView.java
++++ b/frameworks/base/core/java/android/widget/YearPickerView.java
+@@ -19,5 +19,5 @@
+ import android.content.Context;
+ import android.content.res.Resources;
+-import android.icu.util.Calendar;
++import java.util.Calendar;
+ import android.util.AttributeSet;
+ import android.view.LayoutInflater;

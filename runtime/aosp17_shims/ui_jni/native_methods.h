@@ -34,6 +34,7 @@ struct ShaderData;
 struct PathEffectData;
 struct ColorFilterData;
 using ColorMatrix = std::array<jfloat, 20>;
+using MaskTable = std::array<uint8_t, 256>;
 struct RegionData;
 struct RegionIteratorData;
 struct ColorSpaceData;
@@ -103,6 +104,7 @@ struct State {
     std::shared_ptr<GraphicsPeers<std::shared_ptr<const ShaderData>>> shaders;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<const PathEffectData>>> path_effects;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<ColorFilterData>>> color_filters;
+    std::shared_ptr<GraphicsPeers<std::shared_ptr<const MaskTable>>> mask_tables;
     std::shared_ptr<GraphicsPeers<RegionData>> regions;
     std::shared_ptr<GraphicsPeers<RegionIteratorData>> region_iterators;
     std::shared_ptr<GraphicsPeers<ColorSpaceData>> color_spaces;

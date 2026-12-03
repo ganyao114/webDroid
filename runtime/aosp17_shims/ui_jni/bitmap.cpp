@@ -19,6 +19,12 @@
 #define STB_IMAGE_STATIC
 #include "stb_image.h"
 
+// stb_image_write v1.16, nothings/stb@6b5799bae8a1fe3792691ef4b72ae26434c3e799.
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_STATIC
+#define STBI_WRITE_NO_STDIO
+#include "stb_image_write.h"
+
 #include <webp/decode.h>
 #include <zlib.h>
 
@@ -414,9 +420,15 @@ jintArray DecodePng(JNIEnv* env, jclass, jbyteArray bytes, jint offset, jint len
 
 #include "bitmap_native.inc"
 #include "bitmap_region.inc"
+#include "renderscript_blur.inc"
+#include "yuv_image.inc"
 
 void RegisterBitmaps(interp::Vm& vm) {
     RegisterBitmapRegions(vm);
+    RegisterIfDeclared(vm, "android/graphics/YuvImage", Method<CompressYuvJpeg>(
+        vm, "nativeCompressToJpeg", "([BIII[I[IILjava/io/OutputStream;[B)Z"));
+    RegisterIfDeclared(vm, "android/renderscript/ScriptIntrinsicBlur", Method<BlurAllocation>(
+        vm, "nBlur", "(Landroid/graphics/Bitmap;Landroid/graphics/Bitmap;FIIII)V"));
     if (RegisterIfDeclared(vm, "android/graphics/Bitmap",
         Method<CreateBitmap>(vm, "nativeCreate", "([IIIIIIZJ)Landroid/graphics/Bitmap;"))) {
         RegisterModernBitmaps(vm);

@@ -36,6 +36,13 @@ uint32_t SampleBitmap(const BitmapData& bitmap, jint tile_x, jint tile_y, bool f
     return InterpolateColors(colors, weights);
 }
 
+uint32_t SamplePaintBitmap(const BitmapData& bitmap, const PaintData& paint, float x, float y) {
+    const auto color = SampleBitmap(bitmap, 0, 0, paint.flags & PaintData::kFilterBitmap, x, y, paint.color);
+    if (bitmap.config != 1 || !paint.mask_table) return color;
+    const uint32_t alpha = (*paint.mask_table)[color >> 24];
+    return alpha << 24 | (paint.color & 0xffffffu);
+}
+
 uint32_t SampleGradientShader(const GradientData& gradient, float sx, float sy) {
     const auto [x0, y0, x1, y1] = gradient.geometry;
     const double dx = sx - x0, dy = sy - y0;
@@ -124,7 +131,7 @@ RasterBounds PathRasterBounds(const CanvasData& canvas, const PathGeometry& path
         const float stroke = paint.style == 0 ? 0.f : paint.stroke_width * std::max(1.f, paint.miter) / 2;
         shape = MapRect(canvas.frame.matrix, {shape.l - stroke, shape.t - stroke,
                                              shape.r + stroke, shape.b + stroke});
-        const float margin = 1 + (paint.mask_filter ? std::bit_cast<float>(uint32_t(paint.mask_filter)) : 0.f);
+        const float margin = 1 + paint.BlurRadius();
         bounds = Intersect(bounds, {shape.l - margin, shape.t - margin, shape.r + margin, shape.b + margin});
     }
     if (!HasArea(bounds)) return {};
@@ -194,14 +201,17 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
                 result[column] = (result[column] * 255 + area / 2) / area;
         }
     }
-    const uint64_t mask = paint.mask_filter;
-    const float blur = mask ? std::bit_cast<float>(uint32_t(mask)) : 0.f;
+    if (paint.mask_table) {
+        for (auto& alpha : coverage) alpha = (*paint.mask_table)[alpha];
+        return coverage;
+    }
+    const float blur = paint.BlurRadius();
     if (blur > 0 && std::isfinite(blur)) {
         const int radius = std::min<double>(std::ceil(blur), std::max(width, height));
         std::vector<uint8_t> horizontal(coverage.size()), blurred(coverage.size());
         BoxBlur(coverage, horizontal, height, width, 1, width, radius);
         BoxBlur(horizontal, blurred, width, height, width, 1, radius);
-        const auto style = (mask >> 32) - 1;
+        const auto style = (uint64_t(paint.mask_filter) >> 32) - 1;
         for (size_t i = 0; i < coverage.size(); ++i) {
             if (style == 1) blurred[i] = std::max(blurred[i], coverage[i]);
             if ((style == 2 && coverage[i]) || (style == 3 && !coverage[i])) blurred[i] = 0;
@@ -245,8 +255,10 @@ void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::spa
                 pixel = canvas.bitmap->PutColor(BlendWithCoverage(color, pixel, paint.blend, opacity));
                 visible = true;
             } else {
-                pixels[index] = Opacity(color, opacity);
-                visible |= (uint32_t(pixels[index]) >> 24) != 0;
+                const auto sampled = Opacity(color, opacity);
+                // Display images use the upload format directly.
+                CopyRgba(reinterpret_cast<uint8_t*>(&pixels[index]), sampled);
+                visible |= (sampled >> 24) != 0;
             }
         }
     }
@@ -261,7 +273,8 @@ void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::spa
         canvas.bitmap->Changed();
         return;
     }
-    const auto image = PublishBitmapPixels(*canvas.state, pixels, width, height, 0, 0, true);
+    const auto image = PublishRgbaPixels(*canvas.state, reinterpret_cast<const uint8_t*>(pixels.data()),
+                                         width, height);
     if (!image) return;
     canvas.state->recording_images.push_back(image);
     auto& result = canvas.state->result;
@@ -289,8 +302,9 @@ void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
     }
     if (bounds.Width() <= 0 || bounds.Height() <= 0 || (!canvas.bitmap && !canvas.display)) return;
     const bool draw_filter_aa = paint.flags & canvas.data->set_paint_flags & PaintData::kAntiAlias;
+    const bool table_aa = paint.mask_table && (paint.flags & PaintData::kAntiAlias);
     const auto coverage = RasterizeCoverage(path, paint, canvas.data->frame.matrix, bounds,
-                                            antialias || draw_filter_aa);
+                                            antialias || draw_filter_aa || table_aa);
     CompositeCoverage(canvas, bounds, coverage, paint, std::forward<Sample>(sample), mask);
 }
 
@@ -328,6 +342,7 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
     const auto& source = snapshot ? *snapshot : bitmap;
     const auto clips = RasterTransform(frame);
     const float opacity = frame.alpha * (paint.color >> 24) / 255.f;
+    const float mask_opacity = paint.mask_table && bitmap.config != 1 ? (*paint.mask_table)[255] / 255.f : 1.f;
     const float half_width = (dst.r - dst.l) / 2, half_height = (dst.b - dst.t) / 2;
     const float corner = std::clamp(radius, 0.f, std::min(half_width, half_height));
     const auto inside = [&](float x, float y) {
@@ -349,9 +364,9 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
             const float sx = std::lerp(src.l, src.r, (px - dst.l) / (dst.r - dst.l));
             const float sy = std::lerp(src.t, src.b, (py - dst.t) / (dst.b - dst.t));
             if (!(sx >= 0 && sx < source.width && sy >= 0 && sy < source.height)) continue;
-            const auto coverage = ClipOpacity(frame, clips, device_x, device_y);
+            const auto coverage = ClipOpacity(frame, clips, device_x, device_y) * mask_opacity;
             if (coverage == 0) continue;
-            const auto color = SampleBitmap(source, 0, 0, paint.flags & PaintData::kFilterBitmap, sx, sy, paint.color);
+            const auto color = SamplePaintBitmap(source, paint, sx, sy);
             auto& out = target.pixels[static_cast<size_t>(y) * target.width + x];
             out = target.PutColor(BlendWithCoverage(Opacity(FilterColor(paint, color), opacity), out,
                                                     paint.blend, coverage));

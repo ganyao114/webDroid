@@ -12,7 +12,6 @@
 @exclude frameworks/base/core/java/android/widget/Editor.java
 @exclude frameworks/base/core/java/android/widget/RemoteViewsAdapter.java
 @exclude frameworks/base/core/java/android/widget/RemoteViewsSerializers.java
-@exclude frameworks/base/core/java/android/widget/RemoteViewsService.java
 @exclude frameworks/base/core/java/android/widget/SelectionActionModeHelper.java
 @exclude frameworks/base/core/java/android/widget/ShareActionProvider.java
 @exclude frameworks/base/core/java/android/widget/ToastPresenter.java
@@ -81,6 +80,56 @@ frameworks/base/core/java/android/hardware/input/HostUsiVersion.java
 frameworks/base/core/java/android/view/ViewStructure.java
 frameworks/base/core/java/android/webkit/MimeTypeMap.java
 frameworks/base/graphics/java/android/view/PixelCopy.java
+
+# Database helpers, framework value objects and local service contracts.
+frameworks/base/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
+frameworks/base/core/java/android/accounts/AccountManagerCallback.java
+frameworks/base/core/java/android/accounts/AccountManagerFuture.java
+frameworks/base/core/java/android/app/ApplicationStartInfo.java
+frameworks/base/core/java/android/app/ComponentCaller.java
+frameworks/base/core/java/android/app/DatePickerDialog.java
+frameworks/base/core/java/android/app/Presentation.java
+frameworks/base/core/java/android/content/AttributionSource.java
+frameworks/base/core/java/android/content/UriPermission.java
+frameworks/base/core/java/android/content/pm/FeatureInfo.java
+frameworks/base/core/java/android/content/pm/PermissionInfo.java
+frameworks/base/core/java/android/content/pm/ValidGeneralPurposeInfo.java
+frameworks/base/core/java/android/content/pm/ValidPurposeInfo.java
+frameworks/base/core/java/android/database/CrossProcessCursor.java
+frameworks/base/core/java/android/database/CrossProcessCursorWrapper.java
+frameworks/base/core/java/android/database/MergeCursor.java
+frameworks/base/core/java/android/database/sqlite/SQLiteQueryBuilder.java
+frameworks/base/core/java/android/database/sqlite/SQLiteTokenizer.java
+frameworks/base/core/java/android/hardware/GeomagneticField.java
+frameworks/base/core/java/android/hardware/display/VirtualDisplay.java
+frameworks/base/core/java/android/media/ImageWriter.java
+frameworks/base/core/java/android/os/CombinedVibration.java
+frameworks/base/core/java/android/os/SharedMemory.java
+frameworks/base/core/java/android/os/VibratorManager.java
+frameworks/base/core/java/android/provider/Telephony.java
+frameworks/base/core/java/android/speech/tts/TextToSpeech.java
+frameworks/base/core/java/android/webkit/ClientCertRequest.java
+frameworks/base/media/java/android/media/CamcorderProfile.java
+frameworks/base/media/java/android/media/projection/MediaProjection.java
+frameworks/base/media/java/android/media/projection/MediaProjectionConfig.java
+frameworks/base/media/java/android/media/projection/MediaProjectionManager.java
+frameworks/base/media/java/android/media/session/MediaSessionManager.java
+packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdManager.java
+packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdServiceInfo.java
+
+# RenderScript software allocations and Gaussian blur.
+frameworks/base/rs/java/android/renderscript/Allocation.java
+frameworks/base/rs/java/android/renderscript/BaseObj.java
+frameworks/base/rs/java/android/renderscript/Element.java
+frameworks/base/rs/java/android/renderscript/RSDriverException.java
+frameworks/base/rs/java/android/renderscript/RSIllegalArgumentException.java
+frameworks/base/rs/java/android/renderscript/RSInvalidStateException.java
+frameworks/base/rs/java/android/renderscript/RSRuntimeException.java
+frameworks/base/rs/java/android/renderscript/RenderScript.java
+frameworks/base/rs/java/android/renderscript/Script.java
+frameworks/base/rs/java/android/renderscript/ScriptIntrinsic.java
+frameworks/base/rs/java/android/renderscript/ScriptIntrinsicBlur.java
+frameworks/base/rs/java/android/renderscript/Type.java
 
 libcore/dalvik/src/main/java/dalvik/annotation/compat/VersionCodes.java
 libcore/libart/src/main/java/dalvik/system/VMRuntime.java
@@ -1510,6 +1559,9 @@ frameworks/base/core/java/android/view/inputmethod/flags.aconfig
 frameworks/base/core/java/android/widget/flags/flags.aconfig
 
 [aidl]
+frameworks/base/core/java/android/widget/RemoteViews.aidl
+frameworks/base/core/java/com/android/internal/widget/IRemoteViewsFactory.aidl
+frameworks/native/libs/permission/aidl/android/content/AttributionSourceState.aidl
 frameworks/base/apex/jobscheduler/framework/java/android/app/job/IJobCallback.aidl
 frameworks/base/apex/jobscheduler/framework/java/android/app/job/IJobService.aidl
 frameworks/base/apex/jobscheduler/framework/java/android/app/job/IUserVisibleJobObserver.aidl
@@ -1985,3 +2037,9 @@ patches/1282-embedded-sound-and-effect-contracts.patch
 patches/1283-embedded-media-recorder-contract.patch
 patches/1284-embedded-certificate-sockets.patch
 patches/1285-embedded-shortcut-and-attribution-boundaries.patch
+patches/1286-software-renderscript.patch
+patches/1287-embedded-service-contracts.patch
+patches/1288-embedded-framework-values.patch
+patches/1289-embedded-service-discovery.patch
+patches/1290-embedded-sqlite-predicates.patch
+patches/1291-embedded-date-picker-calendars.patch

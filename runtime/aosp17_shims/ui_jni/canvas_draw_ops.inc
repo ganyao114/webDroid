@@ -40,22 +40,60 @@ PathGeometry DashedPath(const PathGeometry& path, const DashPathData& effect) {
     return result;
 }
 
-std::optional<PathGeometry> ApplyPathEffect(const PathEffectData& effect, const PathGeometry& path, bool stroke) {
-    if (const auto* corner = std::get_if<CornerPathData>(&effect.data)) return RoundedPath(path, corner->radius);
+#include "path_effect_geometry.inc"
+
+void AppendEffectPaths(std::vector<EffectPath>& output, std::vector<EffectPath> paths) {
+    for (auto& part : paths) {
+        const auto same_style = std::ranges::find_if(output, [&](const EffectPath& other) {
+            return other.style == part.style && other.geometry.fill == part.geometry.fill;
+        });
+        if (same_style == output.end()) {
+            output.push_back(std::move(part));
+        } else {
+            auto& verbs = same_style->geometry.verbs;
+            const auto& added = part.geometry.verbs;
+            if (verbs.size() + added.size() > WA_SF_LAYER_LIST_CAPACITY / sizeof(uint32_t))
+                throw std::length_error("Path effect exceeds the display list capacity");
+            verbs.insert(verbs.end(), added.begin(), added.end());
+        }
+    }
+}
+
+std::vector<EffectPath> ApplyPathEffect(const PathEffectData& effect, const PathGeometry& path, jint style) {
+    const auto single = [](PathGeometry geometry, jint output_style) {
+        std::vector<EffectPath> output;
+        output.push_back({std::move(geometry), output_style});
+        return output;
+    };
+    if (const auto* corner = std::get_if<CornerPathData>(&effect.data))
+        return single(RoundedPath(path, corner->radius), style);
     if (const auto* dash = std::get_if<DashPathData>(&effect.data)) {
-        if (stroke) return DashedPath(path, *dash);
-        return std::nullopt;
+        if (style != 0) return single(DashedPath(path, *dash), style);
+        return {};
+    }
+    if (const auto* discrete = std::get_if<DiscretePathData>(&effect.data)) {
+        if (auto geometry = DiscretePath(path, *discrete, style == 0))
+            return single(std::move(*geometry), style);
+        return {};
+    }
+    if (const auto* dash = std::get_if<PathDashData>(&effect.data)) {
+        if (style != 0) return single(StampedPath(path, *dash), 0);
+        return {};
     }
     const auto& combined = std::get<CombinedPathData>(effect.data);
-    auto second = ApplyPathEffect(*combined.second, path, stroke);
-    auto first = ApplyPathEffect(*combined.first, combined.compose && second ? *second : path, stroke);
-    if (!first) return second;
-    if (!combined.compose && second) {
-        if (first->verbs.size() + second->verbs.size() > WA_SF_LAYER_LIST_CAPACITY / sizeof(uint32_t))
-            throw std::length_error("Path effect exceeds the display list capacity");
-        first->verbs.insert(first->verbs.end(), second->verbs.begin(), second->verbs.end());
+    auto second = ApplyPathEffect(*combined.second, path, style);
+    if (!combined.compose || second.empty()) {
+        auto first = ApplyPathEffect(*combined.first, path, style);
+        AppendEffectPaths(first, std::move(second));
+        return first;
     }
-    return first;
+    std::vector<EffectPath> result;
+    for (auto& part : second) {
+        auto outer = ApplyPathEffect(*combined.first, part.geometry, part.style);
+        if (outer.empty()) outer.push_back(std::move(part));
+        AppendEffectPaths(result, std::move(outer));
+    }
+    return result;
 }
 
 void DrawDoubleRoundRects(JNIEnv* env, jlong id, wa_rect_t outer, const std::array<float, 8>& outer_radii,

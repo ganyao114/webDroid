@@ -37,6 +37,30 @@ jlong CreateCornerPathEffect(JNIEnv* env, jclass, jfloat radius) {
     });
 }
 
+jlong CreateDiscretePathEffect(JNIEnv* env, jclass, jfloat length, jfloat deviation) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !(length > 0) || !std::isfinite(length) || !std::isfinite(deviation)) return 0;
+        return StorePathEffect(*state, {DiscretePathData{length, deviation}, false});
+    });
+}
+
+jlong CreatePathDashEffect(JNIEnv* env, jclass, jlong path, jfloat advance, jfloat phase, jint style) {
+    return CallSafely(env, [&]() -> jlong {
+        auto* state = GetState(env);
+        if (!state || !(advance > 0) || !std::isfinite(advance) || !std::isfinite(phase) ||
+            style < 0 || style > static_cast<jint>(PathDashStyle::Morph)) return 0;
+        const auto* shape = Path(env, path);
+        if (!shape || shape->Empty() || std::ranges::any_of(shape->verbs, [](const auto& verb) {
+            return std::ranges::any_of(verb.points, [](float coordinate) { return !std::isfinite(coordinate); });
+        })) return 0;
+        double offset = std::fmod(-double(phase), advance);
+        if (offset < 0) offset += advance;
+        return StorePathEffect(*state, {PathDashData{std::make_shared<const PathGeometry>(*shape),
+            advance, offset, static_cast<PathDashStyle>(style)}, false});
+    });
+}
+
 template <bool Compose>
 jlong CreateCombinedPathEffect(JNIEnv* env, jclass, jlong a, jlong b) {
     return CallSafely(env, [&]() -> jlong {
@@ -166,8 +190,48 @@ jlong CreateBlurMask(JNIEnv*, jclass, jfloat radius, jint style) {
     if (!std::isfinite(radius) || radius <= 0) return 0;
     return jlong(uint32_t(style + 1)) << 32 | std::bit_cast<uint32_t>(radius);
 }
-void ReleaseMask(JNIEnv*, jclass, jlong) {
-    // Blur mask filters carry their parameters in the handle value.
+void ReleaseMask(JNIEnv* env, jclass, jlong handle) {
+    if (auto* state = GetState(env); handle < 0 && state && state->mask_tables)
+        state->mask_tables->Erase(~handle);
+}
+
+jlong StoreMaskTable(JNIEnv* env, MaskTable table) {
+    auto* state = GetState(env);
+    if (!state) return 0;
+    // Positive handles hold the packed radius and style of a BlurMaskFilter.
+    return ~Peers<std::shared_ptr<const MaskTable>, &State::mask_tables>(*state).Insert(
+        std::make_shared<const MaskTable>(table));
+}
+
+jlong CreateClipMaskTable(JNIEnv* env, jclass, jint low, jint high) {
+    return CallSafely(env, [&] {
+        const int max = std::max(1, std::clamp(high, 0, 255));
+        const int min = std::clamp(low, 0, max - 1);
+        const int scale = (255 << 16) / (max - min);
+        MaskTable table{};
+        for (int alpha = min + 1; alpha < max; ++alpha)
+            table[alpha] = ((alpha - min) * scale + 32768) >> 16;
+        std::fill(table.begin() + max, table.end(), 255);
+        return StoreMaskTable(env, table);
+    });
+}
+
+jlong CreateGammaMaskTable(JNIEnv* env, jclass, jfloat gamma) {
+    return CallSafely(env, [&]() -> jlong {
+        if (!std::isfinite(gamma)) return 0;
+        MaskTable table;
+        for (size_t alpha = 0; alpha < table.size(); ++alpha)
+            table[alpha] = std::lround(std::min(1., std::pow(alpha / 255., gamma)) * 255);
+        return StoreMaskTable(env, table);
+    });
+}
+
+jlong CreateMaskTable(JNIEnv* env, jclass, jbyteArray values) {
+    return CallSafely(env, [&]() -> jlong {
+        MaskTable table;
+        env->GetByteArrayRegion(values, 0, table.size(), reinterpret_cast<jbyte*>(table.data()));
+        return env->ExceptionCheck() ? 0 : StoreMaskTable(env, table);
+    });
 }
 jlong CreateBlendFilter(JNIEnv*, jclass, jint color, jint mode) {
     return jlong(uint32_t(mode + 1)) << 32 | uint32_t(color);
@@ -405,6 +469,10 @@ void RegisterPaintEffects(interp::Vm& vm) {
     if (vm.HasClass("Landroid/graphics/DashPathEffect;"))
         Register(vm, "android/graphics/DashPathEffect", Method<CreateDashPathEffect>(vm, "nativeCreate", "([FF)J"));
     RegisterIfDeclared(vm, "android/graphics/CornerPathEffect", Method<CreateCornerPathEffect>(vm, "nativeCreate", "(F)J"));
+    RegisterIfDeclared(vm, "android/graphics/DiscretePathEffect",
+        Method<CreateDiscretePathEffect>(vm, "nativeCreate", "(FF)J"));
+    RegisterIfDeclared(vm, "android/graphics/PathDashPathEffect",
+        Method<CreatePathDashEffect>(vm, "nativeCreate", "(JFFI)J"));
     RegisterIfDeclared(vm, "android/graphics/ComposePathEffect",
         Method<CreateCombinedPathEffect<true>>(vm, "nativeCreate", "(JJ)J"));
     RegisterIfDeclared(vm, "android/graphics/SumPathEffect",
@@ -448,12 +516,13 @@ void RegisterPaintEffects(interp::Vm& vm) {
     if (vm.HasClass("Landroid/graphics/SweepGradient;"))
         RegisterIfDeclared(vm, "android/graphics/SweepGradient",
             Method<CreateSweepGradient>(vm, "nativeCreate", "(JFF[J[FJ)J"));
-    if (vm.HasClass("Landroid/graphics/BlurMaskFilter;") &&
-        RegisterIfDeclared(vm, "android/graphics/BlurMaskFilter",
-            Method<CreateBlurMask>(vm, "nativeConstructor", "(FI)J"))) {
-        RegisterIfDeclared(vm, "android/graphics/MaskFilter",
-            Method<ReleaseMask>(vm, "nativeDestructor", "(J)V"));
-    }
+    RegisterIfDeclared(vm, "android/graphics/BlurMaskFilter",
+        Method<CreateBlurMask>(vm, "nativeConstructor", "(FI)J"));
+    RegisterIfDeclared(vm, "android/graphics/MaskFilter", Method<ReleaseMask>(vm, "nativeDestructor", "(J)V"));
+    constexpr auto table_mask = "android/graphics/TableMaskFilter";
+    RegisterIfDeclared(vm, table_mask, Method<CreateClipMaskTable>(vm, "nativeNewClip", "(II)J"));
+    RegisterIfDeclared(vm, table_mask, Method<CreateGammaMaskTable>(vm, "nativeNewGamma", "(F)J"));
+    RegisterIfDeclared(vm, table_mask, Method<CreateMaskTable>(vm, "nativeNewTable", "([B)J"));
     if (vm.HasClass("Landroid/graphics/PorterDuffColorFilter;"))
         RegisterIfDeclared(vm, "android/graphics/PorterDuffColorFilter",
             Method<CreateBlendFilter>(vm, "native_CreateBlendModeFilter", "(II)J"));

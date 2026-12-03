@@ -4,13 +4,18 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.AppOpsManager;
+import android.app.ApplicationStartInfo;
 import android.app.AsyncNotedAppOp;
+import android.app.ComponentCaller;
+import android.app.DatePickerDialog;
 import android.app.Instrumentation;
 import android.app.SharedElementCallback;
 import android.app.SyncNotedAppOp;
 import android.app.job.JobInfo;
 import android.accounts.NetworkErrorException;
 import android.animation.ValueAnimator;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.AttributionSource;
 import android.content.ComponentName;
 import android.content.ContentProvider;
 import android.content.ContentProviderClient;
@@ -19,12 +24,21 @@ import android.content.ContentProviderResult;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.OperationApplicationException;
+import android.content.UriPermission;
 import android.content.pm.ConfigurationInfo;
+import android.content.pm.FeatureInfo;
+import android.content.pm.PermissionInfo;
 import android.content.pm.ShortcutInfo;
 import android.database.Cursor;
+import android.database.CrossProcessCursorWrapper;
+import android.database.CursorWindow;
 import android.database.MatrixCursor;
+import android.database.MergeCursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteQueryBuilder;
 import android.database.sqlite.SQLiteTransactionListener;
 import android.graphics.Bitmap;
 import android.graphics.BitmapRegionDecoder;
@@ -33,6 +47,8 @@ import android.graphics.ImageDecoder;
 import android.graphics.ImageFormat;
 import android.graphics.ColorMatrix;
 import android.graphics.Rect;
+import android.hardware.GeomagneticField;
+import android.media.CamcorderProfile;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.ExifInterface;
@@ -51,10 +67,14 @@ import android.media.SoundPool;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AudioEffect;
 import android.media.audiofx.NoiseSuppressor;
+import android.media.projection.MediaProjectionManager;
+import android.media.session.MediaSessionManager;
 import android.net.DhcpInfo;
 import android.net.SSLCertificateSocketFactory;
 import android.net.Uri;
 import android.net.http.SslCertificate;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
 import android.os.DeadObjectException;
 import android.os.DropBoxManager;
@@ -63,8 +83,10 @@ import android.os.ParcelFileDescriptor;
 import android.os.ParcelUuid;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
+import android.os.SharedMemory;
 import android.os.TransactionTooLargeException;
 import android.os.VibrationEffect;
+import android.os.VibratorManager;
 import android.os.WorkSource;
 import android.os.health.TimerStat;
 import android.preference.CheckBoxPreference;
@@ -72,9 +94,16 @@ import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 import android.provider.ContactsContract;
 import android.provider.DocumentsContract;
+import android.provider.Telephony;
+import android.renderscript.Allocation;
+import android.renderscript.Element;
+import android.renderscript.RenderScript;
+import android.renderscript.ScriptIntrinsicBlur;
 import android.security.NetworkSecurityPolicy;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.system.ErrnoException;
+import android.system.OsConstants;
 import android.transition.AutoTransition;
 import android.util.JsonReader;
 import android.util.JsonToken;
@@ -250,6 +279,7 @@ final class UpstreamPackagesProbe {
 
     static void verifyFramework(Activity activity) throws Exception {
         verifySdkContracts(activity);
+        verifyDatabaseAndServiceContracts(activity);
         verifyDynamicArchives(activity);
         verifyAdditionalSdkValues(activity);
         verifyRegionAndSdkContracts(activity);
@@ -962,6 +992,148 @@ final class UpstreamPackagesProbe {
         } catch (IllegalStateException expected) {
             // The previously acquired client no longer permits calls.
         }
+    }
+
+    private static void verifyDatabaseAndServiceContracts(Activity activity) throws Exception {
+        try (SQLiteDatabase db = SQLiteDatabase.create(null)) {
+            db.execSQL("CREATE TABLE items (_id INTEGER, title TEXT)");
+            db.execSQL("INSERT INTO items VALUES (1, 'one')");
+            db.execSQL("INSERT INTO items VALUES (2, 'two')");
+            SQLiteQueryBuilder query = new SQLiteQueryBuilder();
+            query.setTables("items");
+            query.setProjectionMap(Map.of("_id", "_id", "title", "title"));
+            query.setStrict(true);
+            query.setStrictColumns(true);
+            query.setStrictGrammar(true);
+            Cursor first = query.query(db, new String[]{"title"}, "_id = ?", new String[]{"1"}, null, null, null);
+            Cursor second = query.query(db, new String[]{"title"}, "_id = ?", new String[]{"2"}, null, null, null);
+            try (CrossProcessCursorWrapper cross = new CrossProcessCursorWrapper(
+                         new MergeCursor(new Cursor[]{first, second}));
+                 CursorWindow window = new CursorWindow("merged")) {
+                check(cross.moveToFirst() && "one".equals(cross.getString(0))
+                        && cross.moveToNext() && "two".equals(cross.getString(0)),
+                        "SQLiteQueryBuilder selects rows and MergeCursor crosses cursor boundaries");
+                cross.fillWindow(0, window);
+                check(window.getNumRows() == 2 && "two".equals(window.getString(1, 0)),
+                        "CrossProcessCursorWrapper fills a window from the merged cursor");
+            }
+        }
+
+        Uri uri = Uri.parse("content://probe/items/5");
+        Parcel parcel = Parcel.obtain();
+        try {
+            UriPermission permission = new UriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, 1234);
+            permission.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            UriPermission restored = UriPermission.CREATOR.createFromParcel(parcel);
+            check(uri.equals(restored.getUri()) && restored.isReadPermission()
+                    && !restored.isWritePermission() && restored.getPersistedTime() == 1234,
+                    "UriPermission preserves the URI, modes and grant time");
+        } finally {
+            parcel.recycle();
+        }
+        AttributionSource caller = activity.getAttributionSource();
+        AttributionSource attribution = new AttributionSource.Builder(caller.getUid())
+                .setPackageName(caller.getPackageName()).setAttributionTag("probe").setNext(caller).build();
+        check(activity.getPackageName().equals(attribution.getPackageName())
+                && "probe".equals(attribution.getAttributionTag()) && caller.equals(attribution.getNext()),
+                "AttributionSource preserves app identity, tag and delegation");
+        PermissionInfo permission = new PermissionInfo();
+        permission.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE | PermissionInfo.PROTECTION_FLAG_PRIVILEGED;
+        check(permission.getProtection() == PermissionInfo.PROTECTION_SIGNATURE
+                && permission.getProtectionFlags() == PermissionInfo.PROTECTION_FLAG_PRIVILEGED,
+                "PermissionInfo splits the base protection and flags");
+        FeatureInfo feature = new FeatureInfo();
+        feature.reqGlEsVersion = 0x00030002;
+        check("3.2".equals(feature.getGlEsVersion()), "FeatureInfo exposes the packed OpenGL version");
+        ApplicationStartInfo start = new ApplicationStartInfo(12);
+        start.addStartupTimestamp(ApplicationStartInfo.START_TIMESTAMP_LAUNCH, 400);
+        check(start.getStartupTimestamps().get(ApplicationStartInfo.START_TIMESTAMP_LAUNCH) == 400L,
+                "ApplicationStartInfo retains startup timestamps");
+        check(new ComponentCaller(null, null).getPackage() == null, "ComponentCaller has no undisclosed package");
+
+        int[] selected = new int[3];
+        Context themed = new ContextThemeWrapper(activity, android.R.style.Theme_Material_Light);
+        DatePickerDialog dialog = new DatePickerDialog(themed, (view, year, month, day) -> {
+            selected[0] = year;
+            selected[1] = month;
+            selected[2] = day;
+        }, 2025, 0, 8);
+        dialog.updateDate(2028, 4, 19);
+        dialog.onClick(dialog, DialogInterface.BUTTON_POSITIVE);
+        check(Arrays.equals(selected, new int[]{2028, 4, 19}), "DatePickerDialog dispatches the selected date");
+
+        GeomagneticField field = new GeomagneticField(37.77f, -122.42f, 10f, 1720000000000L);
+        check(field.getFieldStrength() > 45000 && field.getFieldStrength() < 55000
+                && field.getDeclination() > 8 && field.getDeclination() < 18,
+                "GeomagneticField calculates the local field from the geographic coordinates");
+        try (SharedMemory memory = SharedMemory.create("probe", 16)) {
+            ByteBuffer writable = memory.mapReadWrite();
+            ByteBuffer view = memory.map(OsConstants.PROT_READ, 4, 4);
+            writable.putInt(4, 0x12345678);
+            check(memory.getSize() == 16 && view.isReadOnly() && view.getInt(0) == 0x12345678,
+                    "SharedMemory mappings share storage and enforce read-only access");
+            check(memory.setProtect(OsConstants.PROT_READ) && !memory.setProtect(OsConstants.PROT_READ
+                    | OsConstants.PROT_WRITE), "SharedMemory protection can only be reduced");
+            try {
+                memory.mapReadWrite();
+                throw new AssertionError("A reduced region must reject a new writable mapping");
+            } catch (ErrnoException expected) {
+                check(expected.errno == OsConstants.EACCES, "SharedMemory reports the protection error");
+            }
+            SharedMemory.unmap(view);
+            SharedMemory.unmap(writable);
+        }
+
+        NsdServiceInfo service = new NsdServiceInfo();
+        service.setServiceName("test");
+        service.setServiceType("_http._tcp");
+        service.setPort(1234);
+        service.setAttribute("path", "/probe");
+        check(service.getPort() == 1234 && "/probe".equals(new String(service.getAttributes().get("path"))),
+                "NsdServiceInfo retains DNS-SD metadata and text attributes");
+        NsdManager nsd = activity.getSystemService(NsdManager.class);
+        int[] failure = {-1};
+        nsd.resolveService(service, Runnable::run, new NsdManager.ResolveListener() {
+            @Override public void onResolveFailed(NsdServiceInfo info, int error) { failure[0] = error; }
+            @Override public void onServiceResolved(NsdServiceInfo info) { throw new AssertionError("Unexpected discovery"); }
+        });
+        check(failure[0] == NsdManager.FAILURE_INTERNAL_ERROR, "NSD reports an unavailable discovery service");
+        MediaProjectionManager projection = activity.getSystemService(MediaProjectionManager.class);
+        check(projection.createScreenCaptureIntent().getComponent() != null
+                && projection.getMediaProjection(Activity.RESULT_CANCELED, null) == null,
+                "MediaProjectionManager builds a consent request and handles cancellation");
+        VibratorManager vibrators = activity.getSystemService(VibratorManager.class);
+        check(vibrators.getVibratorIds().length == 0 && !vibrators.getDefaultVibrator().hasVibrator(),
+                "VibratorManager exposes hardware absence");
+        var mediaUser = new MediaSessionManager.RemoteUserInfo(activity.getPackageName(), 23, 10123);
+        check(mediaUser.getPid() == 23 && mediaUser.getUid() == 10123, "MediaSession retains remote client identity");
+        check(new AccessibilityServiceInfo().getCapabilities() == 0
+                && "sms".equals(Telephony.Sms.CONTENT_URI.getAuthority())
+                && !CamcorderProfile.hasProfile(CamcorderProfile.QUALITY_HIGH),
+                "Accessibility, SMS provider and camcorder data contracts resolve");
+
+        Bitmap input = Bitmap.createBitmap(16, 8, Bitmap.Config.ARGB_8888);
+        input.eraseColor(0xff000000);
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 8; x < 16; ++x) input.setPixel(x, y, 0xffffffff);
+        }
+        RenderScript rs = RenderScript.create(activity);
+        Allocation original = Allocation.createFromBitmap(rs, input);
+        Allocation blurred = Allocation.createTyped(rs, original.getType());
+        ScriptIntrinsicBlur blur = ScriptIntrinsicBlur.create(rs, Element.U8_4(rs));
+        blur.setInput(original);
+        blur.setRadius(3);
+        blur.forEach(blurred);
+        Bitmap result = Bitmap.createBitmap(16, 8, Bitmap.Config.ARGB_8888);
+        blurred.copyTo(result);
+        int edge = result.getPixel(7, 4) & 255;
+        check(edge > 64 && edge < 128 && result.getPixel(0, 4) == 0xff000000,
+                "ScriptIntrinsicBlur blends a bitmap edge in the application context");
+        blur.destroy();
+        blurred.destroy();
+        original.destroy();
+        rs.destroy();
     }
 
     private static void verifyImages(Activity activity) throws Exception {

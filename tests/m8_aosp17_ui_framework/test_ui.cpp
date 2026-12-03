@@ -95,7 +95,8 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name.starts_with("Landroid/view/SurfaceControl") ||
                 name.starts_with("Landroid/widget/Magnifier") ||
                 name == "Landroid/media/ThumbnailUtils;" || name == "Landroid/view/FrameMetrics;" ||
-                name == "Ljava/util/zip/Adler32;" || name == "Ljava/text/DecimalFormat;";
+                name == "Ljava/util/zip/Adler32;" || name == "Ljava/text/DecimalFormat;" ||
+                name.starts_with("Landroid/renderscript/");
             const bool apache = name.starts_with("Lorg/apache/");
             if (!art_boot && !ui_bridge && !local_apis && !apache && !name.starts_with("Landroid/graphics/") &&
                 !name.starts_with("Lcom/android/internal/util/") &&

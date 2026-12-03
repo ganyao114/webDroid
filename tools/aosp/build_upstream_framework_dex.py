@@ -65,6 +65,7 @@ SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/graphics
                           "frameworks/base/apex/jobscheduler/framework/java",
                           "frameworks/base/opengl/java", "frameworks/base/libs/hwui/apex/java",
                           "frameworks/base/mime/java", "frameworks/base/keystore/java",
+                          "frameworks/base/rs/java",
                           "frameworks/base/packages/NetworkSecurityConfig/platform/src")
 CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
 WIFI_PROJECT = "packages/modules/Wifi"
@@ -84,6 +85,10 @@ SPARSE_SOURCE_ROOTS = {
     "libcore": SPARSE_LIBCORE_ROOTS,
     "frameworks/base": SPARSE_FRAMEWORK_ROOTS,
     CONNECTIVITY_PROJECT: (SPARSE_CONNECTIVITY_ROOT, CONNECTIVITY_FRAMEWORK_T),
+}
+AIDL_PROJECTS = {
+    "frameworks/base": "frameworks/base/core/java",
+    "frameworks/native": "frameworks/native/libs/permission/aidl",
 }
 SPARSE_SOURCE_MIRRORS = {
     "frameworks/base/core/java/android/service/notification/StatusBarNotification.java":
@@ -1006,13 +1011,14 @@ def build(args, stage):
         aidl_files = {}
         for name in sorted(groups["aidl"]):
             path = args.aosp_root / name
-            if not name.startswith("frameworks/base/") or path.suffix != ".aidl":
+            project = next((project for project in AIDL_PROJECTS if name.startswith(project + "/")), None)
+            if project is None or path.suffix != ".aidl":
                 raise ValueError(f"{manifest}: expected an upstream AIDL file: {name}")
             if path.is_file():
                 inputs.add(path)
                 data = path.read_bytes()
             else:
-                data = read_sparse_source(args, name, inputs, "frameworks/base", "frameworks/base/core/java")
+                data = read_sparse_source(args, name, inputs, project, AIDL_PROJECTS[project])
             package = re.search(rb"^package\s+([\w.]+)\s*;", data, re.MULTILINE)
             if not package:
                 raise ValueError(f"{path}: missing AIDL package")

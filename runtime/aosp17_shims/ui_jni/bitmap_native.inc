@@ -224,7 +224,8 @@ jobject ExtractBitmapAlpha(JNIEnv* env, jclass, jlong id, jlong paint, jintArray
         const uint32_t opacity = p ? p->color >> 24 : 255u;
         auto result = NewBitmapData(bitmap->width, bitmap->height, 1, true);
         for (size_t at = 0; at < bitmap->pixels.size(); ++at) {
-            const uint32_t alpha = static_cast<uint32_t>(bitmap->pixels[at]) >> 24;
+            uint32_t alpha = static_cast<uint32_t>(bitmap->pixels[at]) >> 24;
+            if (p && p->mask_table) alpha = (*p->mask_table)[alpha];
             result.pixels[at] = ((alpha * opacity + 127) / 255) << 24;
         }
         if (offset) {
