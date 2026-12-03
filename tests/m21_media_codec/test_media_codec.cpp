@@ -134,23 +134,35 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
     Check(foreground.Boot(path, activity.c_str()), activity);
     auto* scene = wa_system_app_sf_ctx();
     Pump pump{scene, kind, config | WA_CODEC_MANAGED_OUTPUT};
-    for (int64_t frame = 1; frame <= 205; ++frame) {
+    const bool rebind = suffix == "$Rebind";
+    const int64_t last_frame = rebind ? 245 : 205;
+    bool drew_rebind = false;
+    for (int64_t frame = 1; frame <= last_frame; ++frame) {
         Check(wa_system_app_tick(frame * 16'666'667), "Decode video on frame " + std::to_string(frame));
         pump.Read();
         if (suffix.starts_with("$Async")) Check(wa_system_app_pump_workers(), "Dispatch codec callbacks");
+        if (rebind && pump.configured == 1 && pump.rendered >= 8 && !drew_rebind) {
+            const auto active = ReadFrame(scene, texture);
+            Require(active.video && pump.streams.contains(active.video) && active.command && active.overlay,
+                    "A rebind during background drawing must reach the next display list");
+            drew_rebind = true;
+        }
     }
+    Require(!rebind || drew_rebind, "Checked the TextureView handoff before flush");
     const auto frame = ReadFrame(scene, texture);
     Require(frame.video && pump.streams.contains(frame.video) && frame.command && frame.overlay && frame.complete,
         "Active video layer and later UI overlay at EOS: " + State());
-    Require(pump.configured == 2 && pump.closed == 1 && pump.eos == 1 && pump.decoded >= 186 &&
-        pump.rendered == 184 && pump.discarded == 2, "Decoded, discarded and rendered negotiated video buffers");
+    const uint32_t extra = rebind ? 36 : 0;
+    Require(pump.configured == 2 && pump.closed == 1 && pump.eos == 1 && pump.decoded >= 186 + extra &&
+        pump.rendered == 184 + extra && pump.discarded == 2, "Decoded, discarded and rendered negotiated video buffers");
 
+    const double stop_time_ms = 3420.0 + (last_frame - 205) * 1000.0 / 60;
     for (const auto action : {WA_ACTION_DOWN, WA_ACTION_UP}) {
         const wa_input_event_t tap{.kind = WA_INPUT_MOTION, .action = action,
-            .event_time_ms = action == WA_ACTION_DOWN ? 3420.0 : 3421.0, .x = 90, .y = 348};
+            .event_time_ms = stop_time_ms + (action == WA_ACTION_UP ? 1 : 0), .x = 90, .y = 348};
         Require(wa_input_push(wa_sf_input(scene), &tap) == WA_SF_OK, "Tap stop video");
     }
-    for (int64_t frame = 206; frame <= 211; ++frame) {
+    for (int64_t frame = last_frame + 1; frame <= last_frame + 6; ++frame) {
         Check(wa_system_app_tick(frame * 16'666'667), "Stop video");
         pump.Read();
     }
@@ -183,6 +195,7 @@ int main(int argc, char** argv) try {
     Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
     Run(argv + 1, argv[4], "$AsyncAvc", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$AsyncHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
+    Run(argv + 1, argv[4], "$Rebind", WA_CODEC_H264, 0, true);
     RunAsyncError(argv + 1, argv[4]);
     for (const auto* apk : {argv[4], argv[5]}) {
         Run(argv + 1, apk, "$NdkAvc", WA_CODEC_H264, WA_CODEC_AVCC, false);

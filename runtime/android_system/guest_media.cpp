@@ -177,7 +177,14 @@ void MediaCodecs::CancelCallbacks(Decoder& codec, bool clear) {
 }
 
 void MediaCodecs::BindSurface(Decoder& codec) {
-    if (codec.stream) codec.surface->Bind(codec.stream, codec.input.rotation, codec.crop);
+    if (codec.stream) {
+        codec.surface->Bind(codec.stream, codec.input.rotation, codec.crop);
+        surface_redraw_ = true;
+    }
+}
+
+bool MediaCodecs::TakeSurfaceRedraw() {
+    return std::exchange(surface_redraw_, false);
 }
 
 int32_t MediaCodecs::SetSurface(Decoder& codec, std::unique_ptr<CodecSurface> surface) {
@@ -244,6 +251,7 @@ void MediaCodecs::CloseStream(Decoder& codec, bool clear_callback) {
         streams_.erase(stream);
         codec.stream = 0;
         codec.surface->Unbind(stream);
+        surface_redraw_ = true;
     }
     codec.input_owned = codec.eos = codec.format_changed = false;
     codec.error = 0;

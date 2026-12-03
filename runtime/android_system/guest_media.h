@@ -85,6 +85,7 @@ class MediaCodecs {
     const VideoFormat* Format(const Decoder& codec, bool input) const;
     bool HasVideoStreams() const { return !streams_.empty(); }
     void Pump();
+    bool TakeSurfaceRedraw();
 #ifdef __EMSCRIPTEN__
     class JavaDequeueCapture {
       public:
@@ -144,6 +145,7 @@ class MediaCodecs {
     std::map<uint32_t, std::unique_ptr<Decoder>> decoders_;
     std::map<uint32_t, Decoder*> streams_;
     std::deque<Request> requests_;
+    bool surface_redraw_ = false;
 #ifdef __EMSCRIPTEN__
     JavaDequeueCapture* java_dequeue_ = nullptr;
 #endif

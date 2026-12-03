@@ -4,6 +4,8 @@ The fixture APK exercises AOSP Java MediaCodec with TextureView and ARM64 and AR
 
 The synchronous Java HEVC case checks that each legacy Surface output slot exposes Codec2's one-byte read-only placeholder through JNI. It then releases the frame for rendering to the Surface.
 
+The rebind case switches a running decoder from an EGL-backed SurfaceTexture to a TextureView while drawing the window behind a translucent Activity. The Host, Node, and Chrome checks require the new binding to appear in SurfaceFlinger before a flush can trigger another redraw.
+
 From the worktree root, run the tests after building Host and Wasm32 Release.
 
 ```sh

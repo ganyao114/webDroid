@@ -1,6 +1,8 @@
 package com.wasmandroid.video;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.media.AudioDeviceInfo;
@@ -73,6 +75,7 @@ public class MediaActivity extends Activity {
     private int callbackInput = -1;
     private final ArrayDeque<Output> callbackOutputs = new ArrayDeque<>();
     private boolean restartPending;
+    private boolean rebindRequested;
 
     public static class JavaHevc extends MediaActivity {
         @Override boolean hevc() { return true; }
@@ -91,6 +94,37 @@ public class MediaActivity extends Activity {
         @Override boolean expectDecoderError() { return true; }
     }
 
+    public static class Rebind extends MediaActivity {
+        @Override boolean rebindDuringDraw() { return true; }
+    }
+
+    public static class RebindControls extends Activity {
+        private static MediaActivity player;
+        private static boolean showing;
+
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            FrameLayout root = new FrameLayout(this);
+            TextView status = new TextView(this);
+            status.setTextColor(Color.WHITE);
+            status.setText("Decoding video");
+            place(root, status, VIDEO_X, 280, 256, 40);
+            player.status = status;
+            Button stop = new Button(this);
+            stop.setText("Stop video");
+            stop.setOnClickListener(view -> player.stop());
+            place(root, stop, VIDEO_X, 326, 180, 48);
+            setContentView(root);
+            showing = true;
+        }
+
+        @Override protected void onDestroy() {
+            showing = false;
+            player = null;
+            super.onDestroy();
+        }
+    }
+
     public static class NdkAvc extends MediaActivity {
         @Override boolean ndk() { return true; }
         @Override boolean recordDescription() { return true; }
@@ -106,6 +140,7 @@ public class MediaActivity extends Activity {
     boolean recordDescription() { return false; }
     boolean async() { return false; }
     boolean expectDecoderError() { return false; }
+    boolean rebindDuringDraw() { return false; }
 
     private static final class Output {
         final int index;
@@ -222,7 +257,14 @@ public class MediaActivity extends Activity {
             throw new AssertionError("Expected the embedded 48 kHz output route");
         }
         mime = hevc() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-        FrameLayout root = new FrameLayout(this);
+        FrameLayout root = rebindDuringDraw() ? new FrameLayout(this) {
+            @Override protected void dispatchDraw(Canvas canvas) {
+                super.dispatchDraw(canvas);
+                // Rebind after recording the TextureView in the background window.
+                // The translucent window's recording starts immediately after this.
+                if (RebindControls.showing && dummy != null && rebindRequested) moveOutputToView();
+            }
+        } : new FrameLayout(this);
         root.setBackgroundColor(0xff101010);
         if (ndk() || (hevc() && !async())) System.loadLibrary("m21_codec");
         if (ndk()) {
@@ -492,6 +534,13 @@ public class MediaActivity extends Activity {
         ++dequeued;
     }
 
+    private void moveOutputToView() {
+        check(dummy.texture.getTimestamp() > 0, "Decode to the dummy Surface before switching");
+        javaCodec.setOutputSurface(ownedSurface);
+        dummy.close();
+        dummy = null;
+    }
+
     private synchronized void tick(long time) {
         if (!running) return;
         audio.write(tone, 0, tone.length, AudioTrack.WRITE_NON_BLOCKING);
@@ -504,13 +553,17 @@ public class MediaActivity extends Activity {
             if (submitted >= DECODE_AHEAD) drainFrame();
 
             if (dummy != null && dequeued >= 3) {
-                check(dummy.texture.getTimestamp() > 0, "Decode to the dummy Surface before switching");
-                javaCodec.setOutputSurface(ownedSurface);
-                dummy.close();
-                dummy = null;
+                if (!rebindDuringDraw()) {
+                    moveOutputToView();
+                } else if (!rebindRequested) {
+                    rebindRequested = true;
+                    RebindControls.player = this;
+                    startActivity(new Intent(this, RebindControls.class));
+                }
             }
 
-            if (!flushed && dequeued == FLUSH_AFTER && (!async() || callbackInput >= 0)) {
+            int flushAfter = rebindDuringDraw() ? 42 : FLUSH_AFTER;
+            if (!flushed && dequeued == flushAfter && (!async() || callbackInput >= 0)) {
                 if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
                 else javaCodec.flush();
                 if (async()) {
@@ -532,7 +585,7 @@ public class MediaActivity extends Activity {
                 }
             }
             if (config != null && queue(config, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0)) config = null;
-            int limit = flushed ? samples.length : FLUSH_AFTER;
+            int limit = flushed ? samples.length : flushAfter;
             if (config == null && submitted < limit) {
                 if (queue(samples[submitted], keyFrames[submitted] ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0,
                           submitted * 1000000L / 60)) ++submitted;

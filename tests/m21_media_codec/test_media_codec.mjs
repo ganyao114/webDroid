@@ -83,33 +83,45 @@ async function run(suffix, hevc, record, apk, path) {
   }
   const bridge = new MediaCodecBridge(memory, module._wa_sf_codec_requests(scene), module._wa_sf_codec_events(scene),
     { VideoDecoder: Decoder, EncodedVideoChunk: class { constructor(value) { Object.assign(this, value); } } });
+  const rebind = suffix === '$Rebind';
+  const extra = rebind ? 36 : 0;
+  let drewRebind = false;
   try {
-    for (let i = 1; i <= 205; ++i) {
+    for (let i = 1; i <= (rebind ? 245 : 205); ++i) {
       abi.tick(i * 1000 / 60);
       bridge.pump();
       await setImmediate();
       bridge.pump();
       if (suffix.startsWith('$Async')) abi.pumpWorkers();
+      if (rebind && configs.length === 1 && bridge.telemetry.presented >= 8 && !drewRebind) {
+        assert(bridge.latest(videoLayer(scene))?.frame,
+          'A rebind during background drawing must reach the next display list');
+        drewRebind = true;
+      }
     }
+    assert(!rebind || drewRebind, 'Checked the TextureView handoff before flush');
     const id = videoLayer(scene);
     const labels = sceneLabels(module, scene).map(label => label.text);
     assert(id && bridge.latest(id)?.frame, JSON.stringify({ id, labels, ...bridge.telemetry, activity }));
     assert(labels.some(label => label === 'VIDEO' || label === 'VIDEO OVERLAY'), labels.join(', '));
     assert(labels.includes('Playback complete'), labels.join(', '));
-    assert.deepEqual(bridge.telemetry, { configured: 2, decoded: 186, presented: 184, unsupported: 0, errors: 0 });
-    assert.equal(released, 185);
+    assert.deepEqual(bridge.telemetry, {
+      configured: 2, decoded: 186 + extra, presented: 184 + extra, unsupported: 0, errors: 0,
+    });
+    assert.equal(released, 185 + extra);
     console.log(JSON.stringify({ activity, apk: basename(path), config: configs[0], layer: id, ...bridge.telemetry }));
   } finally {
     bridge.dispose();
     abi.dispose();
   }
-  assert.equal(released, 186, 'All VideoFrames were closed');
+  assert.equal(released, 186 + extra, 'All VideoFrames were closed');
 }
 
 await run('', false, false, arm64, arm64Path);
 await run('$JavaHevc', true, true, arm64, arm64Path);
 await run('$AsyncAvc', false, false, arm64, arm64Path);
 await run('$AsyncHevc', true, true, arm64, arm64Path);
+await run('$Rebind', false, false, arm64, arm64Path);
 for (const [apk, path] of [[arm64, arm64Path], [arm32, arm32Path]]) {
   await run('$NdkAvc', false, true, apk, path);
   await run('$NdkHevc', true, false, apk, path);

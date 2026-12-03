@@ -3,7 +3,6 @@
 #include "bionic_internal.h"
 #include "bitmap_access.h"
 #include "guest_media.h"
-#include "native_methods.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -185,13 +184,11 @@ void CodecSurface::Bind(uint32_t stream, int32_t rotation, bool crop) {
     auto* env = peer_->env;
     env->CallVoidMethod(peer_->texture, peer_->bind, static_cast<jint>(stream),
                         static_cast<jint>(rotation), static_cast<jboolean>(crop));
-    if (auto* state = ui_jni::detail::GetState(env)) state->needs_draw = true;
 }
 
 void CodecSurface::Unbind(uint32_t stream) {
     auto* env = peer_->env;
     env->CallVoidMethod(peer_->texture, peer_->unbind, static_cast<jint>(stream));
-    if (auto* state = ui_jni::detail::GetState(env)) state->needs_draw = true;
 }
 
 void CodecSurface::Present(uint32_t stream, int64_t timestamp_ns) {

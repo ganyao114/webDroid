@@ -694,7 +694,11 @@ struct Session {
         auto tick = display;
         tick.frame_time_ns = nanos;
         tick.frame_number = frames + 1;
+        if (media.TakeSurfaceRedraw()) wa::ui_jni::detail::GetState(vm.JniEnv())->needs_draw = true;
         const int32_t status = ui.DoFrame(vm, tick, false);
+        // The foreground draw clears needs_draw after recording its background.
+        // A binding changed during traversal still needs a complete redraw.
+        if (media.TakeSurfaceRedraw()) wa::ui_jni::detail::GetState(vm.JniEnv())->needs_draw = true;
         if (!browser_frame) vm.SetGcPaused(false);
         frame_pending = status == WA_SF_BUSY;
         if (status != WA_SF_OK && !frame_pending) return SurfaceStatus(status);
