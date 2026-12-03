@@ -43,13 +43,21 @@ const withBytes = (bytes, use) => {
 };
 const withString = (value, use) => withBytes(encoder.encode(value + '\0'), use);
 
-async function run(abi, path, privateElf = false) {
+async function run(abi, path, { privateElf = false, browserBoot = false } = {}) {
   const apk = await readFile(path);
+  const directory = '/data/user/0/com.wasmandroid.hybrid/files';
+  const pendingStartupWork = `${directory}/pending-startup-work`;
   if (privateElf) {
-    const directory = '/data/user/0/com.wasmandroid.hybrid/files';
     module.FS.mkdirTree(directory);
     const math = await readFile(join(dirname(path), 'package', 'lib', abi, 'libhybrid_math.so'));
     module.FS.writeFile(`${directory}/guest-elf-fixture.so`, math);
+  }
+  if (browserBoot) {
+    module.FS.mkdirTree(directory);
+    module.FS.writeFile(pendingStartupWork, '');
+    // The browser bridge selects the hosted worker scheduler. This fixture
+    // uses the scheduler without opening any network connections.
+    module.waNetBridge = { closed: true, clientSignal: () => 0, pump() {}, waitForClientSignal() {} };
   }
   withString('en-US', locale => call('create', 480, 800, 160, locale));
   try {
@@ -70,6 +78,13 @@ async function run(abi, path, privateElf = false) {
     for (const text of ['Checksum 4294967297', 'Double score 19.25', 'Callbacks 1', 'CAUGHT_IAE',
       'Direct buffer OK', 'Re-entry OK', 'JNI ABI OK', 'DT_NEEDED + .init_array OK'])
       assert(first.some(label => label.text === text), `Missing ${text}`);
+    if (browserBoot) {
+      assert(module.FS.analyzePath(pendingStartupWork).exists,
+        'Browser boot must commit the initial scene before running the persisted startup task');
+      call('pump_workers');
+      assert(!module.FS.analyzePath(pendingStartupWork).exists,
+        'The worker pump must run the queued startup task');
+    }
     const button = first.find(({ text }) => text === 'Run Native Compute (+1)');
     assert(button, 'Missing native compute button');
     const input = new AndroidInputWriter(memory, module._wa_sf_input(sf));
@@ -88,13 +103,15 @@ async function run(abi, path, privateElf = false) {
     console.log(JSON.stringify({ node: process.version, heapHeadroom, ...stats }));
   } finally {
     module._wa_system_app_destroy();
+    delete module.waNetBridge;
   }
 }
 
 try {
   await run('arm64-v8a', arm64);
   await run('armeabi-v7a', arm32);
-  await run('arm64-v8a', arm64, true);
+  await run('arm64-v8a', arm64, { browserBoot: true });
+  await run('arm64-v8a', arm64, { privateElf: true });
 } finally {
   module._free(scratch);
 }

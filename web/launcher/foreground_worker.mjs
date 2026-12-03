@@ -65,13 +65,16 @@ function runTick() {
   runGuest(tickGuest);
 }
 
+function reportGuestError(error) {
+  if (!pumping) return;
+  stopWorkerPump();
+  self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+}
+
 function runGuest(work, workerTurn = false) {
   // A JNI call can keep a native stack live across a browser turn. Keep
   // guest execution serialized while the compositor presents committed frames.
-  guestWork = work().catch(error => {
-    stopWorkerPump();
-    self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
-  }).finally(() => {
+  guestWork = work().catch(reportGuestError).finally(() => {
     guestWork = undefined;
     const delay = pendingPump;
     pendingPump = noWorkerWakeup;
@@ -376,7 +379,7 @@ serveWorker({
     lastTick = -Infinity;
     refreshState();
     void watchInput(input);
-    void watchCompositor(Vsync, onVsync);
+    void watchCompositor(Vsync, onVsync).catch(reportGuestError);
     void watchCompositor(CodecProgress, scheduleWorkerPump);
     scheduleWorkerPump();
   },

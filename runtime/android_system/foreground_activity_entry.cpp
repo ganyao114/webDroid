@@ -34,6 +34,7 @@
 #include "bionic_internal.h"
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
+#include <emscripten/stack.h>
 #endif
 
 namespace {
@@ -806,6 +807,10 @@ struct Session {
 #endif
     Vm vm{wa::interp::Options{.gc_interval = 4096,
 #ifdef __EMSCRIPTEN__
+        // Deep Compose measure and layout chains need the extra stack space
+        // reserved by the large-APK runtime.
+        .max_call_depth = emscripten_stack_get_free() >= 4 * 1024 * 1024 ? 1024
+            : wa::interp::Options::kDefaultMaxCallDepth,
         .wasm_jit = true,
 #endif
         .verify_dex = true, .capture_exception_stack = true,
@@ -852,8 +857,12 @@ struct Session {
     bool natives_registered = false, process_exited = false;
     bool worker_pump = false;
 #ifdef __EMSCRIPTEN__
+    struct FrameError {
+        int32_t status;
+        std::string message;
+    };
     std::optional<uint64_t> pending_browser_frame;
-    int32_t waiting_worker_frame_error = WA_OK;
+    std::optional<FrameError> waiting_worker_frame_error;
 #endif
     bool icon_loaded = false, finishing = false, ime_focused = false, frame_pending = false;
 };
@@ -1267,14 +1276,13 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
         s.application_descriptor = Descriptor(s.application_class);
         s.ReadIcon(current);
     }
-    // Give workers started by Application and the launcher activity their
-    // first turn before applying the startup redirect and publishing a frame.
-#ifdef __EMSCRIPTEN__
-    if (wa::dbt::BrowserSocketsEnabled()) s.vm.RunReadyThreads();
-#else
+#ifndef __EMSCRIPTEN__
+    // The host has no asynchronous worker pump during boot.
     s.vm.PumpNativeWorkers(std::chrono::milliseconds(5));
     s.vm.PumpManagedWorkers(std::chrono::milliseconds(6));
 #endif
+    // Publish the initial browser frame before pumping background work. A
+    // guest JNI wait can yield and service frames only in the async pump.
     const BootProfile::Scope first_frame(BootProfile::FirstFrame);
     const int32_t frame = s.Draw(0);
     if (frame != WA_OK) return frame;
@@ -1400,19 +1408,22 @@ extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_pump_workers_async() {
         ~Reset() {
             session.vm.SetWaitingWorkerFramePump({}, {});
             session.pending_browser_frame.reset();
-            session.waiting_worker_frame_error = WA_OK;
+            session.waiting_worker_frame_error.reset();
         }
     } reset{s};
     s.vm.SetWaitingWorkerFramePump(
         [&s] { return s.pending_browser_frame && *s.pending_browser_frame > s.last_time &&
-                      !s.finishing && s.waiting_worker_frame_error == WA_OK; },
+                      !s.finishing && !s.waiting_worker_frame_error; },
         [&s] {
             const auto time = *std::exchange(s.pending_browser_frame, std::nullopt);
             const auto status = TickForeground(time, true);
-            if (status != WA_OK && status != WA_ERR_BUSY) s.waiting_worker_frame_error = status;
+            if (status != WA_OK && status != WA_ERR_BUSY)
+                s.waiting_worker_frame_error.emplace(status, std::move(last_error));
         });
     const auto delay = wa_system_app_pump_workers();
-    return s.waiting_worker_frame_error == WA_OK ? delay : s.waiting_worker_frame_error;
+    if (!s.waiting_worker_frame_error) return delay;
+    last_error = std::move(s.waiting_worker_frame_error->message);
+    return s.waiting_worker_frame_error->status;
 }
 #endif
 
@@ -1457,6 +1468,10 @@ int32_t wa_system_app_state_json(char* out, size_t cap) {
 int32_t wa_system_app_frame_info(wa_system_app_frame_info_t* out) {
     if (!session || !out) return WA_ERR_INVALID;
     const auto& s = *session;
+#ifdef __EMSCRIPTEN__
+    // A frame can fail while the guest worker pump is still suspended.
+    if (s.waiting_worker_frame_error) return s.waiting_worker_frame_error->status;
+#endif
     *out = {
         static_cast<uint32_t>((s.finishing ? WA_APP_FINISHING : 0) |
             (s.ime_focused ? WA_APP_IME_FOCUSED : 0) |
@@ -1512,4 +1527,10 @@ int32_t wa_system_app_read_webview_file(uint32_t id, const char* url, uint8_t* o
     });
 }
 
-int32_t wa_system_app_last_error(char* out, size_t cap) { return CopyText(last_error, out, cap); }
+int32_t wa_system_app_last_error(char* out, size_t cap) {
+#ifdef __EMSCRIPTEN__
+    if (session && session->waiting_worker_frame_error)
+        return CopyText(session->waiting_worker_frame_error->message, out, cap);
+#endif
+    return CopyText(last_error, out, cap);
+}

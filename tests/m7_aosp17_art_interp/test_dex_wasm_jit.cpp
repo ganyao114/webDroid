@@ -106,8 +106,9 @@ struct Fixture {
   Object* text;
   Object* marker;
 
-  Fixture(char** args, bool jit)
-      : vm({.gc_interval = 1, .hotness_threshold = 3, .wasm_jit = jit, .capture_exception_stack = true,
+  Fixture(char** args, bool jit, size_t max_call_depth = Options::kDefaultMaxCallDepth)
+      : vm({.gc_interval = 1, .max_call_depth = max_call_depth, .hotness_threshold = 3, .wasm_jit = jit,
+            .capture_exception_stack = true,
             .browser_worker_scheduling = true}),
         runtime(JniBridge::From(vm.JniEnv()).Vm()), roots(vm) {
     vm.LoadDexFile(args[1]);
@@ -691,7 +692,11 @@ void DynamicInvokes(Fixture& tier0, Fixture& jit) {
   Check(!jit.MethodAt("managedRange", kRange, false).DirectJitCalls(),
         "The receiver guard avoids entering the cached target for an override");
 
-  runtime.call_depth = Runtime::kMaxCallDepth - 1;
+  const auto expected = tier0.Call("upgradeFast", "(I)I", {Value::Int(7)}).i();
+  runtime.call_depth = Options::kDefaultMaxCallDepth - 1;
+  Check(jit.Call("upgradeFast", "(I)I", {Value::Int(7)}).i() == expected,
+        "Compiled calls can exceed the default depth on a VM with a larger stack budget");
+  runtime.call_depth = runtime.options.max_call_depth - 1;
   try {
     jit.Call("upgradeFast", "(I)I", {Value::Int(7)});
     Check(false, "A direct invoke exceeded the call-depth limit");
@@ -1257,7 +1262,7 @@ int main(int argc, char** argv) {
   if (argc != 5 && !cache_only) return 2;
   setenv("WA_GC_VERIFY_REMEMBERED_SET", "1", 1);
   Fixture tier0(argv, false);
-  Fixture jit(argv, true);
+  Fixture jit(argv, true, 1024);
   try {
     if (cache_only) {
       PersistentCache(argv);

@@ -135,6 +135,11 @@ public final class HybridActivity extends Activity {
         });
         setContentView(root);
         compute(0);
+
+        File pendingStartupWork = getFileStreamPath("pending-startup-work");
+        if (pendingStartupWork.isFile()) {
+            new Thread(() -> check(pendingStartupWork.delete(), "Complete pending startup work")).start();
+        }
     }
 
     private TextView text(LinearLayout column, String value, float size, int color) {

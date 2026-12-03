@@ -549,15 +549,19 @@ test('JIT loads reject stale keys, corrupt headers and truncated records', async
   unbound.close();
 
   const [key, valid] = database.records.entries().next().value;
-  const badMagic = valid.slice(0), badVersion = valid.slice(0), staleVersion = valid.slice(0), badWasm = valid.slice(0);
+  const badMagic = valid.slice(0), badVersion = valid.slice(0), badWasm = valid.slice(0);
   new DataView(badMagic).setUint32(0, 0, true);
   new DataView(badVersion).setUint32(4, JIT_FORMAT_VERSION + 1, true);
-  new DataView(staleVersion).setUint32(4, 2, true);
+  // The v2 record had an eight-byte header without a runtime ABI.
+  const legacy = new Uint8Array(valid.byteLength - 8);
+  legacy.set(new Uint8Array(valid, 0, 8));
+  new DataView(legacy.buffer).setUint32(4, 2, true);
+  legacy.set(new Uint8Array(valid, jitHeaderBytes), 8);
   new Uint8Array(badWasm)[jitHeaderBytes + 20] = 1;
   const duplicate = new Uint8Array(valid.byteLength * 2 - jitHeaderBytes);
   duplicate.set(new Uint8Array(valid));
   duplicate.set(new Uint8Array(valid, jitHeaderBytes), valid.byteLength);
-  for (const bad of [badMagic, badVersion, staleVersion, badWasm, valid.slice(0, -1), duplicate.buffer]) {
+  for (const bad of [badMagic, badVersion, legacy.buffer, badWasm, valid.slice(0, -1), duplicate.buffer]) {
     database.records.set(key, bad);
     const cache = nativeCache();
     await cache.ready;

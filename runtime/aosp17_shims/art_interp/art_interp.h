@@ -138,7 +138,9 @@ using GuestNativeFactory = std::unique_ptr<GuestNativeLibraries> (*)(
     JNIEnv*, const std::shared_ptr<const void>&);
 
 struct Options {
+  static constexpr size_t kDefaultMaxCallDepth = 384;
   size_t gc_interval = 1024;  // In allocations. Zero enables explicit collection only.
+  size_t max_call_depth = kDefaultMaxCallDepth;
   uint64_t hotness_threshold = 0;
   InstallWasm install_wasm;
   bool wasm_leaf_jit = false;  // Compatibility name for wasm_jit.

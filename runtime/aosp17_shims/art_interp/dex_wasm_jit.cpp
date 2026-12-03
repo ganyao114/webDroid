@@ -2315,7 +2315,8 @@ void Compiler::EmitSlowInvoke(uint32_t pc) {
 void Compiler::GuardCallDepth() {
   RuntimePointer(&runtime_.call_depth);
   Load(0);
-  Int(Runtime::kMaxCallDepth);
+  RuntimePointer(&runtime_.options.max_call_depth);
+  Load(0);
   Op(I32LtU);
   Op(I32Eqz);
   BranchTo(BrIf, 0);

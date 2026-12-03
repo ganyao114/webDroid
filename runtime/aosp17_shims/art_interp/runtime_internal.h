@@ -646,7 +646,6 @@ inline void Object::SetReferenceElement(size_t i, Object* value) {
 }
 
 struct Runtime {
-  static constexpr size_t kMaxCallDepth = 384;
   explicit Runtime(Options options);
   ~Runtime();
   void InstallBootClasses();
@@ -708,7 +707,7 @@ struct Runtime {
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
     if (args.size() + 1 != method.shorty.size())
       Fail("Ljava/lang/VerifyError;", "Wrong argument count for " + method.QualifiedName());
-    if (call_depth >= kMaxCallDepth) Fail("Ljava/lang/StackOverflowError;");
+    if (call_depth >= options.max_call_depth) Fail("Ljava/lang/StackOverflowError;");
     if (!method.IsStatic()) NonNull(receiver);
     constexpr auto monitor = art::kAccSynchronized | art::kAccDeclaredSynchronized;
     if (method.code && !(method.flags & monitor) &&
