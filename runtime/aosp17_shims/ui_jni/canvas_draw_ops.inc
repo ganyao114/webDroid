@@ -1,7 +1,8 @@
 PathGeometry DashedPath(const PathGeometry& path, const DashPathData& effect) {
     PathGeometry result;
     result.clip = path.clip;
-    const auto contours = interp::software_raster::Flatten(RasterPathValues(path), path.verbs.size());
+    const auto values = RasterPathValues(path);
+    const auto contours = interp::software_raster::Flatten(values, values.size() / 7);
     for (const auto& contour : contours) {
         if (contour.points.size() < 2) continue;
         size_t index = 0;
@@ -201,7 +202,8 @@ void DrawTextOnPath(JNIEnv* env, jlong id, std::u16string_view text, jlong path,
     const CanvasPaint p(canvas, Paint(env, paint));
     const auto* geometry = Path(env, path);
     if (!canvas || !p || !geometry || env->ExceptionCheck()) return;
-    const auto contours = interp::software_raster::Flatten(RasterPathValues(*geometry), geometry->verbs.size());
+    const auto values = RasterPathValues(*geometry);
+    const auto contours = interp::software_raster::Flatten(values, values.size() / 7);
     if (contours.empty()) return;
     auto points = contours.front().points;
     if (contours.front().closed && !points.empty()) points.push_back(points.front());

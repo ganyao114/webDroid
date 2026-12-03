@@ -36,15 +36,36 @@ JAVA_BASE_ADAPTERS = {
 THREAD_SOURCE = (JAVA_BASE / "java/lang/Thread.java").as_posix()
 CHARACTER_SOURCE = (JAVA_BASE / "java/lang/Character.java").as_posix()
 BOOT_FRAGMENTS = {
-    THREAD_SOURCE: ("Thread", ("State",)),
-    CHARACTER_SOURCE: ("Character", ("Subset", "UnicodeBlock")),
+    THREAD_SOURCE: ("java.lang.Thread", ("State",)),
+    CHARACTER_SOURCE: ("java.lang.Character", ("Subset", "UnicodeBlock")),
+    (JAVA_BASE / "java/util/Locale.java").as_posix(): ("java.util.Locale", ("Builder",)),
+    "frameworks/base/core/java/android/os/ParcelFileDescriptor.java":
+        ("android.os.ParcelFileDescriptor", ("AutoCloseInputStream", "AutoCloseOutputStream")),
+}
+BOOT_FRAGMENT_APIS = {
+    "java.lang.Character": ("import java.util.HashMap;\nimport java.util.Locale;\nimport java.util.Map;\n", ""),
+    "java.util.Locale": ("import sun.util.locale.*;\n", """
+    abstract String getLanguage();
+    abstract String getScript();
+    abstract String getCountry();
+    abstract String getVariant();
+    abstract LocaleExtensions getLocaleExtensions();
+    static native Locale getInstance(BaseLocale base, LocaleExtensions extensions);
+"""),
+    "android.os.ParcelFileDescriptor": ("import java.io.*;\n", """
+    abstract FileDescriptor getFileDescriptor();
+    abstract boolean canDetectErrors();
+    abstract void checkError() throws IOException;
+    abstract void close() throws IOException;
+"""),
 }
 SPARSE_LIBCORE_ROOTS = (JAVA_BASE, LIBCORE_LUNI, LIBCORE_JSON, LIBCORE_DALVIK, LIBCORE_XML)
 SPARSE_FRAMEWORK_ROOTS = ("frameworks/base/core/java", "frameworks/base/graphics/java",
                           "frameworks/base/media/java", "frameworks/base/location/java",
                           "frameworks/base/apex/jobscheduler/framework/java",
                           "frameworks/base/opengl/java", "frameworks/base/libs/hwui/apex/java",
-                          "frameworks/base/mime/java")
+                          "frameworks/base/mime/java", "frameworks/base/keystore/java",
+                          "frameworks/base/packages/NetworkSecurityConfig/platform/src")
 CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
 WIFI_PROJECT = "packages/modules/Wifi"
 WIFI_REVISION = "67beff9acf0e91046d2a9a36a68cb06ef263d1f1"  # android-17.0.0_r1
@@ -646,7 +667,8 @@ def javac(args, files, classes, classpath, *options, sourcepath=(), debug_info="
 
 
 def boot_fragment_source(name, upstream):
-    outer, members = BOOT_FRAGMENTS[name]
+    qualified, members = BOOT_FRAGMENTS[name]
+    package, outer = qualified.rsplit(".", 1)
     declarations = []
     for member in members:
         pattern = rb"^    public (?:enum|static (?:final )?class) " + member.encode() + rb"\b[^\n]*\{\n.*?^    \}"
@@ -654,8 +676,8 @@ def boot_fragment_source(name, upstream):
         if declaration is None:
             raise ValueError(f"{name}: missing {outer}.{member}")
         declarations.append(declaration[0])
-    imports = "import java.util.HashMap;\nimport java.util.Locale;\nimport java.util.Map;\n" if outer == "Character" else ""
-    header = f"package java.lang;\n{imports}public class {outer} {{\n"
+    imports, api = BOOT_FRAGMENT_APIS.get(qualified, ("", ""))
+    header = f"package {package};\n{imports}public abstract class {outer} {{\n{api}"
     return header.encode() + b"\n".join(declarations) + b"\n}\n"
 
 
@@ -677,6 +699,7 @@ def compatibility_source_path(args, stage, inputs, primary_sources):
             inputs.add(patch)
             apply_patch(patch, sources)
     for relative in ("android/animation/LayoutTransition.java", "android/animation/StateListAnimator.java",
+                     "android/content/ContentValues.java",
                      "android/os/Trace.java", "android/os/CancellationSignal.java",
                      "android/os/OperationCanceledException.java", "android/view/ViewTreeObserver.java",
                      "android/view/accessibility/AccessibilityNodeProvider.java"):
@@ -929,7 +952,8 @@ def build(args, stage):
             data = java[name]
             if name in BOOT_FRAGMENTS:
                 data = boot_fragment_source(name, data)
-                staged["boot-fragments"].append(stage_java(boot_fragments, java_base_path(name), data))
+                outer, _ = BOOT_FRAGMENTS[name]
+                staged["boot-fragments"].append(stage_java(boot_fragments, outer.replace(".", "/") + ".java", data))
             elif group == "java-base":
                 staged[group].append(stage_java(java_base, java_base_path(name), data))
             elif group == "java-xml":
@@ -945,7 +969,7 @@ def build(args, stage):
                       "removed": sum(p["removed"] for p in applied.values())}
             if name in BOOT_FRAGMENTS:
                 outer, members = BOOT_FRAGMENTS[name]
-                record.update(kind="source_fragment", emitted_classes=[f"java.lang.{outer}${member}" for member in members])
+                record.update(kind="source_fragment", emitted_classes=[f"{outer}${member}" for member in members])
             records.append(record)
 
     aconfig = {}
@@ -984,8 +1008,11 @@ def build(args, stage):
             path = args.aosp_root / name
             if not name.startswith("frameworks/base/") or path.suffix != ".aidl":
                 raise ValueError(f"{manifest}: expected an upstream AIDL file: {name}")
-            inputs.add(path)
-            data = path.read_bytes()
+            if path.is_file():
+                inputs.add(path)
+                data = path.read_bytes()
+            else:
+                data = read_sparse_source(args, name, inputs, "frameworks/base", "frameworks/base/core/java")
             package = re.search(rb"^package\s+([\w.]+)\s*;", data, re.MULTILINE)
             if not package:
                 raise ValueError(f"{path}: missing AIDL package")
@@ -999,11 +1026,15 @@ def build(args, stage):
         run(args.aidl, "--lang=java", "--min_sdk_version=26", "--omit_invocation",
             f"--out={aidl_out}", f"-I{aidl_inputs}", f"-p{framework_aidl}",
             *(source for source, (file, _, _) in aidl_files.items() if file is not None))
+        source_prefix = (str(aidl_inputs) + os.sep).encode()
         for file, name, data in aidl_files.values():
             if file is not None:
+                # Keep AIDL source positions relative to the input tree in generated annotations.
+                generated_data = file.read_bytes().replace(source_prefix, b"")
+                file.write_bytes(generated_data)
                 staged["framework"].append(file)
                 generated.append({"path": file.relative_to(aidl_out).as_posix(), "generator": "aidl",
-                                  "inputs": sorted(groups["aidl"]), "sha256": digest(file.read_bytes())})
+                                  "inputs": sorted(groups["aidl"]), "sha256": digest(generated_data)})
             records.append({"path": name, "kind": "aidl", "sha256": digest(data)})
 
     annotation_files = list(sdk_annotation_sources(args, groups["annotations"], inputs))
@@ -1083,15 +1114,20 @@ def build(args, stage):
           "--patch-module", f"java.base={java_base_inputs}", debug_info="none")
     (core_library / (thread_api + ".class")).unlink()
     if staged["boot-fragments"]:
-        classes = stage / "boot-fragment-classes"
         # Keep the enclosing classes in the VM boot namespace. Java 8 classfiles
         # do not require D8 to read them as nestmates.
-        javac(args, staged["boot-fragments"], classes, [], debug_info="none", release=8)
+        # Compile the fragments independently so an enclosing-class shell does
+        # not shadow the JDK API for another fragment.
         for name, (outer, members) in BOOT_FRAGMENTS.items():
             if name not in java:
                 continue
+            relative = outer.replace(".", "/")
+            classes = stage / f"boot-fragment-{outer.replace('.', '-')}"
+            javac(args, [boot_fragments / (relative + ".java")], classes, [core_library],
+                  debug_info="none", release=8)
             for member in members:
-                nested = f"java/lang/{outer}${member}.class"
+                nested = f"{relative}${member}.class"
+                (core_library / nested).parent.mkdir(parents=True, exist_ok=True)
                 (classes / nested).replace(core_library / nested)
     java_xml_inputs = os.pathsep.join(map(str, (java_xml, annotations, framework)))
     javac(args, staged["java-xml"], xml_library, sdk_classpath,

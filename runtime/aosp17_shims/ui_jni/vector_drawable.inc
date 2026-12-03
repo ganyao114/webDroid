@@ -294,7 +294,8 @@ PathGeometry TrimVectorPath(const VectorNode& node) {
     path.fill = node.style.fill_type == 1 ? WA_PATH_EVEN_ODD : WA_PATH_NONZERO;
     if (node.style.trim_start == 0 && node.style.trim_end == 1) return path;
 
-    const auto contours = raster::Flatten(RasterPathValues(path), path.verbs.size());
+    const auto values = RasterPathValues(path);
+    const auto contours = raster::Flatten(values, values.size() / 7);
     if (contours.empty() || contours.front().points.size() < 2) return {};
     auto points = contours.front().points;
     if (contours.front().closed) points.push_back(points.front());

@@ -465,8 +465,10 @@ std::optional<PathGeometry> PathFromSvgData(JNIEnv* env, jlong handle) {
 }
 
 #include "path_geometry.inc"
+#include "path_iterator.inc"
 
 void RegisterPath(interp::Vm& vm) {
+    RegisterPathIterator(vm);
     if (vm.HasClass("Landroid/util/PathParser;")) {
         Register(vm, "android/util/PathParser",
                  Method<ParseStringForPath>(vm, "nParseStringForPath", "(JLjava/lang/String;I)V"),

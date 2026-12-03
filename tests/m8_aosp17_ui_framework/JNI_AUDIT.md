@@ -6,16 +6,17 @@ on its framework superclass from a different shard. The audit covers
 `android.graphics` and its subpackages, `AndroidCharacter`, `Hyphenator`,
 `MotionEvent`, `KeyEvent`, and `com.android.internal.util`.
 
-The audit also checks the local media and compositor APIs, decimal formatting,
-and Adler-32. These Java implementations reuse the registered bitmap, audio,
-and ZIP backends. Capture and platform buffer queues are unavailable and report
-their existing API error states. They introduce no JNI exceptions to the audit.
+The audit also checks asset management, local media and compositor APIs, decimal
+formatting, and Adler-32. Audio capture, sound-pool playback, DSP discovery, and
+platform buffer queues report their API error or empty states when the platform
+service is unavailable.
 
-The SDK probes exercise the registered DEX loader and bidi analysis against a
-separately compiled DEX payload and mixed-direction text. The graphics probes
-check lighting and path effects on bitmaps and inspect their display-list draws.
-The Release smoke test checked 948 native declarations and reported 99 documented
-unavailable methods, zero unexpected unbound methods, and zero duplicate DEX classes.
+The SDK probes exercise the DEX loaders against a separately compiled payload and
+check parcelable data, file options, locale construction, and media API states.
+The graphics probes cover region pixels and metadata, camera projection,
+path iteration, lighting, and path effects. The Release smoke test checks 1,005
+JNI declarations with 70 documented unavailable methods, zero unexpected unbound
+methods, and zero duplicate DEX classes.
 
 The expanded graphics sources retain their AOSP native declarations for hardware
 recording canvases, meshes, and additional image decoders, filters, and effects.
@@ -39,6 +40,65 @@ The NinePatch finalizer registration likewise accepts framework variants that
 declare it.
 
 ## Declarations newly bound
+
+### `android.graphics.BitmapRegionDecoder`
+
+The region decoder shares the PNG, JPEG, and WebP software codec with
+`BitmapFactory`. It owns its encoded bytes and preserves the position of file
+descriptors and assets. The asset overload validates the live `AssetInputStream`
+handle before reading it. The raster backend limits the decoded image to 16 Mi
+pixels.
+
+```text
+nativeNewInstance([BII)Landroid/graphics/BitmapRegionDecoder;
+nativeNewInstance(Ljava/io/InputStream;[B)Landroid/graphics/BitmapRegionDecoder;
+nativeNewInstance(Ljava/io/FileDescriptor;)Landroid/graphics/BitmapRegionDecoder;
+nativeNewInstance(J)Landroid/graphics/BitmapRegionDecoder;
+nativeDecodeRegion(JIIIILandroid/graphics/BitmapFactory$Options;JJ)Landroid/graphics/Bitmap;
+nativeGetWidth(J)I
+nativeGetHeight(J)I
+nativeClean(J)V
+```
+
+### `android.graphics.Camera`
+
+The camera saves and restores the 3D transform and projects it into the 3×3
+matrix used by `Matrix` and `Canvas.concat`. The camera location uses inches at
+72 points per inch, with a default Z location of −8 inches. Bitmap canvases use
+the full projective matrix. Recorded display lists carry affine transforms.
+
+```text
+nativeConstructor()V
+nativeDestructor()V
+save()V
+restore()V
+translate(FFF)V
+rotateX(F)V
+rotateY(F)V
+rotateZ(F)V
+rotate(FFF)V
+setLocation(FFF)V
+getLocationX()F
+getLocationY()F
+getLocationZ()F
+dotWithNormal(FFF)F
+nativeGetMatrix(J)V
+nativeApplyToCanvas(J)V
+```
+
+### `android.graphics.PathIterator`
+
+The iterator visits native path verbs in order and writes their coordinates into
+the host array or the VM's nonmovable float buffer. It preserves conic weights
+until the path is rasterized.
+
+```text
+nCreate(J)J
+nGetFinalizer()J
+nNext(JJ)I
+nNextHost(J[F)I
+nPeek(J)I
+```
 
 ### `android.graphics.BaseCanvas`
 

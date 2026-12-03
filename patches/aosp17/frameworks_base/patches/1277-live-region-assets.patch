@@ -1,0 +1,48 @@
+--- a/frameworks/base/core/java/android/content/res/AssetManager.java
++++ b/frameworks/base/core/java/android/content/res/AssetManager.java
+@@ -1395,4 +1395,5 @@
+         private long mLength;
+         private long mMarkPos;
++        private boolean mRegionAssetTracked;
+ 
+         /**
+@@ -1408,5 +1409,9 @@
+          */
+         @UnsupportedAppUsage
+-        public final long getNativeAsset() {
++        public final synchronized long getNativeAsset() {
++            if (mAssetNativePtr != 0 && !mRegionAssetTracked) {
++                nativeTrackRegionAsset(mAssetNativePtr, true);
++                mRegionAssetTracked = true;
++            }
+             return mAssetNativePtr;
+         }
+@@ -1475,6 +1480,7 @@
+ 
+         @Override
+-        public final void close() throws IOException {
++        public final synchronized void close() throws IOException {
+             if (mAssetNativePtr != 0) {
++                if (mRegionAssetTracked) nativeTrackRegionAsset(mAssetNativePtr, false);
+                 nativeAssetDestroy(mAssetNativePtr);
+                 mAssetNativePtr = 0;
+@@ -1828,4 +1834,5 @@
+     // AssetInputStream related native methods.
+     private static native void nativeAssetDestroy(long assetPtr);
++    private static native void nativeTrackRegionAsset(long assetPtr, boolean live);
+     private static native int nativeAssetReadChar(long assetPtr);
+     private static native int nativeAssetRead(long assetPtr, byte[] b, int off, int len);
+--- a/frameworks/base/graphics/java/android/graphics/BitmapRegionDecoder.java
++++ b/frameworks/base/graphics/java/android/graphics/BitmapRegionDecoder.java
+@@ -157,7 +157,8 @@
+     @Nullable
+     public static BitmapRegionDecoder newInstance(@NonNull InputStream is) throws IOException {
+-        if (is instanceof AssetManager.AssetInputStream) {
+-            return nativeNewInstance(
+-                    ((AssetManager.AssetInputStream) is).getNativeAsset());
++        if (is instanceof AssetManager.AssetInputStream asset) {
++            synchronized (asset) {
++                return nativeNewInstance(asset.getNativeAsset());
++            }
+         } else {
+             // pass some temp storage down to the native code. 1024 is made up,

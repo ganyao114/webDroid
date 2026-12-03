@@ -85,12 +85,3 @@
      }
  
      /**
-@@ -104,7 +99,7 @@
-      */
-     @NonNull
-     public PathIterator getPathIterator() {
--        return new PathIterator(this);
-+        throw new UnsupportedOperationException("The host path iterator is unavailable");
-     }
- 
-     /**

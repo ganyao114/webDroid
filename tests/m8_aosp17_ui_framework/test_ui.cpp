@@ -79,6 +79,7 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name == "Ljava/util/zip/CRC32;" || name == "Ljava/util/zip/Deflater;" ||
                 name == "Landroid/net/LocalSocketImpl;";
             const bool ui_bridge = name == "Landroid/content/pm/PackageManager;" ||
+                name == "Landroid/content/res/AssetManager;" ||
                 name == "Landroid/media/AudioTrack;" || name == "Landroid/app/Activity;" ||
                 name == "Ldalvik/system/DexFile;" || name == "Ljava/text/Bidi;";
             const bool local_apis = name.starts_with("Landroid/media/AudioRecord") ||
@@ -86,6 +87,10 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name.starts_with("Landroid/media/MediaExtractor") ||
                 name.starts_with("Landroid/media/MediaMetadataRetriever") ||
                 name.starts_with("Landroid/media/MediaPlayer") ||
+                name.starts_with("Landroid/media/SoundPool") ||
+                name.starts_with("Landroid/media/MediaActionSound") ||
+                name.starts_with("Landroid/media/MediaRecorder") ||
+                name.starts_with("Landroid/media/audiofx/") ||
                 name.starts_with("Landroid/media/ExifInterface") ||
                 name.starts_with("Landroid/view/SurfaceControl") ||
                 name.starts_with("Landroid/widget/Magnifier") ||
@@ -120,6 +125,7 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
     }
     Require(method_ids.size() >= 3, "The framework spans multiple DEX shards before adding the test probe");
     Require(declarations != 0, "The upstream DEX declares native methods");
+    Require(unavailable == std::size(kUnavailableGraphicsNatives), "Every unavailable native is declared and unbound");
     Require(missing.empty(), "Unregistered upstream JNI declarations\n" + missing);
     std::cout << "Audited " << declarations << " upstream framework JNI declarations, "
               << unavailable << " documented unavailable natives, 0 unexpected unbound methods, "

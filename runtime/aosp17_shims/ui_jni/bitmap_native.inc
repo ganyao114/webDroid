@@ -339,26 +339,90 @@ std::span<const uint8_t> NinePatchChunk(std::span<const uint8_t> bytes) {
     return {};
 }
 
+enum class ImageFormat { Png, Jpeg, Webp };
+
+struct EncodedImageInfo {
+    int width, height, channels;
+    ImageFormat format;
+
+    const char* MimeType() const {
+        switch (format) {
+        case ImageFormat::Png: return "image/png";
+        case ImageFormat::Webp: return "image/webp";
+        case ImageFormat::Jpeg: return "image/jpeg";
+        }
+        return nullptr;
+    }
+};
+
+std::optional<EncodedImageInfo> ReadImageInfo(std::span<const uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() > kMaxEncodedSize) return std::nullopt;
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
+        WebPBitstreamFeatures info{};
+        if (WebPGetFeatures(bytes.data(), bytes.size(), &info) != VP8_STATUS_OK) return std::nullopt;
+        return EncodedImageInfo{info.width, info.height, info.has_alpha ? 4 : 3, ImageFormat::Webp};
+    }
+    EncodedImageInfo info{};
+    if (!stbi_info_from_memory(bytes.data(), bytes.size(), &info.width, &info.height, &info.channels))
+        return std::nullopt;
+    info.format = bytes[0] == 137 ? ImageFormat::Png : ImageFormat::Jpeg;
+    return info;
+}
+
+using DecodedPixels = std::unique_ptr<uint8_t, void (*)(void*)>;
+
+DecodedPixels ReadImagePixels(std::span<const uint8_t> bytes, EncodedImageInfo& info) {
+    if (info.format == ImageFormat::Webp)
+        return {WebPDecodeRGBA(bytes.data(), bytes.size(), nullptr, nullptr), &WebPFree};
+    return {stbi_load_from_memory(bytes.data(), bytes.size(), &info.width, &info.height, &info.channels, 4),
+            &stbi_image_free};
+}
+
+uint32_t ImagePixel(const uint8_t* rgba, int width, int x, int y) {
+    const auto* p = rgba + 4 * (size_t(y) * width + x);
+    return uint32_t(p[3]) << 24 | uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
+}
+
+jint PreferredConfig(const DecodeOptions& opts) {
+    if (const auto preferred = opts.GetObject("inPreferredConfig", "Landroid/graphics/Bitmap$Config;")) {
+        const auto cls = opts.env->GetObjectClass(preferred);
+        if (const auto id = opts.env->GetFieldID(cls, "nativeInt", "I")) {
+            const auto candidate = opts.env->GetIntField(preferred, id);
+            if (ValidConfig(candidate)) return candidate;
+        }
+    }
+    return 5;
+}
+
+void SetDecodeInfo(const DecodeOptions& opts, jint width, jint height, const char* mime) {
+    if (!opts.object) return;
+    opts.PutInt("outWidth", width);
+    opts.PutInt("outHeight", height);
+    opts.PutObject("outMimeType", "Ljava/lang/String;", mime ? opts.env->NewStringUTF(mime) : nullptr);
+}
+
+jobject ReuseDecodedBitmap(JNIEnv* env, const DecodeOptions& opts, jlong reused, BitmapData bitmap) {
+    auto* old = Bitmap(env, reused);
+    const auto object = opts.GetObject("inBitmap", "Landroid/graphics/Bitmap;");
+    if (!old || !object || old->recycled || old->immutable ||
+        old->pixels.capacity() < bitmap.pixels.size()) return nullptr;
+    bitmap.generation = old->generation;
+    bitmap.Changed();
+    *old = std::move(bitmap);
+    const auto method = env->GetMethodID(env->GetObjectClass(object), "reinit", "(IIZ)V");
+    if (method) env->CallVoidMethod(object, method, old->width, old->height, jint(old->premultiplied));
+    return env->ExceptionCheck() ? nullptr : object;
+}
+
 jobject DecodeImage(JNIEnv* env, std::span<const uint8_t> bytes, jobject options, jobject padding,
                     jlong reused) {
     const DecodeOptions opts{env, options};
-    opts.PutInt("outWidth", -1);
-    opts.PutInt("outHeight", -1);
-    opts.PutObject("outMimeType", "Ljava/lang/String;", nullptr);
+    SetDecodeInfo(opts, -1, -1, nullptr);
     if (padding) SetRect(env, padding, {-1, -1, -1, -1});
-    if (bytes.empty() || bytes.size() > kMaxEncodedSize) return nullptr;
-    const bool webp = bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
-                      std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
-    int width, height, channels;
-    if (webp) {
-        WebPBitstreamFeatures info{};
-        if (WebPGetFeatures(bytes.data(), bytes.size(), &info) != VP8_STATUS_OK) return nullptr;
-        width = info.width;
-        height = info.height;
-        channels = info.has_alpha ? 4 : 3;
-    } else if (!stbi_info_from_memory(bytes.data(), bytes.size(), &width, &height, &channels)) {
-        return nullptr;
-    }
+    auto info = ReadImageInfo(bytes);
+    if (!info) return nullptr;
+    const int width = info->width, height = info->height;
     if (!ValidSize(width, height)) return nullptr;
     const auto sample = std::max(1, opts.Int("inSampleSize"));
     const jint density = opts.Int("inDensity"), target = opts.Int("inTargetDensity");
@@ -370,35 +434,19 @@ jobject DecodeImage(JNIEnv* env, std::span<const uint8_t> bytes, jobject options
     const jint out_w = dimension(width), out_h = dimension(height);
     if (!ValidSize(out_w, out_h)) return nullptr;
     const bool bounds = opts.Bool("inJustDecodeBounds");
-    opts.PutInt("outWidth", bounds ? width : out_w);
-    opts.PutInt("outHeight", bounds ? height : out_h);
-    if (options) {
-        const bool png = bytes.size() > 8 && bytes[0] == 137 && bytes[1] == 'P';
-        opts.PutObject("outMimeType", "Ljava/lang/String;",
-                       env->NewStringUTF(webp ? "image/webp" : png ? "image/png" : "image/jpeg"));
-    }
+    SetDecodeInfo(opts, bounds ? width : out_w, bounds ? height : out_h, info->MimeType());
     if (bounds || env->ExceptionCheck()) return nullptr;
-    using DecodedPixels = std::unique_ptr<uint8_t, void (*)(void*)>;
-    const auto rgba = webp ? DecodedPixels(WebPDecodeRGBA(bytes.data(), bytes.size(), nullptr, nullptr), &WebPFree)
-        : DecodedPixels(stbi_load_from_memory(bytes.data(), bytes.size(), &width, &height, &channels, 4), &stbi_image_free);
+    const auto rgba = ReadImagePixels(bytes, *info);
     if (!rgba) {
         opts.PutInt("outWidth", -1);
         opts.PutInt("outHeight", -1);
         return nullptr;
     }
-    jint config = 5;
-    if (const auto preferred = opts.GetObject("inPreferredConfig", "Landroid/graphics/Bitmap$Config;")) {
-        const auto cls = env->GetObjectClass(preferred);
-        if (const auto id = env->GetFieldID(cls, "nativeInt", "I")) {
-            const auto candidate = env->GetIntField(preferred, id);
-            if (ValidConfig(candidate)) config = candidate;
-        }
-    }
-    auto bitmap = NewBitmapData(out_w, out_h, config, opts.Bool("inMutable") || reused,
-                                channels == 2 || channels == 4, opts.Bool("inPremultiplied", true));
+    auto bitmap = NewBitmapData(out_w, out_h, PreferredConfig(opts), opts.Bool("inMutable") || reused,
+                                info->channels == 2 || info->channels == 4,
+                                opts.Bool("inPremultiplied", true));
     const auto pixel = [&](int x, int y) {
-        const auto* p = rgba.get() + 4 * (size_t(y) * width + x);
-        return uint32_t(p[3]) << 24 | uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
+        return ImagePixel(rgba.get(), width, x, y);
     };
     const bool filter = !chunk.empty() && scaled && (width != out_w || height != out_h);
     const auto sample_position = [](int index, int source, int dest) {
@@ -421,18 +469,7 @@ jobject DecodeImage(JNIEnv* env, std::span<const uint8_t> bytes, jobject options
             bitmap.pixels[y * out_w + x] = bitmap.PutColor(color);
         }
     }
-    if (reused) {
-        auto* old = Bitmap(env, reused);
-        const auto object = opts.GetObject("inBitmap", "Landroid/graphics/Bitmap;");
-        if (!old || !object || old->recycled || old->immutable ||
-            old->pixels.capacity() < bitmap.pixels.size()) return nullptr;
-        bitmap.generation = old->generation;
-        bitmap.Changed();
-        *old = std::move(bitmap);
-        const auto method = env->GetMethodID(env->GetObjectClass(object), "reinit", "(IIZ)V");
-        if (method) env->CallVoidMethod(object, method, out_w, out_h, jint(old->premultiplied));
-        return env->ExceptionCheck() ? nullptr : object;
-    }
+    if (reused) return ReuseDecodedBitmap(env, opts, reused, std::move(bitmap));
     jbyteArray patch = nullptr;
     if (!chunk.empty()) {
         std::vector<uint8_t> patch_data(chunk.begin(), chunk.end());
@@ -489,26 +526,29 @@ jobject DecodeByteArray(JNIEnv* env, jclass, jbyteArray array, jint offset, jint
     });
 }
 
+std::optional<std::vector<uint8_t>> ReadImageStream(JNIEnv* env, jobject stream, jbyteArray scratch) {
+    if (!stream || !scratch) return std::nullopt;
+    const auto read = env->GetMethodID(env->GetObjectClass(stream), "read", "([BII)I");
+    const jint capacity = env->GetArrayLength(scratch);
+    if (!read || capacity <= 0) return std::nullopt;
+    std::vector<uint8_t> bytes;
+    for (;;) {
+        const auto count = env->CallIntMethod(stream, read, scratch, 0, capacity);
+        if (env->ExceptionCheck()) return std::nullopt;
+        if (count == -1) return bytes;
+        if (count <= 0 || count > capacity || bytes.size() + count > kMaxEncodedSize) return std::nullopt;
+        const size_t at = bytes.size();
+        bytes.resize(at + count);
+        env->GetByteArrayRegion(scratch, 0, count, reinterpret_cast<jbyte*>(bytes.data() + at));
+        if (env->ExceptionCheck()) return std::nullopt;
+    }
+}
+
 jobject DecodeStream(JNIEnv* env, jclass, jobject stream, jbyteArray scratch, jobject padding,
                      jobject options, jlong bitmap, jlong) {
     return CallSafely(env, [&]() -> jobject {
-        if (!stream || !scratch) return nullptr;
-        const auto cls = env->GetObjectClass(stream);
-        const auto read = env->GetMethodID(cls, "read", "([BII)I");
-        const jint capacity = env->GetArrayLength(scratch);
-        if (!read || capacity <= 0) return nullptr;
-        std::vector<uint8_t> bytes;
-        for (;;) {
-            const auto count = env->CallIntMethod(stream, read, scratch, 0, capacity);
-            if (env->ExceptionCheck()) return nullptr;
-            if (count == -1) break;
-            if (count <= 0 || count > capacity || bytes.size() + count > kMaxEncodedSize) return nullptr;
-            const size_t at = bytes.size();
-            bytes.resize(at + count);
-            env->GetByteArrayRegion(scratch, 0, count, reinterpret_cast<jbyte*>(bytes.data() + at));
-            if (env->ExceptionCheck()) return nullptr;
-        }
-        return DecodeImage(env, bytes, options, padding, bitmap);
+        const auto bytes = ReadImageStream(env, stream, scratch);
+        return bytes ? DecodeImage(env, *bytes, options, padding, bitmap) : nullptr;
     });
 }
 

@@ -161,6 +161,15 @@ struct PaintData {
     bool Italic() const { return variation.italic.value_or(typeface & 1); }
 };
 
+// The display list has polynomial curves. Keep rational quadratics in the
+// native path and sample them only when handing it to a rasterizer.
+inline constexpr auto kPathConic = static_cast<wa_path_command>(WA_PATH_CLOSE + 1);
+
+inline int PathCoordinates(uint32_t verb) {
+    constexpr std::array counts{0, 2, 2, 4, 6, 0, 4};
+    return counts[verb];
+}
+
 struct PathGeometry {
     std::vector<wa_path_verb_t> verbs;
     std::array<float, 2> current{}, contour{};
@@ -174,6 +183,7 @@ struct PathGeometry {
     void Move(float x, float y);
     void Line(float x, float y);
     void Quad(float x, float y, float x2, float y2);
+    void Conic(float x, float y, float x2, float y2, float weight);
     void Cubic(float x, float y, float x2, float y2, float x3, float y3);
     void Close();
     void Rect(wa_rect_t rect, jint direction = 0);
@@ -187,13 +197,41 @@ struct PathGeometry {
 
 PathGeometry RoundedPath(const PathGeometry& path, float radius);
 
+struct PathIteratorData {
+    jlong path;
+    size_t index = 0;
+    std::array<float, 2> last_point{};
+};
+
+template <class Emit>
+void ForEachRasterVerb(const PathGeometry& path, Emit emit) {
+    std::array<float, 2> last{}, start{};
+    for (const auto& verb : path.verbs) {
+        const auto& p = verb.points;
+        if (verb.command == kPathConic) {
+            for (int i = 1; i <= 16; ++i) {
+                const double t = i / 16.0, u = 1 - t, middle = 2 * double(p[4]) * t * u;
+                const double denominator = u * u + middle + t * t;
+                const auto x = float((last[0] * u * u + p[0] * middle + p[2] * t * t) / denominator);
+                const auto y = float((last[1] * u * u + p[1] * middle + p[3] * t * t) / denominator);
+                emit(wa_path_verb_t{WA_PATH_LINE, {x, y}});
+            }
+        } else {
+            emit(verb);
+        }
+        if (verb.command == WA_PATH_MOVE) start = {p[0], p[1]};
+        const int count = PathCoordinates(verb.command);
+        last = count ? std::array{p[count - 2], p[count - 1]} : start;
+    }
+}
+
 inline std::vector<float> RasterPathValues(const PathGeometry& path) {
     std::vector<float> values;
     values.reserve(path.verbs.size() * 7);
-    for (const auto& verb : path.verbs) {
+    ForEachRasterVerb(path, [&](const auto& verb) {
         values.push_back(verb.command);
         values.insert(values.end(), std::begin(verb.points), std::end(verb.points));
-    }
+    });
     return values;
 }
 
@@ -309,6 +347,7 @@ struct GlyphRunData {
 enum HostFinalizer : jlong {
     kFinalizeFontFamily = 1,
     kFinalizeGlyphRun = 2,
+    kFinalizePathIterator = 3,
 };
 
 struct CanvasData;

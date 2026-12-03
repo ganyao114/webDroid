@@ -9,17 +9,26 @@ import android.app.Instrumentation;
 import android.app.SharedElementCallback;
 import android.app.SyncNotedAppOp;
 import android.app.job.JobInfo;
+import android.accounts.NetworkErrorException;
+import android.animation.ValueAnimator;
 import android.content.ComponentName;
 import android.content.ContentProvider;
 import android.content.ContentProviderClient;
+import android.content.ContentProviderOperation;
+import android.content.ContentProviderResult;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.OperationApplicationException;
 import android.content.pm.ConfigurationInfo;
+import android.content.pm.ShortcutInfo;
 import android.database.Cursor;
 import android.database.MatrixCursor;
+import android.database.sqlite.SQLiteTransactionListener;
 import android.graphics.Bitmap;
+import android.graphics.BitmapRegionDecoder;
+import android.graphics.Canvas;
 import android.graphics.ImageDecoder;
 import android.graphics.ImageFormat;
 import android.graphics.ColorMatrix;
@@ -30,37 +39,58 @@ import android.media.ExifInterface;
 import android.media.ImageReader;
 import android.media.MediaDataSource;
 import android.media.MediaExtractor;
+import android.media.MediaActionSound;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
 import android.media.RingtoneManager;
+import android.media.SoundPool;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AudioEffect;
+import android.media.audiofx.NoiseSuppressor;
+import android.net.DhcpInfo;
+import android.net.SSLCertificateSocketFactory;
 import android.net.Uri;
 import android.net.http.SslCertificate;
 import android.os.Bundle;
 import android.os.DeadObjectException;
 import android.os.DropBoxManager;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.ParcelUuid;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
 import android.os.TransactionTooLargeException;
 import android.os.VibrationEffect;
+import android.os.WorkSource;
+import android.os.health.TimerStat;
 import android.preference.CheckBoxPreference;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 import android.provider.ContactsContract;
 import android.provider.DocumentsContract;
+import android.security.NetworkSecurityPolicy;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.transition.AutoTransition;
 import android.util.JsonReader;
 import android.util.JsonToken;
 import android.util.JsonWriter;
 import android.util.StringBuilderPrinter;
 import android.view.ContextThemeWrapper;
+import android.view.DragAndDropPermissions;
+import android.view.DragEvent;
 import android.view.InputDevice;
 import android.view.LayoutInflater;
+import android.view.SearchEvent;
 import android.view.View;
 import android.view.SurfaceControl;
+import android.view.ViewAnimationUtils;
+import android.view.inputmethod.InputMethodInfo;
+import android.view.inputmethod.InputMethodSubtype;
 import android.view.textclassifier.TextSelection;
 import android.webkit.CookieSyncManager;
 import android.webkit.MimeTypeMap;
@@ -68,7 +98,9 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SafeBrowsingResponse;
 import android.webkit.WebMessage;
 import android.widget.Magnifier;
+import android.widget.FrameLayout;
 
+import dalvik.system.DelegateLastClassLoader;
 import dalvik.system.DexClassLoader;
 import dalvik.system.DexFile;
 import org.xmlpull.v1.XmlPullParser;
@@ -77,6 +109,7 @@ import org.xmlpull.v1.XmlPullParserFactory;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -98,6 +131,11 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileLockInterruptionException;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.channels.SocketChannel;
+import java.nio.file.CopyOption;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.text.AttributedCharacterIterator;
 import java.text.AttributedString;
 import java.text.Bidi;
@@ -214,8 +252,9 @@ final class UpstreamPackagesProbe {
         verifySdkContracts(activity);
         verifyDynamicArchives(activity);
         verifyAdditionalSdkValues(activity);
+        verifyRegionAndSdkContracts(activity);
         verifyLocalProvider();
-        verifyImages();
+        verifyImages(activity);
         verifyLocalMedia();
         ColorMatrix color = new ColorMatrix();
         color.setScale(0.5f, 0.75f, 1f, 1f);
@@ -365,9 +404,15 @@ final class UpstreamPackagesProbe {
             } catch (ClassNotFoundException expected) {
                 // Confirm that the class can only be loaded after opening the archive.
             }
+            DelegateLastClassLoader delegate = new DelegateLastClassLoader(jarPath.getPath(), null, parent, false);
+            check(delegate.loadClass("java.lang.String") == String.class
+                    && delegate.getResource("classes.dex") != null, "DelegateLastClassLoader finds boot and archive entries");
+            Class<?> delegated = delegate.loadClass(name);
+            check(((Integer) delegated.getMethod("value").invoke(null)) == 37,
+                    "DelegateLastClassLoader executes its DEX before consulting the parent");
             DexClassLoader loader = new DexClassLoader(jarPath.getPath(), null, null, parent);
             Class<?> loaded = loader.loadClass(name);
-            check(((Integer) loaded.getMethod("value").invoke(null)).intValue() == 37,
+            check(loaded == delegated && ((Integer) loaded.getMethod("value").invoke(null)).intValue() == 37,
                     "DexClassLoader executes code from a DEX-in-JAR");
             DexFile dex = DexFile.loadDex(dexPath.getPath(), null, 0);
             try {
@@ -384,6 +429,209 @@ final class UpstreamPackagesProbe {
             jarPath.delete();
             dexPath.delete();
         }
+    }
+
+    private static void verifyRegionAndSdkContracts(Activity activity) throws Exception {
+        verifyFileOptions(activity);
+
+        ParcelUuid uuid = ParcelUuid.fromString("b37d0acf-feec-4c8c-9d0a-09d1edc398c2");
+        WorkSource work = new WorkSource(10042);
+        check(work.add(10043) && !work.add(10042), "WorkSource merges UIDs without duplicates");
+        TimerStat timer = new TimerStat(3, 1234L);
+        DhcpInfo dhcp = new DhcpInfo();
+        dhcp.ipAddress = 0x0201a8c0;
+        Parcel parcel = Parcel.obtain();
+        try {
+            uuid.writeToParcel(parcel, 0);
+            work.writeToParcel(parcel, 0);
+            timer.writeToParcel(parcel, 0);
+            dhcp.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            check(uuid.equals(ParcelUuid.CREATOR.createFromParcel(parcel)), "ParcelUuid round trips its value");
+            check(work.equals(WorkSource.CREATOR.createFromParcel(parcel)), "WorkSource round trips attribution");
+            TimerStat restored = TimerStat.CREATOR.createFromParcel(parcel);
+            check(restored.getCount() == 3 && restored.getTime() == 1234, "TimerStat round trips count and time");
+            DhcpInfo config = DhcpInfo.CREATOR.createFromParcel(parcel);
+            check(config.ipAddress == dhcp.ipAddress && config.toString().contains("192.168.1.2"),
+                    "DhcpInfo exposes IPv4 addresses in network display order");
+        } finally {
+            parcel.recycle();
+        }
+
+        Uri uri = Uri.parse("content://org.wasmandroid.uismoke/items");
+        ContentProviderOperation op = ContentProviderOperation.newInsert(uri).withValue("name", "widget").build();
+        ContentProviderResult result = op.apply(new ContentProvider() {
+            @Override public boolean onCreate() { return true; }
+            @Override public Uri insert(Uri target, ContentValues values) {
+                check(target.equals(uri) && "widget".equals(values.getAsString("name")), "Operation delivers its values");
+                return Uri.withAppendedPath(target, "9");
+            }
+            @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+            @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+            @Override public int delete(Uri u, String s, String[] a) { return 0; }
+            @Override public String getType(Uri u) { return null; }
+        }, new ContentProviderResult[0], 0);
+        check(op.isInsert() && "9".equals(result.uri.getLastPathSegment())
+                && "batch".equals(new OperationApplicationException("batch").getMessage()),
+                "ContentProviderOperation builds and applies an insert");
+
+        Intent launch = new Intent(Intent.ACTION_VIEW, uri);
+        ShortcutInfo shortcut = new ShortcutInfo.Builder(activity, "details")
+                .setShortLabel("Details").setIntent(launch).build();
+        check("details".equals(shortcut.getId()) && "Details".contentEquals(shortcut.getShortLabel())
+                && uri.equals(shortcut.getIntent().getData()), "ShortcutInfo keeps its label and launch intent");
+        SQLiteTransactionListener listener = new SQLiteTransactionListener() {
+            @Override public void onBegin() { }
+            @Override public void onCommit() { }
+            @Override public void onRollback() { }
+        };
+        listener.onBegin();
+        listener.onCommit();
+
+        InputMethodInfo ime = new InputMethodInfo("probe.ime", "probe.ime.Keyboard", "Keyboard", "probe.ime.Settings");
+        InputMethodSubtype subtype = new InputMethodSubtype.InputMethodSubtypeBuilder()
+                .setSubtypeLocale("en_US").setLanguageTag("en-US").setSubtypeMode("keyboard").build();
+        check("probe.ime/.Keyboard".equals(ime.getId()) && "probe.ime.Settings".equals(ime.getSettingsActivity())
+                && "keyboard".equals(subtype.getMode()) && "en-US".equals(subtype.getLanguageTag()),
+                "Input method descriptors preserve the service and subtype");
+        check(new SearchEvent(null).getInputDevice() == null
+                && DragAndDropPermissions.obtain(DragEvent.obtain(DragEvent.ACTION_DROP, 0, 0, 0, 0,
+                        0, 0, null, null, null, null, true)) == null,
+                "Search events and local drag events expose their optional platform data");
+        verifyCircularReveal(activity);
+
+        var policy = libcore.net.NetworkSecurityPolicy.getInstance();
+        NetworkSecurityPolicy security = NetworkSecurityPolicy.getInstance();
+        try {
+            security.setCleartextTrafficPermitted(false);
+            check(!security.isCleartextTrafficPermitted() && !security.isCleartextTrafficPermitted("example.com"),
+                    "NetworkSecurityPolicy reports the current process policy");
+        } finally {
+            libcore.net.NetworkSecurityPolicy.setInstance(policy);
+        }
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder("probe", KeyProperties.PURPOSE_SIGN)
+                .setDigests(KeyProperties.DIGEST_SHA256).setKeySize(2048).build();
+        String[] digests = spec.getDigests();
+        digests[0] = "changed";
+        check("probe".equals(spec.getKeystoreAlias()) && spec.getKeySize() == 2048
+                && spec.getPurposes() == KeyProperties.PURPOSE_SIGN && "SHA-256".equals(spec.getDigests()[0]),
+                "KeyGenParameterSpec builds an immutable key configuration");
+        check(new NetworkErrorException("network").getMessage().equals("network")
+                && SSLCertificateSocketFactory.getDefault(500) instanceof SSLCertificateSocketFactory,
+                "Network exception and TLS factory contracts are available");
+
+        ClassValue<String> classValue = new ClassValue<>() {
+            private int value;
+            @Override protected String computeValue(Class<?> type) { return type.getName() + ++value; }
+        };
+        check("java.lang.String1".equals(classValue.get(String.class))
+                && "java.lang.String1".equals(classValue.get(String.class)), "ClassValue caches a computed value");
+        classValue.remove(String.class);
+        check("java.lang.String2".equals(classValue.get(String.class)), "ClassValue recomputes after removal");
+        Locale locale = new Locale.Builder().setLanguage("sr").setScript("Latn").setRegion("RS")
+                .setUnicodeLocaleKeyword("nu", "latn").build();
+        check("sr-Latn-RS-u-nu-latn".equals(locale.toLanguageTag())
+                && "latn".equals(locale.getUnicodeLocaleType("nu"))
+                && locale.equals(new Locale.Builder().setLocale(locale).build()), "Locale.Builder retains extensions");
+        ProcessBuilder builder = new ProcessBuilder("getprop", "ro.build.version.sdk");
+        check(builder.command().size() == 2 && builder.directory() == null, "ProcessBuilder keeps argument boundaries");
+        Process process = builder.start();
+        check(process.getInputStream().read() >= 0 && process.waitFor() == 0,
+                "ProcessBuilder executes an embedded system command");
+        check(new UnknownError("vm").getMessage().equals("vm"), "UnknownError links to its VM error superclass");
+
+        SoundPool pool = new SoundPool.Builder().setMaxStreams(2).build();
+        pool.setOnLoadCompleteListener((owner, sample, status) -> { });
+        check(pool.load("/missing.wav", 1) == 0 && pool.play(1, 1, 1, 1, 0, 1) == 0,
+                "SoundPool reports unavailable playback using its return values");
+        pool.release();
+        MediaActionSound action = new MediaActionSound();
+        action.release();
+        check(AudioEffect.queryEffects().length == 0 && !AcousticEchoCanceler.isAvailable()
+                && !NoiseSuppressor.isAvailable() && AcousticEchoCanceler.create(1) == null,
+                "Audio effect discovery reports an empty DSP catalog");
+        MediaRecorder recorder = new MediaRecorder(activity);
+        try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setOutputFile(new File(activity.getCacheDir(), "unavailable-recorder.mp4"));
+            try {
+                recorder.prepare();
+                throw new AssertionError("Unavailable media recording must throw IOException");
+            } catch (IOException expected) {
+                check(recorder.getActiveRecordingConfiguration() == null, "MediaRecorder has no active capture");
+            }
+        } finally {
+            recorder.release();
+        }
+
+        try (InputStream input = activity.getResources().openRawResource(R.drawable.single_pixel_patch)) {
+            BitmapRegionDecoder region = BitmapRegionDecoder.newInstance(input);
+            try {
+                check(region.getWidth() > 0 && region.getHeight() > 0
+                        && region.decodeRegion(new Rect(0, 0, 1, 1), null).getWidth() == 1,
+                        "AssetInputStream uses its live image asset handle");
+            } finally {
+                region.recycle();
+            }
+        }
+    }
+
+    private static void verifyFileOptions(Activity activity) throws Exception {
+        CopyOption replace = StandardCopyOption.valueOf("REPLACE_EXISTING");
+        OpenOption write = StandardOpenOption.WRITE;
+        check(replace == StandardCopyOption.REPLACE_EXISTING
+                && StandardCopyOption.values()[2] == StandardCopyOption.ATOMIC_MOVE
+                && StandardOpenOption.valueOf("WRITE") == write && LinkOption.NOFOLLOW_LINKS instanceof CopyOption
+                && LinkOption.NOFOLLOW_LINKS instanceof OpenOption, "NIO options retain their enum values and interfaces");
+        File source = new File(activity.getCacheDir(), "copy-source.bin");
+        File target = new File(activity.getCacheDir(), "copy-target.bin");
+        byte[] bytes = {13, 21, 34};
+        try {
+            try (FileOutputStream file = new FileOutputStream(source)) {
+                file.write(bytes);
+            }
+
+            var constructor = ParcelFileDescriptor.class.getDeclaredConstructor(FileDescriptor.class);
+            constructor.setAccessible(true);
+            try (FileInputStream file = new FileInputStream(source)) {
+                var descriptor = constructor.newInstance(file.getFD());
+                try (var input = new ParcelFileDescriptor.AutoCloseInputStream(descriptor)) {
+                    check(input.read() == 13, "AutoCloseInputStream reads the wrapped descriptor");
+                }
+                check(!file.getFD().valid(), "AutoCloseInputStream closes the descriptor");
+            }
+            try (FileOutputStream file = new FileOutputStream(target)) {
+                var descriptor = constructor.newInstance(file.getFD());
+                try (var output = new ParcelFileDescriptor.AutoCloseOutputStream(descriptor)) {
+                    output.write(55);
+                }
+                check(!file.getFD().valid(), "AutoCloseOutputStream closes the descriptor");
+            }
+            try (FileInputStream file = new FileInputStream(target)) {
+                check(file.read() == 55 && file.read() == -1, "AutoCloseOutputStream writes data");
+            }
+        } finally {
+            source.delete();
+            target.delete();
+        }
+    }
+
+    private static void verifyCircularReveal(Activity activity) {
+        FrameLayout frame = new FrameLayout(activity);
+        View view = new View(activity);
+        view.setBackgroundColor(0xff4477aa);
+        frame.addView(view, new FrameLayout.LayoutParams(24, 24));
+        int size = View.MeasureSpec.makeMeasureSpec(24, View.MeasureSpec.EXACTLY);
+        frame.measure(size, size);
+        frame.layout(0, 0, 24, 24);
+        ValueAnimator reveal = (ValueAnimator) ViewAnimationUtils.createCircularReveal(view, 12, 12, 2, 10);
+        reveal.setDuration(100);
+        reveal.setCurrentPlayTime(50);
+        Bitmap canvasPixels = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888);
+        frame.draw(new Canvas(canvasPixels));
+        check(canvasPixels.getPixel(12, 12) == 0xff4477aa && canvasPixels.getPixel(1, 1) == 0,
+                "ViewAnimationUtils drives a software circular reveal");
     }
 
     private static void verifyAdditionalSdkValues(Activity activity) throws Exception {
@@ -716,7 +964,7 @@ final class UpstreamPackagesProbe {
         }
     }
 
-    private static void verifyImages() throws Exception {
+    private static void verifyImages(Activity activity) throws Exception {
         byte[] jpegExif = {
                 (byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xe1, 0, 34,
                 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
@@ -740,6 +988,25 @@ final class UpstreamPackagesProbe {
         });
         check(decoded.getWidth() == 2 && decoded.getHeight() == 2 && decoded.getPixel(1, 1) == 0xff36459a,
                 "ImageDecoder scales and crops the decoded pixels");
+
+        File path = new File(activity.getCacheDir(), "region-image.png");
+        try {
+            try (FileOutputStream file = new FileOutputStream(path)) {
+                png.writeTo(file);
+            }
+            try (FileInputStream file = new FileInputStream(path)) {
+                check(file.read() == 137, "The encoded image file starts with a PNG signature");
+                BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(file.getFD(), false);
+                try {
+                    check(file.read() == 'P' && decoder.decodeRegion(new Rect(1, 1, 2, 2), null)
+                            .getPixel(0, 0) == 0xff36459a, "Descriptor region decoding preserves the stream position");
+                } finally {
+                    decoder.recycle();
+                }
+            }
+        } finally {
+            path.delete();
+        }
 
         try (ImageReader reader = ImageReader.newInstance(12, 16, ImageFormat.YUV_420_888, 2)) {
             check(reader.getWidth() == 12 && reader.getHeight() == 16 && reader.getMaxImages() == 2

@@ -349,6 +349,13 @@ void VerifyCanvasRaster(Vm& vm) {
     vm.CallStatic(probe, "drawFilter", "()V");
     vm.CallStatic(probe, "lightingColorFilter", "()V");
     vm.CallStatic(probe, "pathEffects", "()V");
+    vm.CallStatic(probe, "bitmapRegions", "()V");
+    vm.CallStatic(probe, "cameraProjection", "()V");
+    // Exercise the addressed VMRuntime array on Wasm and the JNI array on the host.
+#ifdef __EMSCRIPTEN__
+    vm.SetSystemProperty("java.vm.name", "Dalvik");
+#endif
+    vm.CallStatic(probe, "pathIterator", "()V");
 
     const auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
         vm.CallStatic(probe, "recordColorMatrix", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});

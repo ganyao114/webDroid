@@ -139,7 +139,8 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
     using namespace interp::software_raster;
     const int width = bounds.Width(), height = bounds.Height();
     std::vector<uint8_t> coverage(static_cast<size_t>(width) * height);
-    auto contours = Flatten(RasterPathValues(path), path.verbs.size());
+    const auto values = RasterPathValues(path);
+    auto contours = Flatten(values, values.size() / 7);
     std::array<std::vector<Edge>, 2> edges;
     if (paint.style != 1) {
         for (const auto& contour : contours) AppendEdges(edges[0], contour.points, transform, false);

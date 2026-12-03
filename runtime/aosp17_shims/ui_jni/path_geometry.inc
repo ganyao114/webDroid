@@ -25,6 +25,14 @@ void PathGeometry::Quad(float x, float y, float x2, float y2) {
     Add(WA_PATH_QUAD, {x, y}, current);
 }
 
+void PathGeometry::Conic(float x, float y, float x2, float y2, float weight) {
+    if (!(weight > 0) || !std::isfinite(weight)) return Line(x2, y2);
+    if (weight == 1) return Quad(x, y, x2, y2);
+    if (needs_move) Move(current[0], current[1]);
+    current = {x2, y2};
+    Add(kPathConic, {x, y}, current, {weight, 0});
+}
+
 void PathGeometry::Cubic(float x, float y, float x2, float y2, float x3, float y3) {
     if (needs_move) Move(current[0], current[1]);
     current = {x3, y3};
@@ -76,6 +84,8 @@ PathGeometry RoundedPath(const PathGeometry& path, float radius) {
                 result.Line(tx, ty);
             } else if (segment.verb.command == WA_PATH_QUAD) {
                 result.Quad(p[0], p[1], x, y);
+            } else if (segment.verb.command == kPathConic) {
+                result.Conic(p[0], p[1], x, y, p[4]);
             } else {
                 result.Cubic(p[0], p[1], p[2], p[3], x, y);
             }
@@ -94,7 +104,7 @@ PathGeometry RoundedPath(const PathGeometry& path, float radius) {
             emit_contour(true);
             current = start;
         } else {
-            const size_t endpoint = verb.command == WA_PATH_LINE ? 0 : verb.command == WA_PATH_QUAD ? 2 : 4;
+            const int endpoint = PathCoordinates(verb.command) - 2;
             const Point end{p[endpoint], p[endpoint + 1]};
             if (verb.command != WA_PATH_LINE || current != end) segments.push_back({verb, current, end});
             current = end;
@@ -180,11 +190,6 @@ void PathGeometry::RoundRect(wa_rect_t rect, std::array<float, 8> radii, jint di
     }
 }
 
-int PathCoordinates(uint32_t verb) {
-    constexpr std::array counts{0, 2, 2, 4, 6, 0};
-    return counts[verb];
-}
-
 void PathGeometry::Transform(const Matrix9& matrix) {
     for (auto& verb : verbs) {
         for (int i = 0; i < PathCoordinates(verb.command); i += 2) {
@@ -222,7 +227,7 @@ wa_rect_t PathGeometry::Bounds() const {
 
 bool PathGeometry::Empty() const {
     return std::ranges::none_of(verbs, [](const auto& v) {
-        return v.command >= WA_PATH_LINE && v.command <= WA_PATH_CUBIC;
+        return v.command != WA_PATH_MOVE && v.command != WA_PATH_CLOSE;
     });
 }
 
@@ -252,7 +257,11 @@ void ResetPath(JNIEnv* env, jclass, jlong id) {
 void SetPath(JNIEnv* env, jclass, jlong dst, jlong src) {
     CallSafely(env, [&] {
         auto* path = Path(env, dst);
-        if (const auto* source = Path(env, src); path && source) *path = *source;
+        if (const auto* source = Path(env, src); path && source && path != source) {
+            const auto generation = path->generation == INT32_MAX ? 1 : path->generation + 1;
+            *path = *source;
+            path->generation = generation;
+        }
     });
 }
 void PathBounds(JNIEnv* env, jclass, jlong id, jobject bounds) {
@@ -340,18 +349,14 @@ void AddConic(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y, jfloat ex, jflo
     CallSafely(env, [&] {
         auto* path = Path(env, id);
         if (!path) return;
-        const auto [sx, sy] = path->current;
-        if constexpr (Relative) { x += sx; y += sy; ex += sx; ey += sy; }
-        if (!(weight > 0) || !std::isfinite(weight)) { path->Line(ex, ey); return; }
-        if (weight == 1) { path->Quad(x, y, ex, ey); return; }
-        // The display list supports polynomial curves. Sample the rational
-        // quadratic in parameter order, including its authoritative end point.
-        for (int i = 1; i <= 16; ++i) {
-            const double t = i / 16.0, u = 1 - t, middle = 2 * weight * t * u;
-            const double denominator = u * u + middle + t * t;
-            path->Line((sx * u * u + x * middle + ex * t * t) / denominator,
-                       (sy * u * u + y * middle + ey * t * t) / denominator);
+        if constexpr (Relative) {
+            const auto [sx, sy] = path->current;
+            x += sx;
+            y += sy;
+            ex += sx;
+            ey += sy;
         }
+        path->Conic(x, y, ex, ey, weight);
     });
 }
 void OffsetPath(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y) {
@@ -410,7 +415,8 @@ void SetLastPoint(JNIEnv* env, jclass, jlong id, jfloat x, jfloat y) {
     });
 }
 auto FlattenPath(const PathGeometry& path) {
-    return interp::software_raster::Flatten(RasterPathValues(path), path.verbs.size());
+    const auto values = RasterPathValues(path);
+    return interp::software_raster::Flatten(values, values.size() / 7);
 }
 
 jobjectArray MeasureContours(JNIEnv* env, jclass, jlong id, jboolean force_closed) {
@@ -498,7 +504,10 @@ jboolean PathConvex(JNIEnv* env, jclass, jlong id) {
 }
 
 bool CanInterpolate(const PathGeometry& a, const PathGeometry& b) {
-    return std::ranges::equal(a.verbs, b.verbs, {}, &wa_path_verb_t::command, &wa_path_verb_t::command);
+    return std::ranges::equal(a.verbs, b.verbs, [](const auto& first, const auto& second) {
+        return first.command == second.command &&
+               (first.command != kPathConic || first.points[4] == second.points[4]);
+    });
 }
 jboolean PathInterpolatable(JNIEnv* env, jclass, jlong a, jlong b) {
     const auto* first = Path(env, a);

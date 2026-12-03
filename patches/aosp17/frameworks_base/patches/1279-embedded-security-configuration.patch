@@ -1,0 +1,476 @@
+--- a/frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/NetworkSecurityPolicy.java
++++ b/frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/NetworkSecurityPolicy.java
+@@ -17,10 +17,8 @@
+ package android.security;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.IntDef;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.content.Context;
+-import android.security.net.config.ApplicationConfig;
+ 
+ import java.lang.annotation.Retention;
+@@ -119,5 +117,4 @@
+      */
+     @Retention(RetentionPolicy.SOURCE)
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     @IntDef(prefix = {"DOMAIN_ENCRYPTION_MODE_"}, value = {
+         DOMAIN_ENCRYPTION_MODE_UNKNOWN,
+@@ -135,5 +132,4 @@
+      * standard TLS handshake, equivalent to {@link #DOMAIN_ENCRYPTION_MODE_DISABLED}.
+      */
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     public static final int DOMAIN_ENCRYPTION_MODE_UNKNOWN =
+             libcore.net.NetworkSecurityPolicy.DOMAIN_ENCRYPTION_MODE_UNKNOWN;
+@@ -142,5 +138,4 @@
+      * Domain encryption is disabled for the app. ECH and GREASE should not be used.
+      */
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     public static final int DOMAIN_ENCRYPTION_MODE_DISABLED =
+             libcore.net.NetworkSecurityPolicy.DOMAIN_ENCRYPTION_MODE_DISABLED;
+@@ -150,5 +145,4 @@
+      * is server support, and GREASE will not be used.
+      */
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     public static final int DOMAIN_ENCRYPTION_MODE_OPPORTUNISTIC =
+             libcore.net.NetworkSecurityPolicy.DOMAIN_ENCRYPTION_MODE_OPPORTUNISTIC;
+@@ -158,5 +152,4 @@
+      * server support, otherwise GREASE will be used.
+      */
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     public static final int DOMAIN_ENCRYPTION_MODE_ENABLED =
+             libcore.net.NetworkSecurityPolicy.DOMAIN_ENCRYPTION_MODE_ENABLED;
+@@ -169,5 +162,4 @@
+      * @return int representing the domain encryption mode.
+      */
+-    @FlaggedApi(android.security.Flags.FLAG_ENCRYPTED_CLIENT_HELLO_CONFIGURATION)
+     @DomainEncryptionMode
+     public int getDomainEncryptionMode(@NonNull String hostname) {
+@@ -180,8 +172,5 @@
+      */
+     public void handleTrustStorageUpdate() {
+-        ApplicationConfig config = ApplicationConfig.getDefaultInstance();
+-        if (config != null) {
+-            config.handleTrustStorageUpdate();
+-        }
++        // The guest trust store is supplied when the TLS provider is initialized.
+     }
+ }
+--- a/frameworks/base/keystore/java/android/security/keystore/KeyGenParameterSpec.java
++++ b/frameworks/base/keystore/java/android/security/keystore/KeyGenParameterSpec.java
+@@ -17,5 +17,4 @@
+ package android.security.keystore;
+ 
+-import android.annotation.FlaggedApi;
+ import android.annotation.IntRange;
+ import android.annotation.NonNull;
+@@ -28,5 +27,4 @@
+ import android.hardware.biometrics.BiometricPrompt;
+ import android.os.Build;
+-import android.security.GateKeeper;
+ import android.text.TextUtils;
+ 
+@@ -350,4 +348,23 @@
+  */
+ public final class KeyGenParameterSpec implements AlgorithmParameterSpec, UserAuthArgs {
++    private static final int APPLICATION_NAMESPACE = -1;
++    private static final int WIFI_NAMESPACE = 102;
++    private static final int WIFI_UID = 1010;
++
++    private static Date cloneOrNull(Date value) {
++        return value == null ? null : (Date) value.clone();
++    }
++
++    private static byte[] cloneOrNull(byte[] value) {
++        return value == null ? null : value.clone();
++    }
++
++    private static String[] cloneOrNull(String[] value) {
++        return value == null || value.length == 0 ? value : value.clone();
++    }
++
++    private static String[] cloneOrEmpty(String[] value) {
++        return value == null ? new String[0] : cloneOrNull(value);
++    }
+     private static final X500Principal DEFAULT_ATTESTATION_CERT_SUBJECT =
+             new X500Principal("CN=Android Keystore Key");
+@@ -359,5 +376,5 @@
+ 
+     private final String mKeystoreAlias;
+-    private final @KeyProperties.Namespace int mNamespace;
++    private final int mNamespace;
+     private final int mKeySize;
+     private final AlgorithmParameterSpec mSpec;
+@@ -369,14 +386,14 @@
+     private final Date mKeyValidityForOriginationEnd;
+     private final Date mKeyValidityForConsumptionEnd;
+-    private final @KeyProperties.PurposeEnum int mPurposes;
+-    private final @KeyProperties.DigestEnum String[] mDigests;
+-    private final @NonNull @KeyProperties.DigestEnum Set<String> mMgf1Digests;
+-    private final @KeyProperties.EncryptionPaddingEnum String[] mEncryptionPaddings;
+-    private final @KeyProperties.SignaturePaddingEnum String[] mSignaturePaddings;
+-    private final @KeyProperties.BlockModeEnum String[] mBlockModes;
++    private final int mPurposes;
++    private final String[] mDigests;
++    private final @NonNull Set<String> mMgf1Digests;
++    private final String[] mEncryptionPaddings;
++    private final String[] mSignaturePaddings;
++    private final String[] mBlockModes;
+     private final boolean mRandomizedEncryptionRequired;
+     private final boolean mUserAuthenticationRequired;
+     private final int mUserAuthenticationValidityDurationSeconds;
+-    private final @KeyProperties.AuthEnum int mUserAuthenticationType;
++    private final int mUserAuthenticationType;
+     private final boolean mUserPresenceRequired;
+     private final byte[] mAttestationChallenge;
+@@ -405,5 +422,5 @@
+     public KeyGenParameterSpec(
+             String keyStoreAlias,
+-            @KeyProperties.Namespace int namespace,
++            int namespace,
+             int keySize,
+             AlgorithmParameterSpec spec,
+@@ -415,14 +432,14 @@
+             Date keyValidityForOriginationEnd,
+             Date keyValidityForConsumptionEnd,
+-            @KeyProperties.PurposeEnum int purposes,
+-            @KeyProperties.DigestEnum String[] digests,
+-            @KeyProperties.DigestEnum Set<String> mgf1Digests,
+-            @KeyProperties.EncryptionPaddingEnum String[] encryptionPaddings,
+-            @KeyProperties.SignaturePaddingEnum String[] signaturePaddings,
+-            @KeyProperties.BlockModeEnum String[] blockModes,
++            int purposes,
++            String[] digests,
++            Set<String> mgf1Digests,
++            String[] encryptionPaddings,
++            String[] signaturePaddings,
++            String[] blockModes,
+             boolean randomizedEncryptionRequired,
+             boolean userAuthenticationRequired,
+             int userAuthenticationValidityDurationSeconds,
+-            @KeyProperties.AuthEnum int userAuthenticationType,
++            int userAuthenticationType,
+             boolean userPresenceRequired,
+             byte[] attestationChallenge,
+@@ -470,18 +487,18 @@
+         mCertificateSubject = certificateSubject;
+         mCertificateSerialNumber = certificateSerialNumber;
+-        mCertificateNotBefore = Utils.cloneIfNotNull(certificateNotBefore);
+-        mCertificateNotAfter = Utils.cloneIfNotNull(certificateNotAfter);
+-        mKeyValidityStart = Utils.cloneIfNotNull(keyValidityStart);
+-        mKeyValidityForOriginationEnd = Utils.cloneIfNotNull(keyValidityForOriginationEnd);
+-        mKeyValidityForConsumptionEnd = Utils.cloneIfNotNull(keyValidityForConsumptionEnd);
++        mCertificateNotBefore = cloneOrNull(certificateNotBefore);
++        mCertificateNotAfter = cloneOrNull(certificateNotAfter);
++        mKeyValidityStart = cloneOrNull(keyValidityStart);
++        mKeyValidityForOriginationEnd = cloneOrNull(keyValidityForOriginationEnd);
++        mKeyValidityForConsumptionEnd = cloneOrNull(keyValidityForConsumptionEnd);
+         mPurposes = purposes;
+-        mDigests = ArrayUtils.cloneIfNotEmpty(digests);
++        mDigests = cloneOrNull(digests);
+         // No need to copy the input parameter because the Builder class passes in an immutable
+         // collection.
+         mMgf1Digests = mgf1Digests != null ? mgf1Digests : Collections.emptySet();
+         mEncryptionPaddings =
+-                ArrayUtils.cloneIfNotEmpty(ArrayUtils.nullToEmpty(encryptionPaddings));
+-        mSignaturePaddings = ArrayUtils.cloneIfNotEmpty(ArrayUtils.nullToEmpty(signaturePaddings));
+-        mBlockModes = ArrayUtils.cloneIfNotEmpty(ArrayUtils.nullToEmpty(blockModes));
++                cloneOrEmpty(encryptionPaddings);
++        mSignaturePaddings = cloneOrEmpty(signaturePaddings);
++        mBlockModes = cloneOrEmpty(blockModes);
+         mRandomizedEncryptionRequired = randomizedEncryptionRequired;
+         mUserAuthenticationRequired = userAuthenticationRequired;
+@@ -489,5 +506,5 @@
+         mUserAuthenticationValidityDurationSeconds = userAuthenticationValidityDurationSeconds;
+         mUserAuthenticationType = userAuthenticationType;
+-        mAttestationChallenge = Utils.cloneIfNotNull(attestationChallenge);
++        mAttestationChallenge = cloneOrNull(attestationChallenge);
+         mDevicePropertiesAttestationIncluded = devicePropertiesAttestationIncluded;
+         mAttestationIds = attestationIds;
+@@ -527,5 +544,9 @@
+     public int getUid() {
+         try {
+-            return KeyProperties.namespaceToLegacyUid(mNamespace);
++            return switch (mNamespace) {
++                case APPLICATION_NAMESPACE -> -1;
++                case WIFI_NAMESPACE -> WIFI_UID;
++                default -> throw new IllegalArgumentException("No legacy UID for namespace " + mNamespace);
++            };
+         } catch (IllegalArgumentException e) {
+             throw new IllegalStateException("getUid called on KeyGenParameterSpec with non legacy"
+@@ -545,5 +566,5 @@
+      */
+     @SystemApi
+-    public @KeyProperties.Namespace int getNamespace() {
++    public int getNamespace() {
+         return mNamespace;
+     }
+@@ -591,5 +612,5 @@
+     @NonNull
+     public Date getCertificateNotBefore() {
+-        return Utils.cloneIfNotNull(mCertificateNotBefore);
++        return cloneOrNull(mCertificateNotBefore);
+     }
+ 
+@@ -600,5 +621,5 @@
+     @NonNull
+     public Date getCertificateNotAfter() {
+-        return Utils.cloneIfNotNull(mCertificateNotAfter);
++        return cloneOrNull(mCertificateNotAfter);
+     }
+ 
+@@ -609,5 +630,5 @@
+     @Nullable
+     public Date getKeyValidityStart() {
+-        return Utils.cloneIfNotNull(mKeyValidityStart);
++        return cloneOrNull(mKeyValidityStart);
+     }
+ 
+@@ -618,5 +639,5 @@
+     @Nullable
+     public Date getKeyValidityForConsumptionEnd() {
+-        return Utils.cloneIfNotNull(mKeyValidityForConsumptionEnd);
++        return cloneOrNull(mKeyValidityForConsumptionEnd);
+     }
+ 
+@@ -627,5 +648,5 @@
+     @Nullable
+     public Date getKeyValidityForOriginationEnd() {
+-        return Utils.cloneIfNotNull(mKeyValidityForOriginationEnd);
++        return cloneOrNull(mKeyValidityForOriginationEnd);
+     }
+ 
+@@ -636,5 +657,5 @@
+      * <p>See {@link KeyProperties}.{@code PURPOSE} flags.
+      */
+-    public @KeyProperties.PurposeEnum int getPurposes() {
++    public int getPurposes() {
+         return mPurposes;
+     }
+@@ -651,9 +672,9 @@
+      */
+     @NonNull
+-    public @KeyProperties.DigestEnum String[] getDigests() {
++    public String[] getDigests() {
+         if (mDigests == null) {
+             throw new IllegalStateException("Digests not specified");
+         }
+-        return ArrayUtils.cloneIfNotEmpty(mDigests);
++        return cloneOrNull(mDigests);
+     }
+ 
+@@ -683,6 +704,5 @@
+      */
+     @NonNull
+-    @FlaggedApi(android.security.Flags.FLAG_MGF1_DIGEST_SETTER_V2)
+-    public @KeyProperties.DigestEnum Set<String> getMgf1Digests() {
++    public Set<String> getMgf1Digests() {
+         if (mMgf1Digests.isEmpty()) {
+             throw new IllegalStateException("Mask generation function (MGF) not specified");
+@@ -698,5 +718,4 @@
+      */
+     @NonNull
+-    @FlaggedApi(android.security.Flags.FLAG_MGF1_DIGEST_SETTER_V2)
+     public boolean isMgf1DigestsSpecified() {
+         return !mMgf1Digests.isEmpty();
+@@ -712,6 +731,6 @@
+      */
+     @NonNull
+-    public @KeyProperties.EncryptionPaddingEnum String[] getEncryptionPaddings() {
+-        return ArrayUtils.cloneIfNotEmpty(mEncryptionPaddings);
++    public String[] getEncryptionPaddings() {
++        return cloneOrNull(mEncryptionPaddings);
+     }
+ 
+@@ -724,6 +743,6 @@
+      */
+     @NonNull
+-    public @KeyProperties.SignaturePaddingEnum String[] getSignaturePaddings() {
+-        return ArrayUtils.cloneIfNotEmpty(mSignaturePaddings);
++    public String[] getSignaturePaddings() {
++        return cloneOrNull(mSignaturePaddings);
+     }
+ 
+@@ -736,6 +755,6 @@
+      */
+     @NonNull
+-    public @KeyProperties.BlockModeEnum String[] getBlockModes() {
+-        return ArrayUtils.cloneIfNotEmpty(mBlockModes);
++    public String[] getBlockModes() {
++        return cloneOrNull(mBlockModes);
+     }
+ 
+@@ -818,5 +837,5 @@
+      * @see Builder#setUserAuthenticationParameters(int, int)
+      */
+-    public @KeyProperties.AuthEnum int getUserAuthenticationType() {
++    public int getUserAuthenticationType() {
+         return mUserAuthenticationType;
+     }
+@@ -861,5 +880,5 @@
+      */
+     public byte[] getAttestationChallenge() {
+-        return Utils.cloneIfNotNull(mAttestationChallenge);
++        return cloneOrNull(mAttestationChallenge);
+     }
+ 
+@@ -1008,7 +1027,7 @@
+     public final static class Builder {
+         private final String mKeystoreAlias;
+-        private @KeyProperties.PurposeEnum int mPurposes;
+-
+-        private @KeyProperties.Namespace int mNamespace = KeyProperties.NAMESPACE_APPLICATION;
++        private int mPurposes;
++
++        private int mNamespace = APPLICATION_NAMESPACE;
+         private int mKeySize = -1;
+         private AlgorithmParameterSpec mSpec;
+@@ -1020,14 +1039,14 @@
+         private Date mKeyValidityForOriginationEnd;
+         private Date mKeyValidityForConsumptionEnd;
+-        private @KeyProperties.DigestEnum String[] mDigests;
+-        private @NonNull @KeyProperties.DigestEnum Set<String> mMgf1Digests =
++        private String[] mDigests;
++        private @NonNull Set<String> mMgf1Digests =
+                 Collections.emptySet();
+-        private @KeyProperties.EncryptionPaddingEnum String[] mEncryptionPaddings;
+-        private @KeyProperties.SignaturePaddingEnum String[] mSignaturePaddings;
+-        private @KeyProperties.BlockModeEnum String[] mBlockModes;
++        private String[] mEncryptionPaddings;
++        private String[] mSignaturePaddings;
++        private String[] mBlockModes;
+         private boolean mRandomizedEncryptionRequired = true;
+         private boolean mUserAuthenticationRequired;
+         private int mUserAuthenticationValidityDurationSeconds = 0;
+-        private @KeyProperties.AuthEnum int mUserAuthenticationType =
++        private int mUserAuthenticationType =
+                 KeyProperties.AUTH_BIOMETRIC_STRONG;
+         private boolean mUserPresenceRequired = false;
+@@ -1044,5 +1063,5 @@
+         private int mMaxUsageCount = KeyProperties.UNRESTRICTED_USAGE_COUNT;
+         private String mAttestKeyAlias = null;
+-        private long mBoundToSecureUserId = GateKeeper.INVALID_SECURE_USER_ID;
++        private long mBoundToSecureUserId = 0;
+ 
+         /**
+@@ -1056,5 +1075,5 @@
+          *        <p>See {@link KeyProperties}.{@code PURPOSE} flags.
+          */
+-        public Builder(@NonNull String keystoreAlias, @KeyProperties.PurposeEnum int purposes) {
++        public Builder(@NonNull String keystoreAlias, int purposes) {
+             if (keystoreAlias == null) {
+                 throw new NullPointerException("keystoreAlias == null");
+@@ -1136,5 +1155,9 @@
+         @Deprecated
+         public Builder setUid(int uid) {
+-            mNamespace = KeyProperties.legacyUidToNamespace(uid);
++            mNamespace = switch (uid) {
++                case -1 -> APPLICATION_NAMESPACE;
++                case WIFI_UID -> WIFI_NAMESPACE;
++                default -> throw new IllegalArgumentException("No namespace corresponding to uid " + uid);
++            };
+             return this;
+         }
+@@ -1158,5 +1181,5 @@
+         @SystemApi
+         @NonNull
+-        public Builder setNamespace(@KeyProperties.Namespace int namespace) {
++        public Builder setNamespace(int namespace) {
+             mNamespace = namespace;
+             return this;
+@@ -1239,5 +1262,5 @@
+                 throw new NullPointerException("date == null");
+             }
+-            mCertificateNotBefore = Utils.cloneIfNotNull(date);
++            mCertificateNotBefore = cloneOrNull(date);
+             return this;
+         }
+@@ -1253,5 +1276,5 @@
+                 throw new NullPointerException("date == null");
+             }
+-            mCertificateNotAfter = Utils.cloneIfNotNull(date);
++            mCertificateNotAfter = cloneOrNull(date);
+             return this;
+         }
+@@ -1266,5 +1289,5 @@
+         @NonNull
+         public Builder setKeyValidityStart(Date startDate) {
+-            mKeyValidityStart = Utils.cloneIfNotNull(startDate);
++            mKeyValidityStart = cloneOrNull(startDate);
+             return this;
+         }
+@@ -1295,5 +1318,5 @@
+         @NonNull
+         public Builder setKeyValidityForOriginationEnd(Date endDate) {
+-            mKeyValidityForOriginationEnd = Utils.cloneIfNotNull(endDate);
++            mKeyValidityForOriginationEnd = cloneOrNull(endDate);
+             return this;
+         }
+@@ -1309,5 +1332,5 @@
+         @NonNull
+         public Builder setKeyValidityForConsumptionEnd(Date endDate) {
+-            mKeyValidityForConsumptionEnd = Utils.cloneIfNotNull(endDate);
++            mKeyValidityForConsumptionEnd = cloneOrNull(endDate);
+             return this;
+         }
+@@ -1343,6 +1366,6 @@
+          */
+         @NonNull
+-        public Builder setDigests(@KeyProperties.DigestEnum String... digests) {
+-            mDigests = ArrayUtils.cloneIfNotEmpty(digests);
++        public Builder setDigests(String... digests) {
++            mDigests = cloneOrNull(digests);
+             return this;
+         }
+@@ -1369,6 +1392,5 @@
+          */
+         @NonNull
+-        @FlaggedApi(android.security.Flags.FLAG_MGF1_DIGEST_SETTER_V2)
+-        public Builder setMgf1Digests(@NonNull @KeyProperties.DigestEnum String... mgf1Digests) {
++        public Builder setMgf1Digests(@NonNull String... mgf1Digests) {
+             mMgf1Digests = Set.of(mgf1Digests);
+             return this;
+@@ -1394,6 +1416,6 @@
+         @NonNull
+         public Builder setEncryptionPaddings(
+-                @KeyProperties.EncryptionPaddingEnum String... paddings) {
+-            mEncryptionPaddings = ArrayUtils.cloneIfNotEmpty(paddings);
++                String... paddings) {
++            mEncryptionPaddings = cloneOrNull(paddings);
+             return this;
+         }
+@@ -1410,6 +1432,6 @@
+         @NonNull
+         public Builder setSignaturePaddings(
+-                @KeyProperties.SignaturePaddingEnum String... paddings) {
+-            mSignaturePaddings = ArrayUtils.cloneIfNotEmpty(paddings);
++                String... paddings) {
++            mSignaturePaddings = cloneOrNull(paddings);
+             return this;
+         }
+@@ -1425,6 +1447,6 @@
+          */
+         @NonNull
+-        public Builder setBlockModes(@KeyProperties.BlockModeEnum String... blockModes) {
+-            mBlockModes = ArrayUtils.cloneIfNotEmpty(blockModes);
++        public Builder setBlockModes(String... blockModes) {
++            mBlockModes = cloneOrNull(blockModes);
+             return this;
+         }
+@@ -1621,5 +1643,5 @@
+         @NonNull
+         public Builder setUserAuthenticationParameters(@IntRange(from = 0) int timeout,
+-                                                       @KeyProperties.AuthEnum int type) {
++                                                       int type) {
+             if (timeout < 0) {
+                 throw new IllegalArgumentException("timeout must be 0 or larger");
+--- a/frameworks/base/keystore/java/android/security/keystore/UserAuthArgs.java
++++ b/frameworks/base/keystore/java/android/security/keystore/UserAuthArgs.java
+@@ -29,5 +29,5 @@
+     boolean isUserAuthenticationRequired();
+     int getUserAuthenticationValidityDurationSeconds();
+-    @KeyProperties.AuthEnum int getUserAuthenticationType();
++    int getUserAuthenticationType();
+     boolean isUserAuthenticationValidWhileOnBody();
+     boolean isInvalidatedByBiometricEnrollment();

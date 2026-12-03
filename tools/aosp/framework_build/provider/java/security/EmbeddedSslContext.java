@@ -21,6 +21,8 @@ import java.util.Objects;
 import javax.net.ssl.HandshakeCompletedEvent;
 import javax.net.ssl.HandshakeCompletedListener;
 import javax.net.ssl.KeyManager;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
 import javax.net.ssl.SSLContextSpi;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
@@ -176,6 +178,7 @@ final class EmbeddedSslContext extends SSLContextSpi {
         private String[] ciphers;
         private String[] alpn = new String[0];
         private String endpointIdentification;
+        private List<SNIServerName> serverNames;
         private boolean allowNewSession = true;
         private boolean closed;
         private volatile Session session;
@@ -243,6 +246,7 @@ final class EmbeddedSslContext extends SSLContextSpi {
         @Override public SSLParameters getSSLParameters() {
             var parameters = super.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm(endpointIdentification);
+            parameters.setServerNames(serverNames);
             parameters.setApplicationProtocols(alpn);
             return parameters;
         }
@@ -250,6 +254,7 @@ final class EmbeddedSslContext extends SSLContextSpi {
         @Override public void setSSLParameters(SSLParameters parameters) {
             super.setSSLParameters(parameters);
             endpointIdentification = parameters.getEndpointIdentificationAlgorithm();
+            serverNames = parameters.getServerNames();
             alpn = parameters.getApplicationProtocols();
         }
 
@@ -264,6 +269,14 @@ final class EmbeddedSslContext extends SSLContextSpi {
         @Override public boolean getWantClientAuth() { return false; }
         @Override public void setEnableSessionCreation(boolean enable) { allowNewSession = enable; }
         @Override public boolean getEnableSessionCreation() { return allowNewSession; }
+
+        private String serverName() {
+            if (serverNames == null) return host;
+            for (SNIServerName name : serverNames) {
+                if (name.getType() == 0) return new SNIHostName(name.getEncoded()).getAsciiName();
+            }
+            return "";
+        }
 
         @Override public synchronized void addHandshakeCompletedListener(HandshakeCompletedListener listener) {
             if (listener == null) throw new IllegalArgumentException("Missing TLS handshake listener");
@@ -309,7 +322,7 @@ final class EmbeddedSslContext extends SSLContextSpi {
             var requested = Arrays.asList(names);
             int versions = (requested.contains(TLS12) ? 1 : 0) | (requested.contains(TLS13) ? 2 : 0);
             try {
-                begin(host, versions, ciphers, alpn);
+                begin(serverName(), versions, ciphers, alpn);
                 exchange(HANDSHAKE, null, 0, 0);
                 // Guest trust managers decide acceptance before any application bytes are exchanged.
                 byte[][] der = certificates();

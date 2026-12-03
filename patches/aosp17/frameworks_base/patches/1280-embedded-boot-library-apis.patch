@@ -1,0 +1,163 @@
+--- a/libcore/ojluni/src/main/java/java/lang/ClassValue.java
++++ b/libcore/ojluni/src/main/java/java/lang/ClassValue.java
+@@ -30,5 +30,4 @@
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+-import jdk.internal.misc.Unsafe;
+ 
+ import static java.lang.ClassValue.ClassValueMap.probeHomeLocation;
+@@ -181,9 +180,6 @@
+     private static Entry<?>[] getCacheCarefully(Class<?> type) {
+         // racing type.classValueMap{.cacheArray} : null => new Entry[X] <=> new Entry[Y]
+-        // Android-changed: Android stores classValueMap in extData.
+-        // ClassValueMap map = type.classValueMap;
+-        ClassValueMap map = (ClassValueMap) type.ensureExtDataPresent().classValueMap;
++        ClassValueMap map = lookupMap(type);
+         if (map == null)  return EMPTY_CACHE;
+-        // reads non-null due to StoreStore barrier in critical section in initializeMap
+         Entry<?>[] cache = map.getCache();
+         return cache;
+@@ -346,5 +342,5 @@
+ 
+         private RemovalToken() {
+-            this.actorId = Thread.currentThread().threadId();
++            this.actorId = Thread.currentThread().getId();
+         }
+ 
+@@ -353,5 +349,5 @@
+             // No removal token after the initial can be null
+             assert current != null || start == null : current + " : " + start;
+-            return current == start || current.actorId == Thread.currentThread().threadId();
++            return current == start || current.actorId == Thread.currentThread().getId();
+         }
+     }
+@@ -400,7 +396,5 @@
+         // if a null is observed, a map is created (lazily, synchronously, uniquely)
+         // all further access to that map is synchronized
+-        // Android-changed: Android stores classValueMap in extData.
+-        // ClassValueMap map = type.classValueMap;
+-        ClassValueMap map = (ClassValueMap) type.ensureExtDataPresent().classValueMap;
++        ClassValueMap map = lookupMap(type);
+         if (map != null)  return map;
+         return initializeMap(type);
+@@ -408,24 +402,19 @@
+ 
+     private static final Object CRITICAL_SECTION = new Object();
+-    private static final Unsafe UNSAFE = Unsafe.getUnsafe();
++    private static final WeakHashMap<Class<?>, ClassValueMap> CLASS_VALUES = new WeakHashMap<>();
++
++    private static ClassValueMap lookupMap(Class<?> type) {
++        if (type == null) throw new NullPointerException("type");
++        synchronized (CRITICAL_SECTION) {
++            return CLASS_VALUES.get(type);
++        }
++    }
+     private static ClassValueMap initializeMap(Class<?> type) {
+         ClassValueMap map;
+         synchronized (CRITICAL_SECTION) {  // private object to avoid deadlocks
+-            // happens about once per type
+-            // Android-changed: Android stores classValueMap in extData.
+-            // if ((map = type.classValueMap) == null) {
+-            if ((map = (ClassValueMap) type.ensureExtDataPresent().classValueMap) == null) {
++            map = CLASS_VALUES.get(type);
++            if (map == null) {
+                 map = new ClassValueMap();
+-                // getCacheCarefully anticipates entry array to be non-null when
+-                // a ClassValueMap is published to it.  However, ClassValueMap
+-                // has no final field, so compiler does not emit a fence, and
+-                // we must manually issue a Store-Store barrier to prevent
+-                // the assignment below to be reordered with the store to
+-                // entry array in the constructor above
+-                UNSAFE.storeFence();
+-
+-                // Android-changed: Android stores classValueMap in extData.
+-                // type.classValueMap = map;
+-                type.ensureExtDataPresent().classValueMap = map;
++                CLASS_VALUES.put(type, map);
+             }
+         }
+--- a/libcore/ojluni/src/main/java/java/util/Locale.java
++++ b/libcore/ojluni/src/main/java/java/util/Locale.java
+@@ -3217,5 +3217,6 @@
+         public Builder setLocale(Locale locale) {
+             try {
+-                localeBuilder.setLocale(locale.baseLocale, locale.localeExtensions);
++                localeBuilder.setLocale(BaseLocale.getInstance(locale.getLanguage(), locale.getScript(),
++                        locale.getCountry(), locale.getVariant()), locale.getLocaleExtensions());
+             } catch (LocaleSyntaxException e) {
+                 throw new IllformedLocaleException(e.getMessage(), e.getErrorIndex());
+@@ -3488,7 +3489,12 @@
+             BaseLocale baseloc = localeBuilder.getBaseLocale();
+             LocaleExtensions extensions = localeBuilder.getLocaleExtensions();
+-            if (extensions == null && !baseloc.getVariant().isEmpty()) {
+-                extensions = getCompatibilityExtensions(baseloc.getLanguage(), baseloc.getScript(),
+-                        baseloc.getRegion(), baseloc.getVariant());
++            if (extensions == null && baseloc.getScript().isEmpty()) {
++                if (baseloc.getLanguage().equals("ja") && baseloc.getRegion().equals("JP")
++                        && baseloc.getVariant().equals("JP")) {
++                    extensions = LocaleExtensions.CALENDAR_JAPANESE;
++                } else if (baseloc.getLanguage().equals("th") && baseloc.getRegion().equals("TH")
++                        && baseloc.getVariant().equals("TH")) {
++                    extensions = LocaleExtensions.NUMBER_THAI;
++                }
+             }
+             return Locale.getInstance(baseloc, extensions);
+--- a/libcore/ojluni/src/main/java/java/lang/ProcessBuilder.java
++++ b/libcore/ojluni/src/main/java/java/lang/ProcessBuilder.java
+@@ -32,4 +32,5 @@
+ import java.util.Arrays;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -343,5 +344,5 @@
+ 
+         if (environment == null)
+-            environment = ProcessEnvironment.environment();
++            environment = new HashMap<>();
+ 
+         assert environment != null;
+@@ -354,5 +355,5 @@
+         assert environment == null;
+         if (envp != null) {
+-            environment = ProcessEnvironment.emptyEnvironment(envp.length);
++            environment = new HashMap<>(envp.length);
+             assert environment != null;
+ 
+@@ -368,5 +369,5 @@
+ 
+                 int eqlsign =
+-                    envstring.indexOf('=', ProcessEnvironment.MIN_NAME_LENGTH);
++                    envstring.indexOf('=', 1);
+                 // Silently ignore envstrings lacking the required `='.
+                 if (eqlsign != -1)
+@@ -1027,9 +1028,24 @@
+ 
+         try {
+-            return ProcessImpl.start(cmdarray,
+-                                     environment,
+-                                     dir,
+-                                     redirects,
+-                                     redirectErrorStream);
++            if (dir != null || (environment != null && !environment.isEmpty())) {
++                throw new IOException("Process environment and working directory are unavailable");
++            }
++            if (redirects != null) {
++                for (Redirect redirect : redirects) {
++                    if (redirect != Redirect.PIPE) throw new IOException("Process redirection is unavailable");
++                }
++            }
++            StringBuilder commandLine = new StringBuilder();
++            for (String arg : cmdarray) {
++                if (arg.isEmpty()) throw new IOException("Empty command argument");
++                for (int i = 0; i < arg.length(); i++) {
++                    if (Character.isWhitespace(arg.charAt(i))) {
++                        throw new IOException("Whitespace in command argument");
++                    }
++                }
++                if (commandLine.length() != 0) commandLine.append(' ');
++                commandLine.append(arg);
++            }
++            return Runtime.getRuntime().exec(commandLine.toString());
+         } catch (IOException | IllegalArgumentException e) {
+             String exceptionInfo = ": " + e.getMessage();

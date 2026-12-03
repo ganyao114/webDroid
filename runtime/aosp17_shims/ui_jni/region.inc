@@ -179,7 +179,8 @@ RegionData ScanRegionPath(const PathGeometry& path, const RegionData& clip) {
                                           RegionCoordinate(std::ceil(r.b - .5))}), clip, 1);
     }
     std::vector<Edge> edges;
-    for (const auto& contour : Flatten(RasterPathValues(path), path.verbs.size()))
+    const auto values = RasterPathValues(path);
+    for (const auto& contour : Flatten(values, values.size() / 7))
         AppendEdges(edges, contour.points, {}, false);
     const auto bounds = path.Bounds();
     const auto top = std::max(clip.rects.front().top, RegionCoordinate(std::floor(bounds.t)));

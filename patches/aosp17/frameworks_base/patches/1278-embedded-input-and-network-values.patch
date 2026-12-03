@@ -1,0 +1,126 @@
+--- a/frameworks/base/core/java/android/view/inputmethod/InputMethodInfo.java
++++ b/frameworks/base/core/java/android/view/inputmethod/InputMethodInfo.java
+@@ -47,5 +47,5 @@
+ import android.util.AttributeSet;
+ import android.util.Printer;
+-import android.util.Slog;
++import android.util.Log;
+ import android.util.Xml;
+ import android.view.inputmethod.InputMethodSubtype.InputMethodSubtypeBuilder;
+@@ -436,5 +436,5 @@
+                     subtypes.add(subtype);
+                 } else {
+-                    Slog.w(TAG, "Duplicated subtype definition found: "
++                    Log.w(TAG, "Duplicated subtype definition found: "
+                             + subtype.getLocale() + ", " + subtype.getMode());
+                 }
+--- a/frameworks/base/core/java/android/view/inputmethod/InputMethodSubtype.java
++++ b/frameworks/base/core/java/android/view/inputmethod/InputMethodSubtype.java
+@@ -33,5 +33,5 @@
+ import android.text.TextUtils;
+ import android.util.Printer;
+-import android.util.Slog;
++import android.util.Log;
+ 
+ import com.android.internal.inputmethod.SubtypeLocaleUtils;
+@@ -763,5 +763,5 @@
+             return String.format(subtypeNameString, replacementString);
+         } catch (IllegalFormatException e) {
+-            Slog.w(TAG, "Found illegal format in subtype name(" + subtypeName + "): " + e);
++            Log.w(TAG, "Found illegal format in subtype name(" + subtypeName + "): " + e);
+             return "";
+         }
+@@ -852,5 +852,5 @@
+                 } else if (pair.length > 1) {
+                     if (pair.length > 2) {
+-                        Slog.w(TAG, "ExtraValue has two or more '='s");
++                        Log.w(TAG, "ExtraValue has two or more '='s");
+                     }
+                     extraValueMap.put(pair[0], pair[1]);
+--- a/frameworks/base/core/java/android/view/inputmethod/InputMethodSubtypeArray.java
++++ b/frameworks/base/core/java/android/view/inputmethod/InputMethodSubtypeArray.java
+@@ -22,5 +22,5 @@
+ import android.os.Parcel;
+ import android.util.Printer;
+-import android.util.Slog;
++import android.util.Log;
+ 
+ import java.io.ByteArrayInputStream;
+@@ -63,5 +63,5 @@
+         List<InputMethodSubtype> list = subtypes;
+         if (Flags.limitSubtypeCount() && subtypes.size() > InputMethodInfo.MAX_SUBTYPES_PER_IME) {
+-            Slog.e(TAG, "The number of subtypes is too large, truncating to "
++            Log.e(TAG, "The number of subtypes is too large, truncating to "
+                     + InputMethodInfo.MAX_SUBTYPES_PER_IME + " from " + subtypes.size());
+             list = subtypes.subList(0, InputMethodInfo.MAX_SUBTYPES_PER_IME);
+@@ -118,5 +118,5 @@
+                     if (compressedData == null) {
+                         decompressedSize = -1;
+-                        Slog.i(TAG, "Failed to compress data.");
++                        Log.i(TAG, "Failed to compress data.");
+                     } else {
+                         decompressedSize = decompressedData.length;
+@@ -133,5 +133,5 @@
+             dest.writeByteArray(compressedData);
+         } else {
+-            Slog.i(TAG, "Unexpected state. Behaving as an empty array.");
++            Log.i(TAG, "Unexpected state. Behaving as an empty array.");
+             dest.writeInt(0);
+         }
+@@ -163,5 +163,5 @@
+                         instance = unmarshall(decompressedData);
+                     } else {
+-                        Slog.e(TAG, "Failed to decompress data. Returns null as fallback.");
++                        Log.e(TAG, "Failed to decompress data. Returns null as fallback.");
+                         instance = new InputMethodSubtype[mCount];
+                     }
+@@ -248,5 +248,5 @@
+             return resultStream.toByteArray();
+         } catch(Exception e) {
+-            Slog.e(TAG, "Failed to compress the data.", e);
++            Log.e(TAG, "Failed to compress the data.", e);
+             return null;
+         }
+@@ -271,5 +271,5 @@
+             return result;
+         } catch(Exception e) {
+-            Slog.e(TAG, "Failed to decompress the data.", e);
++            Log.e(TAG, "Failed to decompress the data.", e);
+             return null;
+         }
+--- a/frameworks/base/core/java/android/view/ViewAnimationUtils.java
++++ b/frameworks/base/core/java/android/view/ViewAnimationUtils.java
+@@ -18,6 +18,6 @@
+ 
+ import android.animation.Animator;
+-import android.animation.Animator.AnimatorListener;
+-import android.animation.RevealAnimator;
++import android.animation.AnimatorListenerAdapter;
++import android.animation.ValueAnimator;
+ 
+ /**
+@@ -69,5 +69,14 @@
+     public static Animator createCircularReveal(View view,
+             int centerX,  int centerY, float startRadius, float endRadius) {
+-        return new RevealAnimator(view, centerX, centerY, startRadius, endRadius);
++        ValueAnimator animator = ValueAnimator.ofFloat(startRadius, endRadius);
++        animator.addUpdateListener(value -> view.setRevealClip(true, centerX, centerY,
++                (Float) value.getAnimatedValue()));
++        animator.addListener(new AnimatorListenerAdapter() {
++            @Override
++            public void onAnimationEnd(Animator animation) {
++                view.setRevealClip(false, 0, 0, 0);
++            }
++        });
++        return animator;
+     }
+ }
+--- a/packages/modules/Connectivity/framework/src/android/net/DhcpInfo.java
++++ b/packages/modules/Connectivity/framework/src/android/net/DhcpInfo.java
+@@ -68,4 +68,5 @@
+ 
+     private static void putAddress(StringBuffer buf, int addr) {
+-        buf.append(NetworkUtils.intToInetAddress(addr).getHostAddress());
++        buf.append(addr & 255).append('.').append((addr >>> 8) & 255).append('.')
++                .append((addr >>> 16) & 255).append('.').append(addr >>> 24);
+     }

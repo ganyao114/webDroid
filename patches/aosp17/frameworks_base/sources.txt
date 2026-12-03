@@ -740,6 +740,37 @@ frameworks/base/core/java/android/os/ParcelableException.java
 frameworks/base/core/java/android/provider/ContactsInternal.java
 frameworks/base/core/java/com/android/internal/os/SomeArgs.java
 
+# SDK data types, input methods, and security configuration.
+frameworks/base/core/java/android/accounts/AccountsException.java
+frameworks/base/core/java/android/accounts/NetworkErrorException.java
+frameworks/base/core/java/android/content/ContentProviderOperation.java
+frameworks/base/core/java/android/content/ContentProviderResult.java
+frameworks/base/core/java/android/content/OperationApplicationException.java
+frameworks/base/core/java/android/content/pm/Capability.java
+frameworks/base/core/java/android/content/pm/CapabilityParams.java
+frameworks/base/core/java/android/content/pm/ShortcutInfo.java
+frameworks/base/core/java/android/database/sqlite/SQLiteTransactionListener.java
+frameworks/base/core/java/android/net/SSLCertificateSocketFactory.java
+frameworks/base/core/java/android/net/SSLSessionCache.java
+frameworks/base/core/java/android/os/ParcelFileDescriptor.java
+frameworks/base/core/java/android/os/ParcelUuid.java
+frameworks/base/core/java/android/os/WorkSource.java
+frameworks/base/core/java/android/os/health/TimerStat.java
+frameworks/base/core/java/android/view/DragAndDropPermissions.java
+frameworks/base/core/java/android/view/SearchEvent.java
+frameworks/base/core/java/android/view/ViewAnimationUtils.java
+frameworks/base/core/java/android/view/inputmethod/InputMethodInfo.java
+frameworks/base/core/java/android/view/inputmethod/InputMethodSubtype.java
+frameworks/base/core/java/android/view/inputmethod/InputMethodSubtypeArray.java
+frameworks/base/core/java/com/android/internal/inputmethod/SubtypeLocaleUtils.java
+frameworks/base/keystore/java/android/security/keystore/KeyGenParameterSpec.java
+frameworks/base/keystore/java/android/security/keystore/UserAuthArgs.java
+frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/NetworkSecurityPolicy.java
+frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/OverlayNetworkSecurityPolicy.java
+libcore/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
+libcore/luni/src/main/java/libcore/net/NetworkSecurityPolicy.java
+packages/modules/Connectivity/framework/src/android/net/DhcpInfo.java
+
 # Software media APIs and the app-facing hardware boundaries.
 frameworks/base/core/java/android/media/ImageReader.java
 frameworks/base/media/java/android/media/AudioRecord.java
@@ -748,6 +779,7 @@ frameworks/base/media/java/android/media/AudioRecordingMonitor.java
 frameworks/base/media/java/android/media/ExifInterface.java
 frameworks/base/media/java/android/media/ExifInterfaceUtils.java
 frameworks/base/media/java/android/media/MediaDataSource.java
+frameworks/base/media/java/android/media/MediaActionSound.java
 frameworks/base/media/java/android/media/MediaDrmException.java
 frameworks/base/media/java/android/media/MediaExtractor.java
 frameworks/base/media/java/android/media/MediaScannerConnection.java
@@ -756,14 +788,19 @@ frameworks/base/media/java/android/media/RingtoneManager.java
 frameworks/base/media/java/android/media/Ringtone.java
 frameworks/base/media/java/android/media/MediaMetadataRetriever.java
 frameworks/base/media/java/android/media/MediaPlayer.java
+frameworks/base/media/java/android/media/MediaRecorder.java
 frameworks/base/media/java/android/media/MediaSyncEvent.java
 frameworks/base/media/java/android/media/MediaTimestamp.java
 frameworks/base/media/java/android/media/MicrophoneDirection.java
+frameworks/base/media/java/android/media/SoundPool.java
 frameworks/base/media/java/android/media/SubtitleData.java
 frameworks/base/media/java/android/media/SyncParams.java
 frameworks/base/media/java/android/media/ThumbnailUtils.java
 frameworks/base/media/java/android/media/TimedMetaData.java
 frameworks/base/media/java/android/media/TimedText.java
+frameworks/base/media/java/android/media/audiofx/AcousticEchoCanceler.java
+frameworks/base/media/java/android/media/audiofx/AudioEffect.java
+frameworks/base/media/java/android/media/audiofx/NoiseSuppressor.java
 
 [sdk-support]
 # The SDK supplies the color appearance model used by ColorStateList lStar.
@@ -885,6 +922,8 @@ libcore/ojluni/src/main/java/java/util/jar/Manifest.java
 @exclude libcore/ojluni/src/main/java/java/net/SocksSocketImpl.java
 @exclude libcore/ojluni/src/main/java/java/net/URLClassLoader.java
 libcore/ojluni/src/main/java/java/lang/FunctionalInterface.java
+libcore/ojluni/src/main/java/java/lang/ClassValue.java
+libcore/ojluni/src/main/java/java/lang/UnknownError.java
 libcore/luni/src/main/java/libcore/net/http/HttpDate.java
 # App-facing libcore packages and boot classes supplied by the interpreter.
 @package libcore/ojluni/src/main/java/java/util
@@ -917,7 +956,6 @@ libcore/luni/src/main/java/libcore/net/http/HttpDate.java
 @exclude libcore/ojluni/src/main/java/java/util/LinkedHashSet.java
 @exclude libcore/ojluni/src/main/java/java/util/List.java
 @exclude libcore/ojluni/src/main/java/java/util/ListIterator.java
-@exclude libcore/ojluni/src/main/java/java/util/Locale.java
 @exclude libcore/ojluni/src/main/java/java/util/Map.java
 @exclude libcore/ojluni/src/main/java/java/util/MissingFormatArgumentException.java
 @exclude libcore/ojluni/src/main/java/java/util/NoSuchElementException.java
@@ -1097,6 +1135,7 @@ libcore/ojluni/src/main/java/java/util/logging/ErrorManager.java
 libcore/ojluni/src/main/java/java/util/logging/Filter.java
 libcore/ojluni/src/main/java/java/util/logging/Formatter.java
 libcore/ojluni/src/main/java/java/lang/Process.java
+libcore/ojluni/src/main/java/java/lang/ProcessBuilder.java
 libcore/ojluni/src/main/java/java/util/logging/Handler.java
 libcore/ojluni/src/main/java/java/util/logging/Level.java
 libcore/ojluni/src/main/java/java/util/logging/Logger.java
@@ -1211,6 +1250,7 @@ libcore/ojluni/src/main/java/java/nio/file/OpenOption.java
 libcore/ojluni/src/main/java/java/nio/file/Path.java
 libcore/ojluni/src/main/java/java/nio/file/Paths.java
 libcore/ojluni/src/main/java/java/nio/file/ProviderMismatchException.java
+libcore/ojluni/src/main/java/java/nio/file/StandardCopyOption.java
 libcore/ojluni/src/main/java/java/nio/file/StandardOpenOption.java
 libcore/ojluni/src/main/java/java/nio/file/Watchable.java
 libcore/ojluni/src/main/java/java/nio/file/attribute/BasicFileAttributes.java
@@ -1316,6 +1356,17 @@ libcore/ojluni/src/main/java/java/util/concurrent/locks/ReadWriteLock.java
 libcore/ojluni/src/main/java/java/util/concurrent/locks/ReentrantReadWriteLock.java
 libcore/ojluni/src/main/java/sun/nio/cs/StreamEncoder.java
 libcore/ojluni/src/main/java/sun/net/util/IPAddressUtil.java
+libcore/ojluni/src/main/java/sun/util/locale/BaseLocale.java
+libcore/ojluni/src/main/java/sun/util/locale/Extension.java
+libcore/ojluni/src/main/java/sun/util/locale/InternalLocaleBuilder.java
+libcore/ojluni/src/main/java/sun/util/locale/LanguageTag.java
+libcore/ojluni/src/main/java/sun/util/locale/LocaleExtensions.java
+libcore/ojluni/src/main/java/sun/util/locale/LocaleObjectCache.java
+libcore/ojluni/src/main/java/sun/util/locale/LocaleSyntaxException.java
+libcore/ojluni/src/main/java/sun/util/locale/LocaleUtils.java
+libcore/ojluni/src/main/java/sun/util/locale/ParseStatus.java
+libcore/ojluni/src/main/java/sun/util/locale/StringTokenIterator.java
+libcore/ojluni/src/main/java/sun/util/locale/UnicodeLocaleExtension.java
 
 libcore/ojluni/src/main/java/javax/security/auth/Destroyable.java
 libcore/ojluni/src/main/java/javax/security/auth/DestroyFailedException.java
@@ -1466,6 +1517,7 @@ frameworks/base/apex/jobscheduler/framework/java/android/app/job/UserVisibleJobS
 frameworks/base/core/java/android/os/IRemoteCallback.aidl
 frameworks/base/core/java/android/app/IAppTraceRetriever.aidl
 frameworks/base/core/java/android/app/IParcelFileDescriptorRetriever.aidl
+frameworks/base/core/java/com/android/internal/view/IDragAndDropPermissions.aidl
 frameworks/base/core/java/com/android/internal/inputmethod/IInputContentUriToken.aidl
 frameworks/base/core/java/android/os/ICancellationSignal.aidl
 frameworks/base/core/java/android/content/UriRelativeFilterGroupParcel.aidl
@@ -1924,3 +1976,12 @@ patches/1273-embedded-java-time-data.patch
 patches/1274-detached-unicode-block.patch
 patches/1275-embedded-bidi.patch
 patches/1276-embedded-blocking-socket-channel.patch
+patches/1277-live-region-assets.patch
+patches/1278-embedded-input-and-network-values.patch
+patches/1279-embedded-security-configuration.patch
+patches/1280-embedded-boot-library-apis.patch
+patches/1281-embedded-delegate-last-loading.patch
+patches/1282-embedded-sound-and-effect-contracts.patch
+patches/1283-embedded-media-recorder-contract.patch
+patches/1284-embedded-certificate-sockets.patch
+patches/1285-embedded-shortcut-and-attribution-boundaries.patch

@@ -1,0 +1,458 @@
+--- a/frameworks/base/core/java/android/net/SSLCertificateSocketFactory.java
++++ b/frameworks/base/core/java/android/net/SSLCertificateSocketFactory.java
+@@ -19,12 +19,7 @@
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.os.Build;
+-import android.os.SystemProperties;
+ import android.util.Log;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+-import com.android.internal.os.RoSystemProperties;
+-import com.android.org.conscrypt.ClientSessionContext;
+-import com.android.org.conscrypt.OpenSSLSocketImpl;
+-import com.android.org.conscrypt.SSLClientSessionCache;
+ 
+ import java.io.IOException;
+@@ -34,7 +29,8 @@
+ import java.security.KeyManagementException;
+ import java.security.NoSuchAlgorithmException;
+-import java.security.NoSuchProviderException;
+ import java.security.PrivateKey;
+ import java.security.cert.X509Certificate;
++import java.nio.charset.StandardCharsets;
++import java.util.Collections;
+ 
+ import javax.net.SocketFactory;
+@@ -43,4 +39,6 @@
+ import javax.net.ssl.KeyManager;
+ import javax.net.ssl.SSLContext;
++import javax.net.ssl.SNIHostName;
++import javax.net.ssl.SSLParameters;
+ import javax.net.ssl.SSLException;
+ import javax.net.ssl.SSLPeerUnverifiedException;
+@@ -121,14 +119,8 @@
+     private KeyManager[] mKeyManagers = null;
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private byte[] mNpnProtocols = null;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private byte[] mAlpnProtocols = null;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private PrivateKey mChannelIdPrivateKey = null;
++    private String[] mAlpnProtocols;
+ 
+     @UnsupportedAppUsage
+     private final int mHandshakeTimeoutMillis;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private final SSLClientSessionCache mSessionCache;
+     @UnsupportedAppUsage
+     private final boolean mSecure;
+@@ -144,5 +136,4 @@
+             int handshakeTimeoutMillis, SSLSessionCache cache, boolean secure) {
+         mHandshakeTimeoutMillis = handshakeTimeoutMillis;
+-        mSessionCache = cache == null ? null : cache.mSessionCache;
+         mSecure = secure;
+     }
+@@ -230,21 +221,10 @@
+     @UnsupportedAppUsage
+     public static void verifyHostname(Socket socket, String hostname) throws IOException {
+-        if (!(socket instanceof SSLSocket)) {
+-            throw new IllegalArgumentException("Attempt to verify non-SSL socket");
+-        }
+-
+-        if (!isSslCheckRelaxed()) {
+-            // The code at the start of OpenSSLSocketImpl.startHandshake()
+-            // ensures that the call is idempotent, so we can safely call it.
+-            SSLSocket ssl = (SSLSocket) socket;
+-            ssl.startHandshake();
+-
+-            SSLSession session = ssl.getSession();
+-            if (session == null) {
+-                throw new SSLException("Cannot verify SSL socket without session");
+-            }
+-            if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)) {
+-                throw new SSLPeerUnverifiedException("Cannot verify hostname: " + hostname);
+-            }
++        SSLSocket ssl = requireTlsSocket(socket);
++        ssl.startHandshake();
++        SSLSession session = ssl.getSession();
++        if (session == null) throw new SSLException("Cannot verify SSL socket without session");
++        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)) {
++            throw new SSLPeerUnverifiedException("Cannot verify hostname: " + hostname);
+         }
+     }
+@@ -254,40 +234,23 @@
+             KeyManager[] keyManagers, TrustManager[] trustManagers) {
+         try {
+-            SSLContext sslContext = SSLContext.getInstance("TLS", "AndroidOpenSSL");
++            SSLContext sslContext = SSLContext.getInstance("TLS");
+             sslContext.init(keyManagers, trustManagers, null);
+-            ((ClientSessionContext) sslContext.getClientSessionContext())
+-                .setPersistentCache(mSessionCache);
+             return sslContext.getSocketFactory();
+-        } catch (KeyManagementException | NoSuchAlgorithmException | NoSuchProviderException e) {
+-            Log.wtf(TAG, e);
+-            return (SSLSocketFactory) SSLSocketFactory.getDefault();  // Fallback
+-        }
+-    }
+-
+-    @UnsupportedAppUsage
+-    private static boolean isSslCheckRelaxed() {
+-        return RoSystemProperties.DEBUGGABLE &&
+-            SystemProperties.getBoolean("socket.relaxsslcheck", false);
+-    }
++        } catch (KeyManagementException | NoSuchAlgorithmException e) {
++            throw new IllegalStateException("Unable to initialize the guest TLS provider", e);
++        }
++    }
++
+ 
+     @UnsupportedAppUsage
+     private synchronized SSLSocketFactory getDelegate() {
+-        // Relax the SSL check if instructed (for this factory, or systemwide)
+-        if (!mSecure || isSslCheckRelaxed()) {
++        if (!mSecure) {
+             if (mInsecureFactory == null) {
+-                if (mSecure) {
+-                    Log.w(TAG, "*** BYPASSING SSL SECURITY CHECKS (socket.relaxsslcheck=yes) ***");
+-                } else {
+-                    Log.w(TAG, "Bypassing SSL security checks at caller's request");
+-                }
+                 mInsecureFactory = makeSocketFactory(mKeyManagers, INSECURE_TRUST_MANAGER);
+             }
+             return mInsecureFactory;
+-        } else {
+-            if (mSecureFactory == null) {
+-                mSecureFactory = makeSocketFactory(mKeyManagers, mTrustManagers);
+-            }
+-            return mSecureFactory;
+-        }
++        }
++        if (mSecureFactory == null) mSecureFactory = makeSocketFactory(mKeyManagers, mTrustManagers);
++        return mSecureFactory;
+     }
+ 
+@@ -322,5 +285,5 @@
+      */
+     public void setNpnProtocols(byte[][] npnProtocols) {
+-        this.mNpnProtocols = toLengthPrefixedList(npnProtocols);
++        toLengthPrefixedList(npnProtocols);  // Validate the legacy options.
+     }
+ 
+@@ -346,5 +309,10 @@
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+     public void setAlpnProtocols(byte[][] protocols) {
+-        this.mAlpnProtocols = toLengthPrefixedList(protocols);
++        toLengthPrefixedList(protocols);
++        String[] names = new String[protocols.length];
++        for (int i = 0; i < protocols.length; i++) {
++            names[i] = new String(protocols[i], StandardCharsets.ISO_8859_1);
++        }
++        mAlpnProtocols = names;
+     }
+ 
+@@ -386,5 +354,6 @@
+      */
+     public byte[] getNpnSelectedProtocol(Socket socket) {
+-        return castToOpenSSLSocket(socket).getNpnSelectedProtocol();
++        requireTlsSocket(socket);
++        return null;
+     }
+ 
+@@ -401,5 +370,7 @@
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+     public byte[] getAlpnSelectedProtocol(Socket socket) {
+-        return castToOpenSSLSocket(socket).getAlpnSelectedProtocol();
++        String protocol = requireTlsSocket(socket).getApplicationProtocol();
++        return protocol == null || protocol.isEmpty() ? null
++                : protocol.getBytes(StandardCharsets.ISO_8859_1);
+     }
+ 
+@@ -427,5 +398,5 @@
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+     public void setChannelIdPrivateKey(PrivateKey privateKey) {
+-        mChannelIdPrivateKey = privateKey;
++        if (privateKey != null) throw new UnsupportedOperationException("TLS Channel ID is unavailable");
+     }
+ 
+@@ -439,5 +410,5 @@
+      */
+     public void setUseSessionTickets(Socket socket, boolean useSessionTickets) {
+-        castToOpenSSLSocket(socket).setUseSessionTickets(useSessionTickets);
++        requireTlsSocket(socket);  // The guest provider has no persistent session tickets.
+     }
+ 
+@@ -451,5 +422,9 @@
+      */
+     public void setHostname(Socket socket, String hostName) {
+-        castToOpenSSLSocket(socket).setHostname(hostName);
++        SSLSocket ssl = requireTlsSocket(socket);
++        SSLParameters parameters = ssl.getSSLParameters();
++        parameters.setServerNames(hostName == null ? Collections.emptyList()
++                : Collections.singletonList(new SNIHostName(hostName)));
++        ssl.setSSLParameters(parameters);
+     }
+ 
+@@ -468,141 +443,69 @@
+     public void setSoWriteTimeout(Socket socket, int writeTimeoutMilliseconds)
+             throws SocketException {
+-        castToOpenSSLSocket(socket).setSoWriteTimeout(writeTimeoutMilliseconds);
+-    }
+-
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private static OpenSSLSocketImpl castToOpenSSLSocket(Socket socket) {
+-        if (!(socket instanceof OpenSSLSocketImpl)) {
++        requireTlsSocket(socket);
++        if (writeTimeoutMilliseconds != 0) throw new SocketException("TLS write timeout is unavailable");
++    }
++
++    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
++    private static SSLSocket requireTlsSocket(Socket socket) {
++        if (!(socket instanceof SSLSocket)) {
+             throw new IllegalArgumentException("Socket not created by this factory: "
+                     + socket);
+         }
+ 
+-        return (OpenSSLSocketImpl) socket;
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     *
+-     * <p>By default, this method returns a <i>connected</i> socket and verifies the peer's
+-     * certificate hostname after connecting using the {@link HostnameVerifier} obtained from
+-     * {@code HttpsURLConnection.getDefaultHostnameVerifier()}; if this instance was created with
+-     * {@link #getInsecure(int, SSLSessionCache)}, it returns a socket that is <i>not connected</i>
+-     * instead.
+-     */
+-    @Override
+-    public Socket createSocket(Socket k, String host, int port, boolean close) throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket(k, host, port, close);
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        if (mSecure) {
+-            verifyHostname(s, host);
+-        }
+-        return s;
+-    }
+-
+-    /**
+-     * Creates a new socket which is <i>not connected</i> to any remote host.
+-     * You must use {@link Socket#connect} to connect the socket.
+-     *
+-     * <p class="caution"><b>Warning:</b> Hostname verification is not performed
+-     * with this method.  You MUST verify the server's identity after connecting
+-     * the socket to avoid person-in-the-middle attacks.</p>
+-     */
++        return (SSLSocket) socket;
++    }
++
++    private Socket configure(Socket socket, String hostname) throws IOException {
++        SSLSocket ssl = requireTlsSocket(socket);
++        SSLParameters parameters = ssl.getSSLParameters();
++        if (mAlpnProtocols != null) parameters.setApplicationProtocols(mAlpnProtocols);
++        if (mSecure && hostname != null) parameters.setEndpointIdentificationAlgorithm("HTTPS");
++        ssl.setSSLParameters(parameters);
++        if (mSecure && hostname != null) {
++            final int timeout = ssl.getSoTimeout();
++            try {
++                if (mHandshakeTimeoutMillis > 0) ssl.setSoTimeout(mHandshakeTimeoutMillis);
++                ssl.startHandshake();
++            } catch (IOException failure) {
++                try { ssl.close(); } catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }
++                throw failure;
++            } finally {
++                if (!ssl.isClosed()) ssl.setSoTimeout(timeout);
++            }
++        }
++        return ssl;
++    }
++
++    @Override
++    public Socket createSocket(Socket socket, String host, int port, boolean close) throws IOException {
++        return configure(getDelegate().createSocket(socket, host, port, close), host);
++    }
++
+     @Override
+     public Socket createSocket() throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket();
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        return s;
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     *
+-     * <p>This method returns a socket that is <i>not connected</i>.
+-     *
+-     * <p class="caution"><b>Warning:</b> Hostname verification is not performed
+-     * with this method.  You MUST verify the server's identity after connecting
+-     * the socket to avoid person-in-the-middle attacks.</p>
+-     */
++        return configure(getDelegate().createSocket(), null);
++    }
++
+     @Override
+     public Socket createSocket(InetAddress addr, int port, InetAddress localAddr, int localPort)
+             throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket(
+-                addr, port, localAddr, localPort);
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        return s;
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     *
+-     * <p>This method returns a socket that is <i>not connected</i>.
+-     *
+-     * <p class="caution"><b>Warning:</b> Hostname verification is not performed
+-     * with this method.  You MUST verify the server's identity after connecting
+-     * the socket to avoid person-in-the-middle attacks.</p>
+-     */
++        return configure(getDelegate().createSocket(addr, port, localAddr, localPort), null);
++    }
++
+     @Override
+     public Socket createSocket(InetAddress addr, int port) throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket(addr, port);
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        return s;
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     *
+-     * <p>By default, this method returns a <i>connected</i> socket and verifies the peer's
+-     * certificate hostname after connecting using the {@link HostnameVerifier} obtained from
+-     * {@code HttpsURLConnection.getDefaultHostnameVerifier()}; if this instance was created with
+-     * {@link #getInsecure(int, SSLSessionCache)}, it returns a socket that is <i>not connected</i>
+-     * instead.
+-     */
++        return configure(getDelegate().createSocket(addr, port), null);
++    }
++
+     @Override
+     public Socket createSocket(String host, int port, InetAddress localAddr, int localPort)
+             throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket(
+-                host, port, localAddr, localPort);
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        if (mSecure) {
+-            verifyHostname(s, host);
+-        }
+-        return s;
+-    }
+-
+-    /**
+-     * {@inheritDoc}
+-     *
+-     * <p>By default, this method returns a <i>connected</i> socket and verifies the peer's
+-     * certificate hostname after connecting using the {@link HostnameVerifier} obtained from
+-     * {@code HttpsURLConnection.getDefaultHostnameVerifier()}; if this instance was created with
+-     * {@link #getInsecure(int, SSLSessionCache)}, it returns a socket that is <i>not connected</i>
+-     * instead.
+-     */
++        return configure(getDelegate().createSocket(host, port, localAddr, localPort), host);
++    }
++
+     @Override
+     public Socket createSocket(String host, int port) throws IOException {
+-        OpenSSLSocketImpl s = (OpenSSLSocketImpl) getDelegate().createSocket(host, port);
+-        s.setNpnProtocols(mNpnProtocols);
+-        s.setAlpnProtocols(mAlpnProtocols);
+-        s.setHandshakeTimeout(mHandshakeTimeoutMillis);
+-        s.setChannelIdPrivateKey(mChannelIdPrivateKey);
+-        if (mSecure) {
+-            verifyHostname(s, host);
+-        }
+-        return s;
++        return configure(getDelegate().createSocket(host, port), host);
+     }
+ 
+--- a/frameworks/base/core/java/android/net/SSLSessionCache.java
++++ b/frameworks/base/core/java/android/net/SSLSessionCache.java
+@@ -17,11 +17,6 @@
+ package android.net;
+ 
+-import android.compat.annotation.UnsupportedAppUsage;
+ import android.content.Context;
+-import android.util.Log;
+ 
+-import com.android.org.conscrypt.ClientSessionContext;
+-import com.android.org.conscrypt.FileClientSessionCache;
+-import com.android.org.conscrypt.SSLClientSessionCache;
+ 
+ import java.io.File;
+@@ -29,5 +24,4 @@
+ 
+ import javax.net.ssl.SSLContext;
+-import javax.net.ssl.SSLSessionContext;
+ 
+ /**
+@@ -40,8 +34,4 @@
+  */
+ public final class SSLSessionCache {
+-    private static final String TAG = "SSLSessionCache";
+-    @UnsupportedAppUsage
+-    /* package */ final SSLClientSessionCache mSessionCache;
+-
+     /**
+      * Installs a {@link SSLSessionCache} on a {@link SSLContext}. The cache will
+@@ -58,11 +48,6 @@
+      */
+     public static void install(SSLSessionCache cache, SSLContext context) {
+-        SSLSessionContext clientContext = context.getClientSessionContext();
+-        if (clientContext instanceof ClientSessionContext) {
+-            ((ClientSessionContext) clientContext).setPersistentCache(
+-                    cache == null ? null : cache.mSessionCache);
+-        } else {
+-            throw new IllegalArgumentException("Incompatible SSLContext: " + context);
+-        }
++        java.util.Objects.requireNonNull(context);
++        if (cache != null) throw new IllegalArgumentException("Persistent TLS sessions are unavailable");
+     }
+ 
+@@ -75,5 +60,5 @@
+      */
+     public SSLSessionCache(Object cache) {
+-        mSessionCache = (SSLClientSessionCache) cache;
++        if (cache != null) throw new IllegalArgumentException("Persistent TLS sessions are unavailable");
+     }
+ 
+@@ -87,5 +72,7 @@
+      */
+     public SSLSessionCache(File dir) throws IOException {
+-        mSessionCache = FileClientSessionCache.usingDirectory(dir);
++        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
++            throw new IOException("Unable to create session cache directory: " + dir);
++        }
+     }
+ 
+@@ -97,12 +84,5 @@
+      */
+     public SSLSessionCache(Context context) {
+-        File dir = context.getDir("sslcache", Context.MODE_PRIVATE);
+-        SSLClientSessionCache cache = null;
+-        try {
+-            cache = FileClientSessionCache.usingDirectory(dir);
+-        } catch (IOException e) {
+-            Log.w(TAG, "Unable to create SSL session cache in " + dir, e);
+-        }
+-        mSessionCache = cache;
++        context.getDir("sslcache", Context.MODE_PRIVATE);
+     }
+ }

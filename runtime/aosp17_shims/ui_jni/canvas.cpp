@@ -483,6 +483,7 @@ void DrawGradient(JNIEnv* env, jclass, jfloat l, jfloat t, jfloat r, jfloat b, j
 #include "interpolator.inc"
 #include "region.inc"
 #include "recording_canvas.inc"
+#include "camera.inc"
 #include "vector_drawable.inc"
 
 void RegisterCanvas(interp::Vm& vm) {
@@ -500,6 +501,7 @@ void RegisterCanvas(interp::Vm& vm) {
     RegisterInterpolators(vm);
     RegisterGraphicsCompatibility(vm);
     RegisterAnimatedImages(vm);
+    RegisterCamera(vm);
 }
 
 void RegisterMatrix(interp::Vm& vm) {

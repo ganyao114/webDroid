@@ -1,0 +1,63 @@
+--- a/frameworks/base/core/java/android/os/WorkSource.java
++++ b/frameworks/base/core/java/android/os/WorkSource.java
+@@ -1204,10 +1204,19 @@
+     /** @hide */
+     public void dumpDebug(ProtoOutputStream proto, long fieldId) {
++        // Field IDs from core/proto/android/os/worksource.proto.
++        final long workSourceContents = ProtoOutputStream.makeFieldId(1,
++                ProtoOutputStream.FIELD_COUNT_REPEATED | ProtoOutputStream.FIELD_TYPE_MESSAGE);
++        final long workChains = ProtoOutputStream.makeFieldId(2,
++                ProtoOutputStream.FIELD_COUNT_REPEATED | ProtoOutputStream.FIELD_TYPE_MESSAGE);
++        final long uid = ProtoOutputStream.makeFieldId(1,
++                ProtoOutputStream.FIELD_COUNT_SINGLE | ProtoOutputStream.FIELD_TYPE_INT32);
++        final long name = ProtoOutputStream.makeFieldId(2,
++                ProtoOutputStream.FIELD_COUNT_SINGLE | ProtoOutputStream.FIELD_TYPE_STRING);
+         final long workSourceToken = proto.start(fieldId);
+         for (int i = 0; i < mNum; i++) {
+-            final long contentProto = proto.start(WorkSourceProto.WORK_SOURCE_CONTENTS);
+-            proto.write(WorkSourceProto.WorkSourceContentProto.UID, mUids[i]);
++            final long contentProto = proto.start(workSourceContents);
++            proto.write(uid, mUids[i]);
+             if (mNames != null) {
+-                proto.write(WorkSourceProto.WorkSourceContentProto.NAME, mNames[i]);
++                proto.write(name, mNames[i]);
+             }
+             proto.end(contentProto);
+@@ -1217,12 +1226,12 @@
+             for (int i = 0; i < mChains.size(); i++) {
+                 final WorkChain wc = mChains.get(i);
+-                final long workChain = proto.start(WorkSourceProto.WORK_CHAINS);
++                final long workChain = proto.start(workChains);
+ 
+                 final String[] tags = wc.getTags();
+                 final int[] uids = wc.getUids();
+                 for (int j = 0; j < tags.length; j++) {
+-                    final long contentProto = proto.start(WorkSourceProto.WORK_SOURCE_CONTENTS);
+-                    proto.write(WorkSourceProto.WorkSourceContentProto.UID, uids[j]);
+-                    proto.write(WorkSourceProto.WorkSourceContentProto.NAME, tags[j]);
++                    final long contentProto = proto.start(workSourceContents);
++                    proto.write(uid, uids[j]);
++                    proto.write(name, tags[j]);
+                     proto.end(contentProto);
+                 }
+--- a/frameworks/base/core/java/android/view/DragAndDropPermissions.java
++++ b/frameworks/base/core/java/android/view/DragAndDropPermissions.java
+@@ -73,8 +73,6 @@
+      */
+     public static DragAndDropPermissions obtain(DragEvent dragEvent) {
+-        if (dragEvent.getDragAndDropPermissions() == null) {
+-            return null;
+-        }
+-        return new DragAndDropPermissions(dragEvent.getDragAndDropPermissions());
++        // In-process drag events do not transfer URI permission grants.
++        return null;
+     }
+ 
+--- a/frameworks/base/core/java/android/content/pm/ShortcutInfo.java
++++ b/frameworks/base/core/java/android/content/pm/ShortcutInfo.java
+@@ -691,4 +691,4 @@
+     public static ShortcutInfo createFromGenericDocument(
+             final int userId, @NonNull final GenericDocument document) {
+-        return new AppSearchShortcutInfo(document).toShortcutInfo(userId);
++        throw new UnsupportedOperationException("AppSearch shortcut import is unavailable");
+     }

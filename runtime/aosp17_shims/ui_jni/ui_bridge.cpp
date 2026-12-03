@@ -1,4 +1,5 @@
 #include "apk_signing.h"
+#include "boot.h"
 #include "native_methods.h"
 #include "jni_bridge.h"
 #include "../../android_system/guest_audio.h"
@@ -27,6 +28,7 @@
 namespace wa::ui_jni::detail {
 #include "text_util.inc"
 #include "native_allocation.inc"
+#include "boot_sdk.inc"
 #include "launcher_drag_compat.inc"
 } // namespace wa::ui_jni::detail
 
@@ -778,6 +780,7 @@ void UiBridge::RegisterNatives(interp::Vm& vm) {
     detail::RegisterTextLayout(vm);
     detail::RegisterTextUtilities(vm);
     detail::RegisterHostAllocationRegistry(vm);
+    detail::RegisterSdkBootApis(vm);
     detail::RegisterLauncherDragCollections(vm);
     detail::RegisterIfDeclared(vm, "dalvik/system/DexFile", Method<detail::OpenEmbeddedDex>(vm,
         "openEmbeddedDex", "(Ljava/lang/String;[B)[Ljava/lang/String;"));

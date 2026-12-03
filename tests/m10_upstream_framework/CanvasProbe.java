@@ -1,6 +1,9 @@
 package org.wasmandroid.test;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
+import android.graphics.Camera;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
@@ -8,16 +11,24 @@ import android.graphics.ComposePathEffect;
 import android.graphics.CornerPathEffect;
 import android.graphics.DashPathEffect;
 import android.graphics.LightingColorFilter;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PaintFlagsDrawFilter;
 import android.graphics.Path;
+import android.graphics.PathIterator;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.SumPathEffect;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FileDescriptor;
+import java.io.IOException;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.ConcurrentModificationException;
 
 public final class CanvasProbe {
     private static void check(boolean condition, String message) {
@@ -34,6 +45,218 @@ public final class CanvasProbe {
         int[] pixels = new int[width * height];
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
         return pixels;
+    }
+
+    private static int regionColor(int x, int y) {
+        return 0xff000040 | x * 32 << 16 | y * 40 << 8;
+    }
+
+    public static void bitmapRegions() throws IOException {
+        Bitmap source = bitmap(6, 5);
+        for (int y = 0; y < 5; ++y) {
+            for (int x = 0; x < 6; ++x) source.setPixel(x, y, regionColor(x, y));
+        }
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        check(source.compress(Bitmap.CompressFormat.PNG, 100, png), "Encode the region fixture");
+        byte[] encoded = png.toByteArray();
+        byte[] framed = new byte[encoded.length + 9];
+        System.arraycopy(encoded, 0, framed, 4, encoded.length);
+        BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(framed, 4, encoded.length);
+        try {
+            check(decoder.getWidth() == 6 && decoder.getHeight() == 5, "Region decoder image dimensions");
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            Rect rect = new Rect(1, 1, 5, 5);
+            Bitmap cropped = decoder.decodeRegion(rect, options);
+            check(cropped.getWidth() == 4 && cropped.getHeight() == 4
+                    && options.outWidth == 4 && options.outHeight == 4
+                    && "image/png".equals(options.outMimeType), "Cropped PNG metadata");
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    check(cropped.getPixel(x, y) == regionColor(x + 1, y + 1), "Crop selects source pixels");
+                }
+            }
+            options.inSampleSize = 2;
+            Bitmap sampled = decoder.decodeRegion(rect, options);
+            check(sampled.getWidth() == 2 && sampled.getHeight() == 2
+                    && options.outWidth == 2 && options.outHeight == 2
+                    && sampled.getPixel(0, 0) == regionColor(2, 2)
+                    && sampled.getPixel(1, 1) == regionColor(4, 4), "Region samples inside the crop");
+            options.inJustDecodeBounds = true;
+            check(decoder.decodeRegion(rect, options) == null && options.outWidth == 4
+                    && options.outHeight == 4 && "image/png".equals(options.outMimeType), "Read region bounds only");
+            Bitmap padded = decoder.decodeRegion(new Rect(-1, -1, 2, 2), null);
+            check(padded.getWidth() == 3 && padded.getHeight() == 3 && padded.getPixel(0, 0) == 0
+                    && padded.getPixel(1, 1) == regionColor(0, 0), "A partially overlapping region is padded");
+            try {
+                decoder.decodeRegion(new Rect(6, 0, 8, 2), null);
+                throw new AssertionError("A region outside the image must throw");
+            } catch (IllegalArgumentException expected) {
+                // The right and bottom edges are exclusive.
+            }
+        } finally {
+            decoder.recycle();
+        }
+        check(decoder.isRecycled(), "Region decoder releases its peer");
+        try {
+            decoder.getWidth();
+            throw new AssertionError("A recycled decoder must throw");
+        } catch (IllegalStateException expected) {
+            // The Java wrapper guards the released peer.
+        }
+        BitmapRegionDecoder streamed = BitmapRegionDecoder.newInstance(new ByteArrayInputStream(encoded));
+        try {
+            check(streamed.decodeRegion(new Rect(5, 4, 6, 5), null).getPixel(0, 0) == regionColor(5, 4),
+                    "Stream constructor keeps the last image pixel");
+        } finally {
+            streamed.recycle();
+        }
+        try {
+            BitmapRegionDecoder.newInstance(new byte[8], 0, 8);
+            throw new AssertionError("Malformed image must throw IOException");
+        } catch (IOException expected) {
+            // A decoder is only created for a supported image.
+        }
+        try {
+            BitmapRegionDecoder.newInstance(new FileDescriptor(), false);
+            throw new AssertionError("Invalid descriptor must throw IOException");
+        } catch (IOException expected) {
+            // The native code rejects closed and invalid descriptors.
+        }
+
+        int jpeg = encodedRegionPixel("image/jpeg", 8, 8,
+                "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAs"
+                + "KCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFB"
+                + "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDA"
+                + "SIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QA"
+                + "FQEBAQAAAAAAAAAAAAAAAAAABgj/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwC"
+                + "dAAi+3//Z");
+        check(jpeg >>> 24 == 255 && Math.abs(((jpeg >>> 16) & 255) - 234) <= 2
+                && Math.abs(((jpeg >>> 8) & 255) - 42) <= 2 && Math.abs((jpeg & 255) - 63) <= 2,
+                "The region decoder crops JPEG pixels");
+        int webp = encodedRegionPixel("image/webp", 3, 2,
+                "UklGRkoAAABXRUJQVlA4TD4AAAAvAkAAAC9ApG2DNzwh92/mtogESBqJB/6f5gOTiSDbZiDLvU9"
+                + "zozPMf2SCPJaz9Q0Uso0Ah+71OIWL6H8sLw==");
+        check(webp == 0xff004080, "The region decoder crops lossless WebP pixels");
+    }
+
+    private static int encodedRegionPixel(String mime, int width, int height, String base64) throws IOException {
+        byte[] data = Base64.getDecoder().decode(base64);
+        BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(data, 0, data.length);
+        try {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            Bitmap region = decoder.decodeRegion(new Rect(width - 1, height - 1, width, height), options);
+            check(decoder.getWidth() == width && decoder.getHeight() == height
+                    && mime.equals(options.outMimeType) && options.outWidth == 1 && options.outHeight == 1,
+                    "The region decoder reports " + mime + " metadata");
+            return region.getPixel(0, 0);
+        } finally {
+            decoder.recycle();
+        }
+    }
+
+    private static void near(float actual, float expected, String message) {
+        check(Math.abs(actual - expected) < 0.0002f, message);
+    }
+
+    public static void cameraProjection() {
+        Camera camera = new Camera();
+        Matrix matrix = new Matrix();
+        camera.getMatrix(matrix);
+        check(matrix.isIdentity() && camera.getLocationX() == 0 && camera.getLocationY() == 0
+                && camera.getLocationZ() == -8 && camera.dotWithNormal(0, 0, 1) == -1,
+                "Default Camera looks along the Z axis from eight inches away");
+        camera.save();
+        camera.translate(12, -14, 72);
+        camera.rotateY(60);
+        camera.getMatrix(matrix);
+        float[] values = new float[9];
+        matrix.getValues(values);
+        near(values[Matrix.MSCALE_X], 0.5f * 576f / 648f, "Camera projects the rotated X axis");
+        near(values[Matrix.MPERSP_0], 0.8660254f / 648f, "Camera has the expected perspective sign");
+        near(values[Matrix.MTRANS_X], 12f * 576f / 648f, "Camera projects X translation");
+        near(values[Matrix.MTRANS_Y], 14f * 576f / 648f, "Camera projects Y translation into screen space");
+        near(camera.dotWithNormal(1, 0, 0), 0.8660254f, "Rotating Y also rotates the surface normal");
+
+        Bitmap direct = bitmap(40, 40);
+        Bitmap viaMatrix = bitmap(40, 40);
+        Canvas canvas = new Canvas(direct);
+        Canvas comparison = new Canvas(viaMatrix);
+        Paint paint = new Paint();
+        paint.setColor(0xff3366cc);
+        canvas.translate(2, 3);
+        comparison.translate(2, 3);
+        camera.applyToCanvas(canvas);
+        comparison.concat(matrix);
+        canvas.drawRect(0, 0, 12, 12, paint);
+        comparison.drawRect(0, 0, 12, 12, paint);
+        check(Arrays.equals(pixels(direct), pixels(viaMatrix)) && direct.getPixel(15, 20) == 0xff3366cc
+                && direct.getPixel(4, 4) == 0 && direct.getPixel(26, 20) == 0,
+                "Camera applies the projective matrix to the canvas pixels");
+
+        camera.restore();
+        camera.getMatrix(matrix);
+        check(matrix.isIdentity(), "Camera.restore restores the saved transform");
+        camera.rotate(15, 25, 35);
+        Camera individual = new Camera();
+        individual.rotateX(15);
+        individual.rotateY(25);
+        individual.rotateZ(35);
+        Matrix individualMatrix = new Matrix();
+        camera.getMatrix(matrix);
+        individual.getMatrix(individualMatrix);
+        check(matrix.equals(individualMatrix), "Camera.rotate composes X, Y and Z in order");
+        camera.save();
+        camera.setLocation(0.25f, 0.5f, -4);
+        camera.restore();
+        check(camera.getLocationX() == 0.25f && camera.getLocationY() == 0.5f && camera.getLocationZ() == -4,
+                "Camera location is expressed in inches outside the transform stack");
+    }
+
+    private static void checkSegment(PathIterator iterator, int verb, float... expected) {
+        check(iterator.peek() == verb && iterator.peek() == verb, "PathIterator.peek leaves the cursor unchanged");
+        check(iterator.hasNext() && iterator.hasNext(), "PathIterator.hasNext caches one operation");
+        PathIterator.Segment segment = iterator.next();
+        check(segment.getVerb() == verb, "PathIterator returns the expected verb");
+        float[] points = segment.getPoints();
+        for (int i = 0; i < expected.length; ++i) {
+            check(points[i] == expected[i], "PathIterator preserves exact coordinates");
+        }
+        if (verb == PathIterator.VERB_CONIC) {
+            check(segment.getConicWeight() == expected[6], "PathIterator retains the conic weight");
+        }
+    }
+
+    public static void pathIterator() {
+        Path path = new Path();
+        path.moveTo(1, 2);
+        path.lineTo(3, 4);
+        path.quadTo(5, 6, 7, 8);
+        path.conicTo(9, 10, 11, 12, 0.75f);
+        path.cubicTo(13, 14, 15, 16, 17, 18);
+        path.close();
+        path.rLineTo(1, 2);
+        PathIterator iterator = path.getPathIterator();
+        checkSegment(iterator, PathIterator.VERB_MOVE, 1, 2);
+        checkSegment(iterator, PathIterator.VERB_LINE, 1, 2, 3, 4);
+        checkSegment(iterator, PathIterator.VERB_QUAD, 3, 4, 5, 6, 7, 8);
+        checkSegment(iterator, PathIterator.VERB_CONIC, 7, 8, 9, 10, 11, 12, 0.75f);
+        checkSegment(iterator, PathIterator.VERB_CUBIC, 11, 12, 13, 14, 15, 16, 17, 18);
+        checkSegment(iterator, PathIterator.VERB_CLOSE);
+        float[] values = new float[11];
+        check(iterator.next(values, 3) == PathIterator.VERB_MOVE && values[3] == 1 && values[4] == 2,
+                "A new contour begins at the previous contour's start");
+        check(iterator.next(values, 3) == PathIterator.VERB_LINE && values[3] == 1 && values[4] == 2
+                && values[5] == 2 && values[6] == 4, "PathIterator writes at the caller's offset");
+        check(iterator.peek() == PathIterator.VERB_DONE && !iterator.hasNext()
+                && iterator.next().getVerb() == PathIterator.VERB_DONE, "PathIterator reaches a stable end");
+        PathIterator changed = path.getPathIterator();
+        path.lineTo(20, 20);
+        try {
+            changed.next();
+            throw new AssertionError("PathIterator must reject a modified path");
+        } catch (ConcurrentModificationException expected) {
+            // A path mutation invalidates native iteration.
+        }
     }
 
     private static void checkText(Bitmap bitmap, Rect bounds, int rgb, int maxAlpha, boolean antiAlias) {

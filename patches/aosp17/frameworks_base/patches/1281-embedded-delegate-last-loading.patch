@@ -1,0 +1,168 @@
+--- a/libcore/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
++++ b/libcore/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
+@@ -21,9 +21,12 @@
+ import android.annotation.SystemApi;
+ 
+-import sun.misc.CompoundEnumeration;
+-
++
++import java.io.File;
+ import java.io.IOException;
+ import java.net.URL;
++import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.Enumeration;
++import java.util.zip.ZipFile;
+ 
+ import libcore.util.NonNull;
+@@ -48,4 +51,7 @@
+      */
+     private final boolean delegateResourceLoading;
++    private final String dexPath;
++    private final ArrayList<DexFile> dexFiles = new ArrayList<>();
++    private boolean dexFilesOpened;
+ 
+     /**
+@@ -105,4 +111,5 @@
+             @Nullable ClassLoader parent, boolean delegateResourceLoading) {
+         super(dexPath, librarySearchPath, parent);
++        this.dexPath = java.util.Objects.requireNonNull(dexPath);
+         this.delegateResourceLoading = delegateResourceLoading;
+     }
+@@ -175,74 +182,81 @@
+         super(dexPath, librarySearchPath, parent, sharedLibraryLoaders, sharedLibraryLoadersAfter);
+         // Delegating is the default behavior.
++        this.dexPath = java.util.Objects.requireNonNull(dexPath);
+         this.delegateResourceLoading = true;
+     }
+ 
+     @Override
+-    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+-        // First, check whether the class has already been loaded. Return it if that's the
+-        // case.
+-        Class<?> cl = findLoadedClass(name);
+-        if (cl != null) {
+-            return cl;
+-        }
+-
+-        // Next, check whether the class in question is present in the boot classpath.
++    public Class<?> loadClass(String name) throws ClassNotFoundException {
++        return loadClass(name, false);
++    }
++
++    @Override
++    protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
++        Class<?> loaded = null;
+         try {
+-            return Object.class.getClassLoader().loadClass(name);
++            loaded = Class.forName(name, false, null);
++            if (loaded.getClassLoader() == null) return loaded;
+         } catch (ClassNotFoundException ignored) {
+         }
+-
+-        // Next, check whether the class in question is present in the dexPath that this classloader
+-        // operates on, or its shared libraries.
+-        ClassNotFoundException fromSuper = null;
+-        try {
+-            return findClass(name);
+-        } catch (ClassNotFoundException ex) {
+-            fromSuper = ex;
+-        }
+-
+-        // Finally, check whether the class in question is present in the parent classloader.
+-        try {
+-            return getParent().loadClass(name);
+-        } catch (ClassNotFoundException cnfe) {
+-            // The exception we're catching here is the CNFE thrown by the parent of this
+-            // classloader. However, we would like to throw a CNFE that provides details about
+-            // the class path / list of dex files associated with *this* classloader, so we choose
+-            // to throw the exception thrown from that lookup.
+-            throw fromSuper;
+-        }
++        if (!dexFilesOpened) {
++            for (String path : dexPath.split(File.pathSeparator)) {
++                if (path.isEmpty()) continue;
++                try {
++                    dexFiles.add(new DexFile(path));
++                } catch (IOException ignored) {
++                    // A path may contain resources only.
++                }
++            }
++            dexFilesOpened = true;
++        }
++        for (DexFile dex : dexFiles) {
++            Class<?> found = dex.loadClass(name, this);
++            if (found != null) return found;
++        }
++        ClassLoader parent = getParent();
++        if (parent != null) return parent.loadClass(name);
++        if (loaded != null) return loaded;
++        throw new ClassNotFoundException(name + " in " + dexPath);
+     }
+ 
+     @Override
+     public URL getResource(String name) {
+-        // The lookup order we use here is the same as for classes.
+-
+-        URL resource = Object.class.getClassLoader().getResource(name);
+-        if (resource != null) {
+-            return resource;
+-        }
+-
+-        resource = findResource(name);
+-        if (resource != null) {
+-            return resource;
+-        }
+-
+-        if (delegateResourceLoading) {
+-            final ClassLoader cl = getParent();
+-            return (cl == null) ? null : cl.getResource(name);
+-        }
+-        return null;
++        Enumeration<URL> resources = findResources(name);
++        if (resources.hasMoreElements()) return resources.nextElement();
++        ClassLoader parent = getParent();
++        return delegateResourceLoading && parent != null ? parent.getResource(name) : null;
++    }
++
++    @Override
++    protected Enumeration<URL> findResources(String name) {
++        return findResourcesOnPath(dexPath, name);
++    }
++
++    private static Enumeration<URL> findResourcesOnPath(String dexPath, String name) {
++        ArrayList<URL> resources = new ArrayList<>();
++        for (String path : dexPath.split(File.pathSeparator)) {
++            if (path.isEmpty()) continue;
++            try (ZipFile archive = new ZipFile(path)) {
++                if (archive.getEntry(name) != null) {
++                    String entry = new java.net.URI(null, null, "/" + name, null).getRawPath();
++                    String file = new java.net.URI("file", null, new File(path).getAbsolutePath(), null)
++                            .toASCIIString();
++                    resources.add(new URL("jar:" + file + "!" + entry));
++                }
++            } catch (IOException | java.net.URISyntaxException ignored) {
++                // Plain DEX files have no resource entries.
++            }
++        }
++        return Collections.enumeration(resources);
+     }
+ 
+     @Override
+     public Enumeration<URL> getResources(String name) throws IOException {
+-        @SuppressWarnings("unchecked")
+-        final Enumeration<URL>[] resources = (Enumeration<URL>[]) new Enumeration<?>[] {
+-                Object.class.getClassLoader().getResources(name),
+-                findResources(name),
+-                (getParent() == null || !delegateResourceLoading)
+-                        ? null : getParent().getResources(name) };
+-
+-        return new CompoundEnumeration<>(resources);
++        ArrayList<URL> resources = Collections.list(findResources(name));
++        ClassLoader parent = getParent();
++        if (delegateResourceLoading && parent != null) {
++            resources.addAll(Collections.list(parent.getResources(name)));
++        }
++        return Collections.enumeration(resources);
+     }
+ }

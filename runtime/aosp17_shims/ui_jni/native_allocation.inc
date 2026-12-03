@@ -11,6 +11,7 @@ interp::Object* NewAllocationObject(interp::Runtime& vm, const char* name) {
 void ReleaseAllocation(State& state, jlong function, jlong handle) {
     if (function == kFinalizeFontFamily && state.font_families) state.font_families->Erase(handle);
     if (function == kFinalizeGlyphRun && state.glyph_runs) state.glyph_runs->Erase(handle);
+    if (function == kFinalizePathIterator && state.path_iterators) state.path_iterators->Erase(handle);
 }
 
 void RegisterHostAllocationRegistry(interp::Vm& vm) {
@@ -49,6 +50,7 @@ void RegisterHostAllocationRegistry(interp::Vm& vm) {
             const auto owner = jni.Local(args[0].ref());
             if (func == kFinalizeFontFamily && state->font_families) state->font_families->Retain(env, owner, handle);
             if (func == kFinalizeGlyphRun && state->glyph_runs) state->glyph_runs->Retain(env, owner, handle);
+            if (func == kFinalizePathIterator && state->path_iterators) state->path_iterators->Retain(env, owner, handle);
             jni.DeleteLocal(owner);
             auto* action = NewAllocationObject(rt, kReleaseAction);
             action->fields[release_function.slot] = interp::Value::Long(func);

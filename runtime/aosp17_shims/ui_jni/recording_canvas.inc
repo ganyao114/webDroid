@@ -313,7 +313,7 @@ void AddPathClip(const CanvasTarget& canvas, const PathGeometry& path, bool diff
     if (!inverse) return;
     PathClip clip{{}, (path.fill & 1) != 0};
     const auto values = RasterPathValues(path);
-    for (const auto& contour : interp::software_raster::Flatten(values, path.verbs.size()))
+    for (const auto& contour : interp::software_raster::Flatten(values, values.size() / 7))
         interp::software_raster::AppendEdges(clip.edges, contour.points, {}, false);
     frame.masks.push_back(
         std::make_shared<CanvasClip>(CanvasClip{*inverse, std::move(clip), difference}));
@@ -466,11 +466,17 @@ void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const P
         RasterizePath(canvas, path, paint);
     } else if (canvas.display && !path.Empty()) {
         auto verbs = std::span<const wa_path_verb_t>(path.verbs);
+        std::vector<wa_path_verb_t> raster_verbs;
+        if (std::ranges::any_of(path.verbs, [](const auto& verb) { return verb.command == kPathConic; })) {
+            raster_verbs.reserve(verbs.size());
+            ForEachRasterVerb(path, [&](const auto& verb) { raster_verbs.push_back(verb); });
+            verbs = raster_verbs;
+        }
         PathGeometry inverse;
         if (path.fill >= 2) {
             if (const auto m = Inverse(canvas.data->frame.matrix)) {
                 inverse.Rect(MapRect(*m, canvas.data->frame.clip));
-                inverse.verbs.insert(inverse.verbs.end(), path.verbs.begin(), path.verbs.end());
+                inverse.verbs.insert(inverse.verbs.end(), verbs.begin(), verbs.end());
                 verbs = inverse.verbs;
             }
         }

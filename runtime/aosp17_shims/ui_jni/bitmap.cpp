@@ -1,5 +1,6 @@
 #include "bitmap_access.h"
 #include "native_graphics.h"
+#include "linux_errno.h"
 #include "region_data.h"
 #include "software_raster.h"
 
@@ -412,8 +413,10 @@ jintArray DecodePng(JNIEnv* env, jclass, jbyteArray bytes, jint offset, jint len
 } // namespace
 
 #include "bitmap_native.inc"
+#include "bitmap_region.inc"
 
 void RegisterBitmaps(interp::Vm& vm) {
+    RegisterBitmapRegions(vm);
     if (RegisterIfDeclared(vm, "android/graphics/Bitmap",
         Method<CreateBitmap>(vm, "nativeCreate", "([IIIIIIZJ)Landroid/graphics/Bitmap;"))) {
         RegisterModernBitmaps(vm);

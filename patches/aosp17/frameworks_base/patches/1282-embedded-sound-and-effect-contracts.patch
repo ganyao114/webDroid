@@ -1,0 +1,397 @@
+--- a/frameworks/base/media/java/android/media/SoundPool.java
++++ b/frameworks/base/media/java/android/media/SoundPool.java
+@@ -17,5 +17,4 @@
+ package android.media;
+ 
+-import static android.media.AudioManager.AUDIO_SESSION_ID_GENERATE;
+ 
+ import android.annotation.NonNull;
+@@ -26,10 +25,8 @@
+ import android.os.Looper;
+ import android.os.Message;
+-import android.os.ParcelFileDescriptor;
+ import android.os.Trace;
+ import android.util.AndroidRuntimeException;
+ import android.util.Log;
+ 
+-import java.io.File;
+ import java.io.FileDescriptor;
+ import java.util.Objects;
+@@ -117,5 +114,6 @@
+  */
+ public class SoundPool extends PlayerBase {
+-    static { System.loadLibrary("soundpool"); }
++    private static final int AUDIO_SESSION_ID_GENERATE = 0;
++
+ 
+     // SoundPool messages
+@@ -129,9 +127,7 @@
+     private final AtomicReference<EventHandler> mEventHandler = new AtomicReference<>(null);
+ 
+-    private long mNativeContext; // accessed by native methods
+ 
+     private boolean mHasAppOpsPlayAudio;
+ 
+-    private final AudioAttributes mAttributes;
+ 
+     /**
+@@ -159,13 +155,7 @@
+     private SoundPool(@Nullable Context context, int maxStreams,
+             @NonNull AudioAttributes attributes, int sessionId) {
+-        super(attributes, AudioPlaybackConfiguration.PLAYER_TYPE_JAM_SOUNDPOOL);
+-
+-        // do native setup
+-        if (native_setup(maxStreams, attributes, getCurrentOpPackageName()) != 0) {
+-            throw new RuntimeException("Native setup failed");
+-        }
+-        mAttributes = attributes;
+-
+-        baseRegisterPlayer(resolvePlaybackSessionId(context, sessionId));
++        super(attributes);
++
++        if (maxStreams <= 0) throw new IllegalArgumentException("maxStreams must be positive");
+     }
+ 
+@@ -179,8 +169,6 @@
+     public final void release() {
+         baseRelease();
+-        native_release();
+-    }
+-
+-    private native final void native_release();
++    }
++
+ 
+     protected void finalize() { release(); }
+@@ -195,17 +183,6 @@
+      */
+     public int load(String path, int priority) {
+-        int id = 0;
+-        try {
+-            File f = new File(path);
+-            ParcelFileDescriptor fd = ParcelFileDescriptor.open(f,
+-                    ParcelFileDescriptor.MODE_READ_ONLY);
+-            if (fd != null) {
+-                id = _load(fd.getFileDescriptor(), 0, f.length(), priority);
+-                fd.close();
+-            }
+-        } catch (java.io.IOException e) {
+-            Log.e(TAG, "error loading " + path);
+-        }
+-        return id;
++        Objects.requireNonNull(path);
++        return 0;
+     }
+ 
+@@ -287,5 +264,5 @@
+      * @return true if just unloaded, false if previously unloaded
+      */
+-    public native final boolean unload(int soundID);
++    public final boolean unload(int soundID) { return false; }
+ 
+     /**
+@@ -336,5 +313,5 @@
+      * @param streamID a streamID returned by the play() function
+      */
+-    public native final void pause(int streamID);
++    public final void pause(int streamID) {}
+ 
+     /**
+@@ -348,5 +325,5 @@
+      * @param streamID a streamID returned by the play() function
+      */
+-    public native final void resume(int streamID);
++    public final void resume(int streamID) {}
+ 
+     /**
+@@ -358,5 +335,5 @@
+      * are playing can be resumed by calling autoResume().
+      */
+-    public native final void autoPause();
++    public final void autoPause() {}
+ 
+     /**
+@@ -366,5 +343,5 @@
+      * calls to autoPause().
+      */
+-    public native final void autoResume();
++    public final void autoResume() {}
+ 
+     /**
+@@ -379,5 +356,5 @@
+      * @param streamID a streamID returned by the play() function
+      */
+-    public native final void stop(int streamID);
++    public final void stop(int streamID) {}
+ 
+     /**
+@@ -422,5 +399,5 @@
+     int playerSetAuxEffectSendLevel(boolean muting, float level) {
+         // no aux send functionality so no-op
+-        return AudioSystem.SUCCESS;
++        return 0;
+     }
+ 
+@@ -458,5 +435,5 @@
+      * @param streamID a streamID returned by the play() function
+      */
+-    public native final void setPriority(int streamID, int priority);
++    public final void setPriority(int streamID, int priority) {}
+ 
+     /**
+@@ -471,5 +448,5 @@
+      * @param loop loop mode (0 = no loop, -1 = loop forever)
+      */
+-    public native final void setLoop(int streamID, int loop);
++    public final void setLoop(int streamID, int loop) {}
+ 
+     /**
+@@ -485,5 +462,5 @@
+      * @param rate playback rate (1.0 = normal playback, range 0.5 to 2.0)
+      */
+-    public native final void setRate(int streamID, float rate);
++    public final void setRate(int streamID, float rate) {}
+ 
+     public interface OnLoadCompleteListener {
+@@ -517,15 +494,13 @@
+     }
+ 
+-    private native final int _load(FileDescriptor fd, long offset, long length, int priority);
+-
+-    private native int native_setup(int maxStreams,
+-            @NonNull Object/*AudioAttributes*/ attributes, @NonNull String opPackageName);
+-
+-    private native final int _play(int soundID, float leftVolume, float rightVolume,
+-            int priority, int loop, float rate, int playerIId);
+-
+-    private native final void _setVolume(int streamID, float leftVolume, float rightVolume);
+-
+-    private native final void _mute(boolean muting);
++    private final int _load(FileDescriptor fd, long offset, long length, int priority) { return 0; }
++
++
++    private final int _play(int soundID, float leftVolume, float rightVolume,
++            int priority, int loop, float rate, int playerIId) { return 0; }
++
++    private final void _setVolume(int streamID, float leftVolume, float rightVolume) {}
++
++    private final void _mute(boolean muting) {}
+ 
+     // post event from native code to message handler
+--- a/frameworks/base/media/java/android/media/MediaActionSound.java
++++ b/frameworks/base/media/java/android/media/MediaActionSound.java
+@@ -17,9 +17,5 @@
+ package android.media;
+ 
+-import android.content.Context;
+ import android.media.SoundPool;
+-import android.os.IBinder;
+-import android.os.RemoteException;
+-import android.os.ServiceManager;
+ import android.util.Log;
+ 
+@@ -118,13 +114,5 @@
+      */
+     public static boolean mustPlayShutterSound() {
+-        boolean result = false;
+-        IBinder b = ServiceManager.getService(Context.AUDIO_SERVICE);
+-        IAudioService audioService = IAudioService.Stub.asInterface(b);
+-        try {
+-            result = audioService.isCameraSoundForced();
+-        } catch (RemoteException e) {
+-            Log.e(TAG, "audio service is unavailable for queries, defaulting to false");
+-        }
+-        return result;
++        return false;
+     }
+ 
+--- a/frameworks/base/media/java/android/media/audiofx/AudioEffect.java
++++ b/frameworks/base/media/java/android/media/audiofx/AudioEffect.java
+@@ -26,9 +26,4 @@
+ import android.annotation.TestApi;
+ import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.AttributionSource;
+-import android.content.AttributionSource.ScopedParcelState;
+-import android.media.AudioDeviceAttributes;
+-import android.media.AudioDeviceInfo;
+-import android.media.AudioSystem;
+ import android.os.Build;
+ import android.os.Handler;
+@@ -75,8 +70,4 @@
+ 
+ public class AudioEffect {
+-    static {
+-        System.loadLibrary("audioeffect_jni");
+-        native_init();
+-    }
+ 
+     private final static String TAG = "AudioEffect-JAVA";
+@@ -485,107 +476,7 @@
+             throws IllegalArgumentException, UnsupportedOperationException,
+             RuntimeException {
+-        this(type, uuid, priority, audioSession, null);
+-    }
+-
+-    /**
+-     * Constructs an AudioEffect attached to a particular audio device.
+-     * The device does not have to be attached when the effect is created. The effect will only
+-     * be applied when the device is actually selected for playback or capture.
+-     * @param uuid unique identifier of a particular effect implementation.
+-     * @param device the device the effect must be attached to.
+-     *
+-     * @throws java.lang.IllegalArgumentException
+-     * @throws java.lang.UnsupportedOperationException
+-     * @throws java.lang.RuntimeException
+-     * @hide
+-     */
+-    @SystemApi
+-    @RequiresPermission(android.Manifest.permission.MODIFY_DEFAULT_AUDIO_EFFECTS)
+-    public AudioEffect(@NonNull UUID uuid, @NonNull AudioDeviceAttributes device) {
+-        this(EFFECT_TYPE_NULL, Objects.requireNonNull(uuid),
+-                0, -2, Objects.requireNonNull(device));
+-    }
+-
+-    private AudioEffect(UUID type, UUID uuid, int priority,
+-            int audioSession, @Nullable AudioDeviceAttributes device)
+-            throws IllegalArgumentException, UnsupportedOperationException,
+-            RuntimeException {
+-        this(type, uuid, priority, audioSession, device, false);
+-    }
+-
+-    private AudioEffect(UUID type, UUID uuid, int priority,
+-            int audioSession, @Nullable AudioDeviceAttributes device, boolean probe)
+-            throws IllegalArgumentException, UnsupportedOperationException,
+-            RuntimeException {
+-        int[] id = new int[1];
+-        Descriptor[] desc = new Descriptor[1];
+-
+-        int deviceType = AudioSystem.DEVICE_NONE;
+-        String deviceAddress = "";
+-        if (device != null) {
+-            if (device.getRole() == AudioDeviceAttributes.ROLE_OUTPUT) {
+-                deviceType = AudioDeviceInfo.convertDeviceTypeToInternalDevice(device.getType());
+-            } else {
+-                deviceType = AudioDeviceInfo.convertDeviceTypeToInternalInputDevice(
+-                        device.getType(), device.getAddress());
+-            }
+-            deviceAddress = device.getAddress();
+-        }
+-
+-        // native initialization
+-        // TODO b/182469354: Make consistent with AudioRecord
+-        int initResult;
+-        try (ScopedParcelState attributionSourceState =  AttributionSource.myAttributionSource()
+-                .asScopedParcelState()) {
+-            initResult = native_setup(new WeakReference<>(this), type.toString(), uuid.toString(),
+-                    priority, audioSession, deviceType, deviceAddress, id, desc,
+-                    attributionSourceState.getParcel(), probe);
+-        }
+-        if (initResult != SUCCESS && initResult != ALREADY_EXISTS) {
+-            Log.e(TAG, "Error code " + initResult
+-                    + " when initializing AudioEffect.");
+-            switch (initResult) {
+-            case ERROR_BAD_VALUE:
+-                throw (new IllegalArgumentException("Effect type: " + type
+-                        + " not supported."));
+-            case ERROR_INVALID_OPERATION:
+-                throw (new UnsupportedOperationException(
+-                        "Effect library not loaded"));
+-            default:
+-                throw (new RuntimeException(
+-                        "Cannot initialize effect engine for type: " + type
+-                                + " Error: " + initResult));
+-            }
+-        }
+-        mId = id[0];
+-        mDescriptor = desc[0];
+-        if (!probe) {
+-            synchronized (mStateLock) {
+-                mState = STATE_INITIALIZED;
+-            }
+-        }
+-    }
+-
+-    /**
+-     * Checks if an AudioEffect identified by the supplied uuid can be attached
+-     * to an audio device described by the supplied AudioDeviceAttributes.
+-     * @param uuid unique identifier of a particular effect implementation.
+-     * @param device the device the effect would be attached to.
+-     * @return true if possible, false otherwise.
+-     * @hide
+-     */
+-    @SystemApi
+-    @RequiresPermission(android.Manifest.permission.MODIFY_DEFAULT_AUDIO_EFFECTS)
+-    public static boolean isEffectSupportedForDevice(
+-            @NonNull UUID uuid, @NonNull AudioDeviceAttributes device) {
+-        try {
+-            AudioEffect fx = new AudioEffect(
+-                    EFFECT_TYPE_NULL, Objects.requireNonNull(uuid),
+-                    0, -2, Objects.requireNonNull(device), true);
+-            fx.release();
+-            return true;
+-        } catch (Exception e) {
+-            return false;
+-        }
++        Objects.requireNonNull(type);
++        Objects.requireNonNull(uuid);
++        throw new IllegalArgumentException("Effect type: " + type + " not supported");
+     }
+ 
+@@ -1403,33 +1294,28 @@
+     // --------------------
+ 
+-    private static native final void native_init();
+-
+-    private native final int native_setup(Object audioeffect_this, String type,
+-            String uuid, int priority, int audioSession,
+-            int deviceType, String deviceAddress, int[] id, Object[] desc,
+-            @NonNull Parcel attributionSource, boolean probe);
+-
+-    private native final void native_finalize();
+-
+-    private native final void native_release();
+-
+-    private native final int native_setEnabled(boolean enabled);
+-
+-    private native final boolean native_getEnabled();
+-
+-    private native final boolean native_hasControl();
+-
+-    private native final int native_setParameter(int psize, byte[] param,
+-            int vsize, byte[] value);
+-
+-    private native final int native_getParameter(int psize, byte[] param,
+-            int vsize, byte[] value);
+-
+-    private native final int native_command(int cmdCode, int cmdSize,
+-            byte[] cmdData, int repSize, byte[] repData);
+-
+-    private static native Object[] native_query_effects();
+-
+-    private static native Object[] native_query_pre_processing(int audioSession);
++
++
++    private final void native_finalize() {}
++
++    private final void native_release() {}
++
++    private final int native_setEnabled(boolean enabled) { return ERROR_INVALID_OPERATION; }
++
++    private final boolean native_getEnabled() { return false; }
++
++    private final boolean native_hasControl() { return false; }
++
++    private final int native_setParameter(int psize, byte[] param,
++            int vsize, byte[] value) { return ERROR_INVALID_OPERATION; }
++
++    private final int native_getParameter(int psize, byte[] param,
++            int vsize, byte[] value) { return ERROR_INVALID_OPERATION; }
++
++    private final int native_command(int cmdCode, int cmdSize,
++            byte[] cmdData, int repSize, byte[] repData) { return ERROR_INVALID_OPERATION; }
++
++    private static Object[] native_query_effects() { return new Descriptor[0]; }
++
++    private static Object[] native_query_pre_processing(int audioSession) { return null; }
+ 
+     // ---------------------------------------------------------

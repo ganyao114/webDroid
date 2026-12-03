@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <unordered_set>
 
 namespace wa::ui_jni::detail {
 
@@ -27,6 +28,7 @@ struct MatrixStore;
 template <class T> class GraphicsPeers;
 struct PaintData;
 struct BitmapData;
+struct BitmapRegionData;
 struct NinePatchData;
 struct ShaderData;
 struct PathEffectData;
@@ -42,6 +44,8 @@ struct FontFamilyData;
 struct GlyphRunData;
 struct FontVariation;
 struct PathGeometry;
+struct PathIteratorData;
+struct CameraData;
 struct CanvasData;
 struct SvgPathData;
 struct VectorNode;
@@ -93,6 +97,8 @@ struct State {
     std::shared_ptr<MatrixStore> matrices;
     std::shared_ptr<GraphicsPeers<PaintData>> paints;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<BitmapData>>> bitmaps;
+    std::shared_ptr<GraphicsPeers<BitmapRegionData>> bitmap_regions;
+    std::unordered_set<jlong> region_assets;
     std::shared_ptr<GraphicsPeers<NinePatchData>> nine_patches;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<const ShaderData>>> shaders;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<const PathEffectData>>> path_effects;
@@ -107,6 +113,8 @@ struct State {
     std::shared_ptr<GraphicsPeers<GlyphRunData>> glyph_runs;
     std::shared_ptr<GraphicsPeers<FontVariation>> variations;
     std::shared_ptr<GraphicsPeers<PathGeometry>> paths;
+    std::shared_ptr<GraphicsPeers<PathIteratorData>> path_iterators;
+    std::shared_ptr<GraphicsPeers<CameraData>> cameras;
     std::shared_ptr<GraphicsPeers<SvgPathData>> svg_paths;
     std::shared_ptr<GraphicsPeers<CanvasData>> canvases;
     std::shared_ptr<GraphicsPeers<std::shared_ptr<VectorNode>>> vector_nodes;
