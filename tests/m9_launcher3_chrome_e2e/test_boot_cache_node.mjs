@@ -1464,3 +1464,54 @@ test('OPFS snapshots only dirty files and saves preferences ahead of bulk playba
   assert.equal(restored.FS.analyzePath(`${files}/before`).object, undefined);
   warm.close();
 });
+
+test('AppData defers bulk snapshots through playback and flushes when idle or closing', async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const cache = createBootCache(packageName, apk, { appData: true });
+  t.after(() => cache.close());
+  const module = appModule(t);
+  await cache.hydrate(module);
+  const { FS } = module;
+  const root = `/data/user/0/${packageName}`;
+  FS.mkdirTree(`${root}/shared_prefs`);
+  FS.writeFile(`${root}/shared_prefs/settings`, 'settings');
+  FS.writeFile(`${root}/data`, 'ordinary file');
+  const bulkSyncs = [];
+  module._wa_system_app_sync_data = () => bulkSyncs.push(now);
+  let playing = true;
+  cache.scheduleFlush(module, () => playing);
+
+  const advance = async seconds => {
+    for (let i = 0; i < seconds; ++i) {
+      now += 1_000;
+      t.mock.timers.tick(1_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+  const saved = async () => readAppDataArchive(
+    await storage.directories.get('wa-app-data-v1').get(`${packageName}.bin`).getFile(), true);
+
+  await advance(21);
+  assert.deepEqual(bulkSyncs, []);
+  assert((await saved()).has('shared_prefs/settings'));
+  assert(!(await saved()).has('data'));
+
+  playing = false;
+  await advance(4);
+  assert.deepEqual(bulkSyncs, []);
+  await advance(4);
+  assert.deepEqual(bulkSyncs, [29_000]);
+  assert((await saved()).has('data'));
+
+  playing = true;
+  FS.writeFile(`${root}/late`, 'written during playback');
+  cache.stopScheduling();
+  await cache.flush(module, { required: true });
+  assert((await saved()).has('late'));
+  await advance(21);
+  assert.deepEqual(bulkSyncs, [29_000, 29_000]);
+});

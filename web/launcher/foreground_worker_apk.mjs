@@ -341,7 +341,9 @@ export class ForegroundWorkerApk {
       // Release shared-heap reads before destroying the scene.
       shutdownPhase = 'releasing the foreground compositor';
       await this.#compositor?.close().catch(error => this.options.onError(error));
-      shutdownPhase = 'closing the foreground app';
+      // Once guest work and compositor reads have drained, wait for the
+      // worker's final durable cache commits before releasing it.
+      clearTimeout(shutdownTimer);
       await worker.request('shutdown');
       return 'graceful';
     };

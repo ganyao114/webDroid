@@ -198,20 +198,15 @@ async function watchNetwork(bridge) {
 }
 
 function flushElfCache(force = false) {
-  // The compositor signals before drawing. Its second turn follows
-  // presentation of the boot scene. Defer background ELF writes during active
-  // video playback and debounce idle flushes so cold-boot I/O stays quiet.
-  if (!compositorSignals || Atomics.load(compositorSignals, Vsync) <= 1) return;
-  if (force) {
+  if (force || frameInfo?.videoActive) {
     clearTimeout(elfFlushTimer);
     elfFlushTimer = undefined;
-    return elfCache?.flush();
-  }
-  if (frameInfo?.videoActive) {
-    clearTimeout(elfFlushTimer);
-    elfFlushTimer = undefined;
+    if (force) return elfCache?.flush();
     return;
   }
+  // The compositor signals before drawing. Wait for the boot scene to have
+  // presented before scheduling an idle write.
+  if (!compositorSignals || Atomics.load(compositorSignals, Vsync) <= 1) return;
   if (elfFlushTimer !== undefined) return;
   elfFlushTimer = setTimeout(() => {
     elfFlushTimer = undefined;
@@ -428,14 +423,19 @@ serveWorker({
     try {
       if (abi) {
         const { module } = abi;
-        await Promise.all([bootCache?.flushJavaJit(module), bootCache?.jit?.flush()]);
-        delete module.waJavaJitCache;
         try {
-          await abi.disposeAsync();
+          // DEX cache writes can still hold ranges owned by the guest VM.
+          await bootCache?.flushBoot(module);
         } finally {
-          abi = undefined;
-          // Java shutdown hooks and native unmaps can write private files.
-          await Promise.all([bootCache?.flushAppData(module, { required: true }), bootCache?.jit?.flush()]);
+          delete module.waJavaJitCache;
+          try {
+            await abi.disposeAsync();
+          } finally {
+            abi = undefined;
+            // Include writes and ELF accesses made by shutdown hooks and unmaps.
+            await Promise.all([bootCache?.flushAppData(module, { required: true }),
+              bootCache?.jit?.flush(), flushElfCache(true)]);
+          }
         }
       }
     } finally {

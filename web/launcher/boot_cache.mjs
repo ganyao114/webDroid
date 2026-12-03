@@ -1254,6 +1254,7 @@ export function createBootCache(packageName, source, options = {}) {
   const flush = (module, options) => Promise.all([flushBoot(module), flushAppData(module, options)]);
   let scheduled = false, stopped = false, timer, javaFlushTimer, appDataTimer, savingAppData = false;
   let lastAppDataFlush = -Infinity, lastBulkFlush = -Infinity;
+  let bulkIdleSince = -Infinity;
   let lastJavaFlush = -Infinity;
   function stopScheduling() {
     stopped = true;
@@ -1296,6 +1297,8 @@ export function createBootCache(packageName, source, options = {}) {
         // Each commit replaces the archive. Batch ordinary app files across
         // multiple preference polls, even if playback hasn't started yet.
         const now = performance.now();
+        if (isPlaying?.()) bulkIdleSince = undefined;
+        else bulkIdleSince ??= now;
         if (savingAppData || now - lastAppDataFlush < 4000) {
           // Observe shared preference writes promptly. The archive can wait
           // for the next batch, with the file's modification time intact.
@@ -1304,7 +1307,8 @@ export function createBootCache(packageName, source, options = {}) {
         }
         savingAppData = true;
         lastAppDataFlush = now;
-        const preferencesOnly = now - lastBulkFlush < (isPlaying?.() ? 20_000 : 12_000);
+        const preferencesOnly = bulkIdleSince === undefined || now - bulkIdleSince < 5_000 ||
+          now - lastBulkFlush < 12_000;
         if (!preferencesOnly) lastBulkFlush = now;
         try { await flushAppData(module, { preferencesOnly }); }
         finally { savingAppData = false; }
