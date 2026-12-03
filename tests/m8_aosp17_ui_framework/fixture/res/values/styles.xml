@@ -4,6 +4,10 @@
         <item name="tileAccent">@color/accent</item>
         <item name="android:windowBackground">@color/screen</item>
     </style>
+    <style name="SmokeTranslucentTheme">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
     <style name="SmokeHeadline">
         <item name="android:textColor">@color/heading</item>
         <item name="android:textSize">@dimen/heading_size</item>

@@ -713,6 +713,8 @@ frameworks/base/core/java/android/provider/DocumentsContract.java
 frameworks/base/core/java/android/provider/ContactsContract.java
 frameworks/base/core/java/android/net/Proxy.java
 frameworks/base/core/java/android/app/AppOpsManager.java
+frameworks/base/core/java/android/app/SyncNotedAppOp.java
+frameworks/base/core/java/android/app/AsyncNotedAppOp.java
 @package frameworks/base/apex/jobscheduler/framework/java/android/app/job
 @exclude frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobSchedulerFrameworkInitializer.java
 frameworks/base/core/java/android/content/CursorEntityIterator.java
@@ -1867,3 +1869,7 @@ patches/1259-embedded-sqlite-insert-replace.patch
 patches/1260-embedded-sqlite-temporary-tables.patch
 patches/1261-embedded-sqlite-identifiers.patch
 patches/1262-embedded-sqlite-statements.patch
+patches/1263-embedded-app-op-noted-callback.patch
+patches/1264-embedded-package-launch-intent.patch
+patches/1265-embedded-translucent-activities.patch
+patches/1266-embedded-render-node-replay.patch

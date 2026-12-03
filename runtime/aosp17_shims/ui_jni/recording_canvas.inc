@@ -121,6 +121,30 @@ void SetCanvasBitmap(JNIEnv* env, jclass, jlong id, jlong bitmap) {
     canvas->clear_paint_flags = canvas->set_paint_flags = 0;
     canvas->Reset();
 }
+jlong CopyRasterCanvasState(JNIEnv* env, jclass, jlong id) {
+    return CallSafely(env, [&]() -> jlong {
+        const auto source = Canvas(env, id);
+        if (!source || !source.bitmap) return 0;
+        CanvasData canvas;
+        canvas.width = source.data->width;
+        canvas.height = source.data->height;
+        canvas.frame = source.data->frame;
+        canvas.frame.backdrop.reset();
+        canvas.clear_paint_flags = source.data->clear_paint_flags;
+        canvas.set_paint_flags = source.data->set_paint_flags;
+        return Peers<CanvasData, &State::canvases>(*source.state).Insert(std::move(canvas));
+    });
+}
+void BindRasterCanvasBitmap(JNIEnv* env, jclass, jlong id, jlong bitmap) {
+    auto* canvas = Peer<CanvasData, &State::canvases>(env, id);
+    const auto* image = bitmap ? Bitmap(env, bitmap) : nullptr;
+    if (!canvas || env->ExceptionCheck()) return;
+    if (image && (image->width != canvas->width || image->height != canvas->height)) {
+        Throw(env, "java/lang/IllegalArgumentException", "Recording bitmap dimensions changed");
+        return;
+    }
+    canvas->bitmap = bitmap;
+}
 void SetRecordingSize(JNIEnv* env, jclass, jlong id, jint width, jint height) {
     if (auto* canvas = Peer<CanvasData, &State::canvases>(env, id)) {
         canvas->width = width;
@@ -987,6 +1011,8 @@ void CanvasCompatibility(JNIEnv*, jclass, jint) {
 bool RegisterModernCanvas(interp::Vm& vm) {
     constexpr const char* name = "android/graphics/Canvas";
     if (!RegisterIfDeclared(vm, name, Method<InitRasterCanvas>(vm, "nInitRaster", "(J)J"))) return false;
+    RegisterIfDeclared(vm, name, Method<CopyRasterCanvasState>(vm, "nCopyRasterState", "(J)J"));
+    RegisterIfDeclared(vm, name, Method<BindRasterCanvasBitmap>(vm, "nBindRasterBitmap", "(JJ)V"));
     Register(vm, name,
              Method<RetainCanvas>(vm, "nRegisterNativeAllocation", "(Landroid/graphics/Canvas;J)Ljava/lang/Runnable;"),
              Method<ManagedFinalizer>(vm, "nGetNativeFinalizer", "()J"),

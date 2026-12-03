@@ -4,12 +4,16 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.AppOpsManager;
+import android.app.AsyncNotedAppOp;
+import android.app.SyncNotedAppOp;
 import android.app.job.JobInfo;
 import android.content.ComponentName;
 import android.content.ContentProvider;
 import android.content.ContentProviderClient;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Bitmap;
@@ -363,6 +367,28 @@ final class UpstreamPackagesProbe {
         check("com.android.contacts".equals(ContactsContract.Contacts.CONTENT_URI.getAuthority())
                 && AppOpsManager.OPSTR_CAMERA.equals(AppOpsManager.permissionToOp("android.permission.CAMERA")),
                 "Contacts URI authority and app-ops permission mapping");
+        StringBuilder notes = new StringBuilder();
+        AppOpsManager.OnOpNotedCallback callback = new AppOpsManager.OnOpNotedCallback() {
+            @Override public void onNoted(SyncNotedAppOp op) { notes.append(op.getOp()); }
+            @Override public void onSelfNoted(SyncNotedAppOp op) { notes.append(op.getAttributionTag()); }
+            @Override public void onAsyncNoted(AsyncNotedAppOp op) { notes.append(op.getMessage()); }
+        };
+        final int cameraOp = 26;
+        SyncNotedAppOp noted = new SyncNotedAppOp(AppOpsManager.MODE_ALLOWED, cameraOp, "probe", activity.getPackageName());
+        callback.onNoted(noted);
+        callback.onSelfNoted(noted);
+        callback.onAsyncNoted(new AsyncNotedAppOp(cameraOp, android.os.Process.myUid(), "probe", "message", 1));
+        check((AppOpsManager.OPSTR_CAMERA + "probemessage").contentEquals(notes), "Noted app-op callback types");
+
+        ActivityManager activityManager = (ActivityManager) activity.getSystemService(Context.ACTIVITY_SERVICE);
+        check(!activityManager.isBackgroundRestricted(), "Embedded app has no background restriction");
+        var packages = activity.getPackageManager();
+        var launch = packages.getLaunchIntentForPackage("org.wasmandroid.notes");
+        check(launch != null && new ComponentName("org.wasmandroid.notes", "org.wasmandroid.notes.MainActivity")
+                .equals(launch.getComponent())
+                && (launch.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                && packages.getLaunchIntentForPackage("org.wasmandroid.missing") == null,
+                "Launch intent resolves the embedded launcher activity");
 
         PersistableBundle extras = new PersistableBundle();
         extras.putString("task", "local");

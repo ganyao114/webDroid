@@ -1226,7 +1226,7 @@
 -        } catch (RemoteException e) {
 -            throw e.rethrowFromSystemServer();
 -        }
-+        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        return false;
      }
  
 @@ -4548,11 +3884,6 @@

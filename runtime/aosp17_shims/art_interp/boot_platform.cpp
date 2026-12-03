@@ -240,7 +240,8 @@ void InstallMath(ClassLinker& cl, std::string_view descriptor) {
   }
   using Unary = double (*)(double);
   for (const auto& [name, function] : std::initializer_list<std::pair<const char*, Unary>>{
-           {"floor", std::floor}, {"ceil", std::ceil}, {"sqrt", std::sqrt}, {"cbrt", std::cbrt},
+           {"floor", std::floor}, {"ceil", std::ceil}, {"rint", [](double value) { return __builtin_roundeven(value); }},
+           {"sqrt", std::sqrt}, {"cbrt", std::cbrt},
            {"exp", std::exp}, {"log", std::log}, {"sin", std::sin}, {"cos", std::cos}, {"tan", std::tan},
            {"acos", std::acos}, {"atan", std::atan},
            {"toRadians", [](double degrees) { return degrees * (std::numbers::pi / 180.0); }},

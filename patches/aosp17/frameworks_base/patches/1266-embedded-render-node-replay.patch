@@ -1,0 +1,116 @@
+--- a/frameworks/base/graphics/java/android/graphics/Canvas.java
++++ b/frameworks/base/graphics/java/android/graphics/Canvas.java
+@@ -1508,0 +1509,16 @@
++    Canvas copyRasterState() {
++        long handle = nCopyRasterState(mNativeCanvasWrapper);
++        if (handle == 0) throw new IllegalStateException("Canvas has no recording bitmap");
++        Canvas copy = new Canvas(handle);
++        copy.mDensity = mDensity;
++        return copy;
++    }
++
++    void bindRasterBitmap(Bitmap bitmap) {
++        nBindRasterBitmap(mNativeCanvasWrapper, bitmap == null ? 0 : bitmap.getNativeInstance());
++        mBitmap = bitmap;
++    }
++
++    private static native long nCopyRasterState(long canvasHandle);
++    private static native void nBindRasterBitmap(long canvasHandle, long bitmapHandle);
++
+--- a/frameworks/base/graphics/java/android/graphics/Picture.java
++++ b/frameworks/base/graphics/java/android/graphics/Picture.java
+@@ -38,0 +39,16 @@
++    private java.util.ArrayList<RenderNodeDraw> mRenderNodes;
++    private Bitmap mCompositedBitmap;
++    private Canvas mCompositingCanvas;
++    private int mSegmentGeneration;
++
++    private static final class RenderNodeDraw {
++        final Bitmap preceding;
++        final Canvas canvas;
++        final RenderNode node;
++
++        RenderNodeDraw(Bitmap preceding, Canvas canvas, RenderNode node) {
++            this.preceding = preceding;
++            this.canvas = canvas;
++            this.node = node;
++        }
++    }
+@@ -114,0 +131,4 @@
++        mSegmentGeneration = bitmap == null ? 0 : bitmap.getGenerationId();
++        mRenderNodes = null;
++        mCompositedBitmap = null;
++        mCompositingCanvas = null;
+@@ -196,0 +217,45 @@
++    void recordRenderNode(RecordingCanvas canvas, RenderNode node) {
++        if (mBitmap == null) return;
++        // An independently invalidated child can replace its display list or change alpha
++        // while its parent keeps the same recording. Replay the child in drawing order.
++        if (mRenderNodes == null) mRenderNodes = new java.util.ArrayList<>();
++        Bitmap preceding = null;
++        if (mBitmap.getGenerationId() != mSegmentGeneration) {
++            preceding = mBitmap;
++            mBitmap = newRecordingBitmap();
++            mSegmentGeneration = mBitmap.getGenerationId();
++            canvas.bindRasterBitmap(mBitmap);
++        }
++        mRenderNodes.add(new RenderNodeDraw(preceding, canvas.copyRasterState(), node));
++    }
++
++    private Bitmap newRecordingBitmap() {
++        Bitmap bitmap = Bitmap.createBitmap(mWidth, mHeight, Bitmap.Config.ARGB_8888);
++        bitmap.setDensity(Bitmap.DENSITY_NONE);
++        return bitmap;
++    }
++
++    private Bitmap replayRenderNodes() {
++        if (mCompositedBitmap == null) {
++            mCompositedBitmap = newRecordingBitmap();
++            mCompositingCanvas = new Canvas(mCompositedBitmap);
++        } else {
++            mCompositedBitmap.eraseColor(Color.TRANSPARENT);
++        }
++        for (RenderNodeDraw draw : mRenderNodes) {
++            if (draw.preceding != null) {
++                mCompositingCanvas.drawBitmap(draw.preceding, 0.0f, 0.0f, null);
++            }
++            draw.canvas.bindRasterBitmap(mCompositedBitmap);
++            try {
++                draw.node.draw(draw.canvas);
++            } finally {
++                draw.canvas.bindRasterBitmap(null);
++            }
++        }
++        if (mBitmap.getGenerationId() != mSegmentGeneration) {
++            mCompositingCanvas.drawBitmap(mBitmap, 0.0f, 0.0f, null);
++        }
++        return mCompositedBitmap;
++    }
++
+@@ -198 +263,2 @@
+-        if (mBitmap != null) canvas.drawBitmap(mBitmap, 0.0f, 0.0f, paint);
++        Bitmap bitmap = mRenderNodes == null ? mBitmap : replayRenderNodes();
++        if (bitmap != null) canvas.drawBitmap(bitmap, 0.0f, 0.0f, paint);
+@@ -239 +305 @@
+-        private final Picture mPicture;
++        final Picture mPicture;
+--- a/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
++++ b/frameworks/base/graphics/java/android/graphics/RecordingCanvas.java
+@@ -85 +85,5 @@
+-        super.drawRenderNode(node);
++        if (mNode == null) {
++            super.drawRenderNode(node);
++        } else {
++            mPicture.recordRenderNode(this, java.util.Objects.requireNonNull(node));
++        }
+--- a/frameworks/base/graphics/java/android/graphics/RenderNode.java
++++ b/frameworks/base/graphics/java/android/graphics/RenderNode.java
+@@ -197,0 +198 @@
++    private boolean mReplaying;
+@@ -1332 +1333 @@
+-        if (displayList == null || mAlpha <= 0) return;
++        if (displayList == null || mAlpha <= 0 || mReplaying) return;
+@@ -1333,0 +1335 @@
++        mReplaying = true;
+@@ -1358,0 +1361 @@
++            mReplaying = false;

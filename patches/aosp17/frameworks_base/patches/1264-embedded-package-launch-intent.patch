@@ -1,0 +1,18 @@
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -6009,2 +6009,13 @@
+-     public @Nullable Intent getLaunchIntentForPackage(@NonNull String packageName) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++    public @Nullable Intent getLaunchIntentForPackage(@NonNull String packageName) {
++        Intent intent = new Intent(Intent.ACTION_MAIN)
++                .addCategory(Intent.CATEGORY_INFO)
++                .setPackage(java.util.Objects.requireNonNull(packageName));
++        ResolveInfo activity = resolveActivity(intent, 0);
++        if (activity == null) {
++            intent.removeCategory(Intent.CATEGORY_INFO);
++            intent.addCategory(Intent.CATEGORY_LAUNCHER);
++            activity = resolveActivity(intent, 0);
++        }
++        if (activity == null) return null;
++        return intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                .setClassName(activity.activityInfo.packageName, activity.activityInfo.name);

@@ -1,0 +1,154 @@
+--- a/frameworks/base/core/java/android/app/AppOpsManager.java
++++ b/frameworks/base/core/java/android/app/AppOpsManager.java
+@@ -463,0 +464,91 @@
++
++    // Public names in AOSP AppOpInfo code order, used by the noted-op parcelables.
++    private static final String[] OP_NAMES = {
++        OPSTR_COARSE_LOCATION, OPSTR_FINE_LOCATION, OPSTR_GPS,
++        OPSTR_VIBRATE, OPSTR_READ_CONTACTS, OPSTR_WRITE_CONTACTS,
++        OPSTR_READ_CALL_LOG, OPSTR_WRITE_CALL_LOG, OPSTR_READ_CALENDAR,
++        OPSTR_WRITE_CALENDAR, OPSTR_WIFI_SCAN, OPSTR_POST_NOTIFICATION,
++        OPSTR_NEIGHBORING_CELLS, OPSTR_CALL_PHONE, OPSTR_READ_SMS,
++        OPSTR_WRITE_SMS, OPSTR_RECEIVE_SMS, OPSTR_RECEIVE_EMERGENCY_BROADCAST,
++        OPSTR_RECEIVE_MMS, OPSTR_RECEIVE_WAP_PUSH, OPSTR_SEND_SMS,
++        OPSTR_READ_ICC_SMS, OPSTR_WRITE_ICC_SMS, OPSTR_WRITE_SETTINGS,
++        OPSTR_SYSTEM_ALERT_WINDOW, OPSTR_ACCESS_NOTIFICATIONS, OPSTR_CAMERA,
++        OPSTR_RECORD_AUDIO, OPSTR_PLAY_AUDIO, OPSTR_READ_CLIPBOARD,
++        OPSTR_WRITE_CLIPBOARD, OPSTR_TAKE_MEDIA_BUTTONS, OPSTR_TAKE_AUDIO_FOCUS,
++        OPSTR_AUDIO_MASTER_VOLUME, OPSTR_AUDIO_VOICE_VOLUME, OPSTR_AUDIO_RING_VOLUME,
++        OPSTR_AUDIO_MEDIA_VOLUME, OPSTR_AUDIO_ALARM_VOLUME, OPSTR_AUDIO_NOTIFICATION_VOLUME,
++        OPSTR_AUDIO_BLUETOOTH_VOLUME, OPSTR_WAKE_LOCK, OPSTR_MONITOR_LOCATION,
++        OPSTR_MONITOR_HIGH_POWER_LOCATION, OPSTR_GET_USAGE_STATS, OPSTR_MUTE_MICROPHONE,
++        OPSTR_TOAST_WINDOW, OPSTR_PROJECT_MEDIA, OPSTR_ACTIVATE_VPN,
++        OPSTR_WRITE_WALLPAPER, OPSTR_ASSIST_STRUCTURE, OPSTR_ASSIST_SCREENSHOT,
++        OPSTR_READ_PHONE_STATE, OPSTR_ADD_VOICEMAIL, OPSTR_USE_SIP,
++        OPSTR_PROCESS_OUTGOING_CALLS, OPSTR_USE_FINGERPRINT, OPSTR_BODY_SENSORS,
++        OPSTR_READ_CELL_BROADCASTS, OPSTR_MOCK_LOCATION, OPSTR_READ_EXTERNAL_STORAGE,
++        OPSTR_WRITE_EXTERNAL_STORAGE, OPSTR_TURN_SCREEN_ON, OPSTR_GET_ACCOUNTS,
++        OPSTR_RUN_IN_BACKGROUND, OPSTR_AUDIO_ACCESSIBILITY_VOLUME, OPSTR_READ_PHONE_NUMBERS,
++        OPSTR_REQUEST_INSTALL_PACKAGES, OPSTR_PICTURE_IN_PICTURE, OPSTR_INSTANT_APP_START_FOREGROUND,
++        OPSTR_ANSWER_PHONE_CALLS, OPSTR_RUN_ANY_IN_BACKGROUND, OPSTR_CHANGE_WIFI_STATE,
++        OPSTR_REQUEST_DELETE_PACKAGES, OPSTR_BIND_ACCESSIBILITY_SERVICE, OPSTR_ACCEPT_HANDOVER,
++        OPSTR_MANAGE_IPSEC_TUNNELS, OPSTR_START_FOREGROUND, OPSTR_BLUETOOTH_SCAN,
++        OPSTR_USE_BIOMETRIC, OPSTR_ACTIVITY_RECOGNITION, OPSTR_SMS_FINANCIAL_TRANSACTIONS,
++        OPSTR_READ_MEDIA_AUDIO, OPSTR_WRITE_MEDIA_AUDIO, OPSTR_READ_MEDIA_VIDEO,
++        OPSTR_WRITE_MEDIA_VIDEO, OPSTR_READ_MEDIA_IMAGES, OPSTR_WRITE_MEDIA_IMAGES,
++        OPSTR_LEGACY_STORAGE, OPSTR_ACCESS_ACCESSIBILITY, OPSTR_READ_DEVICE_IDENTIFIERS,
++        OPSTR_ACCESS_MEDIA_LOCATION, OPSTR_QUERY_ALL_PACKAGES, OPSTR_MANAGE_EXTERNAL_STORAGE,
++        OPSTR_INTERACT_ACROSS_PROFILES, OPSTR_ACTIVATE_PLATFORM_VPN, OPSTR_LOADER_USAGE_STATS,
++        "", OPSTR_AUTO_REVOKE_PERMISSIONS_IF_UNUSED, OPSTR_AUTO_REVOKE_MANAGED_BY_INSTALLER,
++        OPSTR_NO_ISOLATED_STORAGE, OPSTR_PHONE_CALL_MICROPHONE, OPSTR_PHONE_CALL_CAMERA,
++        OPSTR_RECORD_AUDIO_HOTWORD, OPSTR_MANAGE_ONGOING_CALLS, OPSTR_MANAGE_CREDENTIALS,
++        OPSTR_USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER, OPSTR_RECORD_AUDIO_OUTPUT, OPSTR_SCHEDULE_EXACT_ALARM,
++        OPSTR_FINE_LOCATION_SOURCE, OPSTR_COARSE_LOCATION_SOURCE, OPSTR_MANAGE_MEDIA,
++        OPSTR_BLUETOOTH_CONNECT, OPSTR_UWB_RANGING, OPSTR_ACTIVITY_RECOGNITION_SOURCE,
++        OPSTR_BLUETOOTH_ADVERTISE, OPSTR_RECORD_INCOMING_PHONE_AUDIO, OPSTR_NEARBY_WIFI_DEVICES,
++        OPSTR_ESTABLISH_VPN_SERVICE, OPSTR_ESTABLISH_VPN_MANAGER, OPSTR_ACCESS_RESTRICTED_SETTINGS,
++        OPSTR_RECEIVE_AMBIENT_TRIGGER_AUDIO, OPSTR_RECEIVE_EXPLICIT_USER_INTERACTION_AUDIO, OPSTR_RUN_USER_INITIATED_JOBS,
++        OPSTR_READ_MEDIA_VISUAL_USER_SELECTED, OPSTR_SYSTEM_EXEMPT_FROM_SUSPENSION, OPSTR_SYSTEM_EXEMPT_FROM_DISMISSIBLE_NOTIFICATIONS,
++        OPSTR_READ_WRITE_HEALTH_DATA, OPSTR_FOREGROUND_SERVICE_SPECIAL_USE, OPSTR_SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS,
++        OPSTR_SYSTEM_EXEMPT_FROM_HIBERNATION, OPSTR_SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION, OPSTR_CAPTURE_CONSENTLESS_BUGREPORT_ON_USERDEBUG_BUILD,
++        OPSTR_DEPRECATED_2, OPSTR_USE_FULL_SCREEN_INTENT, OPSTR_CAMERA_SANDBOXED,
++        OPSTR_RECORD_AUDIO_SANDBOXED, OPSTR_RECEIVE_SANDBOX_TRIGGER_AUDIO, OPSTR_DEPRECATED_3,
++        OPSTR_CREATE_ACCESSIBILITY_OVERLAY, OPSTR_MEDIA_ROUTING_CONTROL, OPSTR_ENABLE_MOBILE_DATA_BY_USER,
++        OPSTR_RESERVED_FOR_TESTING, OPSTR_RAPID_CLEAR_NOTIFICATIONS_BY_LISTENER, OPSTR_READ_SYSTEM_GRAMMATICAL_GENDER,
++        OPSTR_DEPRECATED_4, OPSTR_ARCHIVE_ICON_OVERLAY, OPSTR_UNARCHIVAL_CONFIRMATION,
++        OPSTR_EMERGENCY_LOCATION, OPSTR_RECEIVE_SENSITIVE_NOTIFICATIONS, OPSTR_READ_HEART_RATE,
++        OPSTR_READ_SKIN_TEMPERATURE, OPSTR_RANGING, OPSTR_READ_OXYGEN_SATURATION,
++        OPSTR_WRITE_SYSTEM_PREFERENCES, OPSTR_CONTROL_AUDIO, OPSTR_CONTROL_AUDIO_PARTIAL,
++        OPSTR_EYE_TRACKING_COARSE, OPSTR_EYE_TRACKING_FINE, OPSTR_FACE_TRACKING,
++        OPSTR_HAND_TRACKING, OPSTR_HEAD_TRACKING, OPSTR_SCENE_UNDERSTANDING_COARSE,
++        OPSTR_SCENE_UNDERSTANDING_FINE, OPSTR_POST_PROMOTED_NOTIFICATIONS, OPSTR_SYSTEM_APPLICATION_OVERLAY,
++        OPSTR_READ_CELL_IDENTITY, OPSTR_READ_CELL_INFO, OPSTR_COMPUTER_CONTROL,
++        OPSTR_READ_OTP_SMS, OPSTR_ACCESS_LOCAL_NETWORK, OPSTR_READ_BLOOD_PRESSURE,
++        OPSTR_READ_HEART_RATE_VARIABILITY, OPSTR_READ_RESPIRATORY_RATE, OPSTR_READ_VO2_MAX,
++        OPSTR_CONTINUE_ACROSS_DEVICES, OPSTR_READ_SCREEN_CONTEXT, OPSTR_READ_RESTRICTED_MESSAGES,
++        OPSTR_WRITE_RESTRICTED_MESSAGES, OPSTR_ACCESS_HID,
++    };
++    /** @hide */
++    public static final int _NUM_OP = 179;
++
++    /** @hide */
++    public static @android.annotation.NonNull String opToPublicName(int op) {
++        return OP_NAMES[op];
++    }
++
++    /** Receives app-op notes for the current process. */
++    public abstract static class OnOpNotedCallback {
++        /** An operation noted by a synchronous call to another process. */
++        public abstract void onNoted(@android.annotation.NonNull SyncNotedAppOp op);
++        /** An operation noted by the current process. */
++        public abstract void onSelfNoted(@android.annotation.NonNull SyncNotedAppOp op);
++        /** An operation noted asynchronously. */
++        public abstract void onAsyncNoted(@android.annotation.NonNull AsyncNotedAppOp op);
++    }
++
++    public void setOnOpNotedCallback(Executor asyncExecutor, OnOpNotedCallback callback) {
++        setOnOpNotedCallback(asyncExecutor, callback, 0);
++    }
++
++    public void setOnOpNotedCallback(Executor asyncExecutor, OnOpNotedCallback callback, int flags) {
++        // The embedded runtime has no app-ops service to publish audit events.
++        throw unavailable();
++    }
++
+--- a/frameworks/base/core/java/android/app/SyncNotedAppOp.java
++++ b/frameworks/base/core/java/android/app/SyncNotedAppOp.java
+@@ -25 +24,0 @@
+-import com.android.internal.annotations.Immutable;
+@@ -26,0 +26 @@
++import com.android.internal.util.Preconditions;
+@@ -39 +38,0 @@
+-@Immutable
+@@ -69,4 +68 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mOpCode,
+-                "from", 0,
+-                "to", AppOpsManager._NUM_OP - 1);
++        Preconditions.checkArgumentInRange(mOpCode, 0, AppOpsManager._NUM_OP - 1, "opCode");
+@@ -241,4 +237 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mOpCode,
+-                "from", 0L,
+-                "to", AppOpsManager._NUM_OP - 1);
++        Preconditions.checkArgumentInRange(mOpCode, 0, AppOpsManager._NUM_OP - 1, "opCode");
+--- a/frameworks/base/core/java/android/app/AsyncNotedAppOp.java
++++ b/frameworks/base/core/java/android/app/AsyncNotedAppOp.java
+@@ -25 +24,0 @@
+-import com.android.internal.annotations.Immutable;
+@@ -37 +35,0 @@
+-@Immutable
+@@ -116,3 +113,0 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mOpCode,
+-                "from", 0);
+@@ -120,3 +115 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mNotingUid,
+-                "from", 0);
++        Preconditions.checkArgumentNonnegative(mNotingUid, "notingUid");
+@@ -125,2 +118 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                NonNull.class, null, mMessage);
++        java.util.Objects.requireNonNull(mMessage);
+@@ -128,2 +120 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                CurrentTimeMillisLong.class, null, mTime);
++        Preconditions.checkArgumentNonnegative(mTime, "time");
+@@ -251,3 +241,0 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mOpCode,
+-                "from", 0);
+@@ -255,3 +243 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                IntRange.class, null, mNotingUid,
+-                "from", 0);
++        Preconditions.checkArgumentNonnegative(mNotingUid, "notingUid");
+@@ -260,2 +246 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                NonNull.class, null, mMessage);
++        java.util.Objects.requireNonNull(mMessage);
+@@ -263,2 +248 @@
+-        com.android.internal.util.AnnotationValidations.validate(
+-                CurrentTimeMillisLong.class, null, mTime);
++        Preconditions.checkArgumentNonnegative(mTime, "time");

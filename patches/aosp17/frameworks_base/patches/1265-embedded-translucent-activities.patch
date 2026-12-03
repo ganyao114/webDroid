@@ -1,0 +1,88 @@
+--- a/frameworks/base/core/java/android/view/ViewRootImpl.java
++++ b/frameworks/base/core/java/android/view/ViewRootImpl.java
+@@ -24,0 +25 @@
++import android.content.res.TypedArray;
+@@ -92,0 +94 @@
++    private ViewRootImpl mEmbeddedBackground;
+@@ -176,0 +179,55 @@
++    /** @hide Returns whether this Activity's window can expose the window behind it. */
++    public boolean isEmbeddedTranslucent() {
++        if (mHostWindow == null) return false;
++        try (TypedArray attrs = mContext.obtainStyledAttributes(new int[] {
++                android.R.attr.windowIsTranslucent, android.R.attr.windowIsFloating})) {
++            return attrs.getBoolean(0, false) || attrs.getBoolean(1, false);
++        }
++    }
++
++    /** @hide Sets the previous Activity in the embedded task. */
++    public void setEmbeddedBackground(ViewRootImpl previous) {
++        ViewRootImpl background = previous != null && isEmbeddedTranslucent() ? previous : null;
++        if (mEmbeddedBackground == background) return;
++        mEmbeddedBackground = background;
++        invalidate();
++    }
++
++    private void updateEmbeddedViewport(int width, int height, int density) {
++        if (mWidth == width && mHeight == height && mDensity == density) return;
++        mWidth = width;
++        mHeight = height;
++        mDensity = density;
++        mWinFrame.set(0, 0, width, height);
++        requestLayout();
++        requestApplyInsets();
++        mCanvas = null;
++    }
++
++    private void traverseEmbeddedRoot() {
++        if (mTraversalScheduled) {
++            mTraversalScheduled = false;
++            performTraversals();
++        }
++    }
++
++    private boolean embeddedBackgroundChanged() {
++        for (ViewRootImpl root = mEmbeddedBackground; root != null; root = root.mEmbeddedBackground) {
++            if (!root.mDirty.isEmpty() || root.mTraversalScheduled) return true;
++        }
++        return false;
++    }
++
++    private void drawAsEmbeddedBackground(Canvas canvas, int width, int height, int density) {
++        if (mEmbeddedBackground != null) {
++            mEmbeddedBackground.drawAsEmbeddedBackground(canvas, width, height, density);
++        }
++        if (mView == null) return;
++        updateEmbeddedViewport(width, height, density);
++        traverseEmbeddedRoot();
++        mDirty.setEmpty();
++        mIsAnimating = false;
++        mAttachInfo.mDrawingTime = SystemClock.uptimeMillis();
++        performDraw(canvas);
++    }
++
+@@ -180,5 +237,2 @@
+-        if (mWidth != width || mHeight != height || mDensity != density) {
+-            mWidth = width;
+-            mHeight = height;
+-            mDensity = density;
+-            mWinFrame.set(0, 0, width, height);
++        updateEmbeddedViewport(width, height, density);
++        if (mCanvas == null) {
+@@ -186,8 +240,3 @@
+-            requestLayout();
+-            requestApplyInsets();
+-        }
+-        if (mTraversalScheduled) {
+-            mTraversalScheduled = false;
+-            performTraversals();
+-        }
+-        if (mDirty.isEmpty() && !forceDraw) return false;
++        }
++        traverseEmbeddedRoot();
++        if (mDirty.isEmpty() && !forceDraw && !embeddedBackgroundChanged()) return false;
+@@ -197,0 +247,3 @@
++        if (mEmbeddedBackground != null && nativeBeginBackgroundDraw()) {
++            mEmbeddedBackground.drawAsEmbeddedBackground(mCanvas, width, height, density);
++        }
+@@ -250,0 +303 @@
++    private static native boolean nativeBeginBackgroundDraw();

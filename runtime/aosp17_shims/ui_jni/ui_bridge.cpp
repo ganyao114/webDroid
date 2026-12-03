@@ -37,6 +37,7 @@ thread_local State* last_binding = nullptr;
 constexpr char kRuntime[] = "Landroid/app/UiRuntime;";
 constexpr char kPackageEntry[] = "android/content/pm/PackageManager$Entry";
 constexpr uint32_t kEmbeddedOverlayLayer = UINT32_MAX;
+constexpr uint32_t kEmbeddedBackgroundLayer = UINT32_MAX - 1;
 
 class LocalFrame {
   public:
@@ -137,12 +138,41 @@ void SetSystemBars(JNIEnv* env, jclass, jint appearance, jint status, jint navig
                               static_cast<uint32_t>(navigation)};
 }
 
+jboolean BeginBackgroundDraw(JNIEnv* env, jclass) {
+    auto* state = GetState(env);
+    if (!state || !state->transaction || state->canvas || state->recorded_draw) {
+        Throw(env, "java/lang/IllegalStateException", "Background draw needs a new frame");
+        return JNI_FALSE;
+    }
+    const auto width = static_cast<float>(state->recording_viewport.viewport_w);
+    const auto height = static_cast<float>(state->recording_viewport.viewport_h);
+    const wa_sf_layer_desc_t layer{.layer_id = kEmbeddedBackgroundLayer, .z_order = -1,
+        .width = width, .height = height, .scale_x = 1, .scale_y = 1, .alpha = 1,
+        .clip_w = width, .clip_h = height, .flags = WA_SF_VISIBLE | WA_SF_CLIP_BOUNDS,
+        .surface_kind = WA_SF_SURFACE_DISPLAY_LIST};
+    state->result = wa_sf_set_layer(state->sf, &layer);
+    if (state->result != WA_SF_OK) return JNI_FALSE;
+    state->canvas = wa_canvas_begin(state->sf, kEmbeddedBackgroundLayer);
+    if (!state->canvas) {
+        state->result = WA_SF_STATE;
+        return JNI_FALSE;
+    }
+    ++state->recording_serial;
+    state->background_drawn = true;
+    return JNI_TRUE;
+}
+
 void BeginDraw(JNIEnv* env, jclass) {
     auto* state = GetState(env);
-    if (!state || !state->transaction || state->canvas) {
+    if (!state || !state->transaction || state->recorded_draw) {
         Throw(env, "java/lang/IllegalStateException", "Draw needs an active frame");
         return;
     }
+    if (state->canvas) {
+        state->result = wa_canvas_end(state->canvas);
+        state->canvas = nullptr;
+    }
+    if (state->result != WA_SF_OK) return;
     state->canvas = wa_canvas_begin(state->sf, state->layer_id);
     ++state->recording_serial;
     state->recorded_draw = true;
@@ -662,6 +692,8 @@ void UiBridge::RegisterNatives(interp::Vm& vm) {
     Register(vm, "android/view/ViewRootImpl", Method<detail::BeginDraw>(vm, "nativeBeginDraw", "()V"));
     detail::RegisterIfDeclared(vm, "android/view/ViewRootImpl",
         Method<detail::BeginOverlayDraw>(vm, "nativeBeginOverlayDraw", "(Z)Z"));
+    detail::RegisterIfDeclared(vm, "android/view/ViewRootImpl",
+        Method<detail::BeginBackgroundDraw>(vm, "nativeBeginBackgroundDraw", "()Z"));
     Register(
         vm, "android/icu/util/ULocale",
         Method<detail::LikelyScript>(vm, "likelyScript", "(Ljava/lang/String;)Ljava/lang/String;"));
@@ -824,6 +856,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
         return status;
     if (state.presented_layer && state.presented_layer != state.layer_id) {
         status = wa_sf_remove_layer(state.sf, detail::kEmbeddedOverlayLayer);
+        if (status == WA_SF_OK) status = wa_sf_remove_layer(state.sf, detail::kEmbeddedBackgroundLayer);
         if (status == WA_SF_OK) status = wa_sf_remove_layer(state.sf, state.presented_layer);
         if (status != WA_SF_OK) {
             state.Abort();
@@ -847,6 +880,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
     }
     state.result = WA_SF_OK;
     state.recording_viewport = tick;
+    state.background_drawn = false;
     state.overlay_drawn = false;
     int outcome;
     try {
@@ -871,6 +905,7 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
         if (status != WA_SF_OK)
             return status;
         status = wa_sf_remove_layer(state.sf, detail::kEmbeddedOverlayLayer);
+        if (status == WA_SF_OK) status = wa_sf_remove_layer(state.sf, detail::kEmbeddedBackgroundLayer);
         if (status == WA_SF_OK) status = wa_sf_remove_layer(state.sf, state.presented_layer);
         if (status != WA_SF_OK) {
             state.Abort();
@@ -885,6 +920,8 @@ int32_t UiBridge::DoFrame(interp::Vm& vm, const wa_sf_vsync_state_t& tick, bool 
         state.canvas = nullptr;
         if (state.result == WA_SF_OK && !state.overlay_drawn)
             state.result = wa_sf_remove_layer(state.sf, detail::kEmbeddedOverlayLayer);
+        if (state.result == WA_SF_OK && !state.background_drawn)
+            state.result = wa_sf_remove_layer(state.sf, detail::kEmbeddedBackgroundLayer);
         if (state.result != WA_SF_OK) {
             const auto failure = state.result;
             state.Abort();

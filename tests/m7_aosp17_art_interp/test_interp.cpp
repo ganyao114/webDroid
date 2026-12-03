@@ -641,6 +641,17 @@ void CheckRuntime(Vm& vm) {
     };
     Expect(acos(1.0) == 0.0 && std::abs(acos(0.0) - std::numbers::pi / 2) < 1e-12 &&
            std::isnan(acos(1.5)), "Java acos range and out-of-domain result");
+    const auto rint = [&](double value) {
+      return vm.CallStatic(math, "rint", "(D)D", std::array{Value::Double(value)}).d();
+    };
+    const double infinity = std::numeric_limits<double>::infinity();
+    for (const auto [input, expected] : {std::pair{0.5, 0.0}, {-0.5, -0.0}, {-0.0, -0.0},
+           {1.5, 2.0}, {2.5, 2.0}, {-3.5, -4.0}, {3.6, 4.0}, {infinity, infinity}}) {
+      const double actual = rint(input);
+      Expect(actual == expected && std::signbit(actual) == std::signbit(expected),
+             "Java rint rounds to the even integer and preserves signed zero");
+    }
+    Expect(std::isnan(rint(std::numeric_limits<double>::quiet_NaN())), "Java rint propagates NaN");
   }
 
   Equal(env->PushLocalFrame(8), JNI_OK, "Suppressed throwable frame");
@@ -795,6 +806,15 @@ void CheckCompactArrays(Vm& vm) {
                array->GetArrayElement(0).bits() == 0 && array->GetArrayElement(2).bits() == 0,
            descriptor);
   }
+  auto* bytes = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[B"), 2));
+  runtime.StoreArrayElement(*bytes, 0, Value::Int(-128));
+  runtime.StoreArrayElement(*bytes, 1, Value::Int(127));
+  const auto bytes_text = [&](Value value) {
+    return vm.StringUtf8(vm.CallStatic("Ljava/util/Arrays;", "toString", "([B)Ljava/lang/String;",
+                                     std::array{value}).ref());
+  };
+  Expect(bytes_text(Value::Ref(bytes)) == "[-128, 127]" && bytes_text(Value{}) == "null",
+         "Arrays.toString formats signed bytes and null");
 
 #define CHECK_JNI_ARRAY(Name, Type, ...) \
   CheckJniPrimitiveArray(env, std::array<Type, 2>{__VA_ARGS__}, env->functions->New##Name##Array, \

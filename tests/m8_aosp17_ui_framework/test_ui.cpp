@@ -264,7 +264,7 @@ template <class Record> Record Read(const uint8_t* data) {
     return result;
 }
 
-DisplayList Inspect(wa_sf_t* sf, const Packet& packet) {
+DisplayList Inspect(wa_sf_t* sf, const Packet& packet, uint32_t layer_id = kLayer) {
     Require(packet->magic == WA_SF_FRAME_MAGIC && packet->abi_version == WA_SF_ABI_VERSION,
             "Frame ABI is valid");
     Require(packet->viewport_w == kWidth && packet->viewport_h == kHeight, "Frame viewport");
@@ -276,7 +276,7 @@ DisplayList Inspect(wa_sf_t* sf, const Packet& packet) {
     const auto* layers = wa_sf_frame_layers(&*packet);
     const wa_sf_frame_layer_t* layer = nullptr;
     for (uint32_t i = 0; i < packet->layer_count; ++i) {
-        if (layers[i].desc.layer_id == kLayer)
+        if (layers[i].desc.layer_id == layer_id)
             layer = &layers[i];
     }
     Require(layer && layer->desc.width == kWidth && layer->desc.height == kHeight &&
@@ -732,6 +732,10 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
             [&](const IntentRequest& request) {
                 ++queried;
                 user_forwarded |= request.user_id == 10;
+                if (std::ranges::contains(request.categories, "android.intent.category.INFO") ||
+                    (request.package_name && *request.package_name != notes.package_name)) {
+                    return std::vector<PackageActivity>{};
+                }
                 Require(
                     request.action == "android.intent.action.MAIN" &&
                         std::ranges::find(request.categories, "android.intent.category.LAUNCHER") !=
@@ -1020,6 +1024,52 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyEmbeddedPackage") == 1, "Embedded package exposes manifest version and mount source");
     Require(ReadInt(vm, "verifyLocalMediaSession") == 1, "A parcelled local media session token resolves playback state");
     Require(ReadInt(vm, "verifyExecutorAndRegisterShutdownHook") == 1, "Executor honors its rejection policy");
+    {
+        wa::interp::ScopedHandleScope roots(vm);
+        constexpr auto root_type = "Landroid/view/ViewRootImpl;";
+        constexpr auto runtime = "Landroid/app/UiRuntime;";
+        const auto context = roots.Hold(vm.ReadStaticField(kActivity, "active", kActivity));
+        const auto display = roots.Hold(vm.CallVirtual(context.ref(), "getDisplay", "()Landroid/view/Display;"));
+        auto* foreground = roots.Hold(vm.ReadStaticField(runtime, "root", root_type)).ref();
+        auto* background = roots.Hold(vm.NewObject(root_type, "(Landroid/content/Context;Landroid/view/Display;)V",
+            std::array{context, display}));
+        auto* text = roots.Hold(vm.NewObject("Landroid/widget/TextView;", "(Landroid/content/Context;)V",
+            std::array{context}));
+        auto* attrs = roots.Hold(vm.NewObject("Landroid/view/WindowManager$LayoutParams;"));
+        vm.CallVirtual(background, "setView",
+            "(Landroid/view/View;Landroid/view/WindowManager$LayoutParams;Landroid/view/View;)V",
+            std::array{Value::Ref(text), Value::Ref(attrs), Value{}});
+        const auto set_background = [&](Value value) {
+            vm.CallVirtual(foreground, "setEmbeddedBackground", "(Landroid/view/ViewRootImpl;)V",
+                std::array{value});
+        };
+        const auto set_label = [&](std::string_view label) {
+            vm.CallVirtual(text, "setText", "(Ljava/lang/CharSequence;)V",
+                std::array{Value::Ref(vm.NewString(label))});
+        };
+        set_label("Previous activity");
+        set_background(Value::Ref(background));
+        Require(frame(1236, 160) == WA_SF_OK && Packet(sf.get())->layer_count == 1,
+                "An opaque window hides the previous activity");
+        vm.CallStatic(kActivity, "makeWindowTranslucent", "()V");
+        set_background(Value::Ref(background));
+        const auto verify_background = [&](std::string_view label) {
+            Packet packet(sf.get());
+            const auto* layers = wa_sf_frame_layers(&*packet);
+            Require(packet->layer_count == 2 && layers[0].desc.z_order < layers[1].desc.z_order &&
+                        layers[1].desc.layer_id == kLayer && Inspect(sf.get(), packet, layers[0].desc.layer_id).HasText(label),
+                    "The previous activity is drawn beneath the translucent window");
+        };
+        Require(frame(1252, 160) == WA_SF_OK, "Translucent window commits");
+        verify_background("Previous activity");
+        set_label("Background updated");
+        Require(frame(1268, 160) == WA_SF_OK, "Invalidating the previous activity commits a frame");
+        verify_background("Background updated");
+        set_background(Value{});
+        Require(frame(1284, 160) == WA_SF_OK && Packet(sf.get())->layer_count == 1,
+                "Removing the previous activity removes its layer");
+        vm.CallVirtual(background, "detach", "()V");
+    }
     bridge.DestroyActivity(vm);
     vm.RunShutdownHooks();
     Require(ReadBool(vm, "shutdownHookRan"), "Guest shutdown hooks run with their registered thread");

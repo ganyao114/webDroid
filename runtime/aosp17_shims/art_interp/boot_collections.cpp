@@ -1070,10 +1070,10 @@ void InstallArrays(ClassLinker& cl) {
     return StringValue(vm, std::move(text));
   };
   add("deepToString", "([Ljava/lang/Object;)Ljava/lang/String;", array_to_string);
-  add("toString", "([I)Ljava/lang/String;", array_to_string);
   for (char kind : std::string_view("ZBCSIJFDL")) {
     const std::string component = kind == 'L' ? "Ljava/lang/Object;" : std::string(1, kind);
     const std::string array = "[" + component;
+    if (kind != 'L') add("toString", "(" + array + ")Ljava/lang/String;", array_to_string);
     add("copyOf", "(" + array + "I)" + array, CopyArray(false));
     add("copyOfRange", "(" + array + "II)" + array, CopyArray(true));
     const Builtin fill = [](Runtime& vm, Object*, Values a) {

@@ -1762,8 +1762,44 @@ public final class SmokeActivity extends Activity {
         node.discardDisplayList();
         bitmap.eraseColor(0);
         canvas.drawRenderNode(node);
-        return !node.hasDisplayList() && bitmap.getPixel(2, 3) == 0 ? 1 : 0;
+        if (node.hasDisplayList() || bitmap.getPixel(2, 3) != 0) return 0;
+
+        var child = new RenderNode("child");
+        child.setPosition(0, 0, 4, 4);
+        child.beginRecording().drawColor(0xff00ff00);
+        child.endRecording();
+        child.setAlpha(0f);
+        var parent = new RenderNode("parent");
+        parent.setPosition(0, 0, 12, 9);
+        var parentRecording = parent.beginRecording();
+        parentRecording.drawColor(0xffff0000);
+        final int saved = parentRecording.save();
+        parentRecording.translate(2, 3);
+        parentRecording.clipRect(0, 0, 3, 4);
+        parentRecording.drawRenderNode(child);
+        parentRecording.restoreToCount(saved);
+        var paint = new android.graphics.Paint();
+        paint.setColor(0xff0000ff);
+        parentRecording.drawRect(3, 3, 4, 4, paint);
+        parent.endRecording();
+
+        canvas.drawRenderNode(parent);
+        if (bitmap.getPixel(2, 3) != 0xffff0000 || bitmap.getPixel(3, 3) != 0xff0000ff) return 0;
+        child.setAlpha(1f);
+        canvas.drawRenderNode(parent);
+        if (bitmap.getPixel(2, 3) != 0xff00ff00 || bitmap.getPixel(3, 3) != 0xff0000ff
+                || bitmap.getPixel(5, 3) != 0xffff0000) return 0;
+        child.beginRecording().drawColor(0xffffff00);
+        child.endRecording();
+        canvas.drawRenderNode(parent);
+        return bitmap.getPixel(2, 3) == 0xffffff00 ? 1 : 0;
     }
+
+    public static void makeWindowTranslucent() {
+        active.getTheme().applyStyle(R.style.SmokeTranslucentTheme, true);
+        active.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+    }
+
     public static int verifyVirtualKeyboard() {
         var map = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
         int key = android.view.KeyEvent.KEYCODE_A;

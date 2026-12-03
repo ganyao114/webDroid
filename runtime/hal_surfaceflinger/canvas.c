@@ -217,8 +217,8 @@ int32_t wa_canvas_draw_video(wa_canvas_t *c, const wa_canvas_video_t *video) {
     int slot = wa_sf_find_layer(layers, 0);
     if (slot < 0)
         return fail(c, WA_SF_FULL);
-    // The UI bridge reserves UINT32_MAX for its window overlay.
-    uint32_t id = UINT32_MAX - 1;
+    // The UI bridge reserves the upper two IDs for window composition.
+    uint32_t id = UINT32_MAX - 2;
     while (wa_sf_find_layer(layers, id) >= 0)
         --id;
     layers[slot].desc = (wa_sf_layer_desc_t){

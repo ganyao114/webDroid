@@ -374,6 +374,15 @@ struct Session {
     void SetActive(Object* activity, Object* root, std::string name) {
         RuntimeField("current", kActivity) = Value::Ref(activity);
         RuntimeField("root", kViewRoot) = Value::Ref(root);
+        Object* previous_root = nullptr;
+        const auto link_background = [&](Object* window_root) {
+            vm.CallVirtual(window_root, "setEmbeddedBackground", "(Landroid/view/ViewRootImpl;)V",
+                std::array{Value::Ref(previous_root)});
+            previous_root = window_root;
+        };
+        for (const auto& entry : activity_stack) link_background(Jni().Read(entry.root.get()));
+        link_background(root);
+        vm.CallVirtual(root, "invalidate", "()V");
         Member(activity, "mEmbeddedHasParent", "Z") = Value::Int(!activity_stack.empty());
         auto* base = activity_stack.empty() ? activity : Jni().Read(activity_stack.front().activity.get());
         vm.CallStatic("Landroid/app/ActivityThread;", "updateEmbeddedTask",
@@ -511,7 +520,9 @@ struct Session {
                 std::array{Value::Ref(context), Value::Ref(intent), theme, Value::Int(has_parent), activity_flags}).ref());
 
             if (!cleared_current) {
-                ui.StopActivity(vm);
+                if (!FinishRequested(current) && vm.CallVirtual(root, "isEmbeddedTranslucent", "()Z").i())
+                    ui.PauseActivity(vm);
+                else ui.StopActivity(vm);
                 if (FinishRequested(current)) DestroyStopped(current, old_root);
                 else {
                     if (request_code >= 0) {
