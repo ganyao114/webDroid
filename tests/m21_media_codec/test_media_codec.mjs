@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 
 import { bootForegroundActivity } from '../../web/launcher/foreground_java_apk.mjs';
 import { sceneLabels } from '../../web/launcher/scene_labels.mjs';
-import { Flag, FramePacket, Memory, Surface } from '../../web/surfaceflinger/abi.mjs';
+import { checkedRecordSize, Flag, FramePacket, Memory, Op, Surface } from '../../web/surfaceflinger/abi.mjs';
 import { MediaCodecBridge } from '../../web/surfaceflinger/mediacodec_bridge.mjs';
 import { Matrix } from '../m9_launcher3_chrome_e2e/mock_browser.mjs';
 
@@ -27,10 +27,25 @@ function videoLayer(scene) {
     const packet = new FramePacket(memory).read(pointer);
     for (let i = 0; i < packet.count; ++i) {
       const p = packet.layer(i);
-      if (memory.u32(p + 80) === Surface.VIDEO) {
-        assert(memory.u32(p + 76) & Flag.INLINE_VIDEO);
-        return memory.u32(p + 84);
+      if (memory.u32(p + 80) !== Surface.VIDEO) continue;
+      assert(memory.u32(p + 76) & Flag.INLINE_VIDEO);
+      const id = memory.u32(p + 84);
+      const parentId = memory.u32(p + 4);
+      const parent = Array.from({ length: packet.count }, (_, index) => packet.layer(index))
+        .find(layer => memory.u32(layer) === parentId);
+      assert(parent && memory.u32(parent + 80) === Surface.DISPLAY_LIST, 'Video belongs to a display list');
+      const start = packet.list(parent);
+      const end = start + memory.u32(parent + 92);
+      let drewVideo = false;
+      for (let offset = start; offset < end; offset += checkedRecordSize(memory, offset, end)) {
+        const op = memory.u16(offset);
+        if (op === Op.VIDEO && memory.u32(offset + 4) === id) drewVideo = true;
+        if (drewVideo && op === Op.TEXT) {
+          const label = memory.utf8(offset + memory.u32(offset + 4), memory.u32(offset + 8));
+          if (label === 'VIDEO' || label === 'VIDEO OVERLAY') return id;
+        }
       }
+      assert.fail('The display list must draw the overlay above its video');
     }
   } finally {
     module._wa_sf_frame_release(scene, pointer);
@@ -103,7 +118,6 @@ async function run(suffix, hevc, record, apk, path) {
     const id = videoLayer(scene);
     const labels = sceneLabels(module, scene).map(label => label.text);
     assert(id && bridge.latest(id)?.frame, JSON.stringify({ id, labels, ...bridge.telemetry, activity }));
-    assert(labels.some(label => label === 'VIDEO' || label === 'VIDEO OVERLAY'), labels.join(', '));
     assert(labels.includes('Playback complete'), labels.join(', '));
     assert.deepEqual(bridge.telemetry, {
       configured: 2, decoded: 186 + extra, presented: 184 + extra, unsupported: 0, errors: 0,
