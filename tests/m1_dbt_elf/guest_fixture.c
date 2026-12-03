@@ -6,12 +6,14 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -434,7 +436,9 @@ static void* WorkerPlatformIo(void* unused) {
         return (void*)3;
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
     if (fcntl(fd, F_GETLK, &lock) || lock.l_type != F_UNLCK || fcntl(fd, F_SETFL, O_NONBLOCK)) return (void*)4;
-    if (write(fd, "o", 1) != 1 || pwrite64(fd, "e", 1, 3) != 1 ||
+    const int saved_stderr = dup(STDERR_FILENO);
+    if (saved_stderr < 0 || dup2(fd, STDERR_FILENO) != STDERR_FILENO || write(STDERR_FILENO, "o", 1) != 1 ||
+        dup2(saved_stderr, STDERR_FILENO) != STDERR_FILENO || close(saved_stderr) || pwrite64(fd, "e", 1, 3) != 1 ||
         pread64(fd, &header, 1, 3) != 1 || header != 'e' || close(fd)) return (void*)5;
     return NULL;
 }
@@ -444,6 +448,80 @@ int wa_native_workers_platform_io(void) {
     void* result = NULL;
     if (pthread_create(&thread, NULL, WorkerPlatformIo, NULL) || pthread_join(thread, &result)) return 6;
     return (int)(uintptr_t)result;
+}
+
+static const char access_first[] = "/tmp/wa-pool-access-first";
+static const char access_second[] = "/tmp/wa-pool-access-second";
+
+static int CheckAccess(int result, int error) {
+    return error ? result == -1 && errno == error : result == 0;
+}
+
+static void* WorkerCachedAccess(void* argument) {
+    const unsigned flags = *(const unsigned*)argument;
+    const int first = flags & 1 ? 0 : ENOENT;
+    const int write = flags & 2 ? 0 : first ? first : EACCES;
+    const int second = flags & 4 ? 0 : ENOENT;
+    for (unsigned i = 0; i < 24; ++i) {
+        if (!CheckAccess(access(access_first, F_OK), first) ||
+            !CheckAccess(access(access_first, W_OK), write) ||
+            !CheckAccess(faccessat(AT_FDCWD, access_second, F_OK, 0), second))
+            return (void*)1;
+    }
+    return NULL;
+}
+
+static int RunFileWorkers(unsigned count, void* (*routine)(void*), void* argument) {
+    pthread_t threads[8];
+    if (count > sizeof(threads) / sizeof(threads[0])) return 2;
+    unsigned started = 0;
+    for (; started < count; ++started)
+        if (pthread_create(&threads[started], NULL, routine, argument)) break;
+    int status = started == count ? 0 : 3;
+    for (unsigned i = 0; i < started; ++i) {
+        void* value = NULL;
+        if (pthread_join(threads[i], &value) || value) status = 4;
+    }
+    return status;
+}
+
+int wa_native_workers_cached_access(unsigned flags, unsigned count) {
+    return RunFileWorkers(count, WorkerCachedAccess, &flags);
+}
+
+int wa_native_workers_mutate_access(unsigned operation) {
+    switch (operation) {
+    case 1: return mkdir(access_first, 0700);
+    case 2: return rmdir(access_first);
+    case 3: {
+        const int fd = open(access_first, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        return fd < 0 ? -1 : close(fd);
+    }
+    case 4: {
+        const int fd = open(access_first, O_WRONLY | O_TRUNC);
+        return fd < 0 ? -1 : close(fd);
+    }
+    case 5: return chmod(access_first, 0400);
+    case 6: return rename(access_first, access_second);
+    case 7: return symlink(access_second, access_first);
+    case 8: return unlink(access_second);
+    case 9: return unlink(access_first);
+    default: return -1;
+    }
+}
+
+static void* WorkerConsoleWrite(void* argument) {
+    (void)argument;
+    const char line[] = "Native worker stderr\n";
+    char prefix[] = "Native worker ", suffix[] = "stdout\n";
+    const struct iovec fragments[] = {{prefix, sizeof(prefix) - 1}, {suffix, sizeof(suffix) - 1}};
+    if (write(STDERR_FILENO, line, sizeof(line) - 1) != sizeof(line) - 1 ||
+        writev(STDOUT_FILENO, fragments, 2) != sizeof(prefix) + sizeof(suffix) - 2) return (void*)1;
+    return NULL;
+}
+
+int wa_native_workers_console_write(void) {
+    return RunFileWorkers(8, WorkerConsoleWrite, NULL);
 }
 
 uint64_t wa_native_workers_bursts(uint64_t (*on_pool)(void)) {

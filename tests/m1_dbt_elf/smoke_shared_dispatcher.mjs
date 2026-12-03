@@ -112,6 +112,11 @@ if (!mode) {
     const fileIo = fileIoLog && JSON.parse(fileIoLog.slice('file-io '.length));
     const platformIoLog = report.logs.find(line => line.startsWith('platform-io '));
     const platformIo = platformIoLog && JSON.parse(platformIoLog.slice('platform-io '.length));
+    const accessStats = prefix => report.logs.filter(line => line.startsWith(prefix))
+      .map(line => JSON.parse(line.slice(prefix.length)));
+    const accessFills = accessStats('access-fill ');
+    const accessWarms = accessStats('access-warm ');
+    const consoleIo = accessStats('console-io ')[0];
     const burstLog = report.logs.find(line => line.startsWith('bursts '));
     const burstTurns = burstLog && JSON.parse(burstLog.slice('bursts '.length));
     const speedup = pools.length === 2 ? pools[0].elapsedMs / pools[1].elapsedMs : undefined;
@@ -142,6 +147,23 @@ if (!mode) {
           'platform-fd:fstat': 1, 'platform-fd:lseek64': 1, 'platform-fd:read': 1, 'platform-fd:fcntl': 1,
           'platform-fd:write': 1, 'platform-fd:pwrite64': 1, 'platform-fd:pread64': 1,
         }, 'Only MEMFS I/O and the generated proc probe should hand off');
+        assert.equal(accessFills.length, 10);
+        assert.equal(accessWarms.length, accessFills.length);
+        let previous = platformIo.handoffs;
+        const secondPathInvalidated = new Set([0, 6, 8]);
+        for (const [i, { handoffs }] of accessFills.entries()) {
+          const expected = {
+            ...previous, 'filesystem:access': (previous['filesystem:access'] ?? 0) + 2,
+          };
+          if (secondPathInvalidated.has(i)) expected['filesystem:faccessat'] = (previous['filesystem:faccessat'] ?? 0) + 1;
+          assert.deepEqual(handoffs, expected, `Expected the affected access probes to refill at step ${i}`);
+          assert.deepEqual(accessWarms[i].handoffs, handoffs, `Repeated access probes handed off at step ${i}`);
+          previous = handoffs;
+        }
+        assert.deepEqual(consoleIo?.handoffs, previous, 'Writes to the console should make zero foreground handoffs');
+        for (const line of ['Native worker stderr', 'Native worker stdout']) {
+          assert.equal(report.logs.filter(log => log === line).length, 8);
+        }
         assert(report.logs.includes('Native worker timer handoff passed'));
         assert(speedup >= 3.85, `Expected 3.85x speedup, measured ${speedup.toFixed(2)}x`);
       }
@@ -149,7 +171,9 @@ if (!mode) {
       failure = error;
     }
     console.log(JSON.stringify({ chrome: product, hostContention, ...report, ok: !failure, error: failure?.message,
-      exceptions, pools, workerBalance, speedup, relay, nested, residency, fileIo, platformIo, burstTurns }, null, 2));
+      exceptions, pools, workerBalance, speedup, relay, nested, residency, fileIo, platformIo,
+      accessFills: accessFills.map(sample => sample.handoffs), accessWarms: accessWarms.map(sample => sample.handoffs),
+      consoleIo: consoleIo?.handoffs, burstTurns }, null, 2));
     if (failure) throw failure;
   } finally {
     try {

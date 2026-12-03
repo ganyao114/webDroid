@@ -268,6 +268,7 @@ serveWorker({
     }
   },
   async open({ stagedName, apkKey, size, assets, packages, launch, locale, fonts, signals }) {
+    const preBootStart = performance.now();
     let failed = false;
     try {
       const readyModule = preparing;
@@ -286,6 +287,7 @@ serveWorker({
       });
       const cache = bootCache = createBootCache(launch.package, apk, {
         apkKey, dex: true, appData: true, nativeWorkers: globalThis.crossOriginIsolated,
+        readJitOnWorker: true,
         javaJit: {
           abi: () => readyModule.then(javaJitCacheAbi),
           classpath: [assets.frameworkDex, assets.fallbackDex].filter(Boolean),
@@ -297,19 +299,17 @@ serveWorker({
       preparing = undefined;
       module._wa_kern_set_ui_thread(1);
       module.waNetBridge = netBridge;
-      // Give any remaining storage reads time to finish before synchronous guest boot.
-      // Decouple Java JIT hydration from ELF cache preloading so slow OPFS handle scans
-      // never delay cache.hydrate().
+      // Bound the wait for optional artifacts independently of app data restoration.
       let cacheTimer;
       const preloadBudget = new Promise(resolve => { cacheTimer = setTimeout(resolve, 250); });
-      const cachePreload = Promise.race([cache.ready.catch(() => {}), preloadBudget]);
       const elfPreload = Promise.race([elves.ready, preloadBudget]);
-      const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, cachePreload), elfPreload])
+      const [{ size: apkSize, read }] = await Promise.all([apk, cache.hydrate(module, preloadBudget), elfPreload])
         .finally(() => clearTimeout(cacheTimer));
       module.waDbtApkHandle = handle;
       module.waApkInflateCache = elves;
       if (module.waDbtNativeWake) cache.jit?.connectNativeWorkers(module);
       const source = { ...measureApkReads(apkSize, read), workerReadable: true };
+      cache.stats.preBootMs = performance.now() - preBootStart;
       const started = bootForegroundActivity(module, { assets, packages, launch, size, locale, source, cache });
       abi = started.abi;
       const bootHeapEndBytes = started.state.wasmHeapEndBytes;

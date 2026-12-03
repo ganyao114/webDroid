@@ -123,6 +123,7 @@ wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
 wa_dbt::~wa_dbt() {
 #ifdef __EMSCRIPTEN__
     wa::dbt::StopNativeWorkers(*this);
+    wa::fd::posix_access_cache().invalidate();
 #endif
     while (wa_kern_sync_destroy_namespace(wa::dbt::kSyncDomainMask, wa::dbt::SyncKey(*this, 0)) == WA_ERR_AGAIN) {}
     sync_domains[sync_domain].store(false, std::memory_order_release);
@@ -927,7 +928,8 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
         if (std::ranges::find(files, name) != std::end(files) ||
             ((name == "fcntl" || name == "fcntl64") && static_cast<int32_t>(call.args[1]) == WA_F_SETFL)) {
             const auto& wait = CurrentThread(dbt)->fd_wait;
-            return DescriptorHandoffReason(wait ? wait : wa::fd::get(dbt.bionic->fds.get(), call.args[0]));
+            const bool console_write = name == "write" || name == "writev" || name == "__write_chk";
+            return DescriptorHandoffReason(wait ? wait : wa::fd::get(dbt.bionic->fds.get(), call.args[0]), console_write);
         }
     }
     if ((name == "mmap" || name == "mmap64") && !(call.args[3] & 0x20)) return "filesystem";

@@ -136,10 +136,11 @@ void RequireFileOwner([[maybe_unused]] const wa_host_call_ctx_t& ctx) {
 }
 
 void RequireDescriptorOwner([[maybe_unused]] const wa_host_call_ctx_t& ctx,
-                            [[maybe_unused]] const fd::DescriptorPtr& descriptor) {
+                            [[maybe_unused]] const fd::DescriptorPtr& descriptor,
+                            [[maybe_unused]] bool console_write = false) {
 #ifdef __EMSCRIPTEN__
     if (OnNativeWorker(ctx)) {
-        if (const auto reason = DescriptorHandoffReason(descriptor); !reason.empty())
+        if (const auto reason = DescriptorHandoffReason(descriptor, console_write); !reason.empty())
             throw FileHandoff{reason};
     }
 #endif
@@ -316,6 +317,12 @@ int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
     auto& thread = *CurrentThread(dbt);
     if (offset >= 0) return fd::transfer(descriptor, data, count, write, offset, true);
     const auto host = fd::posix_fd(descriptor);
+#ifdef __EMSCRIPTEN__
+    if (write && host && host->console_device && CurrentNativeWorker(dbt)) {
+        if (const auto forwarded = fd::forward_console_write(descriptor, data, count)) return *forwarded;
+        throw FileHandoff{"platform-fd"};
+    }
+#endif
     for (;;) {
         const auto observed = descriptor->epoch.load();
         int64_t next = -1;
@@ -355,7 +362,7 @@ template <Io op, bool Checked = false, bool FromSyscall = false> void Transfer(w
     CallReader args(ctx);
     const auto descriptor = TransferDescriptor(*ctx.dbt, args.Next());
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
-    RequireDescriptorOwner(ctx, descriptor);
+    RequireDescriptorOwner(ctx, descriptor, !read && !positioned);
     const auto address = args.Next(), count = args.Next();
     int64_t offset = -1;
     if constexpr (positioned) {
@@ -390,7 +397,7 @@ template <bool Read> void VectorTransfer(wa_host_call_ctx_t& ctx) try {
     if (count < 0 || count > int(kIovLimit)) return KernelResult(ctx, WA_ERR_INVALID);
     const auto descriptor = TransferDescriptor(*ctx.dbt, ctx.args[0]);
     if (!descriptor) return KernelResult(ctx, WA_ERR_BADF);
-    RequireDescriptorOwner(ctx, descriptor);
+    RequireDescriptorOwner(ctx, descriptor, !Read);
     struct Slice { uint64_t address; size_t size; };
     std::vector<Slice> vectors;
     vectors.reserve(count);
@@ -871,6 +878,25 @@ template <FilePath op, bool Checked = false> void PathCall(wa_host_call_ctx_t& c
         const auto flags = at ? ctx.args[3] : 0;
         if (flags & ~0x300u) return Fail(ctx, EINVAL);
         if (AccessMountedFile(ctx, path, mode)) return;
+#ifdef __EMSCRIPTEN__
+        if (ctx.dbt->native_workers && !flags && path.starts_with('/')) {
+            auto& cache = fd::posix_access_cache();
+            const auto scope = ctx.dbt->sync_domain;
+            const auto probe = cache.lookup(path, mode, scope);
+            if (probe.error) {
+                if (*probe.error) Fail(ctx, *probe.error);
+                return;
+            }
+            RequireFileOwner(ctx);
+            const auto error = access(p, mode) ? errno : 0;
+            if (!error || error == ENOENT || error == ENOTDIR || error == EACCES || error == ELOOP) {
+                if (const auto aliased = fd::posix_access_path_alias(p))
+                    cache.remember(path, mode, probe.generation, error, scope, *aliased);
+            }
+            if (error) Fail(ctx, error);
+            return;
+        }
+#endif
         RequireFileOwner(ctx);
         if constexpr (at) {
             result = faccessat(fd, p, mode, (flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0) |

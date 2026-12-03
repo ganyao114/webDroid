@@ -217,7 +217,8 @@ test('IndexedDB Java JIT records execute in a fresh Wasm Runtime with less compi
 
 function opfs() {
   const directories = new Map();
-  const state = { files: new Map(), evicted: [], aborted: 0, writeFailures: 0 };
+  const state = { files: new Map(), directories, evicted: [], aborted: 0, writeFailures: 0,
+    syncReads: [], syncHandles: 0, syncWriteFailures: 0 };
   let clock = 0;
   let locks = Promise.resolve();
   const directory = files => ({
@@ -231,21 +232,53 @@ function opfs() {
         if (!create) throw missing();
         const file = { kind: 'file', content: new Uint8Array(), modified: ++clock };
         file.getFile = async () => Object.assign(new Blob([file.content]), { lastModified: file.modified });
-        file.createSyncAccessHandle = async () => ({
-          getSize: () => file.content.byteLength,
-          read(target, { at }) {
-            const source = file.content.subarray(at, at + target.byteLength);
-            target.set(source);
-            return source.byteLength;
-          },
-          write(source, { at }) {
-            file.content.set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength), at);
-            file.modified = ++clock;
-            return source.byteLength;
-          },
-          flush() {},
-          close() {},
-        });
+        file.createSyncAccessHandle = async ({ mode } = {}) => {
+          if (state.denySync) throw new DOMException('OPFS access denied', 'SecurityError');
+          if (file.writer || (file.readers && mode !== 'read-only')) throw new DOMException('File locked', 'NoModificationAllowedError');
+          if (mode === 'read-only') file.readers = (file.readers ?? 0) + 1;
+          else file.writer = true;
+          ++state.syncHandles;
+          let closed = false;
+          return {
+            getSize: () => file.content.byteLength,
+            read(target, { at }) {
+              assert(!closed);
+              if (mode === 'read-only') state.syncReads.push({ name, at, buffer: target.buffer });
+              const source = file.content.subarray(at, at + target.byteLength);
+              target.set(source);
+              return source.byteLength;
+            },
+            write(source, { at }) {
+              assert(!closed && mode !== 'read-only');
+              if (state.syncWriteFailures > 0) {
+                --state.syncWriteFailures;
+                throw quota();
+              }
+              if (state.failCommit && at === 0) throw new DOMException('Interrupted commit', 'InvalidStateError');
+              const end = at + source.byteLength;
+              if (end > file.content.length) {
+                const grown = new Uint8Array(end);
+                grown.set(file.content);
+                file.content = grown;
+              }
+              file.content.set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength), at);
+              file.modified = ++clock;
+              return source.byteLength;
+            },
+            truncate(size) {
+              assert(!closed && mode !== 'read-only');
+              file.content = file.content.slice(0, size);
+            },
+            flush() {},
+            close() {
+              assert(!closed);
+              closed = true;
+              --state.syncHandles;
+              if (mode === 'read-only') --file.readers;
+              else file.writer = false;
+            },
+          };
+        };
         file.createWritable = async () => {
           const chunks = [];
           return {
@@ -278,14 +311,14 @@ function opfs() {
       async getDirectoryHandle(name, { create = false } = {}) {
         if (!directories.has(name)) {
           if (!create) throw missing();
-          directories.set(name, directory(name === 'wa-dex-cache-v1' ? state.files : new Map()));
+          directories.set(name, name === 'wa-dex-cache-v1' ? state.files : new Map());
         }
-        return directories.get(name);
+        return directory(directories.get(name));
       },
     }) },
     locks: {
-      request(name, operation) {
-        assert.match(name, /^wa-(dex-cache-v1|app-data-v1\/[^/]+\.bin)$/);
+      request(name, options, operation = options) {
+        assert.match(name, /^wa-(dex-cache-v1|app-data-v1\/[^/]+\.bin|(java-)?jit-cache-v1:[0-9a-f]{64}\.jit)$/);
         const held = locks.then(operation);
         locks = held.catch(() => {});
         return held;
@@ -607,6 +640,225 @@ test('JIT writes merge concurrent launches beyond 32 MiB and tolerate quota fail
   assert.equal(reloaded.stats.jitCacheLoaded, 3);
   assert.equal(reloaded.jit.get(pc + 3n, hash), undefined);
   reloaded.close();
+});
+
+const nativeJitDirectory = 'wa-jit-cache-v1';
+const javaJitDirectory = 'wa-java-jit-cache-v1';
+
+test('OPFS loads native slots and packed Wasm directly into the shared worker snapshot', async t => {
+  const disk = opfs(), database = indexedDb();
+  installStorage(t, database, disk.navigator);
+  const options = { nativeWorkers: true };
+  const cold = nativeCache(apk, options);
+  await cold.hydrate(nativeRuntime());
+  const firstHash = (hash & ~7n) | ((7n ^ (hash >> 32n) ^ (pc >> 2n) ^ (pc >> 34n)) & 7n);
+  const hashes = Array.from({ length: 4 }, (_, i) => firstHash + 8n * BigInt(i));
+  const units = hashes.map((_, i) => nativeJitUnit(i + 1));
+  for (const [i, codeHash] of hashes.entries()) cold.jit.put(pc, codeHash, units[i]);
+  await cold.jit.flush();
+  cold.close();
+  assert.equal(disk.syncHandles, 0);
+  assert.equal(disk.directories.get(nativeJitDirectory).size, 1);
+  const dbReads = database.reads;
+  disk.syncReads.length = 0;
+  const warm = nativeCache(apk, options);
+  const module = nativeRuntime();
+  await warm.hydrate(module);
+  assert.equal(warm.stats.jitCacheLoaded, units.length);
+  assert.equal(database.reads, dbReads);
+  assert.equal(disk.syncHandles, 0);
+  assert.equal(disk.syncReads.length, 3);
+  const [, { buffer: tableBuffer }, { buffer: bytesBuffer }] = disk.syncReads;
+  assert(tableBuffer instanceof SharedArrayBuffer);
+  assert(bytesBuffer instanceof SharedArrayBuffer);
+  assert.equal(bytesBuffer.byteLength, units.reduce((sum, unit) => sum + unit.length, 0));
+  const ranges = new Uint32Array(tableBuffer);
+  assert.equal(ranges[7 * 6 + 4], 0);
+  assert.equal(ranges[7 * 6 + 5], units[0].length);
+  const keys = new BigUint64Array(tableBuffer);
+  assert.deepEqual([keys[7 * 3 + 1], keys[1], keys[4], keys[7]], hashes);
+  warm.jit.connectNativeWorkers(module);
+  const bus = { ports: [], units: new Map() };
+  module.waDbtNativeBuses.set(1, bus);
+  let snapshot;
+  bus.ports.push({ addEventListener() {}, postMessage: ([data]) => { snapshot = data; } });
+  assert.equal(snapshot.tableBuffer, tableBuffer);
+  assert.equal(snapshot.bytesBuffer, bytesBuffer);
+  for (const [i, codeHash] of hashes.entries()) {
+    const bytes = warm.jit.get(pc, codeHash);
+    assert.equal(bytes.buffer, bytesBuffer);
+    assert.deepEqual(bytes, units[i]);
+  }
+  const table = new WebAssembly.Table({ element: 'anyfunc', initial: 1 });
+  const worker = { waDbtJit: new Map([[1, { table, svm: { unit_table: table } }]]),
+    waDbtNativeBuses: new Map([[1, { units: new Map([[-1n, snapshot]]) }]]) };
+  assert.equal(workerJitLookup()(worker, 1, pc, hashes[2], nativeAbi, 1), 1);
+  assert.equal(table.get(1)(0), 3n);
+  warm.close();
+});
+
+test('OPFS native commits reject stale identities and repair damaged slots and payloads', async t => {
+  const disk = opfs();
+  installStorage(t, undefined, disk.navigator);
+  const cold = nativeCache();
+  await cold.hydrate(nativeRuntime());
+  cold.jit.put(pc, hash, wasm);
+  await cold.jit.flush();
+  cold.close();
+  const files = disk.directories.get(nativeJitDirectory);
+  const [file] = files.values();
+  const original = file.content.slice();
+  const upgraded = createBootCache(packageName, apk);
+  await upgraded.hydrate(nativeRuntime(nativeAbi ^ 1n));
+  assert.equal(upgraded.jit.get(pc, hash), undefined);
+  upgraded.close();
+
+  const changed = apk.slice();
+  changed[0] = 1;
+  const wrongKey = `${await deriveApkKey(packageName, changed)}.jit`;
+  files.set(wrongKey, file);
+  const stale = nativeCache(changed);
+  await stale.hydrate(nativeRuntime());
+  assert.equal(stale.stats.jitCacheLoaded, 0);
+  stale.close();
+  files.delete(wrongKey);
+
+  const valid = nativeCache();
+  await valid.hydrate(nativeRuntime());
+  assert.deepEqual(valid.jit.get(pc, hash), wasm);
+  valid.close();
+  const { at: headerBytes } = disk.syncReads.find(read => read.at > 0);
+  for (const damage of [
+    bytes => { bytes[0] = 0; return bytes; },
+    bytes => { bytes[headerBytes] ^= 1; return bytes; },
+    bytes => { bytes[bytes.length - 1] ^= 1; return bytes; },
+    bytes => bytes.subarray(0, -1),
+  ]) {
+    file.content = damage(original.slice());
+    const repair = nativeCache();
+    await repair.hydrate(nativeRuntime());
+    assert.equal(repair.stats.jitCacheLoaded, 0);
+    assert.equal(repair.jit.get(pc, hash), undefined);
+    assert.equal(disk.syncHandles, 0);
+    repair.jit.put(pc, hash, wasm);
+    await repair.jit.flush();
+    repair.close();
+    assert.deepEqual(file.content, original);
+    assert.equal(disk.syncHandles, 0);
+  }
+});
+
+test('OPFS evicts an old native JIT file on quota and can migrate IndexedDB fallback records', async t => {
+  const disk = opfs(), database = indexedDb();
+  installStorage(t, database, disk.navigator);
+  const seed = nativeCache();
+  await seed.hydrate(nativeRuntime());
+  seed.jit.put(pc, hash, wasm);
+  await seed.jit.flush();
+  seed.close();
+  const older = `${await deriveApkKey(packageName, apk)}.jit`;
+  const changed = apk.slice();
+  changed[0] = 1;
+  const cache = nativeCache(changed);
+  await cache.hydrate(nativeRuntime());
+  disk.syncWriteFailures = 1;
+  cache.jit.put(pc, hash, wasm);
+  await cache.jit.flush();
+  assert.deepEqual(disk.evicted, [older]);
+  assert.equal(disk.syncHandles, 0);
+  assert.equal(database.records.size, 0);
+  cache.close();
+
+  const fallbackApk = apk.slice();
+  fallbackApk[0] = 2;
+  disk.denySync = true;
+  const fallback = nativeCache(fallbackApk);
+  await fallback.hydrate(nativeRuntime());
+  fallback.jit.put(pc, hash, wasm);
+  await fallback.jit.flush();
+  fallback.close();
+  assert.equal(database.records.size, 1);
+  disk.denySync = false;
+  const migration = nativeCache(fallbackApk);
+  await migration.hydrate(nativeRuntime());
+  assert.deepEqual(migration.jit.get(pc, hash), wasm);
+  await migration.jit.flush();
+  migration.close();
+  const reads = database.reads;
+  const migrated = nativeCache(fallbackApk);
+  await migrated.hydrate(nativeRuntime());
+  assert.deepEqual(migrated.jit.get(pc, hash), wasm);
+  assert.equal(database.reads, reads);
+  assert.equal(disk.syncHandles, 0);
+  migrated.close();
+});
+
+test('OPFS Java JIT merges binary methods, checks the classpath and repairs an interrupted commit', async t => {
+  const disk = opfs();
+  installStorage(t, undefined, disk.navigator);
+  const first = createBootCache(packageName, apk, javaOptions);
+  const second = createBootCache(packageName, apk, javaOptions);
+  const otherDex = `${javaDex}a`;
+  first.javaJit.put(javaDex, 9, wasm);
+  second.javaJit.put(otherDex, 0x80000002, Uint8Array.of(0xde, 0xad));
+  await Promise.all([first.javaJit.flush(), second.javaJit.flush()]);
+  first.close();
+  second.close();
+  assert.equal(disk.directories.get(javaJitDirectory).size, 1);
+  assert.equal(disk.syncHandles, 0);
+  const warm = createBootCache(packageName, apk, javaOptions);
+  const module = {};
+  await warm.hydrate(module);
+  assert.equal(module.waJavaJitCache, warm.javaJit);
+  assert.equal(warm.stats.javaTier1CacheLoaded, 2);
+  assert.deepEqual(warm.javaJit.get(javaDex, 9), wasm);
+  assert.deepEqual(warm.javaJit.get(otherDex, 0x80000002), Uint8Array.of(0xde, 0xad));
+  for (const overrides of [{ abi: 'different runtime' }, { classpath: [apk.subarray(1)] }]) {
+    const incompatible = createBootCache(packageName, apk, { javaJit: { ...javaOptions.javaJit, ...overrides } });
+    await incompatible.javaJit.ready;
+    assert.equal(incompatible.javaJit.get(javaDex, 9), undefined);
+    incompatible.close();
+  }
+  disk.failCommit = true;
+  warm.javaJit.put(javaDex, 10, wasm);
+  await warm.javaJit.flush();
+  warm.close();
+  assert.equal(disk.syncHandles, 0);
+  disk.failCommit = false;
+  const repair = createBootCache(packageName, apk, javaOptions);
+  await repair.javaJit.ready;
+  assert.equal(repair.stats.javaTier1CacheLoaded, 0);
+  repair.javaJit.put(javaDex, 10, wasm);
+  await repair.javaJit.flush();
+  repair.close();
+  const reloaded = createBootCache(packageName, apk, javaOptions);
+  await reloaded.javaJit.ready;
+  assert.equal(reloaded.stats.javaTier1CacheLoaded, 1);
+  assert.deepEqual(reloaded.javaJit.get(javaDex, 10), wasm);
+  assert.equal(disk.syncHandles, 0);
+  reloaded.close();
+});
+
+test('Native and Java JIT use IndexedDB when OPFS quota eviction cannot free space', async t => {
+  const disk = opfs(), database = indexedDb();
+  installStorage(t, database, disk.navigator);
+  const cold = nativeCache(apk, javaOptions);
+  await cold.hydrate(nativeRuntime());
+  cold.jit.put(pc, hash, wasm);
+  cold.javaJit.put(javaDex, 1, wasm);
+  disk.syncWriteFailures = 2;
+  await cold.flushBoot({});
+  cold.close();
+  assert.equal(disk.syncHandles, 0);
+  assert.equal(database.records.size, 2);
+  assert.deepEqual(disk.evicted, []);
+
+  const warm = nativeCache(apk, javaOptions);
+  await warm.hydrate(nativeRuntime());
+  assert.deepEqual(warm.jit.get(pc, hash), wasm);
+  assert.deepEqual(warm.javaJit.get(javaDex, 1), wasm);
+  assert.equal(disk.syncHandles, 0);
+  warm.close();
 });
 
 const dexFiles = [

@@ -440,8 +440,8 @@ struct FileHandoff {
     uint64_t syscall = 0;
 };
 
-inline std::string_view DescriptorHandoffReason(const fd::DescriptorPtr& descriptor) {
-    if (const auto* host = fd::posix_fd(descriptor))
+inline std::string_view DescriptorHandoffReason(const fd::DescriptorPtr& descriptor, bool console_write = false) {
+    if (const auto* host = fd::posix_fd(descriptor); host && !(console_write && host->console_device))
         return host->publishes_readiness ? "network" : "platform-fd";
     return {};
 }

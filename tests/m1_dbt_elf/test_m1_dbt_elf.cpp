@@ -30,6 +30,7 @@
 #include "wasm_jit.h"
 #ifdef WA_TEST_NATIVE_WORKERS
 #include "native_workers.h"
+#include <emscripten/proxying.h>
 #include <emscripten/threading.h>
 #include <pthread.h>
 #include <thread>
@@ -2114,6 +2115,20 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         if (platform_status) std::cerr << "Guest platform file fixture returned " << platform_status << '\n';
         CHECK(platform_status == 0);
         std::cout << "platform-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+
+        const auto access = Find(dbt.get(), "wa_native_workers_cached_access");
+        const auto mutate = Find(dbt.get(), "wa_native_workers_mutate_access");
+        constexpr std::array<uint64_t, 10> access_results{0, 3, 0, 3, 3, 1, 4, 5, 0, 0};
+        for (unsigned step = 0; step < access_results.size(); ++step) {
+            if (step) CHECK(Call(dbt.get(), mutate, {step}) == 0);
+            CHECK(Call(dbt.get(), access, {access_results[step], 1}) == 0);
+            std::cout << "access-fill " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+            CHECK(Call(dbt.get(), access, {access_results[step], 8}) == 0);
+            std::cout << "access-warm " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        }
+        CHECK(Call(dbt.get(), Find(dbt.get(), "wa_native_workers_console_write")) == 0);
+        emscripten_proxy_execute_queue(emscripten_proxy_get_system_queue());
+        std::cout << "console-io " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
 
         const auto bursts = Call(dbt.get(), Find(dbt.get(), "wa_native_workers_bursts"), {probe});
         std::array<unsigned, 4> turns;

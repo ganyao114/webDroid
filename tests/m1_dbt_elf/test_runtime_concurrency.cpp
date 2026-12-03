@@ -1,13 +1,17 @@
 #include "bionic_internal.h"
 #include "softmmu_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <barrier>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <thread>
+#include <unistd.h>
 
 #define CHECK(expression)                                                                         \
     do {                                                                                          \
@@ -27,6 +31,64 @@ constexpr uint64_t kResident = 0x10000, kCow = 0x20000, kCode = 0x30000, kRemap 
 int64_t ReadPage(void*, uint32_t id, void* dst, size_t size, uint64_t) {
     std::memset(dst, id, size);
     return size;
+}
+
+void TestAccessInvalidationAndLogWrites() {
+    using namespace wa::fd;
+    constexpr std::string_view path = "/tmp/access-probe";
+    constexpr std::string_view unaffected = "/tmp/access-probe-other";
+    PathAccessCache cache;
+    cache.remember(unaffected, F_OK, cache.lookup(unaffected, F_OK).generation, 0, 1);
+    const auto table = create_posix_table();
+    char filename[] = "wa-worker-log-XXXXXX";
+    const auto backing = mkstemp(filename);
+    CHECK(backing >= 0 && unlink(filename) == 0 && fcntl(backing, F_SETFL, O_APPEND) == 0);
+    const auto log = adopt_posix(table.get(), backing, WA_O_RDWR | WA_O_APPEND);
+    CHECK(log >= 0);
+    const auto event = wa_kern_fd_table_eventfd(table.get(), 0, WA_O_NONBLOCK);
+    CHECK(event >= 0);
+
+    std::barrier turn(static_cast<ptrdiff_t>(kWorkers + 1));
+    std::array<std::thread, kWorkers> writers;
+    for (size_t worker = 0; worker < writers.size(); ++worker) {
+        writers[worker] = std::thread([&, worker] {
+            for (size_t round = 0; round < kRounds; ++round) {
+                const auto previous = cache.lookup(path, F_OK);
+                turn.arrive_and_wait();
+                // Probe while the owner can invalidate and publish a new result.
+                for (int probe = 0; probe < 8; ++probe) (void)cache.lookup(path, F_OK);
+                const uint64_t message = round * kWorkers + worker;
+                const uint64_t signal = 1;
+                CHECK(wa_kern_fd_table_write(table.get(), log, &message, sizeof(message)) == sizeof(message));
+                CHECK(wa_kern_fd_table_write(table.get(), event, &signal, sizeof(signal)) == sizeof(signal));
+                turn.arrive_and_wait();
+                const int error = round & 1 ? ENOENT : 0;
+                cache.remember(path, F_OK, previous.generation, error ? 0 : ENOENT);
+                CHECK(cache.lookup(path, F_OK).error == error);
+                CHECK(cache.lookup(unaffected, F_OK, 1).error == 0);
+                CHECK(!cache.lookup(unaffected, F_OK, 2).error);
+                turn.arrive_and_wait();
+            }
+        });
+    }
+    for (size_t round = 0; round < kRounds; ++round) {
+        turn.arrive_and_wait();
+        cache.invalidate(path);
+        const auto probe = cache.lookup(path, F_OK);
+        CHECK(!probe.error);
+        cache.remember(path, F_OK, probe.generation, round & 1 ? ENOENT : 0);
+        turn.arrive_and_wait();
+        turn.arrive_and_wait();
+    }
+    for (auto& thread : writers) thread.join();
+
+    uint64_t signals = 0;
+    CHECK(wa_kern_fd_table_read(table.get(), event, &signals, sizeof(signals)) == sizeof(signals));
+    CHECK(signals == kWorkers * kRounds);
+    std::array<uint64_t, kWorkers * kRounds> messages;
+    CHECK(wa_kern_fd_table_pread(table.get(), log, messages.data(), sizeof(messages), 0) == sizeof(messages));
+    std::ranges::sort(messages);
+    for (size_t index = 0; index < messages.size(); ++index) CHECK(messages[index] == index);
 }
 
 } // namespace
@@ -128,4 +190,6 @@ int main() {
     CHECK(dbt.heap.GetPageStats().heap_allocated == 0);
     CHECK(wa_kern_mutex_unlock(shared_key, 1) == WA_OK);
     std::puts("PASS eight concurrent SoftMMU, guest heap, and descriptor table workers");
+    TestAccessInvalidationAndLogWrites();
+    std::puts("PASS concurrent access cache invalidation and log writes");
 }
