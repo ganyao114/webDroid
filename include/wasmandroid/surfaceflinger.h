@@ -42,6 +42,7 @@ enum wa_sf_layer_flags {
     WA_SF_BLUR_BEHIND = 1u << 3,
     WA_SF_INPUT_MODAL = 1u << 4,
     WA_SF_INLINE_VIDEO = 1u << 5, /* Drawn by the parent display list. */
+    WA_SF_INPUT_TRANSPARENT = 1u << 6, /* Rendered behind the input owner. */
 };
 
 enum wa_sf_surface_kind {

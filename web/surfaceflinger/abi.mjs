@@ -13,6 +13,7 @@ export const WEBVIEW_TEXT_SIZE = 2048;
 
 export const Flag = Object.freeze({
   VISIBLE: 1, CLIP_BOUNDS: 2, OPAQUE: 4, BLUR_BEHIND: 8, INPUT_MODAL: 16, INLINE_VIDEO: 32,
+  INPUT_TRANSPARENT: 64,
 });
 export const Surface = Object.freeze({ DISPLAY_LIST: 1, BITMAP: 2, TEXTURE: 3, WEBVIEW: 4, VIDEO: 5 });
 export const Op = Object.freeze({

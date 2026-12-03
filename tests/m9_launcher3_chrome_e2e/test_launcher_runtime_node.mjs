@@ -11,6 +11,7 @@ import { cubeName, fallbackDexName, frameworkDexName, launcherName, loadAndroidS
   systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
 import { stageApk } from '../../web/launcher/foreground_worker_apk.mjs';
 import { LauncherHost } from '../../web/launcher/launcher_host.mjs';
+import { SceneLabelReader } from '../../web/launcher/scene_labels.mjs';
 import { mountLauncherPlayground } from '../../web/shell/launcher_playground.mjs';
 import { Action, encoder, Flag, HEADER_SIZE, Input, INPUT_CAPACITY, INPUT_SIZE, LAYER_SIZE, Memory, Op,
   PAYLOAD_OFFSET, Surface } from '../../web/surfaceflinger/abi.mjs';
@@ -365,6 +366,7 @@ function verifySharedPresentation() {
       maxTextureSize: 4096, texture: (width, height) => ({ width, height }), uploadSource() {}, destroyTexture() {},
     }, { reportLabels: true });
     renderer.buildFrame(packet, 1);
+    const visibleInstances = renderer.count;
     assert.equal(renderer.inputModal, true);
     assert.deepEqual(renderer.labels.map(label => label.text), ['@author', '检测到更新', '以后再说']);
     assert(renderer.labels.every(({ x, y }) => x > 0 && x < 100 && y > 0 && y < 100));
@@ -373,6 +375,15 @@ function verifySharedPresentation() {
     renderer.buildFrame(readFrame(), 1);
     assert.equal(renderer.inputModal, false);
     assert.deepEqual(renderer.labels.map(label => label.text), ['@author']);
+    const reader = new SceneLabelReader();
+    assert.deepEqual(reader.read(readFrame()).map(label => label.text), ['@author']);
+    publish(scene.frame2, 3, true);
+    words[(scene.frame2 + HEADER_SIZE + 76) / 4] |= Flag.INPUT_TRANSPARENT;
+    const transparent = readFrame();
+    renderer.buildFrame(transparent, 1);
+    assert.equal(renderer.count, visibleInstances, 'The activity behind the modal still draws');
+    assert.deepEqual(renderer.labels.map(label => label.text), ['检测到更新', '以后再说']);
+    assert(!reader.read(transparent).some(({ text }) => text === '@author'));
     renderer.dispose();
   } finally {
     browser.close();

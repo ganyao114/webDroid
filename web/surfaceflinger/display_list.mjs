@@ -519,7 +519,7 @@ export class DisplayListRenderer {
           const x = m.f32(q + 8) - entry.advance * scaleX * align, y = m.f32(q + 12);
           const before = this.count;
           this.textured(mat, clip, a, entry, x, y, scaleX);
-          if (this.labels && this.count !== before) {
+          if (this.labels && !state.inputTransparent && this.count !== before) {
             // Use the drawn text extent, including alignment and maxWidth.
             // An alignment anchor can be outside the clip while the glyphs are visible.
             bounds(this.bounds, mat, x + entry.left * scaleX, y + entry.top, entry.width * scaleX, entry.height);
@@ -565,14 +565,16 @@ export class DisplayListRenderer {
     let inputModal = false;
     for (let i = 0; i < packet.count; ++i) {
       const p = packet.layer(i);
-      if (m.u32(p + 76) & Flag.INLINE_VIDEO) continue;
+      const flags = m.u32(p + 76);
+      if (flags & Flag.INLINE_VIDEO) continue;
       const id = m.u32(p);
       const parent = this.layerIds.get(m.u32(p + 4));
       const state = this.states[i];
       this.layerIds.set(id, state);
-      const alpha = m.u32(p + 76) & Flag.VISIBLE ? m.f32(p + 48) * (parent?.alpha ?? 1) : 0;
+      const alpha = flags & Flag.VISIBLE ? m.f32(p + 48) * (parent?.alpha ?? 1) : 0;
       state.alpha = alpha;
       if (!alpha) continue;
+      state.inputTransparent = parent?.inputTransparent || Boolean(flags & Flag.INPUT_TRANSPARENT);
       const sx = m.f32(p + 36), sy = m.f32(p + 40);
       const angle = m.f32(p + 44) * radians;
       const cos = Math.cos(angle), sin = Math.sin(angle);
@@ -587,8 +589,7 @@ export class DisplayListRenderer {
       content.set(mat);
       translate(content, -m.f32(p + 28), -m.f32(p + 32));
       const w = m.f32(p + 20), h = m.f32(p + 24), radius = m.f32(p + 52);
-      const flags = m.u32(p + 76);
-      inputModal ||= (flags & Flag.INPUT_MODAL) !== 0;
+      inputModal ||= !state.inputTransparent && Boolean(flags & Flag.INPUT_MODAL);
       let clip = parent?.clip ?? 0;
       const x0 = m.f32(p + 56), y0 = m.f32(p + 60), clipW = m.f32(p + 64), clipH = m.f32(p + 68);
       if (flags & Flag.CLIP_BOUNDS) clip = this.clip(clip, mat, x0, y0, clipW, clipH);

@@ -17,7 +17,8 @@ const readers = new WeakMap();
 export class SceneLabelReader {
   constructor() {
     this.layers = new Map();
-    this.states = Array.from({ length: MAX_LAYERS }, () => ({ matrix: new Float64Array(6), visible: false }));
+    this.states = Array.from({ length: MAX_LAYERS }, () => ({ matrix: new Float64Array(6), visible: false,
+      inputTransparent: false }));
     this.matrix = new Float64Array(6);
     this.clip = new Float64Array(4);
     this.rect = new Float64Array(4);
@@ -37,9 +38,10 @@ export class SceneLabelReader {
       const parent = layers.get(memory.u32(layer + 4));
       const state = states[index];
       layers.set(id, state);
-      state.visible = (parent?.visible ?? true) && Boolean(memory.u32(layer + 76) & Flag.VISIBLE) &&
-        memory.f32(layer + 48) > 0;
+      const flags = memory.u32(layer + 76);
+      state.visible = (parent?.visible ?? true) && Boolean(flags & Flag.VISIBLE) && memory.f32(layer + 48) > 0;
       if (!state.visible) continue;
+      state.inputTransparent = parent?.inputTransparent || Boolean(flags & Flag.INPUT_TRANSPARENT);
       const angle = memory.f32(layer + 44) * radians;
       const cos = Math.cos(angle), sin = Math.sin(angle);
       const sx = memory.f32(layer + 36), sy = memory.f32(layer + 40);
@@ -47,7 +49,7 @@ export class SceneLabelReader {
       compose(matrix, parent?.matrix ?? identity, cos * sx, sin * sx, -sin * sy, cos * sy,
         memory.f32(layer + 12), memory.f32(layer + 16));
       translate(matrix, -memory.f32(layer + 28), -memory.f32(layer + 32));
-      if (memory.u32(layer + 80) !== Surface.DISPLAY_LIST) continue;
+      if (state.inputTransparent || memory.u32(layer + 80) !== Surface.DISPLAY_LIST) continue;
       const start = packet.list(layer);
       const layerText = [];
       this.readList(memory, start, start + memory.u32(layer + 92), matrix, packet,

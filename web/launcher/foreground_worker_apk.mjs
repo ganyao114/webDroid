@@ -186,7 +186,9 @@ export class ForegroundWorkerApk {
     }
     if (signal.aborted) return;
     this.#size = opened.display;
-    this.#state = { orientation: opened.orientation };
+    this.#state = { orientation: opened.orientation, startupPending: opened.startupPending };
+    // The compositor can show a welcome frame while native startup is still in progress.
+    canvas.inert = Boolean(opened.startupPending);
     centerForegroundSurface(host, viewport(), this.#size);
     const { compositorScene: { memory, input }, networkSignals, audioRing, webviewRequests, webviewEvents } = opened;
     this.#networkSignals = networkSignals;
@@ -271,7 +273,7 @@ export class ForegroundWorkerApk {
   #syncInput(canvas) {
     const state = this.#state;
     if (state.finishing) return this.options.onFinish();
-    if (!state.presentedFrames || !state.package) return;
+    if (!state.presentedFrames || !state.package || state.startupPending) return;
     if (this.#backPending) this.#backPending = !this.#back();
     const active = canvas.ownerDocument.activeElement;
     if (!state.imeFocused && active === this.#input.editor) canvas.focus({ preventScroll: true });
@@ -284,6 +286,7 @@ export class ForegroundWorkerApk {
     }
     if (!this.#ready) {
       this.#ready = true;
+      canvas.inert = false;
       this.options.onReady();
       canvas.focus({ preventScroll: true });
     }

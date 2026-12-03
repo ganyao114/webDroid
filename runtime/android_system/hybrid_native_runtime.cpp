@@ -29,6 +29,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __EMSCRIPTEN__
+#include <zlib.h>
+#endif
+
 namespace wa::system {
 namespace {
 
@@ -70,6 +74,77 @@ bool LibraryName(std::string_view name) {
 std::string Error(std::string_view stage, int32_t status) {
     return std::string(stage) + " (" + std::to_string(status) + ")";
 }
+
+int64_t ReadPrivateFile(int fd, void* output, size_t count, uint64_t offset) {
+    auto* bytes = static_cast<uint8_t*>(output);
+    size_t read = 0;
+    while (read < count) {
+        const auto result = pread(fd, bytes + read, count - read, static_cast<off_t>(offset + read));
+        if (result < 0 && errno == EINTR) continue;
+        if (result < 0) return WA_ERR_INTERNAL;
+        if (result == 0) break;
+        read += result;
+    }
+    return read;
+}
+
+#ifdef __EMSCRIPTEN__
+// A native pthread can fault an ELF page while holding the SoftMMU lock.
+// Snapshot private files on the MEMFS owner so those reads can run without
+// a synchronous proxy. Compress each block independently to leave room in
+// the fixed linear heap for the resident pages and the rest of the guest.
+class PrivateElfBacking {
+  public:
+    PrivateElfBacking(int fd, uint64_t size) : size_(size) {
+        blocks_.reserve((size + kBlockBytes - 1) / kBlockBytes);
+        std::vector<uint8_t> input(kBlockBytes);
+        std::vector<uint8_t> compressed(compressBound(input.size()));
+        for (uint64_t offset = 0; offset < size; offset += kBlockBytes) {
+            const auto length = std::min<uint64_t>(input.size(), size - offset);
+            if (ReadPrivateFile(fd, input.data(), length, offset) != static_cast<int64_t>(length))
+                throw std::runtime_error("Cannot read private ELF backing");
+            uLongf compressed_length = compressed.size();
+            const int status = compress2(compressed.data(), &compressed_length, input.data(), length, Z_BEST_SPEED);
+            if (status == Z_MEM_ERROR) throw std::bad_alloc();
+            if (status != Z_OK) throw std::runtime_error("Cannot compress private ELF backing");
+            if (compressed_length < length) {
+                blocks_.emplace_back(compressed.begin(), compressed.begin() + compressed_length);
+            } else {
+                blocks_.emplace_back(input.begin(), input.begin() + length);
+            }
+        }
+    }
+
+    int64_t Read(void* output, size_t count, uint64_t offset) const {
+        std::array<uint8_t, kBlockBytes> scratch;
+        auto* destination = static_cast<uint8_t*>(output);
+        for (size_t read = 0; read < count;) {
+            const size_t index = offset / kBlockBytes;
+            const size_t start = offset % kBlockBytes;
+            const size_t length = std::min<uint64_t>(kBlockBytes, size_ - index * uint64_t{kBlockBytes});
+            const size_t copy = std::min(count - read, length - start);
+            const auto& block = blocks_[index];
+            if (block.size() == length) {
+                std::memcpy(destination + read, block.data() + start, copy);
+            } else {
+                auto* decoded = copy == length ? destination + read : scratch.data();
+                uLongf decoded_length = length;
+                if (uncompress(decoded, &decoded_length, block.data(), block.size()) != Z_OK || decoded_length != length)
+                    return WA_ERR_INTERNAL;
+                if (decoded == scratch.data()) std::memcpy(destination + read, decoded + start, copy);
+            }
+            read += copy;
+            offset += copy;
+        }
+        return count;
+    }
+
+  private:
+    static constexpr size_t kBlockBytes = 64 * 1024;
+    uint64_t size_;
+    std::vector<std::vector<uint8_t>> blocks_;
+};
+#endif
 
 class ApkArchive {
   public:
@@ -615,9 +690,12 @@ class HybridNativeRuntime {
         enum class JavaState { Uninitialized, Initializing, Ready, Failed };
         dbt::ElfInfo info;
         ApkEntryReader* file = nullptr;
-        android::base::unique_fd private_file;
         uint64_t private_size = 0;
-        std::vector<uint8_t> private_backing;
+#ifdef __EMSCRIPTEN__
+        std::optional<PrivateElfBacking> private_backing;
+#else
+        android::base::unique_fd private_file;
+#endif
         uint64_t base = 0;
         uint32_t file_id = 0;
         std::string error, java_error;
@@ -656,15 +734,11 @@ class HybridNativeRuntime {
         const auto& library = *static_cast<Library*>(user);
         if (offset >= library.private_size) return 0;
         count = std::min<uint64_t>(count, library.private_size - offset);
-        if (!library.private_backing.empty()) {
-            std::memcpy(output, library.private_backing.data() + offset, count);
-            return count;
-        }
-        ssize_t result;
-        do {
-            result = pread(library.private_file.get(), output, count, static_cast<off_t>(offset));
-        } while (result < 0 && errno == EINTR);
-        return result < 0 ? WA_ERR_INTERNAL : result;
+#ifdef __EMSCRIPTEN__
+        return library.private_backing->Read(output, count, offset);
+#else
+        return ReadPrivateFile(library.private_file.get(), output, count, offset);
+#endif
     }
 
     Library& LoadImage(std::string_view name, android::base::unique_fd private_file = {}, uint64_t size = 0) {
@@ -676,13 +750,11 @@ class HybridNativeRuntime {
         library.error = std::string(name) + ": cyclic ELF dependency";
         try {
             if (private_file.ok()) {
-                library.private_file = std::move(private_file);
                 library.private_size = size;
 #ifdef __EMSCRIPTEN__
-                std::vector<uint8_t> bytes(size);
-                if (ReadPrivateElf(&library, 0, bytes.data(), bytes.size(), 0) != int64_t(size))
-                    throw std::runtime_error("Cannot read private ELF backing");
-                library.private_backing = std::move(bytes);
+                library.private_backing.emplace(private_file.get(), size);
+#else
+                library.private_file = std::move(private_file);
 #endif
             } else {
                 library.file = &apk_.File(arch_, name);
@@ -701,8 +773,14 @@ class HybridNativeRuntime {
             explicit Depth(unsigned& depth) : depth(depth) { ++depth; }
             ~Depth() { --depth; }
         } depth(depth_);
+        constexpr bool read_ahead =
+#ifdef __EMSCRIPTEN__
+            true;
+#else
+            false;
+#endif
         const auto image = library.file ? library.file->Elf() :
-            dbt::ElfFile(library.private_size, ReadPrivateElf, &library, 0);
+            dbt::ElfFile(library.private_size, ReadPrivateElf, &library, 0, read_ahead);
         auto status = dbt::InspectElf(arch_, image, library.info);
         if (status != WA_OK) throw std::runtime_error(Error("Inspect ELF", status));
 

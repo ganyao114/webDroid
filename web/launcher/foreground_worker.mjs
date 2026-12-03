@@ -365,6 +365,7 @@ serveWorker({
       };
       void watchNetwork(netBridge);
       return { compositorScene, display, orientation: frameInfo.orientation, networkSignals: netBridge.signals,
+        startupPending: state.startupPending,
         audioRing: module._wa_guest_audio_ring?.() >>> 0,
         webviewRequests: module._wa_sf_webview_requests(scene), webviewEvents: module._wa_sf_webview_events(scene) };
     } catch (error) {

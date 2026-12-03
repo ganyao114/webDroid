@@ -443,6 +443,20 @@ struct Session {
 #endif
     }
 
+#ifdef __EMSCRIPTEN__
+    void ObserveStartupLibraries() {
+        if (!startup_pending) return;
+        bool app_image = false;
+        bool tsmsc_initialized = false;
+        for (const auto& image : vm.GetGuestNativeImages()) {
+            if (!image.mapped_base || !image.error.empty()) continue;
+            app_image |= image.name == "libapp.so" || image.name.ends_with("/libapp.so");
+            tsmsc_initialized |= image.name == "libtsmsc.so" && image.jni_on_load == "returned";
+        }
+        startup_pending = !app_image || !tsmsc_initialized;
+    }
+#endif
+
     bool ApplyActivityRequest() {
         ScopedHandleScope roots(vm);
         auto* current = roots.Hold(Activity());
@@ -720,6 +734,9 @@ struct Session {
 
     std::string Describe() {
         CountCommands();
+#ifdef __EMSCRIPTEN__
+        ObserveStartupLibraries();
+#endif
         const auto gc = vm.HeapStats();
         const auto samples = std::min<size_t>(frames, frame_ms.size());
         const double average = samples ? std::accumulate(frame_ms.begin(), frame_ms.begin() + samples, 0.0)
@@ -800,7 +817,8 @@ struct Session {
             state += ",\"bootProfile\":" + boot_profile_json;
         }
 #ifdef __EMSCRIPTEN__
-        state += ",\"wasmLinearBytes\":" + std::to_string(emscripten_get_heap_size()) +
+        state += std::string(",\"startupPending\":") + (startup_pending ? "true" : "false") +
+            ",\"wasmLinearBytes\":" + std::to_string(emscripten_get_heap_size()) +
             ",\"wasmHeapEndBytes\":" + std::to_string(reinterpret_cast<uintptr_t>(sbrk(0)));
 #endif
         return state + "}";
@@ -868,6 +886,7 @@ struct Session {
     bool natives_registered = false, process_exited = false;
     bool worker_pump = false;
 #ifdef __EMSCRIPTEN__
+    bool startup_pending = false;
     struct FrameError {
         int32_t status;
         std::string message;
@@ -1184,6 +1203,13 @@ int32_t BootForeground(Session& s, Package package, const char* activity) {
     const auto chosen = std::ranges::find_if(package.manifest.activities,
         [&](const auto& candidate) { return SelectActivity(candidate, requested); });
     if (chosen == package.manifest.activities.end()) return WA_ERR_NOENT;
+#ifdef __EMSCRIPTEN__
+    // WeChat 8.0.80 draws WelcomeActivity before the worker finishes loading
+    // its startup images. Opening SettingsLanguageUI in that interval can
+    // enter its action-bar setup with an uninitialized back button.
+    s.startup_pending = wa::dbt::BrowserSocketsEnabled() && pkg == "com.tencent.mm" &&
+        package.manifest.version_name == "8.0.80" && chosen->name == "com.tencent.mm.ui.LauncherUI";
+#endif
     s.orientation = RequestedOrientation(chosen->screen_orientation);
     s.Resize(s.display.viewport_w, s.display.viewport_h, s.display.density_dpi);
     s.activity_class = chosen->name;

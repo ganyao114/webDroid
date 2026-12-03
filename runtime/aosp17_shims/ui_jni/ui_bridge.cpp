@@ -189,7 +189,7 @@ jboolean BeginBackgroundDraw(JNIEnv* env, jclass) {
     const auto height = static_cast<float>(state->recording_viewport.viewport_h);
     const wa_sf_layer_desc_t layer{.layer_id = kEmbeddedBackgroundLayer, .z_order = -1,
         .width = width, .height = height, .scale_x = 1, .scale_y = 1, .alpha = 1,
-        .clip_w = width, .clip_h = height, .flags = WA_SF_VISIBLE | WA_SF_CLIP_BOUNDS,
+        .clip_w = width, .clip_h = height, .flags = WA_SF_VISIBLE | WA_SF_CLIP_BOUNDS | WA_SF_INPUT_TRANSPARENT,
         .surface_kind = WA_SF_SURFACE_DISPLAY_LIST};
     state->result = wa_sf_set_layer(state->sf, &layer);
     if (state->result != WA_SF_OK) return JNI_FALSE;
