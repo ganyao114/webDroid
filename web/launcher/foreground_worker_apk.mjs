@@ -7,11 +7,100 @@ import { hostWorkers } from '../workers/worker_host.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 import { apkStagingDirectory } from './assets.mjs';
 import { deriveApkKey } from './boot_cache.mjs';
+import { douyinPackageName, readDouyinRateSettings, usesHardwareDecoder } from './douyin_rate_settings.mjs';
 import { centerForegroundSurface, createForegroundSurface, foregroundViewport,
   waitForForegroundViewport } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
+
+export function createForegroundWorkerApk(options) {
+  if (options.launch.package === douyinPackageName) return new DouyinForegroundApk(options);
+  return new ForegroundWorkerApk(options);
+}
+
+class DouyinForegroundApk {
+  #session;
+  #closed = false;
+  #ready = false;
+  #initialSettings;
+  #observeSettings = true;
+  #checkingSettings = false;
+  #checkedFlushes = 0;
+
+  constructor(options) { this.options = options; }
+
+  start(blob) {
+    if (this.#closed) return;
+    this.#initialSettings = readDouyinRateSettings().catch(() => null);
+    return this.#open(blob, true);
+  }
+
+  #open(blob, observeSettings) {
+    const session = this.#session = new ForegroundWorkerApk({
+      ...this.options,
+      // Douyin's framework, native libraries and guest mappings outgrow the default fixed heap.
+      initialMemory: this.options.initialMemory ?? 3840 * 1024 * 1024,
+      onReady: () => {
+        if (this.#ready) return;
+        this.#ready = true;
+        this.options.onReady();
+      },
+      onState: observeSettings ? state => this.#checkRateSettings(session, blob, state) : undefined,
+    });
+    return session.start(blob);
+  }
+
+  #canApplySettings(state) {
+    // Leave the first-launch consent flow in the original guest.
+    return this.#ready && state && !state.finishing && !state.inputModal &&
+      (state.appDataRestoredFiles > 0 || state.inputEventsProcessed > 0);
+  }
+
+  #checkRateSettings(session, blob, state) {
+    if (!this.#observeSettings || this.#closed || this.#checkingSettings || !this.#canApplySettings(state)) return;
+    if (state.versionName !== '41.3.0') {
+      this.#observeSettings = false;
+      return;
+    }
+    const flushes = state.appDataFlushes;
+    if (!(flushes > this.#checkedFlushes)) return;
+    this.#checkingSettings = true;
+    void this.#applyRateSettings(session, blob, flushes).catch(error => {
+      if (!this.#closed) this.options.onError(error);
+    }).finally(() => { this.#checkingSettings = false; });
+  }
+
+  async #applyRateSettings(session, blob, flushes) {
+    if (usesHardwareDecoder(await this.#initialSettings)) {
+      this.#observeSettings = false;
+      return;
+    }
+    if (this.#closed) return;
+    const saved = await readDouyinRateSettings().catch(() => null);
+    const state = session.stats();
+    if (this.#closed || !this.#canApplySettings(state)) return;
+    this.#checkedFlushes = flushes;
+    if (!usesHardwareDecoder(saved)) return;
+
+    // A hardware preloader can coexist with a software feed player. Reopen the
+    // guest so Douyin reads the server settings before creating either player.
+    this.#observeSettings = false;
+    await session.close();
+    if (!this.#closed) await this.#open(blob, false);
+  }
+
+  stats() { return this.#session?.stats(); }
+  labels() { return this.#session?.labels() ?? []; }
+  pixels() { return this.#session?.pixels() ?? null; }
+  sendBack() { return this.#session?.sendBack() ?? false; }
+  holdFrame() { return this.#session?.holdFrame(); }
+
+  close() {
+    this.#closed = true;
+    return this.#session?.close();
+  }
+}
 
 async function apkStorageRoot() {
   try {
@@ -198,6 +287,11 @@ export class ForegroundWorkerApk {
     const { compositorScene: { memory, input }, networkSignals, audioRing, webviewRequests, webviewEvents } = opened;
     this.#networkSignals = networkSignals;
     const audio = this.#audio = new PcmAudioOutput({ wasmMemory: { buffer: memory } }, audioRing);
+    const document = surface.ownerDocument;
+    // The replacement guest can use the gesture that accepted Douyin's consent prompt.
+    if (launch.package === douyinPackageName && document.defaultView?.navigator?.userActivation?.hasBeenActive) {
+      audio.unlock();
+    }
     for (const event of ['pointerdown', 'pointerup', 'keydown']) {
       host.addEventListener(event, () => audio.unlock(), { capture: true, signal });
     }
@@ -233,7 +327,6 @@ export class ForegroundWorkerApk {
     this.#observer.observe(surface);
     await Promise.all([compositor.start(), worker.request('start', { timeOrigin: performance.timeOrigin + startedAt })]);
     if (signal.aborted) return;
-    const document = surface.ownerDocument;
     const flushAppData = () => {
       void worker.request('flushAppData').catch(error => {
         if (!signal.aborted) this.options.onError(error);
@@ -295,6 +388,7 @@ export class ForegroundWorkerApk {
       this.options.onReady();
       canvas.focus({ preventScroll: true });
     }
+    if (!this.#abort.signal.aborted) this.options.onState?.(state);
   }
 
   stats() { return this.#audio ? { ...this.#state, ...this.#audio.stats() } : this.#state; }

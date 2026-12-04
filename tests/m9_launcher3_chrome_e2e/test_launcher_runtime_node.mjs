@@ -166,6 +166,41 @@ test('codec catch-up closes and counts only stale queued frames', async t => {
   assert.equal(bridge.latest(1).frame, frames[2]);
 });
 
+test('codec keeps guest leases and resumes drawing after presentation stalls', async t => {
+  const { bridge, request, output, statuses, setTime } = mockCodecBridge(t);
+  request(CodecAction.CONFIGURE, 1, { flags: CodecFlag.MANAGED_OUTPUT });
+  bridge.pump();
+  await new Promise(setImmediate);
+  assert.deepEqual(statuses(), [[1, CodecStatus.CONFIGURED]]);
+
+  const held = output(1, 0);
+  assert.deepEqual(statuses(), [[1, CodecStatus.DECODED]]);
+  const released = [];
+  for (let i = 0; i < 2 * bridge.outputCapacity; ++i) {
+    const time = Math.min(i, bridge.outputCapacity) * 33;
+    setTime(time);
+    released.push(output(1, i * 33_333));
+    request(CodecAction.RELEASE_OUTPUT, 1, { flags: CodecFlag.RENDER, token: i + 2 });
+    bridge.pump();
+    assert.deepEqual(statuses(), [[1, CodecStatus.DECODED]]);
+  }
+
+  const decoder = bridge.latest(1);
+  assert.equal(bridge.telemetry.errors, 0);
+  assert.equal(decoder.outputs.get(1), held);
+  assert.equal(held.closes, 0);
+  assert.equal(decoder.outputs.size + decoder.scheduled.length, bridge.outputCapacity);
+  assert.equal(bridge.presentationDrops, released.length - decoder.scheduled.length);
+  assert.equal(released.filter(frame => frame.closes === 1).length, bridge.presentationDrops);
+
+  const expected = decoder.scheduled[0].frame;
+  bridge.advancePresentation();
+  assert.equal(decoder.frame, expected);
+  assert.equal(expected.closes, 0);
+  bridge.dispose();
+  assert([held, ...released].every(frame => frame.closes === 1));
+});
+
 test('codec releases and other streams pass saturated input without consuming its ring slot', async t => {
   const { bridge, request, requests, output, statuses } = mockCodecBridge(t);
   for (const id of [1, 2, 3]) request(CodecAction.CONFIGURE, id, { flags: CodecFlag.MANAGED_OUTPUT });

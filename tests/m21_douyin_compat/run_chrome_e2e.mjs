@@ -11,6 +11,7 @@ import {
 } from '../../tools/chrome_harness/perf_standard.mjs';
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { defaultWasmBuild, douyinPage, stageM9Browser } from '../m9_launcher3_chrome_e2e/stage_browser.mjs';
+import { usesHardwareDecoder } from '../../web/launcher/douyin_rate_settings.mjs';
 
 const { values } = parseArgs({ options: {
   help: { type: 'boolean', short: 'h' }, 'wasm-build': { type: 'string' }, 'host-build': { type: 'string' },
@@ -37,11 +38,6 @@ function tracedDecoder({ name, cat, args }) {
       args.video_frame.includes('MacosVideoToolbox') && /\blabel: VideoToolboxVideoDecoder\b/.test(args.video_frame))
     return 'videoToolbox';
 }
-// An omitted ByteVC1 setting leaves Douyin's default in effect. The media
-// traces below verify which decoder actually played each video.
-const hasHardwareFlags = decoder => decoder?.player === 0 && decoder.h264 === 1 &&
-  (decoder.bytevc1 === 1 || decoder.bytevc1 === -1);
-
 const hasPrivacyDialog = labels => labels.some(({ text }) => privacyTitles.has(text));
 const hasUpdateDialog = labels => labels.some(({ text }) => text === '检测到更新');
 const hasYouthPrompt = labels => labels.some(({ text }) => text === '开启未成年人模式');
@@ -74,6 +70,8 @@ function rgbDifference(first, second) {
   }
   return sum / (first.length / 4 * 3);
 }
+
+const hasVisiblePixels = pixels => pixels.some((value, index) => index % 4 !== 3 && value > 0);
 
 async function run() {
   const wasmBuild = resolve(values['wasm-build'] ?? defaultWasmBuild);
@@ -186,10 +184,10 @@ async function run() {
         const decoder = tracedDecoder(event);
         if (!decoder) continue;
         ++decoderTrace[decoder];
-        if (warmBoot && decoder === 'videoToolbox') videoToolboxFrames.push(ts);
+        if (decoder === 'videoToolbox') videoToolboxFrames.push(ts);
       }
     });
-    await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace(), 'media');
+    await startDecoderTrace(report.coldDecoderTrace = newDecoderTrace(), 'media,blink.user_timing');
     report.cold = await boot('cold');
     report.hostContention = calibrateHost({ dexLoadMs: report.cold.dexLoadMs });
     hostScale = Math.max(hostScale, report.hostContention.hostScale);
@@ -217,14 +215,16 @@ async function run() {
     };
     await waitFor('recommendation tab and processed tap', ({ labels, stats }) =>
       stats?.inputEventsProcessed >= inputBeforeTap + 2 && !hasPrivacyDialog(labels), dismissConsent);
-    let lastDataFlush, candidate;
+    let lastDataFlush, candidate, firstHardwareSettings;
     let nextRateSettingsPoll = 0;
     const observeRateSettings = async () => {
       const saved = await evaluate('douyinTest.rateSettings()');
       if (!saved || saved.modified === candidate?.modified && saved.name === candidate.name &&
           saved.record === candidate.record) return;
       candidate = saved;
+      if (firstHardwareSettings) return;
       const savedMsAfterConsent = saved.modified - consentAt;
+      firstHardwareSettings = savedMsAfterConsent >= 0 && usesHardwareDecoder(saved);
       report.rateSettings = { storage: saved.storage, file: saved.name, decoder: saved.decoder,
         savedMsAfterConsent,
         normalizedSavedMsAfterConsent: savedMsAfterConsent / hostScale,
@@ -238,18 +238,26 @@ async function run() {
         nextRateSettingsPoll = time + 1000;
         await observeRateSettings();
       }
-      return candidate?.modified >= consentAt && hasHardwareFlags(candidate.decoder);
+      return stats && candidate?.modified >= consentAt && usesHardwareDecoder(candidate);
     }, async snapshot => {
       if (!await dismissConsent(snapshot)) await dismissBlockingDialog(snapshot);
     }, { budget: Math.min(timeout, effectiveRateBudget), allowTimeout: true });
-    report.coldAfterConsent = metrics(last.stats);
+    if (last.stats) report.coldAfterConsent = metrics(last.stats);
+    const coldVideo = await playback('the first video after privacy consent', true,
+      ({ stats }) => stats.appDataRestoredFiles > 0);
+    assert.equal(last.timeOrigin, report.cold.timeOrigin, 'Cold playback navigated away from the consent page');
+    assert(coldVideo.metrics.decoded > 0 && coldVideo.metrics.presented > 0 && coldVideo.metrics.videoUploads > 0);
+    report.coldVideo = coldVideo.metrics;
     report.coldShutdownMode = await evaluate('douyinTest.app.close()');
     report.coldShutdownCompleted = true;
     await observeRateSettings();
     await stopDecoderTrace();
+    report.coldVideoDecoderTrace = tracePlayback(coldVideo, report.coldDecoderTrace);
+    assert(report.coldVideoDecoderTrace.videoToolbox > 0 && report.coldVideoDecoderTrace.ffmpeg === 0,
+      'Chrome did not use VideoToolbox on the first visit');
     report.coldNativePlayback = { ...report.nativePlayback };
 
-    const hardwareEnabled = hasHardwareFlags(candidate?.decoder);
+    const hardwareEnabled = usesHardwareDecoder(candidate);
     await startDecoderTrace(report.decoderTrace, 'media,blink.user_timing');
     report.warm = await boot('warm');
     report.warm.normalizedFirstFrameMs = report.warm.firstFrameMs / hostScale;
@@ -313,7 +321,7 @@ async function run() {
     await verifySidebar();
     report.warmShutdownMode = await evaluate('douyinTest.app.close()');
     report.screenshots.push(await save(1, first.screenshot), await save(2, second.screenshot));
-    assert(hasHardwareFlags(candidate?.decoder), 'Saved rate settings lack the hardware decoder flags');
+    assert(usesHardwareDecoder(candidate), 'Saved rate settings lack the hardware decoder flags');
     assert.equal(candidate.storage, 'keva', 'Cold boot did not persist the decoder settings in Keva');
     assert.equal(report.warmRateSettings?.storage, 'keva', 'Warm boot did not restore the decoder settings from Keva');
     assert.deepEqual(report.warmNetworkErrors, [], 'Warm boot displayed a network error');
@@ -358,8 +366,7 @@ async function run() {
     if (values.perf && warmBoot && !report.performance && (last?.stats?.videoUploads || last?.stats?.bitmap_uploads)) {
       await measureWarmPlayback().catch(perfError => { report.performanceError = perfError.message; });
     }
-    if (report.cold && !report.warm && report.errors.length === 0 &&
-        (!last?.url || new URL(last.url).searchParams.get('boot') !== 'warm')) {
+    if (report.cold && !report.warm && !warmBoot && report.errors.length === 0) {
       try {
         await evaluate('douyinTest.app.close()');
         report.warm = await boot('warm');
@@ -378,6 +385,7 @@ async function run() {
 
   async function startDecoderTrace(trace, categories) {
     decoderTrace = trace;
+    videoToolboxFrames.length = 0;
     await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' });
     stopDecoderTrace = async () => {
       stopDecoderTrace = undefined;
@@ -470,7 +478,8 @@ async function run() {
       // Trace the same interval as the counters. Screenshot capture and pixel
       // readback can wait for the compositor after this snapshot.
       const clock = mark ? `performance.mark(${JSON.stringify(mark)}).startTime` : 'performance.now()';
-      last = await evaluate(`({ time: ${clock}, url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
+      last = await evaluate(`({ time: ${clock}, timeOrigin: performance.timeOrigin,
+        url: location.href, ready: globalThis.douyinTest?.firstFrameMs,
         phase: globalThis.douyinTest?.phase,
         isolated: crossOriginIsolated, stats: globalThis.douyinTest?.app?.stats(),
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
@@ -500,16 +509,22 @@ async function run() {
     if (kind === 'warm') {
       warmBoot = true;
       report.warmNativePlayback = newNativePlayback();
+      lastPromptTap = -Infinity;
+      guestLoginAttempt = undefined;
     }
     const url = new URL(douyinPage, server.origin);
-    url.searchParams.set('boot', kind);
-    const { errorText } = await send('Page.navigate', { url: url.href });
-    assert(!errorText, errorText);
+    const previousDocument = last?.timeOrigin;
+    if (kind === 'warm') {
+      await send('Page.reload');
+    } else {
+      const { errorText } = await send('Page.navigate', { url: url.href });
+      assert(!errorText, errorText);
+    }
     pageReady = true;
     let state;
     try {
       state = await waitFor(`${kind} first frame from the official APK`, snapshot =>
-        snapshot.url === url.href && snapshot.ready && snapshot.stats && snapshot);
+        snapshot.url === url.href && snapshot.timeOrigin !== previousDocument && snapshot.ready && snapshot.stats && snapshot);
     } catch (error) {
       if (kind === 'warm') {
         report.warmBootError = error.message;
@@ -536,7 +551,7 @@ async function run() {
       assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
       assert(stats.javaTier1CacheLoaded > 0 && stats.javaTier1CacheHits > 0, 'Warm boot missed the Java Wasm JIT cache');
     } else assert.equal(stats.appDataRestoredFiles, 0, 'Cold boot restored private app data');
-    return { firstFrameMs: state.ready, ...metrics(stats) };
+    return { firstFrameMs: state.ready, timeOrigin: state.timeOrigin, ...metrics(stats) };
   }
 
   function touch(type, point) {
@@ -678,13 +693,13 @@ async function run() {
     return { screenshot: Buffer.from(data, 'base64'), pixels };
   }
 
-  function tracePlayback({ startMark, mark }) {
+  function tracePlayback({ startMark, mark }, trace = report.decoderTrace) {
     const start = playbackMarks.get(startMark);
     const end = playbackMarks.get(mark);
     assert(start < end, 'Chrome did not trace the playback sample interval');
     return {
       videoToolbox: videoToolboxFrames.filter(ts => ts >= start && ts <= end).length,
-      ffmpeg: report.decoderTrace.ffmpeg,
+      ffmpeg: trace.ffmpeg,
     };
   }
 
@@ -717,20 +732,22 @@ async function run() {
       const audioFrames = stats.audio_frames - start.stats.audio_frames;
       const audioUnderrunFrames = stats.audio_underrun_frames - start.stats.audio_underrun_frames;
       const decoded = stats.decoded - start.stats.decoded;
+      const presented = stats.presented - start.stats.presented;
       const videoUploads = stats.videoUploads - start.stats.videoUploads;
       const bitmapUploads = stats.bitmap_uploads - start.stats.bitmap_uploads;
       const fps = (stats.presentedFrames - start.stats.presentedFrames) / elapsed;
       const motion = rgbDifference(firstImage.pixels, image.pixels);
       const videoUploadsPerSecond = videoUploads / elapsed;
       const audioFramesPerSecond = audioFrames / elapsed;
-      const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, videoUploads,
+      const visible = hasVisiblePixels(firstImage.pixels) && hasVisiblePixels(image.pixels);
+      const interval = { author, fps, p95FrameMs: stats.p95_frame_ms, elapsed, decoded, presented, videoUploads,
         bitmapUploads, audioFrames, audioUnderrunFrames, sampleRate: stats.audio_sample_rate,
         videoUploadsPerSecond, audioFramesPerSecond,
-        rgbDifference: motion, freeHeadroomBytes: stats.freeHeadroomBytes };
+        rgbDifference: motion, visible, freeHeadroomBytes: stats.freeHeadroomBytes };
       // Record what played even when the settings response omits hardware flags.
       // The acceptance checks still require the WebCodecs path for both videos.
-      const advancingVideo = decoded > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
-      if (advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5 &&
+      const advancingVideo = decoded > 0 && presented > 0 && videoUploads > 0 || !hardwareEnabled && bitmapUploads > 0;
+      if (visible && advancingVideo && audioFrames > 0 && fps >= 50 && motion > 5 &&
           videoUploadsPerSecond >= minVideoUploadsPerSecond && audioFramesPerSecond >= minAudioFramesPerSecond &&
           audioUnderrunFrames <= maxAudioUnderrunFrames) {
         delete report.lastPlaybackInterval;

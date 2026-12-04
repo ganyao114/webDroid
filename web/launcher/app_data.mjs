@@ -182,6 +182,15 @@ async function readStoredArchive(root, name, loadBytes) {
   return { entries: new Map(), corrupt: false };
 }
 
+export function inspectSavedAppData(packageName, inspect) {
+  const name = `${packageName}.bin`;
+  return withArchiveLock(navigator.locks, name, async () => {
+    const root = await navigator.storage.getDirectory();
+    const { entries } = await readStoredArchive(root, name, false);
+    return inspect(entries);
+  });
+}
+
 export function saveAppDataArchive({ root, name, entries, removed, changed }, locks, closed = () => false) {
   return withArchiveLock(locks, name, async () => {
     if (closed()) return;

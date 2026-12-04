@@ -242,13 +242,26 @@ export class MediaCodecBridge {
     this.presentationCanceled += entry.scheduled.length;
   }
 
+  discardOldestPresentation(entry) {
+    const oldest = entry.scheduled.shift();
+    if (!oldest) return false;
+    oldest.frame.close();
+    ++this.presentationDrops;
+    return true;
+  }
+
+  discardStalePresentations(entry, now) {
+    // Keep at least one due frame for the next draw.
+    while (entry.scheduled[1]?.time < now - maxPresentationLateness) this.discardOldestPresentation(entry);
+  }
+
   scheduleFrame(entry, frame, delayMs = 0) {
     const queue = entry.scheduled;
-    const time = this.clock.now() + delayMs;
-    if (queue.length >= this.outputCapacity) {
-      queue.shift().frame.close();
-      ++this.presentationDrops;
-    }
+    const now = this.clock.now();
+    // Decoding can continue while the compositor is waiting for its next vsync.
+    this.discardStalePresentations(entry, now);
+    const time = now + delayMs;
+    if (queue.length >= this.outputCapacity) this.discardOldestPresentation(entry);
     let index = queue.length;
     while (index > 0 && queue[index - 1].time > time) --index;
     queue.splice(index, 0, { time, frame, timed: delayMs > 0 });
@@ -264,11 +277,7 @@ export class MediaCodecBridge {
     for (const entry of this.decoders.values()) {
       const queue = entry.scheduled;
       if (!(queue[0]?.time <= now)) continue;
-      // Trim stale backlog after a prolonged stall, leaving at least one due frame.
-      while (queue[1]?.time < now - maxPresentationLateness) {
-        queue.shift().frame.close();
-        ++this.presentationDrops;
-      }
+      this.discardStalePresentations(entry, now);
       const { frame, time, timed } = queue[0];
       const spacing = (frame.timestamp - entry.frame?.timestamp) / 1000;
       const target = entry.presentationTime + spacing;
@@ -328,7 +337,9 @@ export class MediaCodecBridge {
             frame.close();
             return;
           }
-          if (managed && entry.outputs.size + entry.scheduled.length >= this.outputCapacity) {
+          // Released frames can make room for a new lease even if vsync is paused.
+          if (managed && entry.outputs.size + entry.scheduled.length >= this.outputCapacity &&
+              !this.discardOldestPresentation(entry)) {
             frame.close();
             this.fail(id, 5);
             return;

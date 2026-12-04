@@ -76,9 +76,9 @@ export class ForegroundApk {
     const { surface, launch } = this;
     const signal = this.#abort.signal;
     if (source instanceof Blob) {
-      const { ForegroundWorkerApk } = await import('./foreground_worker_apk.mjs');
+      const { createForegroundWorkerApk } = await import('./foreground_worker_apk.mjs');
       if (signal.aborted) return;
-      this.#java = new ForegroundWorkerApk(this.javaOptions);
+      this.#java = createForegroundWorkerApk(this.javaOptions);
       await this.#java.start(source);
       return;
     }
