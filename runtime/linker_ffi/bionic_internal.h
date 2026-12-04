@@ -289,6 +289,7 @@ struct GuestMappingPage {
 
 struct BionicState {
     Deadline started = Clock::now();
+    int32_t processor_count = 1;
 #ifdef __EMSCRIPTEN__
     bool browser_network = false;
     Deadline next_poll_probe{};

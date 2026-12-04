@@ -236,6 +236,7 @@ class HybridNativeRuntime {
         CheckGuest(wa_dbt_register_symbol(dbt_.get(), "libdl.so", "dlerror", DlDispatch<&HybridNativeRuntime::DlError>, this));
         if (jni) {
             managed_ = &jni->Vm();
+            dbt_->bionic->processor_count = managed_->ProcessorCount();
             dbt_->bionic->fds = managed_->fds;
             dbt_->bionic->map_app_data_path = [vm = managed_](auto path) { return vm->AppDataBackingPath(path); };
             dbt_->bionic->unmap_app_data_path = [vm = managed_](auto path) { return vm->AppDataGuestPath(path); };

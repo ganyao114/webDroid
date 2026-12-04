@@ -1361,7 +1361,7 @@ void InstallSystem(Runtime& vm) {
         }
       });
   cl.AddMethod(runtime, "availableProcessors", "()I", 0,
-      [](Runtime&, Object*, Values) { return Value::Int(1); });
+      [](Runtime& vm, Object*, Values) { return Value::Int(vm.ProcessorCount()); });
   cl.AddMethod(runtime, "totalMemory", "()J", 0, [](Runtime& vm, Object*, Values) {
     return Value::Long(vm.heap.ObjectCapacity() * sizeof(Object));
   });

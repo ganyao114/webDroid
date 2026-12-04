@@ -197,6 +197,25 @@ uint64_t Call(wa_dbt_t* dbt, uint64_t address, std::initializer_list<uint64_t> a
     return result;
 }
 
+void TestGraphicsImports() {
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    const auto uniform = wa::dbt::FindVirtualSymbol(*dbt, "libGLESv3.so", "glGetUniformuiv");
+    const auto attribute = wa::dbt::FindVirtualSymbol(*dbt, "libGLESv2.so", "glVertexAttrib1fv");
+    const auto error = wa::dbt::FindVirtualSymbol(*dbt, "libGLESv3.so", "glGetError");
+    CHECK(uniform && attribute && error);
+    constexpr uint64_t output = 0x00200000;
+    OK(wa_softmmu_map_anon(mmu.get(), output, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
+    Write(mmu.get(), output, uint32_t{0xfeed1234});
+    Call(dbt.get(), uniform, {1, 0, output});
+    CHECK(Call(dbt.get(), error) == 0x0502);
+    CHECK(Read<uint32_t>(mmu.get(), output) == 0xfeed1234);
+    Call(dbt.get(), attribute, {0, output});
+    CHECK(Call(dbt.get(), error) == 0x0502);
+    CHECK(Call(dbt.get(), error) == 0);
+}
+
 void TestSharedMappingWriteback() {
     Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
     Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
@@ -2370,6 +2389,7 @@ int main(int argc, char** argv) {
     TestDeadlineJitHeat();
 #endif
     TestSoftMMU();
+    TestGraphicsImports();
     TestSharedMappingWriteback();
     TestGuestHeap(WA_ARCH_ARM32);
     TestGuestHeap(WA_ARCH_ARM64);

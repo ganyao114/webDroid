@@ -1519,7 +1519,7 @@ public final class SmokeActivity extends Activity {
             db.execSQL("PRAGMA foreign_keys = ON");
             db.execSQL("PRAGMA temp_store = MEMORY");
             db.execSQL("PRAGMA recursive_triggers = 'ON'");
-            db.execSQL("CREATE TEMP TABLE `Local_Items` (`Id` INTEGER PRIMARY KEY, `Title` TEXT)");
+            db.execSQL("CREATE TEMP TABLE `Local_Items` (`Id`\tINTEGER PRIMARY KEY, `Title`\nTEXT)");
             db.execSQL("INSERT INTO local_items (`TITLE`, id) VALUES ('retained', 1)");
             db.beginTransaction();
             try {
@@ -2013,6 +2013,19 @@ public final class SmokeActivity extends Activity {
         return name.equals(info.packageName) && "test-release".equals(info.versionName)
                 && info.getLongVersionCode() == 31 && manager.getInstallerPackageName(name) == null ? 1 : 0;
     }
+
+    public static int verifyPackageArchive() {
+        String path = "/data/zip-probe.apk";
+        PackageManager manager = active.getPackageManager();
+        var info = manager.getPackageArchiveInfo(path, 0);
+        return info != null && "org.wasmandroid.uismoke".equals(info.packageName)
+                && "test-release".equals(info.versionName) && info.getLongVersionCode() == 31
+                && path.equals(info.applicationInfo.sourceDir)
+                && info.applicationInfo.targetSdkVersion == 36
+                && manager.getPackageArchiveInfo("/data/mounted.bin", 0) == null
+                && manager.getPackageArchiveInfo("/data/missing.apk", 0) == null ? 1 : 0;
+    }
+
     public static int verifyDigest() throws NoSuchAlgorithmException, CloneNotSupportedException {
         MessageDigest digest = MessageDigest.getInstance("SHA1");
         digest.update((byte) 'a');

@@ -13,6 +13,11 @@ import { centerForegroundSurface, createForegroundSurface, foregroundViewport,
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
 
 const workerUrl = new URL('./foreground_worker.mjs', import.meta.url);
+const douyinConsentTitles = new Set(['个人信息保护指引', '用户协议及隐私保护']);
+
+function hasDouyinConsentPrompt(session) {
+  return session.labels().some(({ text }) => douyinConsentTitles.has(text));
+}
 
 export function createForegroundWorkerApk(options) {
   if (options.launch.package === douyinPackageName) return new DouyinForegroundApk(options);
@@ -47,24 +52,27 @@ class DouyinForegroundApk {
         this.options.onReady();
       },
       onState: observeSettings ? state => this.#checkRateSettings(session, blob, state) : undefined,
+      onContentPointerDown: observeSettings ? () => {
+        if (!hasDouyinConsentPrompt(session)) this.#observeSettings = false;
+      } : undefined,
     });
     return session.start(blob);
   }
 
-  #canApplySettings(state) {
+  #canApplySettings(session, state) {
     // Leave the first-launch consent flow in the original guest.
-    return this.#ready && state && !state.finishing && !state.inputModal &&
-      (state.appDataRestoredFiles > 0 || state.inputEventsProcessed > 0);
+    return this.#observeSettings && this.#ready && state && !state.finishing && !state.inputModal &&
+      (state.appDataRestoredFiles > 0 || state.inputEventsProcessed > 0) && !hasDouyinConsentPrompt(session);
   }
 
   #checkRateSettings(session, blob, state) {
-    if (!this.#observeSettings || this.#closed || this.#checkingSettings || !this.#canApplySettings(state)) return;
+    if (!this.#observeSettings || this.#closed || this.#checkingSettings) return;
+    const flushes = state.appDataFlushes;
+    if (!(flushes > this.#checkedFlushes) || !this.#canApplySettings(session, state)) return;
     if (state.versionName !== '41.3.0') {
       this.#observeSettings = false;
       return;
     }
-    const flushes = state.appDataFlushes;
-    if (!(flushes > this.#checkedFlushes)) return;
     this.#checkingSettings = true;
     void this.#applyRateSettings(session, blob, flushes).catch(error => {
       if (!this.#closed) this.options.onError(error);
@@ -79,12 +87,13 @@ class DouyinForegroundApk {
     if (this.#closed) return;
     const saved = await readDouyinRateSettings().catch(() => null);
     const state = session.stats();
-    if (this.#closed || !this.#canApplySettings(state)) return;
+    if (this.#closed || !this.#canApplySettings(session, state)) return;
     this.#checkedFlushes = flushes;
     if (!usesHardwareDecoder(saved)) return;
 
-    // A hardware preloader can coexist with a software feed player. Reopen the
-    // guest so Douyin reads the server settings before creating either player.
+    // Reopen during startup so Douyin reads the server settings before either
+    // player is created. Once the user interacts with content, the next launch
+    // can apply the saved settings without interrupting the current activity.
     this.#observeSettings = false;
     await session.close();
     if (!this.#closed) await this.#open(blob, false);
@@ -294,6 +303,12 @@ export class ForegroundWorkerApk {
     }
     for (const event of ['pointerdown', 'pointerup', 'keydown']) {
       host.addEventListener(event, () => audio.unlock(), { capture: true, signal });
+    }
+    const { onContentPointerDown } = this.options;
+    if (onContentPointerDown) {
+      canvas.addEventListener('pointerdown', () => {
+        if (this.#ready && !this.#state.inputModal) onContentPointerDown();
+      }, { signal });
     }
     const shared = new Memory({ HEAPU8: new Uint8Array(memory) });
     const writer = new AndroidInputWriter(shared, input, { wakeOnWrite: true });

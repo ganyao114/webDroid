@@ -148,7 +148,7 @@ void Sysconf(wa_host_call_ctx_t& ctx) {
         break;
     case 0x0060:
     case 0x0061:
-        ctx.ret0 = 1;
+        ctx.ret0 = ctx.dbt->bionic->processor_count;
         break; // guest scheduler CPUs
     case 0x0062:
     case 0x0063:

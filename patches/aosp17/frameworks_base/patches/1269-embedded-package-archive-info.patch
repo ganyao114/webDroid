@@ -1,0 +1,59 @@
+--- a/frameworks/base/core/java/android/content/pm/PackageManager.java
++++ b/frameworks/base/core/java/android/content/pm/PackageManager.java
+@@ -9301,4 +9301,55 @@
+     public PackageInfo getPackageArchiveInfo(@NonNull String archiveFilePath,
+             @NonNull PackageInfoFlags flags) {
+-        throw new UnsupportedOperationException("No platform service in the embedded runtime");
++        if ((flags.getValue() & (GET_SIGNATURES | GET_SIGNING_CERTIFICATES)) != 0) {
++            throw new UnsupportedOperationException("Archive signature verification is unavailable");
++        }
++        try (var archive = new java.util.zip.ZipFile(archiveFilePath)) {
++            var entry = archive.getEntry("AndroidManifest.xml");
++            if (entry == null) return null;
++            try (var stream = archive.getInputStream(entry);
++                    var block = new android.content.res.XmlBlock(stream.readAllBytes());
++                    var xml = block.newParser()) {
++                final String androidNs = android.content.res.XmlBlock.ANDROID_RESOURCES;
++                final int start = org.xmlpull.v1.XmlPullParser.START_TAG;
++                final int end = org.xmlpull.v1.XmlPullParser.END_DOCUMENT;
++                int event;
++                do {
++                    event = xml.next();
++                } while (event != start && event != end);
++                if (event != start || !"manifest".equals(xml.getName())) return null;
++
++                String pkg = xml.getAttributeValue(null, "package");
++                if (pkg == null || pkg.isEmpty()) return null;
++                var info = new PackageInfo();
++                info.packageName = pkg;
++                info.versionName = xml.getAttributeValue(androidNs, "versionName");
++                info.setLongVersionCode(PackageInfo.composeLongVersionCode(
++                        xml.getAttributeIntValue(androidNs, "versionCodeMajor", 0),
++                        xml.getAttributeIntValue(androidNs, "versionCode", 0)));
++
++                var app = new ApplicationInfo();
++                info.applicationInfo = app;
++                app.packageName = app.processName = pkg;
++                app.sourceDir = app.publicSourceDir = archiveFilePath;
++                app.setVersionCode(info.getLongVersionCode());
++                app.minSdkVersion = app.targetSdkVersion = 1;
++                for (event = xml.next(); event != end; event = xml.next()) {
++                    if (event != start || xml.getDepth() != 2) continue;
++                    if ("uses-sdk".equals(xml.getName())) {
++                        app.minSdkVersion = xml.getAttributeIntValue(androidNs, "minSdkVersion", 1);
++                        app.targetSdkVersion = xml.getAttributeIntValue(androidNs, "targetSdkVersion",
++                                app.minSdkVersion);
++                    } else if ("application".equals(xml.getName())) {
++                        app.enabled = xml.getAttributeBooleanValue(androidNs, "enabled", true);
++                        app.icon = xml.getAttributeResourceValue(androidNs, "icon", 0);
++                        app.labelRes = xml.getAttributeResourceValue(androidNs, "label", 0);
++                        if (app.labelRes == 0) app.nonLocalizedLabel = xml.getAttributeValue(androidNs, "label");
++                    }
++                }
++                return info;
++            }
++        } catch (java.io.IOException | org.xmlpull.v1.XmlPullParserException
++                | IllegalArgumentException e) {
++            return null;
++        }
+     }

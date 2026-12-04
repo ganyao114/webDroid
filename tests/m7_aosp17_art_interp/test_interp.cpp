@@ -60,6 +60,16 @@ void Equal(int64_t actual, int64_t expected, std::string_view context) {
   }
 }
 
+void CheckSandboxedCpuProfile() {
+  Vm vm({.sandboxed_files = true});
+  constexpr auto kRuntime = "Ljava/lang/Runtime;";
+  auto* runtime = vm.CallStatic(kRuntime, "getRuntime", "()Ljava/lang/Runtime;").ref();
+  Equal(vm.CallVirtual(runtime, "availableProcessors", "()I").i(), 4, "Android processor count");
+  const auto online = vm.ReadGuestFile("/sys/devices/system/cpu/online");
+  Expect(online && std::string_view(reinterpret_cast<const char*>(online->data()), online->size()) == "0-3\n",
+         "The CPU file agrees with the Java processor count");
+}
+
 void CheckParkPermit(Vm& vm) {
   auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
   Object thread;
@@ -1195,6 +1205,7 @@ int main(int argc, char** argv) {
   Vm vm({.gc_interval = 7, .hotness_threshold = test::kGates.size() + 1,
          .install_wasm = test::WasmExecutor()});
   try {
+    test::CheckSandboxedCpuProfile();
     test::Run(vm, argv);
   } catch (const ManagedException&) {
     std::fprintf(stderr, "Uncaught Java exception: %s\n", vm.ExceptionSummary().c_str());

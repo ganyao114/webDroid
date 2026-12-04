@@ -77,7 +77,6 @@ try {
   const deadline = performance.now() + timeout;
   let lastPrompt = -Infinity;
   let consent;
-  let mallInput;
 
   async function evaluate(expression) {
     const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -108,9 +107,8 @@ try {
     const texts = new Set(labels.map(({ text }) => text));
     const isConsent = [...privacy].some(title => texts.has(title));
     const action = isConsent ? '同意' : texts.has('检测到更新') ? '以后再说'
-      : texts.has('开启未成年人模式') ? '不再提醒'
-      : texts.has('网络异常') && texts.has('请刷新页面') ? '刷新' : undefined;
-    if (performance.now() - lastPrompt < (action === '刷新' ? 10_000 : 2000)) return false;
+      : texts.has('开启未成年人模式') ? '不再提醒' : undefined;
+    if (performance.now() - lastPrompt < 2000) return false;
     const button = labels.findLast(({ text }) => text === action);
     const login = stats.activity === 'com.ss.android.ugc.aweme.account.business.login.DYLoginActivity';
     if (button) await tap(button);
@@ -131,9 +129,9 @@ try {
       })`);
       assert.deepEqual([...errors, ...previous.errors], [], description);
       assert(!previous.stats?.finishing, 'Douyin finished');
-      if (!await dismissPrompt(previous) && previous.stats && !previous.stats.inputModal &&
-          await predicate(previous)) return previous;
-      await delay(150);
+      if (previous.stats && !await dismissPrompt(previous) && !previous.stats.inputModal &&
+          predicate(previous)) return previous;
+      await delay(50);
     }
     throw new Error(`Timed out waiting for ${description}`);
   }
@@ -145,50 +143,65 @@ try {
   assert.equal(feed.stats.backend, 'webgpu');
   assert.equal(feed.stats.compositorWorker, true);
 
-  const mall = await waitFor('rendered Mall catalog and prices', async snapshot => {
-    const { labels, stats } = snapshot;
-    const mallTab = tab(labels, '商城');
-    if (enteredHome(snapshot) && hasFeed(snapshot) && mallTab && (!mallInput || stats.bootMs !== mallInput.bootMs ||
-        performance.now() - mallInput.at > 5000 &&
-        stats.inputEventsProcessed >= mallInput.processed + 2)) {
-      mallInput = { bootMs: stats.bootMs, processed: stats.inputEventsProcessed,
-        drawn: stats.drawnFrames, at: performance.now() };
-      await tap(mallTab);
-    }
-    return mallInput?.bootMs === stats.bootMs && stats.inputEventsProcessed >= mallInput.processed + 2 &&
-      stats.drawnFrames > mallInput.drawn && hasMall(snapshot);
-  });
-  const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
-  const colors = await evaluate(`(async () => {
-    const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
-    const canvas = new OffscreenCanvas(80, 96);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(image, 0, image.height * .12, image.width, image.height * .8, 0, 0, 80, 96);
-    image.close();
-    const pixels = ctx.getImageData(0, 0, 80, 96).data;
-    const colors = new Set();
-    for (let i = 0; i < pixels.length; i += 4) {
-      colors.add((pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2]);
-    }
-    return colors.size;
-  })()`);
-  assert(colors > 32, 'Mall content has visible pixels');
+  async function selectTab(from, title, description, isRendered) {
+    const button = tab(from.labels, title);
+    assert(button, `Expected the ${title} tab`);
+    const started = performance.now();
+    await tap(button);
+    const snapshot = await waitFor(description, current => {
+      const { stats } = current;
+      assert.equal(stats.bootMs, from.stats.bootMs, `Douyin reopened while waiting for ${description}`);
+      return stats.inputEventsProcessed >= from.stats.inputEventsProcessed + 2 &&
+        stats.drawnFrames > from.stats.drawnFrames && isRendered(current);
+    });
+    return { snapshot, elapsedMs: Math.round(performance.now() - started) };
+  }
 
-  const recommendation = tab(mall.labels, '推荐');
-  assert(recommendation, 'Recommendation tab remains reachable from Mall');
-  await tap(recommendation);
-  const returned = await waitFor('the recommendation feed after leaving Mall', snapshot =>
-    snapshot.stats.bootMs === mall.stats.bootMs &&
-    snapshot.stats.inputEventsProcessed >= mall.stats.inputEventsProcessed + 2 &&
-    snapshot.stats.drawnFrames > mall.stats.drawnFrames && hasFeed(snapshot));
+  async function openMall(from, description) {
+    const result = await selectTab(from, '商城', description, snapshot => {
+      const texts = new Set(snapshot.labels.map(({ text }) => text));
+      assert(!(texts.has('网络异常') && texts.has('请刷新页面')), `${description} requested a refresh`);
+      return hasMall(snapshot);
+    });
+    const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    const colors = await evaluate(`(async () => {
+      const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
+      const canvas = new OffscreenCanvas(80, 96);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, 0, image.height * .12, image.width, image.height * .8, 0, 0, 80, 96);
+      image.close();
+      const pixels = ctx.getImageData(0, 0, 80, 96).data;
+      const colors = new Set();
+      for (let i = 0; i < pixels.length; i += 4) {
+        colors.add((pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2]);
+      }
+      return colors.size;
+    })()`);
+    assert(colors > 32, 'Mall content has visible pixels');
+    return { ...result, colors };
+  }
+
+  const cold = await openMall(feed, 'rendered Mall catalog and prices on the first tap');
+  const firstReturn = await selectTab(cold.snapshot, '推荐', 'the recommendation feed after leaving Mall', hasFeed);
+  const warm = await openMall(firstReturn.snapshot, 'rendered Mall catalog and prices on the second visit');
+  const lastReturn = await selectTab(warm.snapshot, '推荐', 'the recommendation feed after the second visit', hasFeed);
+  function reportMall(result) {
+    return {
+      elapsedMs: result.elapsedMs,
+      labels: [...new Set(result.snapshot.labels.map(({ text }) => text)
+        .filter(text => mallLabels.has(text) || text.includes('¥')))],
+      colors: result.colors,
+      frame: result.snapshot.stats.drawnFrames,
+    };
+  }
   console.log(JSON.stringify({
     chrome: product,
-    mallLabels: [...new Set(mall.labels.map(({ text }) => text).filter(text => mallLabels.has(text) || text === '¥'))],
-    mallColors: colors,
-    mallFrame: mall.stats.drawnFrames,
-    recommendationFrame: returned.stats.drawnFrames,
-    activity: returned.stats.activity,
-    errors: [...errors, ...returned.errors],
+    cold: reportMall(cold),
+    warm: reportMall(warm),
+    recommendationMs: [firstReturn.elapsedMs, lastReturn.elapsedMs],
+    recommendationFrame: lastReturn.snapshot.stats.drawnFrames,
+    activity: lastReturn.snapshot.stats.activity,
+    errors: [...errors, ...lastReturn.snapshot.errors],
   }));
 } catch (error) {
   const { stats, labels, errors: appErrors } = previous ?? {};

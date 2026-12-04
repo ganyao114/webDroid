@@ -2219,6 +2219,7 @@ patches/1265-embedded-translucent-activities.patch
 patches/1266-embedded-render-node-replay.patch
 patches/1267-embedded-surface-view-control.patch
 patches/1268-embedded-dex-loading.patch
+patches/1269-embedded-package-archive-info.patch
 patches/1269-embedded-jar-archives.patch
 patches/1270-embedded-input-and-sdk-values.patch
 patches/1271-embedded-instrumentation-results.patch

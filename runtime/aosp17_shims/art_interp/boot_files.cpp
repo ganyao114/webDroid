@@ -711,8 +711,9 @@ void MountCpuFiles(Runtime& vm) {
     MountReadOnly(vm, path, std::make_shared<Runtime::GuestFile>(Runtime::GuestFile{
         std::vector<uint8_t>(data.begin(), data.end()), NowMillis()}));
   };
+  const auto processors = vm.ProcessorCount();
   std::string cpuinfo = "Processor\t: AArch64 Processor rev 0 (aarch64)\n";
-  for (int core = 0; core < 4; ++core) {
+  for (int core = 0; core < processors; ++core) {
     cpuinfo += "processor\t: " + std::to_string(core) +
         "\nBogoMIPS\t: 48.00"
         "\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32"
@@ -727,9 +728,10 @@ void MountCpuFiles(Runtime& vm) {
     mount(cpufreq + "scaling_cur_freq", "1800000\n");
   }
   mount("/proc/cpuinfo", cpuinfo);
-  mount("/sys/devices/system/cpu/possible", "0-3\n");
-  mount("/sys/devices/system/cpu/present", "0-3\n");
-  mount("/sys/devices/system/cpu/online", "0-3\n");
+  const auto cpu_range = "0-" + std::to_string(processors - 1) + '\n';
+  mount("/sys/devices/system/cpu/possible", cpu_range);
+  mount("/sys/devices/system/cpu/present", cpu_range);
+  mount("/sys/devices/system/cpu/online", cpu_range);
 }
 
 struct ZipDirectoryHeader {
@@ -968,11 +970,13 @@ void InstallFiles(Runtime& vm) {
   cl.AddBootNative("Landroid/system/Os;", "strerror", "(I)Ljava/lang/String;",
       [](Runtime& vm, Object*, Values args) { return DescribeGuestErrno(vm, args[0].i()); });
   cl.AddBootNative("Landroid/system/Os;", "sysconf", "(I)J",
-      [](Runtime&, Object*, Values args) {
+      [](Runtime& vm, Object*, Values args) {
         switch (args[0].i()) {
           case 0x0006: return Value::Long(100); // _SC_CLK_TCK
           case 0x0027: // _SC_PAGESIZE
           case 0x0028: return Value::Long(WA_PAGE_SIZE); // _SC_PAGE_SIZE
+          case 0x0060: // _SC_NPROCESSORS_CONF
+          case 0x0061: return Value::Long(vm.ProcessorCount()); // _SC_NPROCESSORS_ONLN
           default: return Value::Long(-1);
         }
       });

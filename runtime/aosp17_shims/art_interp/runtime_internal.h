@@ -654,6 +654,8 @@ struct Runtime {
   explicit Runtime(Options options);
   ~Runtime();
   void InstallBootClasses();
+  // The sandboxed Android device profile has four virtual CPUs.
+  int32_t ProcessorCount() const { return options.sandboxed_files ? 4 : 1; }
   enum class DexExit : uint8_t { Returned, Exception, WorkerSuspended, ForegroundPaused, LoopSuspended };
   struct CallDepth {
     size_t& depth;

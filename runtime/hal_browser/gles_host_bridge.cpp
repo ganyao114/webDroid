@@ -14,6 +14,9 @@
 #if defined(__EMSCRIPTEN__) || defined(WA_HAL_NATIVE_GLES3)
 #include <GLES3/gl3.h>
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 namespace {
 
@@ -295,6 +298,48 @@ template <auto Query> void query_object(GuestCall& call) {
     Query(call.word(0), call.word(1), &value);
     call.write(call.word(2), value);
 }
+
+#ifdef __EMSCRIPTEN__
+EM_JS_DEPS(wa_gl_uniform_query, "$GL,$webglPrepareUniformLocationsBeforeFirstUse,$webglGetProgramUniformLocation");
+EM_JS(size_t, read_unsigned_uniform, (GLuint id, GLint location, GLuint* values), {
+    const program = GL.programs[id];
+    if (!program) {
+        GL.recordError(GL.shaders[id] ? 0x0502 : 0x0501);
+        return 0;
+    }
+    if (!GLctx.getProgramParameter(program, GLctx.LINK_STATUS)) {
+        GL.recordError(0x0502);
+        return 0;
+    }
+    webglPrepareUniformLocationsBeforeFirstUse(program);
+    const uniform = webglGetProgramUniformLocation(program, location);
+    if (!uniform) {
+        GL.recordError(0x0502);
+        return 0;
+    }
+    const data = GLctx.getUniform(program, uniform);
+    if (data === null) return 0;
+    const output = values >>> 2;
+    if (typeof data === 'number' || typeof data === 'boolean') {
+        HEAPU32[output] = data;
+        return 1;
+    }
+    HEAPU32.set(data, output);
+    return data.length;
+});
+
+void get_uniform_unsigned(GuestCall& call) {
+    const auto output = call.word(2);
+    if (!output) {
+        call.fail(WA_ERR_FAULT);
+        return;
+    }
+    // A location addresses one array element. A mat4 is the largest result.
+    std::array<GLuint, 16> values;
+    const auto count = read_unsigned_uniform(call.word(0), call.i32(1), values.data());
+    call.copy_out(output, values.data(), count * sizeof(GLuint));
+}
+#endif
 
 void framebuffer_attachment(GuestCall& call) {
     GLint value = 0;
@@ -857,11 +902,15 @@ constexpr Binding gl_bindings[] = {
     GL_SCALAR(glVertexAttrib2f),
     GL_SCALAR(glVertexAttrib3f),
     GL_SCALAR(glVertexAttrib4f),
+    GL_COPY(glVertexAttrib1fv, vertex_attrib_vector<1, glVertexAttrib1fv>),
     GL_COPY(glVertexAttrib2fv, vertex_attrib_vector<2, glVertexAttrib2fv>),
     GL_COPY(glVertexAttrib3fv, vertex_attrib_vector<3, glVertexAttrib3fv>),
     GL_COPY(glVertexAttrib4fv, vertex_attrib_vector<4, glVertexAttrib4fv>),
     GL_COPY(glVertexAttribPointer, vertex_attrib_pointer),
     GL_COPY(glGetUniformLocation, get_location<glGetUniformLocation>),
+#ifdef __EMSCRIPTEN__
+    GL_COPY(glGetUniformuiv, get_uniform_unsigned),
+#endif
     GL_COPY(glGetAttribLocation, get_location<glGetAttribLocation>),
     GL_COPY(glUniformMatrix2fv, uniform_matrix<4, glUniformMatrix2fv>),
     GL_COPY(glUniformMatrix3fv, uniform_matrix<9, glUniformMatrix3fv>),

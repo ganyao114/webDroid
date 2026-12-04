@@ -1054,6 +1054,7 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
     Require(ReadInt(vm, "verifyScheduledWorkerWait") == 1, "A scheduled worker can wait for the main Looper");
     Require(ReadInt(vm, "verifyNestedLooper") == 1, "Nested main Looper resumes into its original exception handlers");
     Require(ReadInt(vm, "verifyEmbeddedPackage") == 1, "Embedded package exposes manifest version and mount source");
+    Require(ReadInt(vm, "verifyPackageArchive") == 1, "Package archive lookup reads metadata from the actual APK");
     Require(ReadInt(vm, "verifyLocalMediaSession") == 1, "A parcelled local media session token resolves playback state");
     Require(ReadInt(vm, "verifyExecutorAndRegisterShutdownHook") == 1, "Executor honors its rejection policy");
     {

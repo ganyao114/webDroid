@@ -131,10 +131,12 @@
 +            for (String key : keys.split(",")) table.keys.add(table.columnName(key.trim()));
              return;
          }
-         int space = definition.indexOf(' ');
-         if (space < 0) throw new SQLiteException("Invalid column " + definition);
+-        int space = definition.indexOf(' ');
+-        if (space < 0) throw new SQLiteException("Invalid column " + definition);
 -        String name = definition.substring(0, space);
-+        String name = unquoteIdentifier(definition.substring(0, space));
++        String[] column = definition.split("\\s+", 2);
++        if (column.length != 2) throw new SQLiteException("Invalid column " + definition);
++        String name = unquoteIdentifier(column[0]);
          table.columns.add(name);
          if (upper.contains(" PRIMARY KEY")) table.keys.add(name);
          int defaultAt = upper.indexOf(" DEFAULT ");
