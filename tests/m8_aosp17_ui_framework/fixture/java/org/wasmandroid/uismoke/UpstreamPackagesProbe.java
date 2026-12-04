@@ -9,12 +9,27 @@ import android.app.AsyncNotedAppOp;
 import android.app.ComponentCaller;
 import android.app.DatePickerDialog;
 import android.app.Instrumentation;
+import android.app.PendingIntent;
+import android.app.PictureInPictureUiState;
+import android.app.RemoteAction;
 import android.app.SharedElementCallback;
 import android.app.SyncNotedAppOp;
+import android.app.TaskStackBuilder;
 import android.app.job.JobInfo;
 import android.accounts.NetworkErrorException;
 import android.animation.ValueAnimator;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanRecord;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
 import android.content.AttributionSource;
 import android.content.ComponentName;
 import android.content.ContentProvider;
@@ -51,10 +66,37 @@ import android.graphics.ImageFormat;
 import android.graphics.Movie;
 import android.graphics.ColorMatrix;
 import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.Icon;
 import android.hardware.GeomagneticField;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureFailure;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.impl.CameraMetadataNative;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.hardware.camera2.params.StreamConfiguration;
+import android.hardware.camera2.params.StreamConfigurationDuration;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.fingerprint.FingerprintManager;
 import android.hardware.input.InputManager;
+import android.hardware.usb.IUsbSerialReader;
+import android.hardware.usb.UsbAccessory;
+import android.hardware.usb.UsbConfiguration;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import android.hardware.usb.UsbRequest;
 import android.icu.util.ULocale;
+import android.location.Address;
 import android.media.CamcorderProfile;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -87,6 +129,13 @@ import android.net.Uri;
 import android.net.http.SslCertificate;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiInfo;
+import android.nfc.NdefMessage;
+import android.nfc.NdefRecord;
+import android.nfc.NfcAdapter;
+import android.nfc.Tag;
+import android.nfc.tech.Ndef;
+import android.nfc.tech.TagTechnology;
 import android.os.Bundle;
 import android.os.Binder;
 import android.os.CancellationSignal;
@@ -97,6 +146,7 @@ import android.os.Handler;
 import android.os.Message;
 import android.os.ParcelFileDescriptor;
 import android.os.ParcelUuid;
+import android.os.Parcelable;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
 import android.os.ServiceManager;
@@ -123,10 +173,23 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.system.ErrnoException;
 import android.system.OsConstants;
+import android.telephony.CellIdentityLte;
+import android.telephony.CellInfo;
+import android.telephony.CellInfoLte;
+import android.telephony.PhoneNumberUtils;
+import android.telephony.PhoneStateListener;
+import android.telephony.ServiceState;
+import android.telephony.SignalStrength;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
 import android.transition.AutoTransition;
 import android.util.JsonReader;
 import android.util.JsonToken;
 import android.util.JsonWriter;
+import android.util.Range;
+import android.util.Size;
 import android.util.StringBuilderPrinter;
 import android.view.ContextThemeWrapper;
 import android.view.DragAndDropPermissions;
@@ -218,14 +281,17 @@ import java.time.chrono.HijrahDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.time.temporal.WeekFields;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Stack;
+import java.util.UUID;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -300,6 +366,318 @@ final class UpstreamPackagesProbe {
         check(parser.nextTag() == XmlPullParser.START_TAG && "event".equals(parser.getName())
                 && "ready".equals(parser.getAttributeValue(null, "value")), "XML pull factory uses the upstream parser");
         check("RUNNABLE".equals(Thread.State.RUNNABLE.name()), "Thread.State resolves beside the boot Thread");
+    }
+
+    static void verifyEmbeddedHardwareContracts(Activity activity) throws Exception {
+        verifyCameraContracts(activity);
+        verifyTelephonyContracts(activity);
+        verifyBluetoothContracts(activity);
+        verifyUsbContracts(activity);
+        verifyStandaloneContracts(activity);
+    }
+
+    private static <T extends Parcelable> T roundTrip(T value, Parcelable.Creator<T> creator) {
+        Parcel parcel = Parcel.obtain();
+        try {
+            value.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            return creator.createFromParcel(parcel);
+        } finally {
+            parcel.recycle();
+        }
+    }
+
+    private static void verifyCameraContracts(Activity activity) throws Exception {
+        CameraManager camera = activity.getSystemService(CameraManager.class);
+        check(camera == activity.getSystemService(Context.CAMERA_SERVICE)
+                && camera.getCameraIdList().length == 0 && camera.getConcurrentCameraIds().isEmpty(),
+                "CameraManager reports the embedded device's empty camera catalog");
+        try {
+            camera.getCameraCharacteristics("absent");
+            throw new IllegalStateException("Unknown camera accepted");
+        } catch (IllegalArgumentException expected) {}
+
+        try {
+            camera.openCamera("absent", Runnable::run, new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice device) {
+                    throw new IllegalStateException("Unavailable camera reported open");
+                }
+                @Override public void onDisconnected(CameraDevice device) {}
+                @Override public void onError(CameraDevice device, int error) {}
+            });
+            throw new IllegalStateException("Unknown camera opened");
+        } catch (IllegalArgumentException expected) {}
+
+        Size size = new Size(640, 480);
+        StreamConfigurationMap streams = new StreamConfigurationMap(
+                new StreamConfiguration[] {new StreamConfiguration(ImageFormat.PRIVATE, 640, 480, false)},
+                new StreamConfigurationDuration[] {
+                    new StreamConfigurationDuration(ImageFormat.PRIVATE, 640, 480, 33_333_333L)},
+                new StreamConfigurationDuration[0],
+                null, null, null, // Depth
+                null, null, null, // Dynamic depth
+                null, null, null, // HEIC
+                null, null, null, // JPEG/R
+                null, null, null, // HEIC Ultra HDR
+                null, null, false, true);
+        CameraCharacteristics characteristics = new CameraCharacteristics.Builder()
+                .set(CameraCharacteristics.SENSOR_ORIENTATION, 90)
+                .set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP, streams)
+                .setAvailableCaptureRequestKeys(List.of(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE))
+                .build();
+        check(characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) == 90
+                && characteristics.getKeys().contains(CameraCharacteristics.SENSOR_ORIENTATION)
+                && characteristics.getAvailableCaptureRequestKeys()
+                    .contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
+                && characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    .getOutputSizes(SurfaceTexture.class)[0].equals(size)
+                && streams.getOutputMinFrameDuration(ImageFormat.PRIVATE, size) == 33_333_333L,
+                "Camera characteristics expose typed metadata and stream timing");
+
+        CaptureRequest.Builder builder = new CaptureRequest.Builder(
+                new CameraMetadataNative(), false, -1, "logical", null);
+        Range<Integer> fps = new Range<>(15, 30);
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
+        builder.setTag("preview");
+        CaptureRequest request = builder.build();
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(30, 60));
+        CaptureRequest decoded = roundTrip(request, CaptureRequest.CREATOR);
+        check(fps.equals(decoded.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE))
+                && "preview".equals(request.getTag()) && decoded.getTag() == null
+                && decoded.getKeys().contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE),
+                "CaptureRequest snapshots settings, parcels typed values, and keeps application tags local");
+
+        OutputConfiguration output = new OutputConfiguration(size, SurfaceTexture.class);
+        output.enableSurfaceSharing();
+        output.setMirrorMode(OutputConfiguration.MIRROR_MODE_H);
+        SessionConfiguration session = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                List.of(output), Runnable::run, new CameraCaptureSession.StateCallback() {
+                    @Override public void onConfigured(CameraCaptureSession configured) {}
+                    @Override public void onConfigureFailed(CameraCaptureSession failed) {}
+                });
+        SessionConfiguration copy = roundTrip(session, SessionConfiguration.CREATOR);
+        check(copy.equals(session) && copy.getOutputConfigurations().get(0).getConfiguredSize().equals(size)
+                && copy.getOutputConfigurations().get(0).getMirrorMode() == OutputConfiguration.MIRROR_MODE_H,
+                "Camera session parcels deferred output size and mirror mode");
+
+        CameraMetadataNative resultMetadata = new CameraMetadataNative();
+        resultMetadata.set(CaptureResult.SENSOR_TIMESTAMP, 123L);
+        TotalCaptureResult result = new TotalCaptureResult("logical", resultMetadata, request, 7, 41,
+                Collections.emptyList(), 3, Collections.emptyMap());
+        CaptureFailure failure = new CaptureFailure(request, CaptureFailure.REASON_ERROR, false, 7, 41, null);
+        check(result.getRequest() == request && result.getFrameNumber() == 41
+                && result.get(CaptureResult.SENSOR_TIMESTAMP) == 123L
+                && failure.getSequenceId() == 7 && !failure.wasImageCaptured(),
+                "Capture results and failures retain sequence, frame and request identity");
+    }
+
+    private static void verifyTelephonyContracts(Activity activity) {
+        TelephonyManager telephony = activity.getSystemService(TelephonyManager.class);
+        SubscriptionManager subscriptions = activity.getSystemService(SubscriptionManager.class);
+        check(telephony == activity.getSystemService(Context.TELEPHONY_SERVICE)
+                && subscriptions == activity.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE)
+                && subscriptions.getActiveSubscriptionInfoList().isEmpty()
+                && telephony.getAllCellInfo().isEmpty(),
+                "Telephony and subscription services agree on the absent modem and SIM");
+
+        ServiceState service = roundTrip(telephony.getServiceState(), ServiceState.CREATOR);
+        SignalStrength signal = roundTrip(telephony.getSignalStrength(), SignalStrength.CREATOR);
+        CellInfoLte cell = new CellInfoLte();
+        cell.setCellIdentity(new CellIdentityLte(310, 260, 21, 7, 12));
+        CellInfoLte decoded = (CellInfoLte) roundTrip((CellInfo) cell, CellInfo.CREATOR);
+        SubscriptionInfo subscription = roundTrip(new SubscriptionInfo.Builder().setId(17)
+                .setDisplayName("Travel").build(), SubscriptionInfo.CREATOR);
+        check(service.getState() == ServiceState.STATE_POWER_OFF && signal.getLevel() == 0
+                && decoded.getCellIdentity().getCi() == 21 && decoded.getCellIdentity().getTac() == 12
+                && subscription.getSubscriptionId() == 17 && "Travel".contentEquals(subscription.getDisplayName()),
+                "Telephony parcels preserve radio state, cell identity and subscription fields");
+
+        class Listener extends TelephonyCallback implements TelephonyCallback.ServiceStateListener,
+                TelephonyCallback.SignalStrengthsListener {
+            int calls;
+            @Override public void onServiceStateChanged(ServiceState state) {
+                if (state.getState() == ServiceState.STATE_POWER_OFF) calls++;
+            }
+            @Override public void onSignalStrengthsChanged(SignalStrength strength) {
+                if (strength.getLevel() == 0) calls++;
+            }
+        }
+        Listener listener = new Listener();
+        ArrayList<Runnable> jobs = new ArrayList<>();
+        telephony.registerTelephonyCallback(jobs::add, listener);
+        telephony.unregisterTelephonyCallback(listener);
+        jobs.remove(0).run();
+        check(listener.calls == 0, "Unregister cancels a pending telephony callback");
+        telephony.registerTelephonyCallback(jobs::add, listener);
+        jobs.remove(0).run();
+        int[] legacyState = {-1};
+        PhoneStateListener legacy = new PhoneStateListener(Runnable::run) {
+            @Override public void onServiceStateChanged(ServiceState state) {
+                legacyState[0] = state.getState();
+            }
+        };
+        telephony.listen(legacy, PhoneStateListener.LISTEN_SERVICE_STATE);
+        telephony.listen(legacy, PhoneStateListener.LISTEN_NONE);
+        check(listener.calls == 2 && legacyState[0] == ServiceState.STATE_POWER_OFF,
+                "Telephony dispatches current radio state through both listener APIs");
+        check("+16505550100".equals(PhoneNumberUtils.normalizeNumber("+1 (650) 555-0100"))
+                && "+16505550100".equals(PhoneNumberUtils.formatNumberToE164("650-555-0100", "US"))
+                && "+16505550100".equals(PhoneNumberUtils.calledPartyBCDToString(
+                    PhoneNumberUtils.numberToCalledPartyBCD("+16505550100"), 0, 7)),
+                "PhoneNumberUtils normalizes and encodes dialable numbers");
+    }
+
+    private static void verifyBluetoothContracts(Activity activity) {
+        BluetoothManager bluetooth = activity.getSystemService(BluetoothManager.class);
+        check(bluetooth == activity.getSystemService(Context.BLUETOOTH_SERVICE)
+                && bluetooth.getAdapter() == null && BluetoothAdapter.getDefaultAdapter() == null
+                && bluetooth.getConnectedDevices(BluetoothProfile.GATT).isEmpty(),
+                "Bluetooth reports no adapter or GATT connections");
+        BluetoothDevice device = roundTrip(new BluetoothDevice(null, "02:03:04:05:06:07",
+                BluetoothDevice.ADDRESS_TYPE_PUBLIC), BluetoothDevice.CREATOR);
+        UUID heartRate = UUID.fromString("0000180d-0000-1000-8000-00805f9b34fb");
+        UUID measurement = UUID.fromString("00002a37-0000-1000-8000-00805f9b34fb");
+        BluetoothGattService service = new BluetoothGattService(heartRate,
+                BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        BluetoothGattCharacteristic characteristic = new BluetoothGattCharacteristic(measurement,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY, BluetoothGattCharacteristic.PERMISSION_READ);
+        BluetoothGattDescriptor descriptor = new BluetoothGattDescriptor(
+                UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"),
+                BluetoothGattDescriptor.PERMISSION_WRITE);
+        characteristic.addDescriptor(descriptor);
+        service.addCharacteristic(characteristic);
+        BluetoothGattService copiedService = roundTrip(service, BluetoothGattService.CREATOR);
+        check(device.getAddress().equals("02:03:04:05:06:07")
+                && BluetoothAdapter.checkBluetoothAddress(device.getAddress())
+                && !BluetoothAdapter.checkBluetoothAddress("02:03:04:05:06")
+                && copiedService.getCharacteristic(measurement).getDescriptor(descriptor.getUuid()) != null,
+                "Bluetooth device and GATT service parcels preserve their address and UUIDs");
+
+        ScanRecord record = ScanRecord.parseFromBytes(new byte[] {
+                2, 1, 6, 3, 3, 0x0d, 0x18, 4, 9, 'H', 'R', 'M', 0});
+        ScanResult result = roundTrip(new ScanResult(device, record, -42, 9000L), ScanResult.CREATOR);
+        ScanFilter filter = roundTrip(new ScanFilter.Builder().setDeviceName("HRM")
+                .setServiceUuid(new ParcelUuid(heartRate)).build(), ScanFilter.CREATOR);
+        ScanSettings settings = roundTrip(new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setReportDelay(200).build(), ScanSettings.CREATOR);
+        check(filter.matches(result) && result.getRssi() == -42
+                && result.getScanRecord().getAdvertiseFlags() == 6
+                && !new ScanFilter.Builder().setDeviceName("other").build().matches(result)
+                && settings.getReportDelayMillis() == 200
+                && settings.getScanMode() == ScanSettings.SCAN_MODE_LOW_LATENCY,
+                "BLE parses advertisements and matches a parceled scan filter and settings");
+    }
+
+    private static void verifyUsbContracts(Activity activity) {
+        UsbManager usb = activity.getSystemService(UsbManager.class);
+        check(usb == activity.getSystemService(Context.USB_SERVICE)
+                && usb.getDeviceList().isEmpty() && usb.getAccessoryList() == null,
+                "USB service enumerates the guest's detached host bus");
+        UsbEndpoint endpoint = new UsbEndpoint(0x82, UsbConstants.USB_ENDPOINT_XFER_BULK, 512, 4);
+        UsbInterface intf = new UsbInterface(3, 1, "bulk", UsbConstants.USB_CLASS_VENDOR_SPEC, 0, 0);
+        intf.setEndpoints(new UsbEndpoint[] {endpoint});
+        UsbConfiguration config = new UsbConfiguration(1, "config", 0x80, 50);
+        config.setInterfaces(new UsbInterface[] {intf});
+        UsbConfiguration copied = roundTrip(config, UsbConfiguration.CREATOR);
+        UsbEndpoint parsed = copied.getInterface(0).getEndpoint(0);
+        check(copied.getMaxPower() == 100 && copied.getInterface(0).getAlternateSetting() == 1
+                && parsed.getEndpointNumber() == 2 && parsed.getDirection() == UsbConstants.USB_DIR_IN
+                && parsed.getMaxPacketSize() == 512 && parsed.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK,
+                "USB configuration parcels preserve interface and endpoint descriptors");
+        UsbAccessory accessory = new UsbAccessory("Maker", "Reader", null, "1", null, "serial");
+        check(!usb.hasPermission(accessory) && usb.openAccessory(accessory) == null,
+                "USB rejects access to an accessory that is not attached");
+        UsbDevice device = new UsbDevice.Builder("/dev/bus/usb/002/004", 0x18d1, 0x4ee7,
+                0, 0, 0, "Maker", "Reader", "1", new UsbConfiguration[] {config},
+                "serial", false, false, false, false, false).build(new IUsbSerialReader.Stub() {
+                    @Override public String getSerial(String packageName) { return "serial"; }
+                });
+        UsbDeviceConnection connection = new UsbDeviceConnection(device);
+        check(device.getDeviceId() == 2004 && device.getInterfaceCount() == 1
+                && !usb.hasPermission(device) && usb.openDevice(device) == null
+                && connection.getFileDescriptor() == -1
+                && connection.bulkTransfer(endpoint, new byte[4], 4, 100) == -1,
+                "USB descriptor identity survives enumeration and detached transfers fail");
+        connection.close();
+        UsbRequest request = new UsbRequest();
+        request.setClientData("bulk");
+        check("bulk".equals(request.getClientData()) && request.getEndpoint() == null && !request.cancel(),
+                "USB requests retain client data before initialization");
+        try {
+            request.queue(ByteBuffer.allocate(4));
+            throw new IllegalStateException("Uninitialized USB request accepted");
+        } catch (IllegalStateException expected) {
+            check("request is not initialized".equals(expected.getMessage()), "USB request queue state");
+        }
+        request.close();
+    }
+
+    private static void verifyStandaloneContracts(Activity activity) throws Exception {
+        Address address = new Address(Locale.forLanguageTag("en-CA"));
+        address.setAddressLine(0, "30 Bay Street");
+        address.setLatitude(43.64);
+        address.setCountryCode("CA");
+        Address decodedAddress = roundTrip(address, Address.CREATOR);
+        check("30 Bay Street".equals(decodedAddress.getAddressLine(0)) && decodedAddress.hasLatitude()
+                && decodedAddress.getLatitude() == 43.64 && "CA".equals(decodedAddress.getCountryCode()),
+                "Address round-trips postal lines and optional coordinates");
+
+        Intent first = new Intent("org.wasmandroid.uismoke.ROOT");
+        ArrayList<String> launched = new ArrayList<>();
+        Context recordingContext = new ContextWrapper(activity) {
+            @Override public void startActivity(Intent intent, Bundle options) {
+                launched.add(intent.getAction());
+            }
+        };
+        TaskStackBuilder stack = TaskStackBuilder.create(recordingContext)
+                .addNextIntent(first).addNextIntent(new Intent("org.wasmandroid.uismoke.LEAF"));
+        stack.startActivities();
+        Intent[] intents = stack.getIntents();
+        check(stack.getIntentCount() == 2 && intents[0] != first && first.getFlags() == 0
+                && (intents[0].getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                && launched.equals(List.of(first.getAction(), intents[1].getAction())),
+                "TaskStackBuilder launches its independent intents in parent-first order");
+        PendingIntent actionIntent = PendingIntent.getActivity(activity, 73,
+                new Intent(activity, SmokeActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        RemoteAction action = new RemoteAction(Icon.createWithResource(activity, R.drawable.ic_star_vector),
+                "Open", "Open preview", actionIntent);
+        action.setEnabled(false);
+        action.setShouldShowIcon(false);
+        RemoteAction decodedAction = roundTrip(action, RemoteAction.CREATOR);
+        PictureInPictureUiState state = new PictureInPictureUiState.Builder().setStashed(true)
+                .setTransitioningToPip(true).build();
+        PictureInPictureUiState decodedState = roundTrip(state, PictureInPictureUiState.CREATOR);
+        check("Open".contentEquals(decodedAction.getTitle()) && !decodedAction.isEnabled()
+                && !decodedAction.shouldShowIcon() && decodedState.isStashed()
+                && decodedState.isTransitioningToPip(), "RemoteAction and PiP state retain their UI flags");
+
+        android.net.wifi.ScanResult wifi = new android.net.wifi.ScanResult();
+        wifi.SSID = "lab";
+        wifi.BSSID = "02:03:04:05:06:07";
+        wifi.capabilities = "[RSN-PSK+SAE-CCMP][ESS]";
+        wifi.frequency = 5180;
+        wifi.level = -56;
+        android.net.wifi.ScanResult decodedWifi = roundTrip(wifi, android.net.wifi.ScanResult.CREATOR);
+        check(decodedWifi.is5GHz() && decodedWifi.level == -56 && "lab".equals(decodedWifi.SSID)
+                && Arrays.equals(decodedWifi.getSecurityTypes(),
+                    new int[] {WifiInfo.SECURITY_TYPE_PSK, WifiInfo.SECURITY_TYPE_SAE}),
+                "Wi-Fi scan results round-trip signal data and decode security capabilities");
+
+        check(NfcAdapter.getDefaultAdapter(activity) == null, "NFC controller discovery reports no adapter");
+        NdefMessage message = new NdefMessage(NdefRecord.createUri("https://example.org/tag"));
+        NdefMessage decodedMessage = new NdefMessage(message.toByteArray());
+        check(message.equals(decodedMessage) && "https://example.org/tag".equals(
+                decodedMessage.getRecords()[0].toUri().toString()), "NDEF encodes and parses a URI record");
+        Bundle extras = new Bundle();
+        extras.putParcelable(Ndef.EXTRA_NDEF_MSG, message);
+        extras.putInt(Ndef.EXTRA_NDEF_MAXLENGTH, 512);
+        extras.putInt(Ndef.EXTRA_NDEF_CARDSTATE, Ndef.NDEF_MODE_READ_ONLY);
+        Tag tag = roundTrip(Tag.createMockTag(new byte[] {1, 2, 3}, new int[] {TagTechnology.NDEF},
+                new Bundle[] {extras}, 0), Tag.CREATOR);
+        Ndef ndef = Ndef.get(tag);
+        check(ndef != null && ndef.getMaxSize() == 512 && !ndef.isWritable()
+                && message.equals(ndef.getCachedNdefMessage()) && !ndef.isConnected(),
+                "NFC tag parcels preserve cached NDEF data and connection state");
     }
 
     static void verifyFramework(Activity activity) throws Exception {

@@ -105,6 +105,12 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name.starts_with("Landroid/webkit/WebViewFactory") ||
                 name == "Landroid/hardware/SyncFence;" || name == "Landroid/opengl/EGLExt;" ||
                 name == "Landroid/media/AudioManager;" || name == "Landroid/media/MediaDescrambler;" ||
+                name.starts_with("Landroid/hardware/camera2/") || name.starts_with("Landroid/hardware/usb/") ||
+                name.starts_with("Landroid/telephony/") || name.starts_with("Landroid/bluetooth/") ||
+                name.starts_with("Landroid/nfc/") || name.starts_with("Landroid/net/wifi/ScanResult") ||
+                name == "Landroid/location/Address;" || name == "Landroid/location/Geocoder;" ||
+                name == "Landroid/app/RemoteAction;" || name == "Landroid/app/TaskStackBuilder;" ||
+                name.starts_with("Landroid/app/PictureInPictureUiState") ||
                 name == "Landroid/os/ServiceManager;";
             const bool apache = name.starts_with("Lorg/apache/");
             if (!art_boot && !ui_bridge && !local_apis && !sdk_contracts && !apache && !name.starts_with("Landroid/graphics/") &&
@@ -836,6 +842,8 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
             samples[960] == .75f && samples[961] == -.25f && samples[962] == .5f && samples[963] == -.5f,
             "AudioTrack preserves byte/short/direct writes, channel gain and float PCM");
     Require(ReadBool(vm, "verifyUpstreamPackages"), "Run APIs from the expanded upstream framework packages");
+    Require(ReadBool(vm, "verifyEmbeddedHardwareContracts"),
+            "Verify camera, telephony, Bluetooth, USB, and standalone SDK behavior");
 
     wa_font_metric_t& font =
         wa_sf_font_metrics(sf.get())[WA_FONT_ROBOTO * WA_FONT_WEIGHT_COUNT + 6];

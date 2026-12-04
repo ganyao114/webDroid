@@ -1,0 +1,10 @@
+--- a/frameworks/base/core/java/android/os/Parcel.java
++++ b/frameworks/base/core/java/android/os/Parcel.java
+@@ -5418,4 +5418,7 @@
+             boolean lazy, @Nullable ClassLoaderProvider loaderProvider, int[] lazyValueCount) {
+         ensureWithinMemoryLimit(SIZE_COMPLEX_TYPE, size);
++        if (sorted) {
++            map.ensureCapacity(Math.addExact(map.size(), size));
++        }
+         while (size > 0) {
+             String key = readString();

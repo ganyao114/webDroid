@@ -1,0 +1,606 @@
+--- a/frameworks/base/core/java/android/app/PictureInPictureUiState.java
++++ b/frameworks/base/core/java/android/app/PictureInPictureUiState.java
+@@ -92,5 +92,5 @@
+      * than the beginning of exit PiP animation.
+      */
+-    @FlaggedApi(Flags.FLAG_ENABLE_PIP_UI_STATE_CALLBACK_ON_ENTERING)
++
+     public boolean isTransitioningToPip() {
+         return mIsTransitioningToPip;
+@@ -136,5 +136,5 @@
+      * @hide
+      */
+-    @FlaggedApi(Flags.FLAG_ENABLE_PIP_UI_STATE_CALLBACK_ON_ENTERING)
++
+     public static final class Builder {
+         private boolean mIsStashed;
+--- a/frameworks/base/core/java/android/app/TaskStackBuilder.java
++++ b/frameworks/base/core/java/android/app/TaskStackBuilder.java
+@@ -29,4 +29,6 @@
+ 
+ import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.Set;
+ 
+ /**
+@@ -168,6 +170,12 @@
+             ActivityInfo info = pm.getActivityInfo(sourceActivityName, 0);
+             String parentActivity = info.parentActivityName;
++            Set<ComponentName> visited = new HashSet<>();
++            visited.add(sourceActivityName);
++            ArrayList<Intent> parents = new ArrayList<>();
+             while (parentActivity != null) {
+                 final ComponentName target = new ComponentName(info.packageName, parentActivity);
++                if (!visited.add(target)) {
++                    throw new IllegalArgumentException("Cycle in activity parent metadata: " + target);
++                }
+                 info = pm.getActivityInfo(target, 0);
+                 parentActivity = info.parentActivityName;
+@@ -175,6 +183,8 @@
+                         ? Intent.makeMainActivity(target)
+                         : new Intent().setComponent(target);
+-                mIntents.add(insertAt, parent);
++                parents.add(parent);
+             }
++            java.util.Collections.reverse(parents);
++            mIntents.addAll(insertAt, parents);
+         } catch (NameNotFoundException e) {
+             Log.e(TAG, "Bad ComponentName while traversing activity parent metadata");
+@@ -220,5 +230,12 @@
+         }
+ 
+-        return mSourceContext.startActivitiesAsUser(getIntents(), options, userHandle);
++        Intent[] intents = getIntents();
++        if (!mSourceContext.getUser().equals(userHandle)) {
++            return mSourceContext.startActivitiesAsUser(intents, options, userHandle);
++        }
++        for (Intent intent : intents) {
++            mSourceContext.startActivity(intent, options);
++        }
++        return 0;
+     }
+ 
+--- a/frameworks/base/location/java/android/location/Geocoder.java
++++ b/frameworks/base/location/java/android/location/Geocoder.java
+@@ -22,10 +22,4 @@
+ import android.annotation.Nullable;
+ import android.content.Context;
+-import android.location.provider.ForwardGeocodeRequest;
+-import android.location.provider.IGeocodeCallback;
+-import android.location.provider.ReverseGeocodeRequest;
+-import android.os.Process;
+-import android.os.RemoteException;
+-import android.os.ServiceManager;
+ 
+ import java.io.IOException;
+@@ -34,7 +28,4 @@
+ import java.util.Locale;
+ import java.util.Objects;
+-import java.util.concurrent.CountDownLatch;
+-import java.util.concurrent.TimeUnit;
+-import java.util.concurrent.TimeoutException;
+ 
+ /**
+@@ -72,9 +63,5 @@
+     }
+ 
+-    private static final long TIMEOUT_MS = 15000;
+-
+-    private final Context mContext;
+-    private final Locale mLocale;
+-    private final ILocationManager mService;
++
+ 
+     /**
+@@ -84,14 +71,5 @@
+      */
+     public static boolean isPresent() {
+-        ILocationManager lm = ILocationManager.Stub.asInterface(
+-                ServiceManager.getService(Context.LOCATION_SERVICE));
+-        if (lm == null) {
+-            return false;
+-        }
+-        try {
+-            return lm.isGeocodeAvailable();
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        return false;
+     }
+ 
+@@ -107,8 +85,6 @@
+      */
+     public Geocoder(@NonNull Context context, @NonNull Locale locale) {
+-        mContext = Objects.requireNonNull(context);
+-        mLocale = Objects.requireNonNull(locale);
+-        mService = ILocationManager.Stub.asInterface(
+-                ServiceManager.getService(Context.LOCATION_SERVICE));
++        Objects.requireNonNull(context);
++        Objects.requireNonNull(locale);
+     }
+ 
+@@ -170,20 +146,6 @@
+             @IntRange(from = 1) int maxResults,
+             @NonNull GeocodeListener listener) {
+-        ReverseGeocodeRequest.Builder b =
+-                new ReverseGeocodeRequest.Builder(
+-                        latitude,
+-                        longitude,
+-                        maxResults,
+-                        mLocale,
+-                        Process.myUid(),
+-                        mContext.getPackageName());
+-        if (mContext.getAttributionTag() != null) {
+-            b.setCallingAttributionTag(mContext.getAttributionTag());
+-        }
+-        try {
+-            mService.reverseGeocode(b.build(), new GeocodeCallbackImpl(listener));
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        checkBounds(latitude, longitude, maxResults);
++        Objects.requireNonNull(listener).onError("Geocoding service is unavailable");
+     }
+ 
+@@ -322,56 +284,21 @@
+             @FloatRange(from = -180D, to = 180D) double upperRightLongitude,
+             @NonNull GeocodeListener listener) {
+-        ForwardGeocodeRequest.Builder b =
+-                new ForwardGeocodeRequest.Builder(
+-                        locationName,
+-                        lowerLeftLatitude,
+-                        lowerLeftLongitude,
+-                        upperRightLatitude,
+-                        upperRightLongitude,
+-                        maxResults,
+-                        mLocale,
+-                        Process.myUid(),
+-                        mContext.getPackageName());
+-        if (mContext.getAttributionTag() != null) {
+-            b.setCallingAttributionTag(mContext.getAttributionTag());
+-        }
+-        try {
+-            mService.forwardGeocode(b.build(), new GeocodeCallbackImpl(listener));
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    private static class GeocodeCallbackImpl extends IGeocodeCallback.Stub {
+-
+-        @Nullable private GeocodeListener mListener;
+-
+-        GeocodeCallbackImpl(GeocodeListener listener) {
+-            mListener = Objects.requireNonNull(listener);
+-        }
+-
+-        @Override
+-        public void onError(@Nullable String error) {
+-            if (mListener == null) {
+-                return;
+-            }
+-
+-            mListener.onError(error);
+-            mListener = null;
+-        }
+-
+-        @Override
+-        public void onResults(List<Address> addresses) {
+-            if (mListener == null) {
+-                return;
+-            }
+-
+-            mListener.onGeocode(addresses);
+-            mListener = null;
+-        }
++        Objects.requireNonNull(locationName);
++        checkBounds(lowerLeftLatitude, lowerLeftLongitude, maxResults);
++        checkBounds(upperRightLatitude, upperRightLongitude, maxResults);
++        Objects.requireNonNull(listener).onError("Geocoding service is unavailable");
++    }
++
++    private static void checkBounds(double latitude, double longitude, int maxResults) {
++        if (!(latitude >= -90 && latitude <= 90)) {
++            throw new IllegalArgumentException("Invalid latitude " + latitude);
++        }
++        if (!(longitude >= -180 && longitude <= 180)) {
++            throw new IllegalArgumentException("Invalid longitude " + longitude);
++        }
++        if (maxResults < 1) throw new IllegalArgumentException("maxResults must be positive");
+     }
+ 
+     private static class SynchronousGeocoder implements GeocodeListener {
+-        private final CountDownLatch mLatch = new CountDownLatch(1);
+ 
+         private String mError = null;
+@@ -383,5 +310,4 @@
+         public void onGeocode(@NonNull List<Address> addresses) {
+             mResults = addresses;
+-            mLatch.countDown();
+         }
+ 
+@@ -389,16 +315,7 @@
+         public void onError(@Nullable String error) {
+             mError = error;
+-            mLatch.countDown();
+         }
+ 
+         public List<Address> getResults() throws IOException {
+-            try {
+-                if (!mLatch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+-                    throw new IOException(new TimeoutException());
+-                }
+-            } catch (InterruptedException e) {
+-                Thread.currentThread().interrupt();
+-            }
+-
+             if (mError != null) {
+                 throw new IOException(mError);
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/MloLink.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/MloLink.java
+@@ -17,7 +17,4 @@
+ package android.net.wifi;
+ 
+-import static android.net.wifi.WifiScanner.WIFI_BAND_24_GHZ;
+-import static android.net.wifi.WifiScanner.WIFI_BAND_5_GHZ;
+-import static android.net.wifi.WifiScanner.WIFI_BAND_6_GHZ;
+ 
+ import android.annotation.FlaggedApi;
+@@ -31,5 +28,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.wifi.flags.Flags;
+ 
+ import java.lang.annotation.Retention;
+@@ -42,4 +38,7 @@
+  */
+ public final class MloLink implements Parcelable {
++    private static final int WIFI_BAND_24_GHZ = 1;
++    private static final int WIFI_BAND_5_GHZ = 2;
++    private static final int WIFI_BAND_6_GHZ = 8;
+ 
+     /**
+@@ -99,5 +98,5 @@
+     private MacAddress mStaMacAddress;
+     private @MloLinkState int mState;
+-    private @WifiAnnotations.WifiBandBasic int mBand;
++    private int mBand;
+     private int mChannel;
+ 
+@@ -131,5 +130,5 @@
+      */
+     public MloLink() {
+-        mBand = WifiScanner.WIFI_BAND_UNSPECIFIED;
++        mBand = 0;
+         mChannel = 0;
+         mState = MLO_LINK_STATE_UNASSOCIATED;
+@@ -250,5 +249,5 @@
+      * @hide
+      */
+-    public void setBand(@WifiAnnotations.WifiBandBasic int band) {
++    public void setBand(int band) {
+         mBand = band;
+     }
+@@ -323,5 +322,5 @@
+      */
+     @IntRange(from = -1)
+-    @FlaggedApi(Flags.FLAG_MLO_LINK_SPEED_API)
++
+     public int getMaxSupportedRxLinkSpeedMbps() {
+         return mMaxSupportedRxLinkSpeed;
+@@ -361,5 +360,5 @@
+      */
+     @IntRange(from = -1)
+-    @FlaggedApi(Flags.FLAG_MLO_LINK_SPEED_API)
++
+     public int getMaxSupportedTxLinkSpeedMbps() {
+         return mMaxSupportedTxLinkSpeed;
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/ScanResult.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/ScanResult.java
+@@ -25,7 +25,4 @@
+ import android.compat.annotation.UnsupportedAppUsage;
+ import android.net.MacAddress;
+-import android.net.wifi.WifiAnnotations.ChannelWidth;
+-import android.net.wifi.WifiAnnotations.WifiStandard;
+-import android.net.wifi.util.ScanResultUtil;
+ import android.os.Build;
+ import android.os.Parcel;
+@@ -33,8 +30,5 @@
+ import android.util.Log;
+ 
+-import androidx.annotation.Keep;
+-
+-import com.android.modules.utils.build.SdkLevel;
+-import com.android.wifi.flags.Flags;
++
+ 
+ import java.lang.annotation.Retention;
+@@ -549,20 +543,20 @@
+      * Wi-Fi 2.4 GHz band.
+      */
+-    public static final int WIFI_BAND_24_GHZ = WifiScanner.WIFI_BAND_24_GHZ;
++    public static final int WIFI_BAND_24_GHZ = 1 << 0;
+ 
+     /**
+      * Wi-Fi 5 GHz band.
+      */
+-    public static final int WIFI_BAND_5_GHZ = WifiScanner.WIFI_BAND_5_GHZ;
++    public static final int WIFI_BAND_5_GHZ = 1 << 1;
+ 
+     /**
+      * Wi-Fi 6 GHz band.
+      */
+-    public static final int WIFI_BAND_6_GHZ = WifiScanner.WIFI_BAND_6_GHZ;
++    public static final int WIFI_BAND_6_GHZ = 1 << 3;
+ 
+     /**
+      * Wi-Fi 60 GHz band.
+      */
+-    public static final int WIFI_BAND_60_GHZ = WifiScanner.WIFI_BAND_60_GHZ;
++    public static final int WIFI_BAND_60_GHZ = 1 << 4;
+ 
+     /**
+@@ -571,5 +565,5 @@
+      * @hide
+      */
+-    public static final int WIFI_BAND_5_GHZ_LOW = WifiScanner.WIFI_BAND_5_GHZ_LOW;
++    public static final int WIFI_BAND_5_GHZ_LOW = 1 << 29;
+ 
+     /**
+@@ -578,5 +572,5 @@
+      * @hide
+      */
+-    public static final int WIFI_BAND_5_GHZ_HIGH = WifiScanner.WIFI_BAND_5_GHZ_HIGH;
++    public static final int WIFI_BAND_5_GHZ_HIGH = 1 << 30;
+ 
+     /**
+@@ -595,10 +589,10 @@
+      * AP wifi standard.
+      */
+-    private @WifiStandard int mWifiStandard = WIFI_STANDARD_UNKNOWN;
++    private int mWifiStandard = WIFI_STANDARD_UNKNOWN;
+ 
+     /**
+      * return the AP wifi standard.
+      */
+-    public @WifiStandard int getWifiStandard() {
++    public int getWifiStandard() {
+         return mWifiStandard;
+     }
+@@ -608,5 +602,5 @@
+      * @hide
+      */
+-    public void setWifiStandard(@WifiStandard int standard) {
++    public void setWifiStandard(int standard) {
+         mWifiStandard = standard;
+     }
+@@ -616,5 +610,5 @@
+      * @hide
+      */
+-    public static @Nullable String wifiStandardToString(@WifiStandard int standard) {
++    public static @Nullable String wifiStandardToString(int standard) {
+         switch(standard) {
+             case WIFI_STANDARD_LEGACY:
+@@ -641,5 +635,5 @@
+      * or {@link #CHANNEL_WIDTH_80MHZ_PLUS_MHZ}, or {@link #CHANNEL_WIDTH_320MHZ}
+      */
+-    public @ChannelWidth int channelWidth;
++    public int channelWidth;
+ 
+     /**
+@@ -805,5 +799,5 @@
+      * @return whether AP is a IEEE802.11az Non-Trigger based Ranging Responder.
+      */
+-    @FlaggedApi(Flags.FLAG_ANDROID_V_WIFI_API)
++
+     public boolean is80211azNtbResponder() {
+         return (flags & FLAG_80211az_NTB_RESPONDER) != 0;
+@@ -817,5 +811,5 @@
+      * @return whether AP is Target Wake Time (TWT) Responder.
+      */
+-    @FlaggedApi(Flags.FLAG_ANDROID_V_WIFI_API)
++
+     public boolean isTwtResponder() {
+         return (flags & FLAG_TWT_RESPONDER) != 0;
+@@ -830,5 +824,5 @@
+      * patterns. IEEE 802.11az adds secure HE-LTF support in Extended RSN capabilities.
+      */
+-    @FlaggedApi(Flags.FLAG_SECURE_RANGING)
++
+     public boolean isSecureHeLtfSupported() {
+         return (flags & FLAG_SECURE_HE_LTF_SUPPORTED) != 0;
+@@ -843,5 +837,5 @@
+      * association between the Initiating STA (ISTA) and Responding STA (RSTA)
+      */
+-    @FlaggedApi(Flags.FLAG_SECURE_RANGING)
++
+     public boolean isRangingFrameProtectionRequired() {
+         return (flags & FLAG_RANGING_FRAME_PROTECTION_REQUIRED) != 0;
+@@ -988,5 +982,4 @@
+      * @hide
+      */
+-    @Keep
+     public static boolean is24GHz(int freqMhz) {
+         return freqMhz >= BAND_24_GHZ_START_FREQ_MHZ && freqMhz <= BAND_24_GHZ_END_FREQ_MHZ;
+@@ -1000,5 +993,4 @@
+      * @hide
+      */
+-    @Keep
+     public static boolean is5GHz(int freqMhz) {
+         return freqMhz >=  BAND_5_GHZ_START_FREQ_MHZ && freqMhz <= BAND_5_GHZ_END_FREQ_MHZ;
+@@ -1012,5 +1004,4 @@
+      * @hide
+      */
+-    @Keep
+     public static boolean is6GHz(int freqMhz) {
+         if (freqMhz == BAND_6_GHZ_OP_CLASS_136_CH_2_FREQ_MHZ) {
+@@ -1134,7 +1125,7 @@
+      * @param channel number
+      *
+-     * @return one of {@link WifiScanner.WIFI_BAND_24_GHZ}, {@link WifiScanner.WIFI_BAND_5_GHZ}, or
+-     *         {@link WifiScanner.WIFI_BAND_6_GHZ} for a valid opClass, channel pair, otherwise
+-     *         {@link WifiScanner.WIFI_BAND_UNSPECIFIED} is returned.
++     * @return one of {@link 1 << 0}, {@link 1 << 1}, or
++     *         {@link 1 << 3} for a valid opClass, channel pair, otherwise
++     *         {@link 0} is returned.
+      *
+      * @hide
+@@ -1143,18 +1134,18 @@
+         if (opClass >= 81 && opClass <= 84) {
+             if (channel >= BAND_24_GHZ_FIRST_CH_NUM && channel <= BAND_24_GHZ_LAST_CH_NUM) {
+-                return WifiScanner.WIFI_BAND_24_GHZ;
++                return 1 << 0;
+             }
+         } else if (opClass >= 115 && opClass <= 130) {
+             if (channel >= BAND_5_GHZ_FIRST_CH_NUM && channel <= BAND_5_GHZ_LAST_CH_NUM) {
+-                return WifiScanner.WIFI_BAND_5_GHZ;
++                return 1 << 1;
+             }
+         } else if (opClass >= 131 && opClass <= 137) {
+             if (channel >= BAND_6_GHZ_FIRST_CH_NUM && channel <= BAND_6_GHZ_LAST_CH_NUM) {
+-                return WifiScanner.WIFI_BAND_6_GHZ;
++                return 1 << 3;
+             }
+         }
+ 
+         // If none of the above combinations, then return as invalid band
+-        return WifiScanner.WIFI_BAND_UNSPECIFIED;
++        return 0;
+     }
+ 
+@@ -1439,5 +1430,4 @@
+ 
+             // Potential API behavior change, so don't change behavior on older devices.
+-            if (!SdkLevel.isAtLeastS()) return false;
+ 
+             if (!(that instanceof InformationElement)) return false;
+@@ -1452,5 +1442,4 @@
+         public int hashCode() {
+             // Potential API behavior change, so don't change behavior on older devices.
+-            if (!SdkLevel.isAtLeastS()) return System.identityHashCode(this);
+ 
+             return Objects.hash(id, idExt, Arrays.hashCode(bytes));
+@@ -1477,12 +1466,37 @@
+      */
+     @NonNull
+-    public @WifiAnnotations.SecurityType int[] getSecurityTypes() {
+-        List<SecurityParams> params = ScanResultUtil.generateSecurityParamsListFromScanResult(this);
+-        int[] securityTypes = new int[params.size()];
+-        for (int i = 0; i < securityTypes.length; i++) {
+-            securityTypes[i] = WifiInfo.convertWifiConfigurationSecurityType(
+-                    params.get(i).getSecurityType());
+-        }
+-        return securityTypes;
++    public int[] getSecurityTypes() {
++        String tags = capabilities == null ? "" : capabilities;
++        if (tags.contains("OWE_TRANSITION")) {
++            return new int[] {WifiInfo.SECURITY_TYPE_OPEN, WifiInfo.SECURITY_TYPE_OWE};
++        }
++        if (tags.contains("OWE")) return new int[] {WifiInfo.SECURITY_TYPE_OWE};
++        if (tags.contains("WAPI-PSK")) return new int[] {WifiInfo.SECURITY_TYPE_WAPI_PSK};
++        if (tags.contains("WAPI-CERT")) return new int[] {WifiInfo.SECURITY_TYPE_WAPI_CERT};
++        if (tags.contains("WEP")) return new int[] {WifiInfo.SECURITY_TYPE_WEP};
++        if (tags.contains("DPP")) return new int[] {WifiInfo.SECURITY_TYPE_DPP};
++        if (tags.contains("SAE")) {
++            return tags.contains("PSK")
++                    ? new int[] {WifiInfo.SECURITY_TYPE_PSK, WifiInfo.SECURITY_TYPE_SAE}
++                    : new int[] {WifiInfo.SECURITY_TYPE_SAE};
++        }
++        if (tags.contains("PSK")) return new int[] {WifiInfo.SECURITY_TYPE_PSK};
++        if (tags.contains("SUITE_B_192")) {
++            return new int[] {WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE_192_BIT};
++        }
++        if (tags.contains("EAP")) {
++            if (tags.contains("MFPR") && tags.contains("EAP/SHA256") && !tags.contains("EAP/SHA1")) {
++                return new int[] {WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE};
++            }
++            if (tags.contains("MFPC") && tags.contains("EAP/SHA1") && tags.contains("EAP/SHA256")) {
++                return new int[] {WifiInfo.SECURITY_TYPE_EAP, WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE};
++            }
++            return new int[] {WifiInfo.SECURITY_TYPE_EAP};
++        }
++        if (tags.contains("OSEN")) return new int[] {WifiInfo.SECURITY_TYPE_OSEN};
++        if (tags.contains("RSN") || tags.contains("WPA") || tags.contains("?")) {
++            return new int[] {WifiInfo.SECURITY_TYPE_UNKNOWN};
++        }
++        return new int[] {WifiInfo.SECURITY_TYPE_OPEN};
+     }
+ 
+@@ -1521,5 +1535,5 @@
+         private int mDistanceCm = UNSPECIFIED;
+         private int mDistanceSdCm = UNSPECIFIED;
+-        private @ChannelWidth int mChannelWidth = ScanResult.CHANNEL_WIDTH_20MHZ;
++        private int mChannelWidth = ScanResult.CHANNEL_WIDTH_20MHZ;
+         private int mCenterFreq0 = UNSPECIFIED;
+         private int mCenterFreq1 = UNSPECIFIED;
+@@ -1596,5 +1610,5 @@
+         /** @hide */
+         @NonNull
+-        public Builder setChannelWidth(@ChannelWidth int channelWidth) {
++        public Builder setChannelWidth(int channelWidth) {
+             mChannelWidth = channelWidth;
+             return this;
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/SupplicantState.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/SupplicantState.java
+@@ -20,5 +20,4 @@
+ import android.os.Parcelable;
+ 
+-import androidx.annotation.Keep;
+ 
+ /**
+@@ -201,5 +200,5 @@
+ 
+     /** @hide */
+-    @Keep
++
+     public static boolean isConnecting(SupplicantState state) {
+         switch(state) {
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/WifiInfo.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/WifiInfo.java
+@@ -21,4 +21,22 @@
+ /** Connection details for the hosted network, whose radio and location data are unavailable. */
+ public class WifiInfo implements TransportInfo {
++    public static final int SECURITY_TYPE_DPP = 13;
++    public static final int SECURITY_TYPE_EAP = 3;
++    public static final int SECURITY_TYPE_EAP_WPA3_ENTERPRISE = 9;
++    public static final int SECURITY_TYPE_EAP_WPA3_ENTERPRISE_192_BIT = 5;
++    public static final int SECURITY_TYPE_OPEN = 0;
++    public static final int SECURITY_TYPE_OSEN = 10;
++    public static final int SECURITY_TYPE_OWE = 6;
++    public static final int SECURITY_TYPE_PASSPOINT_R1_R2 = 11;
++    public static final int SECURITY_TYPE_PASSPOINT_R3 = 12;
++    public static final int SECURITY_TYPE_PSK = 2;
++    public static final int SECURITY_TYPE_SAE = 4;
++    public static final int SECURITY_TYPE_UNKNOWN = -1;
++    public static final int SECURITY_TYPE_WAPI_CERT = 8;
++    public static final int SECURITY_TYPE_WAPI_PSK = 7;
++    public static final int SECURITY_TYPE_WEP = 1;
++    static final int MAX_RSSI = 200;
++    static final String LINK_SPEED_UNITS = "Mbps";
++
+     public static final String DEFAULT_MAC_ADDRESS = "02:00:00:00:00:00";
+     public static final int INVALID_RSSI = -127;
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/WifiManager.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/WifiManager.java
+@@ -77,3 +77,12 @@
+         return getWifiState() == WIFI_STATE_ENABLED;
+     }
++
++    public java.util.List<ScanResult> getScanResults() {
++        return java.util.Collections.emptyList();
++    }
++
++    @Deprecated
++    public boolean startScan() {
++        return false;
++    }
+ }
+--- a/packages/modules/Wifi/framework/java/android/net/wifi/WifiSsid.java
++++ b/packages/modules/Wifi/framework/java/android/net/wifi/WifiSsid.java
+@@ -20,5 +20,5 @@
+ import android.annotation.Nullable;
+ import android.compat.annotation.UnsupportedAppUsage;
+-import android.net.wifi.util.HexEncoding;
++import libcore.util.HexEncoding;
+ import android.os.Parcel;
+ import android.os.Parcelable;

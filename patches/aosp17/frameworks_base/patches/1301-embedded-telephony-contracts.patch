@@ -1,0 +1,3752 @@
+--- a/frameworks/base/core/java/android/telephony/PhoneStateListener.java
++++ b/frameworks/base/core/java/android/telephony/PhoneStateListener.java
+@@ -505,4 +505,10 @@
+     protected Integer mSubId;
+ 
++    private final Executor mEmbeddedExecutor;
++
++    Executor getExecutor() {
++        return mEmbeddedExecutor;
++    }
++
+     /**
+      * Create a PhoneStateListener for the Phone with the default subscription.
+@@ -533,7 +539,5 @@
+     @Deprecated
+     public PhoneStateListener(@NonNull Executor executor) {
+-        if (executor == null) {
+-            throw new IllegalArgumentException("PhoneStateListener Executor must be non-null");
+-        }
++        mEmbeddedExecutor = java.util.Objects.requireNonNull(executor, "PhoneStateListener Executor must be non-null");
+     }
+ 
+--- a/frameworks/base/telephony/java/android/telephony/AccessNetworkConstants.java
++++ b/frameworks/base/telephony/java/android/telephony/AccessNetworkConstants.java
+@@ -20,5 +20,4 @@
+ import android.annotation.NonNull;
+ import android.annotation.SystemApi;
+-import android.hardware.radio.AccessNetwork;
+ 
+ import java.lang.annotation.Retention;
+@@ -89,11 +88,11 @@
+ 
+     public static final class AccessNetworkType {
+-        public static final int UNKNOWN = AccessNetwork.UNKNOWN;
+-        public static final int GERAN = AccessNetwork.GERAN;
+-        public static final int UTRAN = AccessNetwork.UTRAN;
+-        public static final int EUTRAN = AccessNetwork.EUTRAN;
+-        public static final int CDMA2000 = AccessNetwork.CDMA2000;
+-        public static final int IWLAN = AccessNetwork.IWLAN;
+-        public static final int NGRAN = AccessNetwork.NGRAN;
++        public static final int UNKNOWN = 0;
++        public static final int GERAN = 1;
++        public static final int UTRAN = 2;
++        public static final int EUTRAN = 3;
++        public static final int CDMA2000 = 4;
++        public static final int IWLAN = 5;
++        public static final int NGRAN = 6;
+ 
+         /** @hide */
+@@ -129,850 +128,3 @@
+         }
+     }
+-
+-    /**
+-     * Frequency bands for GERAN.
+-     * http://www.etsi.org/deliver/etsi_ts/145000_145099/145005/14.00.00_60/ts_145005v140000p.pdf
+-     */
+-    public static final class GeranBand {
+-        public static final int BAND_T380 = android.hardware.radio.network.GeranBands.BAND_T380;
+-        public static final int BAND_T410 = android.hardware.radio.network.GeranBands.BAND_T410;
+-        public static final int BAND_450 = android.hardware.radio.network.GeranBands.BAND_450;
+-        public static final int BAND_480 = android.hardware.radio.network.GeranBands.BAND_480;
+-        public static final int BAND_710 = android.hardware.radio.network.GeranBands.BAND_710;
+-        public static final int BAND_750 = android.hardware.radio.network.GeranBands.BAND_750;
+-        public static final int BAND_T810 = android.hardware.radio.network.GeranBands.BAND_T810;
+-        public static final int BAND_850 = android.hardware.radio.network.GeranBands.BAND_850;
+-        public static final int BAND_P900 = android.hardware.radio.network.GeranBands.BAND_P900;
+-        public static final int BAND_E900 = android.hardware.radio.network.GeranBands.BAND_E900;
+-        public static final int BAND_R900 = android.hardware.radio.network.GeranBands.BAND_R900;
+-        public static final int BAND_DCS1800 =
+-                android.hardware.radio.network.GeranBands.BAND_DCS1800;
+-        public static final int BAND_PCS1900 =
+-                android.hardware.radio.network.GeranBands.BAND_PCS1900;
+-        public static final int BAND_ER900 = android.hardware.radio.network.GeranBands.BAND_ER900;
+-
+-        /**
+-         * GeranBand
+-         *
+-         * @hide */
+-        @Retention(RetentionPolicy.SOURCE)
+-        @IntDef(prefix = {"BAND_"},
+-                value = {BAND_T380,
+-                        BAND_T410,
+-                        BAND_450,
+-                        BAND_480,
+-                        BAND_710,
+-                        BAND_750,
+-                        BAND_T810,
+-                        BAND_850,
+-                        BAND_P900,
+-                        BAND_E900,
+-                        BAND_R900,
+-                        BAND_DCS1800,
+-                        BAND_PCS1900,
+-                        BAND_ER900})
+-
+-        public @interface GeranBands {}
+-
+-        /** @hide */
+-        private GeranBand() {}
+-    }
+-
+-    /**
+-     * 3GPP TS 45.005 Table 2-1 Dynamically mapped ARFCN.
+-     * 3GPP TS 45.005 Table 2-2 Fixed designation of ARFCN.
+-     * @hide
+-     */
+-    enum GeranBandArfcnFrequency {
+-
+-        // Dynamically mapped ARFCN
+-//        GERAN_ARFCN_FREQUENCY_BAND_T380(GeranBand.BAND_T380, 380.2, 0),
+-//        GERAN_ARFCN_FREQUENCY_BAND_T410(GeranBand.BAND_T410, 410.2, 0),
+-//        GERAN_ARFCN_FREQUENCY_BAND_710(GeranBand.BAND_710, 698, 0),
+-//        GERAN_ARFCN_FREQUENCY_BAND_750(GeranBand.BAND_750, 747, 438, 30),
+-//        GERAN_ARFCN_FREQUENCY_BAND_T810(GeranBand.BAND_T810, 806, 350),
+-        // Fixed designation of ARFCN
+-        GERAN_ARFCN_FREQUENCY_BAND_450(GeranBand.BAND_450, 450600, 259, 259, 293, 10),
+-        GERAN_ARFCN_FREQUENCY_BAND_480(GeranBand.BAND_480, 479000, 306, 306, 340, 10),
+-        GERAN_ARFCN_FREQUENCY_BAND_850(GeranBand.BAND_850, 824200, 128, 128, 251, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_DCS1800(GeranBand.BAND_DCS1800, 1710200, 512, 512, 885, 95),
+-        GERAN_ARFCN_FREQUENCY_BAND_PCS1900(GeranBand.BAND_PCS1900, 1850200, 512, 512, 810, 80),
+-        GERAN_ARFCN_FREQUENCY_BAND_E900_1(GeranBand.BAND_E900, 890000, 0, 0, 124, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_E900_2(GeranBand.BAND_E900, 890000, 1024, 975, 1023, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_R900_1(GeranBand.BAND_R900, 890000, 0, 0, 124, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_R900_2(GeranBand.BAND_R900, 890000, 1024, 955, 1023, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_P900(GeranBand.BAND_P900, 890000, 0, 1, 124, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_ER900_1(GeranBand.BAND_ER900, 890000, 0, 0, 124, 45),
+-        GERAN_ARFCN_FREQUENCY_BAND_ER900_2(GeranBand.BAND_ER900, 890000, 1024, 940, 1023, 1024);
+-
+-        GeranBandArfcnFrequency(int band, int uplinkFrequencyFirstKhz, int arfcnOffset,
+-                                int arfcnRangeFirst, int arfcnRangeLast, int downlinkOffset) {
+-            this.band = band;
+-            this.uplinkFrequencyFirst = uplinkFrequencyFirstKhz;
+-            this.arfcnOffset = arfcnOffset;
+-            this.arfcnRangeFirst = arfcnRangeFirst;
+-            this.arfcnRangeLast = arfcnRangeLast;
+-            this.downlinkOffset = downlinkOffset;
+-        }
+-
+-        int band;
+-        int uplinkFrequencyFirst;
+-        int arfcnOffset;
+-        int arfcnRangeFirst;
+-        int arfcnRangeLast;
+-        int downlinkOffset;
+-    }
+-
+-    /**
+-     * Frequency bands for UTRAN.
+-     * http://www.etsi.org/deliver/etsi_ts/125100_125199/125104/13.03.00_60/ts_125104v130p.pdf
+-     */
+-    public static final class UtranBand {
+-        public static final int BAND_1 = android.hardware.radio.network.UtranBands.BAND_1;
+-        public static final int BAND_2 = android.hardware.radio.network.UtranBands.BAND_2;
+-        public static final int BAND_3 = android.hardware.radio.network.UtranBands.BAND_3;
+-        public static final int BAND_4 = android.hardware.radio.network.UtranBands.BAND_4;
+-        public static final int BAND_5 = android.hardware.radio.network.UtranBands.BAND_5;
+-        public static final int BAND_6 = android.hardware.radio.network.UtranBands.BAND_6;
+-        public static final int BAND_7 = android.hardware.radio.network.UtranBands.BAND_7;
+-        public static final int BAND_8 = android.hardware.radio.network.UtranBands.BAND_8;
+-        public static final int BAND_9 = android.hardware.radio.network.UtranBands.BAND_9;
+-        public static final int BAND_10 = android.hardware.radio.network.UtranBands.BAND_10;
+-        public static final int BAND_11 = android.hardware.radio.network.UtranBands.BAND_11;
+-        public static final int BAND_12 = android.hardware.radio.network.UtranBands.BAND_12;
+-        public static final int BAND_13 = android.hardware.radio.network.UtranBands.BAND_13;
+-        public static final int BAND_14 = android.hardware.radio.network.UtranBands.BAND_14;
+-        // band 15, 16, 17, 18 are reserved
+-        public static final int BAND_19 = android.hardware.radio.network.UtranBands.BAND_19;
+-        public static final int BAND_20 = android.hardware.radio.network.UtranBands.BAND_20;
+-        public static final int BAND_21 = android.hardware.radio.network.UtranBands.BAND_21;
+-        public static final int BAND_22 = android.hardware.radio.network.UtranBands.BAND_22;
+-        // band 23, 24 are reserved
+-        public static final int BAND_25 = android.hardware.radio.network.UtranBands.BAND_25;
+-        public static final int BAND_26 = android.hardware.radio.network.UtranBands.BAND_26;
+-
+-        // Frequency bands for TD-SCDMA. Defined in 3GPP TS 25.102, Table 5.2.
+-
+-        /**
+-         * Band A
+-         * 1900 - 1920 MHz: Uplink and downlink transmission
+-         * 2010 - 2025 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_A = android.hardware.radio.network.UtranBands.BAND_A;
+-
+-        /**
+-         * Band B
+-         * 1850 - 1910 MHz: Uplink and downlink transmission
+-         * 1930 - 1990 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_B = android.hardware.radio.network.UtranBands.BAND_B;
+-
+-        /**
+-         * Band C
+-         * 1910 - 1930 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_C = android.hardware.radio.network.UtranBands.BAND_C;
+-
+-        /**
+-         * Band D
+-         * 2570 - 2620 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_D = android.hardware.radio.network.UtranBands.BAND_D;
+-
+-        /**
+-         * Band E
+-         * 2300—2400 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_E = android.hardware.radio.network.UtranBands.BAND_E;
+-
+-        /**
+-         * Band F
+-         * 1880 - 1920 MHz: Uplink and downlink transmission
+-         */
+-        public static final int BAND_F = android.hardware.radio.network.UtranBands.BAND_F;
+-
+-        /**
+-         * UtranBand
+-         *
+-         * @hide */
+-        @Retention(RetentionPolicy.SOURCE)
+-        @IntDef(prefix = {"BAND_"},
+-                value = {BAND_1,
+-                        BAND_2,
+-                        BAND_3,
+-                        BAND_4,
+-                        BAND_5,
+-                        BAND_6,
+-                        BAND_7,
+-                        BAND_8,
+-                        BAND_9,
+-                        BAND_10,
+-                        BAND_11,
+-                        BAND_12,
+-                        BAND_13,
+-                        BAND_14,
+-                        BAND_19,
+-                        BAND_20,
+-                        BAND_21,
+-                        BAND_22,
+-                        BAND_25,
+-                        BAND_26,
+-                        BAND_A,
+-                        BAND_B,
+-                        BAND_C,
+-                        BAND_D,
+-                        BAND_E,
+-                        BAND_F})
+-
+-        public @interface UtranBands {}
+-
+-        /** @hide */
+-        private UtranBand() {}
+-    }
+-
+-    /**
+-     * 3GPP TS 25.101, Table 5.1 UARFCN definition (general)
+-     * 3GPP TS 25.102, Table 5.2 UTRA Absolute Radio Frequency Channel Number 1.28 Mcps TDD Option.
+-     *
+-     * @hide
+-     */
+-    enum UtranBandArfcnFrequency {
+-
+-        UTRAN_ARFCN_FREQUENCY_BAND_1(UtranBand.BAND_1, 0, 10562, 10838, 0, 9612, 9888),
+-        UTRAN_ARFCN_FREQUENCY_BAND_2(UtranBand.BAND_2, 0, 9662, 9938, 0, 9262, 9538),
+-        UTRAN_ARFCN_FREQUENCY_BAND_3(UtranBand.BAND_3, 1575000, 1162, 1513, 1525000, 937, 1288),
+-        UTRAN_ARFCN_FREQUENCY_BAND_4(UtranBand.BAND_4, 1805000, 1537, 1738, 1450000, 1312, 1513),
+-        UTRAN_ARFCN_FREQUENCY_BAND_5(UtranBand.BAND_5, 0, 4357, 4458, 0, 4132, 4233),
+-        UTRAN_ARFCN_FREQUENCY_BAND_6(UtranBand.BAND_6, 0, 4387, 4413, 0, 4162, 4188),
+-        UTRAN_ARFCN_FREQUENCY_BAND_7(UtranBand.BAND_7, 2175000, 2237, 2563, 2100000, 2012, 2338),
+-        UTRAN_ARFCN_FREQUENCY_BAND_8(UtranBand.BAND_8, 340000, 2937, 3088, 340000, 2712, 2863),
+-        UTRAN_ARFCN_FREQUENCY_BAND_9(UtranBand.BAND_9, 0, 9327, 9837, 0, 8762, 8912),
+-        UTRAN_ARFCN_FREQUENCY_BAND_10(UtranBand.BAND_10, 1490000, 3112, 3388, 1135000, 2887, 3163),
+-        UTRAN_ARFCN_FREQUENCY_BAND_11(UtranBand.BAND_11, 736000, 3712, 3787, 733000, 3487, 3562),
+-        UTRAN_ARFCN_FREQUENCY_BAND_12(UtranBand.BAND_12, -37000, 3842, 3903, -22000, 3617, 3678),
+-        UTRAN_ARFCN_FREQUENCY_BAND_13(UtranBand.BAND_13, -55000, 4017, 4043, 21000, 3792, 3818),
+-        UTRAN_ARFCN_FREQUENCY_BAND_14(UtranBand.BAND_14, -63000, 4117, 4143, 12000, 3892, 3918),
+-        UTRAN_ARFCN_FREQUENCY_BAND_19(UtranBand.BAND_19, 735000, 712, 763, 770000, 312, 363),
+-        UTRAN_ARFCN_FREQUENCY_BAND_20(UtranBand.BAND_20, -109000, 4512, 4638, -23000, 4287, 4413),
+-        UTRAN_ARFCN_FREQUENCY_BAND_21(UtranBand.BAND_21, 1326000, 862, 912, 1358000, 462, 512),
+-        UTRAN_ARFCN_FREQUENCY_BAND_22(UtranBand.BAND_22, 2580000, 4662, 5038, 2525000, 4437, 4813),
+-        UTRAN_ARFCN_FREQUENCY_BAND_25(UtranBand.BAND_25, 910000, 5112, 5413, 875000, 4887, 5188),
+-        UTRAN_ARFCN_FREQUENCY_BAND_A(UtranBand.BAND_A, 0, 10054, 10121, 0, 9504, 9596),
+-        UTRAN_ARFCN_FREQUENCY_BAND_B(UtranBand.BAND_B, 0, 9654, 9946, 0, 9254, 9546),
+-        UTRAN_ARFCN_FREQUENCY_BAND_C(UtranBand.BAND_C, 0, 0, 0, 0, 9554, 9646),
+-        UTRAN_ARFCN_FREQUENCY_BAND_D(UtranBand.BAND_D, 0, 0, 0, 0, 12854, 13096),
+-        UTRAN_ARFCN_FREQUENCY_BAND_E(UtranBand.BAND_E, 0, 0, 0, 0, 11504, 11996),
+-        UTRAN_ARFCN_FREQUENCY_BAND_F(UtranBand.BAND_F, 0, 0, 0, 0, 9404, 9596);
+-
+-        UtranBandArfcnFrequency(int band, int downlinkOffsetKhz, int downlinkRangeFirst,
+-                                int downlinkRangeLast, int uplinkOffsetKhz, int uplinkRangeFirst,
+-                                int uplinkRangeLast) {
+-            this.band = band;
+-            this.downlinkOffset = downlinkOffsetKhz;
+-            this.downlinkRangeFirst = downlinkRangeFirst;
+-            this.downlinkRangeLast = downlinkRangeLast;
+-            this.uplinkOffset = uplinkOffsetKhz;
+-            this.uplinkRangeFirst = uplinkRangeFirst;
+-            this.uplinkRangeLast = uplinkRangeLast;
+-        }
+-
+-        int band;
+-        int downlinkOffset;
+-        int downlinkRangeFirst;
+-        int downlinkRangeLast;
+-        int uplinkOffset;
+-        int uplinkRangeFirst;
+-        int uplinkRangeLast;
+-    }
+-
+-    /**
+-     * Frequency bands for EUTRAN.
+-     * 3GPP TS 36.101, Version 16.4.0, Table 5.5: Operating bands
+-     * https://www.etsi.org/deliver/etsi_ts/136100_136199/136101/15.09.00_60/ts_136101v150900p.pdf
+-     */
+-    public static final class EutranBand {
+-        public static final int BAND_1 = android.hardware.radio.network.EutranBands.BAND_1;
+-        public static final int BAND_2 = android.hardware.radio.network.EutranBands.BAND_2;
+-        public static final int BAND_3 = android.hardware.radio.network.EutranBands.BAND_3;
+-        public static final int BAND_4 = android.hardware.radio.network.EutranBands.BAND_4;
+-        public static final int BAND_5 = android.hardware.radio.network.EutranBands.BAND_5;
+-        public static final int BAND_6 = android.hardware.radio.network.EutranBands.BAND_6;
+-        public static final int BAND_7 = android.hardware.radio.network.EutranBands.BAND_7;
+-        public static final int BAND_8 = android.hardware.radio.network.EutranBands.BAND_8;
+-        public static final int BAND_9 = android.hardware.radio.network.EutranBands.BAND_9;
+-        public static final int BAND_10 = android.hardware.radio.network.EutranBands.BAND_10;
+-        public static final int BAND_11 = android.hardware.radio.network.EutranBands.BAND_11;
+-        public static final int BAND_12 = android.hardware.radio.network.EutranBands.BAND_12;
+-        public static final int BAND_13 = android.hardware.radio.network.EutranBands.BAND_13;
+-        public static final int BAND_14 = android.hardware.radio.network.EutranBands.BAND_14;
+-        public static final int BAND_17 = android.hardware.radio.network.EutranBands.BAND_17;
+-        public static final int BAND_18 = android.hardware.radio.network.EutranBands.BAND_18;
+-        public static final int BAND_19 = android.hardware.radio.network.EutranBands.BAND_19;
+-        public static final int BAND_20 = android.hardware.radio.network.EutranBands.BAND_20;
+-        public static final int BAND_21 = android.hardware.radio.network.EutranBands.BAND_21;
+-        public static final int BAND_22 = android.hardware.radio.network.EutranBands.BAND_22;
+-        public static final int BAND_23 = android.hardware.radio.network.EutranBands.BAND_23;
+-        public static final int BAND_24 = android.hardware.radio.network.EutranBands.BAND_24;
+-        public static final int BAND_25 = android.hardware.radio.network.EutranBands.BAND_25;
+-        public static final int BAND_26 = android.hardware.radio.network.EutranBands.BAND_26;
+-        public static final int BAND_27 = android.hardware.radio.network.EutranBands.BAND_27;
+-        public static final int BAND_28 = android.hardware.radio.network.EutranBands.BAND_28;
+-        public static final int BAND_30 = android.hardware.radio.network.EutranBands.BAND_30;
+-        public static final int BAND_31 = android.hardware.radio.network.EutranBands.BAND_31;
+-        public static final int BAND_33 = android.hardware.radio.network.EutranBands.BAND_33;
+-        public static final int BAND_34 = android.hardware.radio.network.EutranBands.BAND_34;
+-        public static final int BAND_35 = android.hardware.radio.network.EutranBands.BAND_35;
+-        public static final int BAND_36 = android.hardware.radio.network.EutranBands.BAND_36;
+-        public static final int BAND_37 = android.hardware.radio.network.EutranBands.BAND_37;
+-        public static final int BAND_38 = android.hardware.radio.network.EutranBands.BAND_38;
+-        public static final int BAND_39 = android.hardware.radio.network.EutranBands.BAND_39;
+-        public static final int BAND_40 = android.hardware.radio.network.EutranBands.BAND_40;
+-        public static final int BAND_41 = android.hardware.radio.network.EutranBands.BAND_41;
+-        public static final int BAND_42 = android.hardware.radio.network.EutranBands.BAND_42;
+-        public static final int BAND_43 = android.hardware.radio.network.EutranBands.BAND_43;
+-        public static final int BAND_44 = android.hardware.radio.network.EutranBands.BAND_44;
+-        public static final int BAND_45 = android.hardware.radio.network.EutranBands.BAND_45;
+-        public static final int BAND_46 = android.hardware.radio.network.EutranBands.BAND_46;
+-        public static final int BAND_47 = android.hardware.radio.network.EutranBands.BAND_47;
+-        public static final int BAND_48 = android.hardware.radio.network.EutranBands.BAND_48;
+-        public static final int BAND_49 = android.hardware.radio.network.EutranBands.BAND_49;
+-        public static final int BAND_50 = android.hardware.radio.network.EutranBands.BAND_50;
+-        public static final int BAND_51 = android.hardware.radio.network.EutranBands.BAND_51;
+-        public static final int BAND_52 = android.hardware.radio.network.EutranBands.BAND_52;
+-        public static final int BAND_53 = android.hardware.radio.network.EutranBands.BAND_53;
+-        public static final int BAND_65 = android.hardware.radio.network.EutranBands.BAND_65;
+-        public static final int BAND_66 = android.hardware.radio.network.EutranBands.BAND_66;
+-        public static final int BAND_68 = android.hardware.radio.network.EutranBands.BAND_68;
+-        public static final int BAND_70 = android.hardware.radio.network.EutranBands.BAND_70;
+-        public static final int BAND_71 = android.hardware.radio.network.EutranBands.BAND_71;
+-        public static final int BAND_72 = android.hardware.radio.network.EutranBands.BAND_72;
+-        public static final int BAND_73 = android.hardware.radio.network.EutranBands.BAND_73;
+-        public static final int BAND_74 = android.hardware.radio.network.EutranBands.BAND_74;
+-        public static final int BAND_85 = android.hardware.radio.network.EutranBands.BAND_85;
+-        public static final int BAND_87 = android.hardware.radio.network.EutranBands.BAND_87;
+-        public static final int BAND_88 = android.hardware.radio.network.EutranBands.BAND_88;
+-
+-        /**
+-         * EutranBands
+-         *
+-         * @hide */
+-        @Retention(RetentionPolicy.SOURCE)
+-        @IntDef(prefix = {"BAND_"},
+-                value = {BAND_1,
+-                        BAND_2,
+-                        BAND_3,
+-                        BAND_4,
+-                        BAND_5,
+-                        BAND_6,
+-                        BAND_7,
+-                        BAND_8,
+-                        BAND_9,
+-                        BAND_10,
+-                        BAND_11,
+-                        BAND_12,
+-                        BAND_13,
+-                        BAND_14,
+-                        BAND_17,
+-                        BAND_18,
+-                        BAND_19,
+-                        BAND_20,
+-                        BAND_21,
+-                        BAND_22,
+-                        BAND_23,
+-                        BAND_24,
+-                        BAND_25,
+-                        BAND_26,
+-                        BAND_27,
+-                        BAND_28,
+-                        BAND_30,
+-                        BAND_31,
+-                        BAND_33,
+-                        BAND_34,
+-                        BAND_35,
+-                        BAND_36,
+-                        BAND_37,
+-                        BAND_38,
+-                        BAND_39,
+-                        BAND_40,
+-                        BAND_41,
+-                        BAND_42,
+-                        BAND_43,
+-                        BAND_44,
+-                        BAND_45,
+-                        BAND_46,
+-                        BAND_47,
+-                        BAND_48,
+-                        BAND_49,
+-                        BAND_50,
+-                        BAND_51,
+-                        BAND_52,
+-                        BAND_53,
+-                        BAND_65,
+-                        BAND_66,
+-                        BAND_68,
+-                        BAND_70,
+-                        BAND_71,
+-                        BAND_72,
+-                        BAND_73,
+-                        BAND_74,
+-                        BAND_85,
+-                        BAND_87,
+-                        BAND_88})
+-
+-        public @interface EutranBands {}
+-
+-        /** @hide */
+-        private EutranBand() {};
+-    }
+-
+-    /**
+-     * 3GPP TS 36.101 Table 5.7.3-1 E-UTRA channel numbers.
+-     *
+-     * @hide
+-     */
+-    enum EutranBandArfcnFrequency {
+-
+-        EUTRAN_ARFCN_FREQUENCY_BAND_1(
+-                EutranBand.BAND_1, 2110000, 0, 599, 1920000, 18800, 18599),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_2(
+-                EutranBand.BAND_2, 1930000, 600, 1199, 1850000, 18600, 19199),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_3(
+-                EutranBand.BAND_3, 1805000, 1200, 1949, 1710000, 19200, 19949),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_4(
+-                EutranBand.BAND_4, 2110000, 1950, 2399, 1710000, 19950, 20399),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_5(
+-                EutranBand.BAND_5, 869000, 2400, 2649, 824000, 20400, 20649),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_6(
+-                EutranBand.BAND_6, 875000, 2650, 2749, 830000, 20650, 20749),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_7(
+-                EutranBand.BAND_7, 2620000, 2750, 3449, 2500000, 20750, 21449),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_8(
+-                EutranBand.BAND_8, 925000, 3450, 3799, 880000, 21450, 21799),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_9(
+-                EutranBand.BAND_9, 1844900, 3800, 4149, 1749900, 21800, 22149),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_10(
+-                EutranBand.BAND_10, 2110000, 4150, 4749, 1710000, 22150, 22749),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_11(
+-                EutranBand.BAND_11, 1475900, 4750, 4949, 1427900, 22750, 22949),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_12(
+-                EutranBand.BAND_12, 729000, 5010, 5179, 699000, 23010, 23179),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_13(
+-                EutranBand.BAND_13, 746000, 5180, 5279, 777000, 23180, 23279),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_14(
+-                EutranBand.BAND_14, 758000, 5280, 5379, 788000, 23230, 23379),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_17(
+-                EutranBand.BAND_17, 734000, 5730, 5849, 704000, 23730, 23849),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_18(
+-                EutranBand.BAND_18, 860000, 5850, 5999, 815000, 23850, 23999),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_19(
+-                EutranBand.BAND_19, 875000, 6000, 6149, 830000, 24000, 24149),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_20(
+-                EutranBand.BAND_20, 791000, 6150, 6449, 832000, 24150, 24449),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_21(
+-                EutranBand.BAND_21, 1495900, 6450, 6599, 1447900, 24450, 24599),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_22(
+-                EutranBand.BAND_22, 3510000, 6600, 7399, 3410000, 24600, 25399),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_23(
+-                EutranBand.BAND_23, 2180000, 7500, 7699, 2000000, 25500, 25699),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_24(
+-                EutranBand.BAND_24, 1525000, 7700, 8039, 1626500, 25700, 26039),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_25(
+-                EutranBand.BAND_25, 1930000, 8040, 8689, 1850000, 26040, 26689),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_26(
+-                EutranBand.BAND_26, 859000, 8690, 9039, 814000, 26690, 27039),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_27(
+-                EutranBand.BAND_27, 852000, 9040, 9209, 807000, 27040, 27209),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_28(
+-                EutranBand.BAND_28, 758000, 9210, 9659, 703000, 27210, 27659),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_30(
+-                EutranBand.BAND_30, 2350000, 9770, 9869, 2305000, 27660, 27759),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_31(
+-                EutranBand.BAND_31, 462500, 9870, 9919, 452500, 27760, 27809),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_33(
+-                EutranBand.BAND_33, 1900000, 36000, 36199, 1900000, 36000, 36199),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_34(
+-                EutranBand.BAND_34, 2010000, 36200, 36349, 2010000, 36200, 36349),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_35(
+-                EutranBand.BAND_35, 1850000, 36350, 36949, 1850000, 36350, 36949),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_36(
+-                EutranBand.BAND_36, 1930000, 36950, 37549, 1930000, 36950, 37549),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_37(
+-                EutranBand.BAND_37, 1910000, 37550, 37749, 1910000, 37550, 37749),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_38(
+-                EutranBand.BAND_38, 2570000, 37750, 38249, 2570000, 37750, 38249),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_39(
+-                EutranBand.BAND_39, 1880000, 38250, 38649, 1880000, 38250, 38649),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_40(
+-                EutranBand.BAND_40, 2300000, 38650, 39649, 2300000, 38650, 39649),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_41(
+-                EutranBand.BAND_41, 2496000, 39650, 41589, 2496000, 39650, 41589),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_42(
+-                EutranBand.BAND_42, 3400000, 41590, 43589, 3400000, 41590, 43589),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_43(
+-                EutranBand.BAND_43, 3600000, 43590, 45589, 3600000, 43590, 45589),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_44(
+-                EutranBand.BAND_44, 703000, 45590, 46589, 703000, 45590, 46589),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_45(
+-                EutranBand.BAND_45, 1447000, 46590, 46789, 1447000, 46590, 46789),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_46(
+-                EutranBand.BAND_46, 5150000, 46790, 54539, 5150000, 46790, 54539),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_47(
+-                EutranBand.BAND_47, 5855000, 54540, 55239, 5855000, 54540, 55239),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_48(
+-                EutranBand.BAND_48, 3550000, 55240, 56739, 3550000, 55240, 56739),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_49(
+-                EutranBand.BAND_49, 3550000, 56740, 58239, 3550000, 56740, 58239),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_50(
+-                EutranBand.BAND_50, 1432000, 58240, 59089, 1432000, 58240, 59089),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_51(
+-                EutranBand.BAND_51, 1427000, 59090, 59139, 1427000, 59090, 59139),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_52(
+-                EutranBand.BAND_52, 3300000, 59140, 60139, 3300000, 59140, 60139),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_53(
+-                EutranBand.BAND_53, 2483500, 60140, 60254, 2483500, 60140, 60254),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_65(
+-                EutranBand.BAND_65, 2110000, 65536, 66435, 1920000, 131072, 131971),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_66(
+-                EutranBand.BAND_66, 2110000, 66436, 67335, 1710000, 131972, 132671),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_68(
+-                EutranBand.BAND_68, 753000, 67536, 67835, 698000, 132672, 132971),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_70(
+-                EutranBand.BAND_70, 1995000, 68336, 68585, 1695000, 132972, 133121),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_71(
+-                EutranBand.BAND_71, 617000, 68586, 68935, 663000, 133122, 133471),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_72(
+-                EutranBand.BAND_72, 461000, 68936, 68985, 451000, 133472, 133521),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_73(
+-                EutranBand.BAND_73, 460000, 68986, 69035, 450000, 133522, 133571),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_74(
+-                EutranBand.BAND_74, 1475000, 69036, 69465, 1427000, 133572, 134001),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_85(
+-                EutranBand.BAND_85, 728000, 70366, 70545, 698000, 134002, 134181),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_87(
+-                EutranBand.BAND_87, 420000, 70546, 70595, 410000, 134182, 134231),
+-        EUTRAN_ARFCN_FREQUENCY_BAND_88(
+-                EutranBand.BAND_88, 422000, 70596, 70645, 412000, 134231, 134280);
+-
+-        EutranBandArfcnFrequency(int band, int downlinkLowKhz, int downlinkOffset,
+-                                 int downlinkRange, int uplinkLowKhz, int uplinkOffset,
+-                                 int uplinkRange) {
+-            this.band = band;
+-            this.downlinkLowKhz = downlinkLowKhz;
+-            this.downlinkOffset = downlinkOffset;
+-            this.downlinkRange = downlinkRange;
+-            this.uplinkLowKhz = uplinkLowKhz;
+-            this.uplinkOffset = uplinkOffset;
+-            this.uplinkRange = uplinkRange;
+-        }
+-
+-        int band;
+-        int downlinkLowKhz;
+-        int downlinkOffset;
+-        int downlinkRange;
+-        int uplinkLowKhz;
+-        int uplinkOffset;
+-        int uplinkRange;
+-    }
+-
+-    /**
+-     * Frequency bands for CDMA2000.
+-     * http://www.3gpp2.org/Public_html/Specs/C.S0057-E_v1.0_Bandclass_Specification.pdf
+-     * @hide
+-     *
+-     * TODO(yinxu): Check with the nexus team about the definition of CDMA bands.
+-     */
+-    public static final class CdmaBands {
+-        public static final int BAND_0 = 1;
+-        public static final int BAND_1 = 2;
+-        public static final int BAND_2 = 3;
+-        public static final int BAND_3 = 4;
+-        public static final int BAND_4 = 5;
+-        public static final int BAND_5 = 6;
+-        public static final int BAND_6 = 7;
+-        public static final int BAND_7 = 8;
+-        public static final int BAND_8 = 9;
+-        public static final int BAND_9 = 10;
+-        public static final int BAND_10 = 11;
+-        public static final int BAND_11 = 12;
+-        public static final int BAND_12 = 13;
+-        public static final int BAND_13 = 14;
+-        public static final int BAND_14 = 15;
+-        public static final int BAND_15 = 16;
+-        public static final int BAND_16 = 17;
+-        public static final int BAND_17 = 18;
+-        public static final int BAND_18 = 19;
+-        public static final int BAND_19 = 20;
+-        public static final int BAND_20 = 21;
+-        public static final int BAND_21 = 22;
+-
+-        /** @hide */
+-        private CdmaBands() {}
+-    }
+-
+-    /**
+-     * Frequency bands for NGRAN
+-     * https://www.etsi.org/deliver/etsi_ts/138100_138199/13810101/15.08.02_60/ts_13810101v150802p.pdf
+-     * https://www.etsi.org/deliver/etsi_ts/138100_138199/13810102/15.08.00_60/ts_13810102v150800p.pdf
+-     */
+-    public static final class NgranBands {
+-        /** 3GPP TS 38.101-1, Version 16.5.0, Table 5.2-1: FR1 bands */
+-        public static final int BAND_1 = android.hardware.radio.network.NgranBands.BAND_1;
+-        public static final int BAND_2 = android.hardware.radio.network.NgranBands.BAND_2;
+-        public static final int BAND_3 = android.hardware.radio.network.NgranBands.BAND_3;
+-        public static final int BAND_5 = android.hardware.radio.network.NgranBands.BAND_5;
+-        public static final int BAND_7 = android.hardware.radio.network.NgranBands.BAND_7;
+-        public static final int BAND_8 = android.hardware.radio.network.NgranBands.BAND_8;
+-        public static final int BAND_12 = android.hardware.radio.network.NgranBands.BAND_12;
+-        public static final int BAND_14 = android.hardware.radio.network.NgranBands.BAND_14;
+-        public static final int BAND_18 = android.hardware.radio.network.NgranBands.BAND_18;
+-        public static final int BAND_20 = android.hardware.radio.network.NgranBands.BAND_20;
+-        public static final int BAND_25 = android.hardware.radio.network.NgranBands.BAND_25;
+-        public static final int BAND_26 = android.hardware.radio.network.NgranBands.BAND_26;
+-        public static final int BAND_28 = android.hardware.radio.network.NgranBands.BAND_28;
+-        public static final int BAND_29 = android.hardware.radio.network.NgranBands.BAND_29;
+-        public static final int BAND_30 = android.hardware.radio.network.NgranBands.BAND_30;
+-        public static final int BAND_34 = android.hardware.radio.network.NgranBands.BAND_34;
+-        public static final int BAND_38 = android.hardware.radio.network.NgranBands.BAND_38;
+-        public static final int BAND_39 = android.hardware.radio.network.NgranBands.BAND_39;
+-        public static final int BAND_40 = android.hardware.radio.network.NgranBands.BAND_40;
+-        public static final int BAND_41 = android.hardware.radio.network.NgranBands.BAND_41;
+-        public static final int BAND_46 = android.hardware.radio.network.NgranBands.BAND_46;
+-        public static final int BAND_48 = android.hardware.radio.network.NgranBands.BAND_48;
+-        public static final int BAND_50 = android.hardware.radio.network.NgranBands.BAND_50;
+-        public static final int BAND_51 = android.hardware.radio.network.NgranBands.BAND_51;
+-        public static final int BAND_53 = android.hardware.radio.network.NgranBands.BAND_53;
+-        public static final int BAND_65 = android.hardware.radio.network.NgranBands.BAND_65;
+-        public static final int BAND_66 = android.hardware.radio.network.NgranBands.BAND_66;
+-        public static final int BAND_70 = android.hardware.radio.network.NgranBands.BAND_70;
+-        public static final int BAND_71 = android.hardware.radio.network.NgranBands.BAND_71;
+-        public static final int BAND_74 = android.hardware.radio.network.NgranBands.BAND_74;
+-        public static final int BAND_75 = android.hardware.radio.network.NgranBands.BAND_75;
+-        public static final int BAND_76 = android.hardware.radio.network.NgranBands.BAND_76;
+-        public static final int BAND_77 = android.hardware.radio.network.NgranBands.BAND_77;
+-        public static final int BAND_78 = android.hardware.radio.network.NgranBands.BAND_78;
+-        public static final int BAND_79 = android.hardware.radio.network.NgranBands.BAND_79;
+-        public static final int BAND_80 = android.hardware.radio.network.NgranBands.BAND_80;
+-        public static final int BAND_81 = android.hardware.radio.network.NgranBands.BAND_81;
+-        public static final int BAND_82 = android.hardware.radio.network.NgranBands.BAND_82;
+-        public static final int BAND_83 = android.hardware.radio.network.NgranBands.BAND_83;
+-        public static final int BAND_84 = android.hardware.radio.network.NgranBands.BAND_84;
+-        public static final int BAND_86 = android.hardware.radio.network.NgranBands.BAND_86;
+-        public static final int BAND_89 = android.hardware.radio.network.NgranBands.BAND_89;
+-        public static final int BAND_90 = android.hardware.radio.network.NgranBands.BAND_90;
+-        public static final int BAND_91 = android.hardware.radio.network.NgranBands.BAND_91;
+-        public static final int BAND_92 = android.hardware.radio.network.NgranBands.BAND_92;
+-        public static final int BAND_93 = android.hardware.radio.network.NgranBands.BAND_93;
+-        public static final int BAND_94 = android.hardware.radio.network.NgranBands.BAND_94;
+-        public static final int BAND_95 = android.hardware.radio.network.NgranBands.BAND_95;
+-        public static final int BAND_96 = android.hardware.radio.network.NgranBands.BAND_96;
+-
+-        /** 3GPP TS 38.101-2, Version 16.2.0, Table 5.2-1: FR2 bands */
+-        public static final int BAND_257 = android.hardware.radio.network.NgranBands.BAND_257;
+-        public static final int BAND_258 = android.hardware.radio.network.NgranBands.BAND_258;
+-        public static final int BAND_260 = android.hardware.radio.network.NgranBands.BAND_260;
+-        public static final int BAND_261 = android.hardware.radio.network.NgranBands.BAND_261;
+-
+-        /**
+-         * NR Bands
+-         *
+-         * @hide */
+-        @Retention(RetentionPolicy.SOURCE)
+-        @IntDef(prefix = {"BAND_"},
+-                value = {BAND_1,
+-                        BAND_2,
+-                        BAND_3,
+-                        BAND_5,
+-                        BAND_7,
+-                        BAND_8,
+-                        BAND_12,
+-                        BAND_14,
+-                        BAND_18,
+-                        BAND_20,
+-                        BAND_25,
+-                        BAND_26,
+-                        BAND_28,
+-                        BAND_29,
+-                        BAND_30,
+-                        BAND_34,
+-                        BAND_38,
+-                        BAND_39,
+-                        BAND_40,
+-                        BAND_41,
+-                        BAND_46,
+-                        BAND_48,
+-                        BAND_50,
+-                        BAND_51,
+-                        BAND_53,
+-                        BAND_65,
+-                        BAND_66,
+-                        BAND_70,
+-                        BAND_71,
+-                        BAND_74,
+-                        BAND_75,
+-                        BAND_76,
+-                        BAND_77,
+-                        BAND_78,
+-                        BAND_79,
+-                        BAND_80,
+-                        BAND_81,
+-                        BAND_82,
+-                        BAND_83,
+-                        BAND_84,
+-                        BAND_86,
+-                        BAND_89,
+-                        BAND_90,
+-                        BAND_91,
+-                        BAND_92,
+-                        BAND_93,
+-                        BAND_94,
+-                        BAND_95,
+-                        BAND_96,
+-                        BAND_257,
+-                        BAND_258,
+-                        BAND_260,
+-                        BAND_261})
+-        public @interface NgranBand {}
+-
+-        /**
+-         * Unknown NR frequency.
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final int FREQUENCY_RANGE_GROUP_UNKNOWN = 0;
+-
+-        /**
+-         * NR frequency group 1 defined in 3GPP TS 38.101-1 table 5.2-1
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final int FREQUENCY_RANGE_GROUP_1 = 1;
+-
+-        /**
+-         * NR frequency group 2 defined in 3GPP TS 38.101-2 table 5.2-1
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static final int FREQUENCY_RANGE_GROUP_2 = 2;
+-
+-        /**
+-         * Radio frequency range group
+-         *
+-         * @hide
+-         */
+-        @Retention(RetentionPolicy.SOURCE)
+-        @IntDef(prefix = {"FREQUENCY_RANGE_GROUP_"},
+-                value = {
+-                        FREQUENCY_RANGE_GROUP_UNKNOWN,
+-                        FREQUENCY_RANGE_GROUP_1,
+-                        FREQUENCY_RANGE_GROUP_2
+-                })
+-        public @interface FrequencyRangeGroup {}
+-
+-        /**
+-         * Get frequency range group
+-         *
+-         * @param band NR band
+-         * @return The frequency range group
+-         *
+-         * @hide
+-         */
+-        @SystemApi
+-        public static @FrequencyRangeGroup int getFrequencyRangeGroup(@NgranBand int band) {
+-            switch (band) {
+-                case BAND_1:
+-                case BAND_2:
+-                case BAND_3:
+-                case BAND_5:
+-                case BAND_7:
+-                case BAND_8:
+-                case BAND_12:
+-                case BAND_14:
+-                case BAND_18:
+-                case BAND_20:
+-                case BAND_25:
+-                case BAND_26:
+-                case BAND_28:
+-                case BAND_29:
+-                case BAND_30:
+-                case BAND_34:
+-                case BAND_38:
+-                case BAND_39:
+-                case BAND_40:
+-                case BAND_41:
+-                case BAND_46:
+-                case BAND_48:
+-                case BAND_50:
+-                case BAND_51:
+-                case BAND_53:
+-                case BAND_65:
+-                case BAND_66:
+-                case BAND_70:
+-                case BAND_71:
+-                case BAND_74:
+-                case BAND_75:
+-                case BAND_76:
+-                case BAND_77:
+-                case BAND_78:
+-                case BAND_79:
+-                case BAND_80:
+-                case BAND_81:
+-                case BAND_82:
+-                case BAND_83:
+-                case BAND_84:
+-                case BAND_86:
+-                case BAND_89:
+-                case BAND_90:
+-                case BAND_91:
+-                case BAND_92:
+-                case BAND_93:
+-                case BAND_94:
+-                case BAND_95:
+-                case BAND_96:
+-                    return FREQUENCY_RANGE_GROUP_1;
+-                case BAND_257:
+-                case BAND_258:
+-                case BAND_260:
+-                case BAND_261:
+-                    return FREQUENCY_RANGE_GROUP_2;
+-                default:
+-                    return FREQUENCY_RANGE_GROUP_UNKNOWN;
+-            }
+-        };
+-
+-        /** @hide */
+-        private NgranBands() {}
+-    }
+-
+-    /**
+-     * 3GPP TS 38.104 Table 5.4.2.1-1 NR-ARFCN parameters for the global frequency raster.
+-     *
+-     * @hide
+-     */
+-    enum NgranArfcnFrequency {
+-
+-        NGRAN_ARFCN_FREQUENCY_RANGE_1(5, 0, 0, 0, 599999),
+-        NGRAN_ARFCN_FREQUENCY_RANGE_2(15, 3000000, 600000, 600000, 2016666),
+-        NGRAN_ARFCN_FREQUENCY_RANGE_3(60, 24250080, 2016667, 2016667, 3279165);
+-
+-        NgranArfcnFrequency(int globalKhz, int rangeOffset, int arfcnOffset,
+-                            int rangeFirst, int rangeLast) {
+-            this.globalKhz = globalKhz;
+-            this.rangeOffset = rangeOffset;
+-            this.arfcnOffset = arfcnOffset;
+-            this.rangeFirst = rangeFirst;
+-            this.rangeLast = rangeLast;
+-        }
+-
+-        int globalKhz;
+-        int rangeOffset;
+-        int arfcnOffset;
+-        int rangeFirst;
+-        int rangeLast;
+-    }
+-
+-    /** @hide */
+-    private AccessNetworkConstants() {};
+ }
+--- a/frameworks/base/telephony/java/android/telephony/Annotation.java
++++ b/frameworks/base/telephony/java/android/telephony/Annotation.java
+@@ -2,778 +2,11 @@
+ 
+ import android.annotation.IntDef;
+-import android.net.NetworkAgent;
+-import android.net.NetworkCapabilities;
+-import android.telephony.data.ApnSetting;
+-import android.telephony.ims.ImsCallProfile;
+-
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+ 
+-/**
+- * Telephony Annotations.
+- * Telephony sdk is a mainline module and others cannot reference hidden @IntDef. Moving some
+- * telephony annotations to a separate class to allow others statically link to it.
+- *
+- * @hide
+- */
++/** @hide */
+ public class Annotation {
+-    @IntDef(prefix = {"DATA_"}, value = {
+-            TelephonyManager.DATA_ACTIVITY_NONE,
+-            TelephonyManager.DATA_ACTIVITY_IN,
+-            TelephonyManager.DATA_ACTIVITY_OUT,
+-            TelephonyManager.DATA_ACTIVITY_INOUT,
+-            TelephonyManager.DATA_ACTIVITY_DORMANT,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface DataActivityType {
+-    }
+-
+-    @IntDef(prefix = {"DATA_"}, value = {
+-            TelephonyManager.DATA_UNKNOWN,
+-            TelephonyManager.DATA_DISCONNECTED,
+-            TelephonyManager.DATA_CONNECTING,
+-            TelephonyManager.DATA_CONNECTED,
+-            TelephonyManager.DATA_SUSPENDED,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface DataState {
+-    }
+-
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = {"RADIO_POWER_"},
+-            value = {
+-                    TelephonyManager.RADIO_POWER_OFF,
+-                    TelephonyManager.RADIO_POWER_ON,
+-                    TelephonyManager.RADIO_POWER_UNAVAILABLE,
+-            })
+-    public @interface RadioPowerState {
+-    }
+-
+-    @IntDef({
+-            TelephonyManager.SIM_ACTIVATION_STATE_UNKNOWN,
+-            TelephonyManager.SIM_ACTIVATION_STATE_ACTIVATING,
+-            TelephonyManager.SIM_ACTIVATION_STATE_ACTIVATED,
+-            TelephonyManager.SIM_ACTIVATION_STATE_DEACTIVATED,
+-            TelephonyManager.SIM_ACTIVATION_STATE_RESTRICTED
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface SimActivationState {
+-    }
+-
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = {"SRVCC_STATE_"},
+-            value = {
+-                    TelephonyManager.SRVCC_STATE_HANDOVER_NONE,
+-                    TelephonyManager.SRVCC_STATE_HANDOVER_STARTED,
+-                    TelephonyManager.SRVCC_STATE_HANDOVER_COMPLETED,
+-                    TelephonyManager.SRVCC_STATE_HANDOVER_FAILED,
+-                    TelephonyManager.SRVCC_STATE_HANDOVER_CANCELED})
+-    public @interface SrvccState {
+-    }
+-
+-    @IntDef(prefix = {"CALL_STATE_"}, value = {
+-            TelephonyManager.CALL_STATE_IDLE,
+-            TelephonyManager.CALL_STATE_RINGING,
+-            TelephonyManager.CALL_STATE_OFFHOOK
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface CallState {
+-    }
+-
+-    @IntDef({
+-            TelephonyManager.NETWORK_TYPE_UNKNOWN,
+-            TelephonyManager.NETWORK_TYPE_GPRS,
+-            TelephonyManager.NETWORK_TYPE_EDGE,
+-            TelephonyManager.NETWORK_TYPE_UMTS,
+-            TelephonyManager.NETWORK_TYPE_CDMA,
+-            TelephonyManager.NETWORK_TYPE_EVDO_0,
+-            TelephonyManager.NETWORK_TYPE_EVDO_A,
+-            TelephonyManager.NETWORK_TYPE_1xRTT,
+-            TelephonyManager.NETWORK_TYPE_HSDPA,
+-            TelephonyManager.NETWORK_TYPE_HSUPA,
+-            TelephonyManager.NETWORK_TYPE_HSPA,
+-            TelephonyManager.NETWORK_TYPE_IDEN,
+-            TelephonyManager.NETWORK_TYPE_EVDO_B,
+-            TelephonyManager.NETWORK_TYPE_LTE,
+-            TelephonyManager.NETWORK_TYPE_EHRPD,
+-            TelephonyManager.NETWORK_TYPE_HSPAP,
+-            TelephonyManager.NETWORK_TYPE_GSM,
+-            TelephonyManager.NETWORK_TYPE_TD_SCDMA,
+-            TelephonyManager.NETWORK_TYPE_IWLAN,
+-
+-            //TODO: In order for @SystemApi methods to use this class, there cannot be any
+-            // public hidden members.  This network type is marked as hidden because it is not a
+-            // true network type and we are looking to remove it completely from the available list
+-            // of network types.
+-            //TelephonyManager.NETWORK_TYPE_LTE_CA,
+-
+-            TelephonyManager.NETWORK_TYPE_NR,
+-    })
+     @Retention(RetentionPolicy.SOURCE)
+     public @interface NetworkType {
+     }
+-
+-    // TODO(b/180542000): remove and replace references with @ApnSetting.ApnType
+-    @IntDef(flag = true, prefix = {"TYPE_"}, value = {
+-            ApnSetting.TYPE_DEFAULT,
+-            ApnSetting.TYPE_MMS,
+-            ApnSetting.TYPE_SUPL,
+-            ApnSetting.TYPE_DUN,
+-            ApnSetting.TYPE_HIPRI,
+-            ApnSetting.TYPE_FOTA,
+-            ApnSetting.TYPE_IMS,
+-            ApnSetting.TYPE_CBS,
+-            ApnSetting.TYPE_IA,
+-            ApnSetting.TYPE_EMERGENCY,
+-            ApnSetting.TYPE_MCX,
+-            ApnSetting.TYPE_XCAP,
+-            ApnSetting.TYPE_BIP,
+-            ApnSetting.TYPE_VSIM,
+-            ApnSetting.TYPE_ENTERPRISE
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface ApnType {
+-    }
+-
+-    @IntDef(value = {
+-            DataFailCause.NONE,
+-            DataFailCause.OPERATOR_BARRED,
+-            DataFailCause.NAS_SIGNALLING,
+-            DataFailCause.LLC_SNDCP,
+-            DataFailCause.INSUFFICIENT_RESOURCES,
+-            DataFailCause.MISSING_UNKNOWN_APN,
+-            DataFailCause.UNKNOWN_PDP_ADDRESS_TYPE,
+-            DataFailCause.USER_AUTHENTICATION,
+-            DataFailCause.ACTIVATION_REJECT_GGSN,
+-            DataFailCause.ACTIVATION_REJECT_UNSPECIFIED,
+-            DataFailCause.SERVICE_OPTION_NOT_SUPPORTED,
+-            DataFailCause.SERVICE_OPTION_NOT_SUBSCRIBED,
+-            DataFailCause.SERVICE_OPTION_OUT_OF_ORDER,
+-            DataFailCause.NSAPI_IN_USE,
+-            DataFailCause.REGULAR_DEACTIVATION,
+-            DataFailCause.QOS_NOT_ACCEPTED,
+-            DataFailCause.NETWORK_FAILURE,
+-            DataFailCause.UMTS_REACTIVATION_REQ,
+-            DataFailCause.FEATURE_NOT_SUPP,
+-            DataFailCause.TFT_SEMANTIC_ERROR,
+-            DataFailCause.TFT_SYTAX_ERROR,
+-            DataFailCause.UNKNOWN_PDP_CONTEXT,
+-            DataFailCause.FILTER_SEMANTIC_ERROR,
+-            DataFailCause.FILTER_SYTAX_ERROR,
+-            DataFailCause.PDP_WITHOUT_ACTIVE_TFT,
+-            DataFailCause.ACTIVATION_REJECTED_BCM_VIOLATION,
+-            DataFailCause.ONLY_IPV4_ALLOWED,
+-            DataFailCause.ONLY_IPV6_ALLOWED,
+-            DataFailCause.ONLY_SINGLE_BEARER_ALLOWED,
+-            DataFailCause.ESM_INFO_NOT_RECEIVED,
+-            DataFailCause.PDN_CONN_DOES_NOT_EXIST,
+-            DataFailCause.MULTI_CONN_TO_SAME_PDN_NOT_ALLOWED,
+-            DataFailCause.COLLISION_WITH_NETWORK_INITIATED_REQUEST,
+-            DataFailCause.ONLY_IPV4V6_ALLOWED,
+-            DataFailCause.ONLY_NON_IP_ALLOWED,
+-            DataFailCause.UNSUPPORTED_QCI_VALUE,
+-            DataFailCause.BEARER_HANDLING_NOT_SUPPORTED,
+-            DataFailCause.ACTIVE_PDP_CONTEXT_MAX_NUMBER_REACHED,
+-            DataFailCause.UNSUPPORTED_APN_IN_CURRENT_PLMN,
+-            DataFailCause.INVALID_TRANSACTION_ID,
+-            DataFailCause.MESSAGE_INCORRECT_SEMANTIC,
+-            DataFailCause.INVALID_MANDATORY_INFO,
+-            DataFailCause.MESSAGE_TYPE_UNSUPPORTED,
+-            DataFailCause.MSG_TYPE_NONCOMPATIBLE_STATE,
+-            DataFailCause.UNKNOWN_INFO_ELEMENT,
+-            DataFailCause.CONDITIONAL_IE_ERROR,
+-            DataFailCause.MSG_AND_PROTOCOL_STATE_UNCOMPATIBLE,
+-            DataFailCause.PROTOCOL_ERRORS,
+-            DataFailCause.APN_TYPE_CONFLICT,
+-            DataFailCause.INVALID_PCSCF_ADDR,
+-            DataFailCause.INTERNAL_CALL_PREEMPT_BY_HIGH_PRIO_APN,
+-            DataFailCause.EMM_ACCESS_BARRED,
+-            DataFailCause.EMERGENCY_IFACE_ONLY,
+-            DataFailCause.IFACE_MISMATCH,
+-            DataFailCause.COMPANION_IFACE_IN_USE,
+-            DataFailCause.IP_ADDRESS_MISMATCH,
+-            DataFailCause.IFACE_AND_POL_FAMILY_MISMATCH,
+-            DataFailCause.EMM_ACCESS_BARRED_INFINITE_RETRY,
+-            DataFailCause.AUTH_FAILURE_ON_EMERGENCY_CALL,
+-            DataFailCause.INVALID_DNS_ADDR,
+-            DataFailCause.INVALID_PCSCF_OR_DNS_ADDRESS,
+-            DataFailCause.CALL_PREEMPT_BY_EMERGENCY_APN,
+-            DataFailCause.UE_INITIATED_DETACH_OR_DISCONNECT,
+-            DataFailCause.MIP_FA_REASON_UNSPECIFIED,
+-            DataFailCause.MIP_FA_ADMIN_PROHIBITED,
+-            DataFailCause.MIP_FA_INSUFFICIENT_RESOURCES,
+-            DataFailCause.MIP_FA_MOBILE_NODE_AUTHENTICATION_FAILURE,
+-            DataFailCause.MIP_FA_HOME_AGENT_AUTHENTICATION_FAILURE,
+-            DataFailCause.MIP_FA_REQUESTED_LIFETIME_TOO_LONG,
+-            DataFailCause.MIP_FA_MALFORMED_REQUEST,
+-            DataFailCause.MIP_FA_MALFORMED_REPLY,
+-            DataFailCause.MIP_FA_ENCAPSULATION_UNAVAILABLE,
+-            DataFailCause.MIP_FA_VJ_HEADER_COMPRESSION_UNAVAILABLE,
+-            DataFailCause.MIP_FA_REVERSE_TUNNEL_UNAVAILABLE,
+-            DataFailCause.MIP_FA_REVERSE_TUNNEL_IS_MANDATORY,
+-            DataFailCause.MIP_FA_DELIVERY_STYLE_NOT_SUPPORTED,
+-            DataFailCause.MIP_FA_MISSING_NAI,
+-            DataFailCause.MIP_FA_MISSING_HOME_AGENT,
+-            DataFailCause.MIP_FA_MISSING_HOME_ADDRESS,
+-            DataFailCause.MIP_FA_UNKNOWN_CHALLENGE,
+-            DataFailCause.MIP_FA_MISSING_CHALLENGE,
+-            DataFailCause.MIP_FA_STALE_CHALLENGE,
+-            DataFailCause.MIP_HA_REASON_UNSPECIFIED,
+-            DataFailCause.MIP_HA_ADMIN_PROHIBITED,
+-            DataFailCause.MIP_HA_INSUFFICIENT_RESOURCES,
+-            DataFailCause.MIP_HA_MOBILE_NODE_AUTHENTICATION_FAILURE,
+-            DataFailCause.MIP_HA_FOREIGN_AGENT_AUTHENTICATION_FAILURE,
+-            DataFailCause.MIP_HA_REGISTRATION_ID_MISMATCH,
+-            DataFailCause.MIP_HA_MALFORMED_REQUEST,
+-            DataFailCause.MIP_HA_UNKNOWN_HOME_AGENT_ADDRESS,
+-            DataFailCause.MIP_HA_REVERSE_TUNNEL_UNAVAILABLE,
+-            DataFailCause.MIP_HA_REVERSE_TUNNEL_IS_MANDATORY,
+-            DataFailCause.MIP_HA_ENCAPSULATION_UNAVAILABLE,
+-            DataFailCause.CLOSE_IN_PROGRESS,
+-            DataFailCause.NETWORK_INITIATED_TERMINATION,
+-            DataFailCause.MODEM_APP_PREEMPTED,
+-            DataFailCause.PDN_IPV4_CALL_DISALLOWED,
+-            DataFailCause.PDN_IPV4_CALL_THROTTLED,
+-            DataFailCause.PDN_IPV6_CALL_DISALLOWED,
+-            DataFailCause.PDN_IPV6_CALL_THROTTLED,
+-            DataFailCause.MODEM_RESTART,
+-            DataFailCause.PDP_PPP_NOT_SUPPORTED,
+-            DataFailCause.UNPREFERRED_RAT,
+-            DataFailCause.PHYSICAL_LINK_CLOSE_IN_PROGRESS,
+-            DataFailCause.APN_PENDING_HANDOVER,
+-            DataFailCause.PROFILE_BEARER_INCOMPATIBLE,
+-            DataFailCause.SIM_CARD_CHANGED,
+-            DataFailCause.LOW_POWER_MODE_OR_POWERING_DOWN,
+-            DataFailCause.APN_DISABLED,
+-            DataFailCause.MAX_PPP_INACTIVITY_TIMER_EXPIRED,
+-            DataFailCause.IPV6_ADDRESS_TRANSFER_FAILED,
+-            DataFailCause.TRAT_SWAP_FAILED,
+-            DataFailCause.EHRPD_TO_HRPD_FALLBACK,
+-            DataFailCause.MIP_CONFIG_FAILURE,
+-            DataFailCause.PDN_INACTIVITY_TIMER_EXPIRED,
+-            DataFailCause.MAX_IPV4_CONNECTIONS,
+-            DataFailCause.MAX_IPV6_CONNECTIONS,
+-            DataFailCause.APN_MISMATCH,
+-            DataFailCause.IP_VERSION_MISMATCH,
+-            DataFailCause.DUN_CALL_DISALLOWED,
+-            DataFailCause.INTERNAL_EPC_NONEPC_TRANSITION,
+-            DataFailCause.INTERFACE_IN_USE,
+-            DataFailCause.APN_DISALLOWED_ON_ROAMING,
+-            DataFailCause.APN_PARAMETERS_CHANGED,
+-            DataFailCause.NULL_APN_DISALLOWED,
+-            DataFailCause.THERMAL_MITIGATION,
+-            DataFailCause.DATA_SETTINGS_DISABLED,
+-            DataFailCause.DATA_ROAMING_SETTINGS_DISABLED,
+-            DataFailCause.DDS_SWITCHED,
+-            DataFailCause.FORBIDDEN_APN_NAME,
+-            DataFailCause.DDS_SWITCH_IN_PROGRESS,
+-            DataFailCause.CALL_DISALLOWED_IN_ROAMING,
+-            DataFailCause.NON_IP_NOT_SUPPORTED,
+-            DataFailCause.PDN_NON_IP_CALL_THROTTLED,
+-            DataFailCause.PDN_NON_IP_CALL_DISALLOWED,
+-            DataFailCause.CDMA_LOCK,
+-            DataFailCause.CDMA_INTERCEPT,
+-            DataFailCause.CDMA_REORDER,
+-            DataFailCause.CDMA_RELEASE_DUE_TO_SO_REJECTION,
+-            DataFailCause.CDMA_INCOMING_CALL,
+-            DataFailCause.CDMA_ALERT_STOP,
+-            DataFailCause.CHANNEL_ACQUISITION_FAILURE,
+-            DataFailCause.MAX_ACCESS_PROBE,
+-            DataFailCause.CONCURRENT_SERVICE_NOT_SUPPORTED_BY_BASE_STATION,
+-            DataFailCause.NO_RESPONSE_FROM_BASE_STATION,
+-            DataFailCause.REJECTED_BY_BASE_STATION,
+-            DataFailCause.CONCURRENT_SERVICES_INCOMPATIBLE,
+-            DataFailCause.NO_CDMA_SERVICE,
+-            DataFailCause.RUIM_NOT_PRESENT,
+-            DataFailCause.CDMA_RETRY_ORDER,
+-            DataFailCause.ACCESS_BLOCK,
+-            DataFailCause.ACCESS_BLOCK_ALL,
+-            DataFailCause.IS707B_MAX_ACCESS_PROBES,
+-            DataFailCause.THERMAL_EMERGENCY,
+-            DataFailCause.CONCURRENT_SERVICES_NOT_ALLOWED,
+-            DataFailCause.INCOMING_CALL_REJECTED,
+-            DataFailCause.NO_SERVICE_ON_GATEWAY,
+-            DataFailCause.NO_GPRS_CONTEXT,
+-            DataFailCause.ILLEGAL_MS,
+-            DataFailCause.ILLEGAL_ME,
+-            DataFailCause.GPRS_SERVICES_AND_NON_GPRS_SERVICES_NOT_ALLOWED,
+-            DataFailCause.GPRS_SERVICES_NOT_ALLOWED,
+-            DataFailCause.MS_IDENTITY_CANNOT_BE_DERIVED_BY_THE_NETWORK,
+-            DataFailCause.IMPLICITLY_DETACHED,
+-            DataFailCause.PLMN_NOT_ALLOWED,
+-            DataFailCause.LOCATION_AREA_NOT_ALLOWED,
+-            DataFailCause.GPRS_SERVICES_NOT_ALLOWED_IN_THIS_PLMN,
+-            DataFailCause.PDP_DUPLICATE,
+-            DataFailCause.UE_RAT_CHANGE,
+-            DataFailCause.CONGESTION,
+-            DataFailCause.NO_PDP_CONTEXT_ACTIVATED,
+-            DataFailCause.ACCESS_CLASS_DSAC_REJECTION,
+-            DataFailCause.PDP_ACTIVATE_MAX_RETRY_FAILED,
+-            DataFailCause.RADIO_ACCESS_BEARER_FAILURE,
+-            DataFailCause.ESM_UNKNOWN_EPS_BEARER_CONTEXT,
+-            DataFailCause.DRB_RELEASED_BY_RRC,
+-            DataFailCause.CONNECTION_RELEASED,
+-            DataFailCause.EMM_DETACHED,
+-            DataFailCause.EMM_ATTACH_FAILED,
+-            DataFailCause.EMM_ATTACH_STARTED,
+-            DataFailCause.LTE_NAS_SERVICE_REQUEST_FAILED,
+-            DataFailCause.DUPLICATE_BEARER_ID,
+-            DataFailCause.ESM_COLLISION_SCENARIOS,
+-            DataFailCause.ESM_BEARER_DEACTIVATED_TO_SYNC_WITH_NETWORK,
+-            DataFailCause.ESM_NW_ACTIVATED_DED_BEARER_WITH_ID_OF_DEF_BEARER,
+-            DataFailCause.ESM_BAD_OTA_MESSAGE,
+-            DataFailCause.ESM_DOWNLOAD_SERVER_REJECTED_THE_CALL,
+-            DataFailCause.ESM_CONTEXT_TRANSFERRED_DUE_TO_IRAT,
+-            DataFailCause.DS_EXPLICIT_DEACTIVATION,
+-            DataFailCause.ESM_LOCAL_CAUSE_NONE,
+-            DataFailCause.LTE_THROTTLING_NOT_REQUIRED,
+-            DataFailCause.ACCESS_CONTROL_LIST_CHECK_FAILURE,
+-            DataFailCause.SERVICE_NOT_ALLOWED_ON_PLMN,
+-            DataFailCause.EMM_T3417_EXPIRED,
+-            DataFailCause.EMM_T3417_EXT_EXPIRED,
+-            DataFailCause.RRC_UPLINK_DATA_TRANSMISSION_FAILURE,
+-            DataFailCause.RRC_UPLINK_DELIVERY_FAILED_DUE_TO_HANDOVER,
+-            DataFailCause.RRC_UPLINK_CONNECTION_RELEASE,
+-            DataFailCause.RRC_UPLINK_RADIO_LINK_FAILURE,
+-            DataFailCause.RRC_UPLINK_ERROR_REQUEST_FROM_NAS,
+-            DataFailCause.RRC_CONNECTION_ACCESS_STRATUM_FAILURE,
+-            DataFailCause.RRC_CONNECTION_ANOTHER_PROCEDURE_IN_PROGRESS,
+-            DataFailCause.RRC_CONNECTION_ACCESS_BARRED,
+-            DataFailCause.RRC_CONNECTION_CELL_RESELECTION,
+-            DataFailCause.RRC_CONNECTION_CONFIG_FAILURE,
+-            DataFailCause.RRC_CONNECTION_TIMER_EXPIRED,
+-            DataFailCause.RRC_CONNECTION_LINK_FAILURE,
+-            DataFailCause.RRC_CONNECTION_CELL_NOT_CAMPED,
+-            DataFailCause.RRC_CONNECTION_SYSTEM_INTERVAL_FAILURE,
+-            DataFailCause.RRC_CONNECTION_REJECT_BY_NETWORK,
+-            DataFailCause.RRC_CONNECTION_NORMAL_RELEASE,
+-            DataFailCause.RRC_CONNECTION_RADIO_LINK_FAILURE,
+-            DataFailCause.RRC_CONNECTION_REESTABLISHMENT_FAILURE,
+-            DataFailCause.RRC_CONNECTION_OUT_OF_SERVICE_DURING_CELL_REGISTER,
+-            DataFailCause.RRC_CONNECTION_ABORT_REQUEST,
+-            DataFailCause.RRC_CONNECTION_SYSTEM_INFORMATION_BLOCK_READ_ERROR,
+-            DataFailCause.NETWORK_INITIATED_DETACH_WITH_AUTO_REATTACH,
+-            DataFailCause.NETWORK_INITIATED_DETACH_NO_AUTO_REATTACH,
+-            DataFailCause.ESM_PROCEDURE_TIME_OUT,
+-            DataFailCause.INVALID_CONNECTION_ID,
+-            DataFailCause.MAXIMIUM_NSAPIS_EXCEEDED,
+-            DataFailCause.INVALID_PRIMARY_NSAPI,
+-            DataFailCause.CANNOT_ENCODE_OTA_MESSAGE,
+-            DataFailCause.RADIO_ACCESS_BEARER_SETUP_FAILURE,
+-            DataFailCause.PDP_ESTABLISH_TIMEOUT_EXPIRED,
+-            DataFailCause.PDP_MODIFY_TIMEOUT_EXPIRED,
+-            DataFailCause.PDP_INACTIVE_TIMEOUT_EXPIRED,
+-            DataFailCause.PDP_LOWERLAYER_ERROR,
+-            DataFailCause.PDP_MODIFY_COLLISION,
+-            DataFailCause.MAXINUM_SIZE_OF_L2_MESSAGE_EXCEEDED,
+-            DataFailCause.NAS_REQUEST_REJECTED_BY_NETWORK,
+-            DataFailCause.RRC_CONNECTION_INVALID_REQUEST,
+-            DataFailCause.RRC_CONNECTION_TRACKING_AREA_ID_CHANGED,
+-            DataFailCause.RRC_CONNECTION_RF_UNAVAILABLE,
+-            DataFailCause.RRC_CONNECTION_ABORTED_DUE_TO_IRAT_CHANGE,
+-            DataFailCause.RRC_CONNECTION_RELEASED_SECURITY_NOT_ACTIVE,
+-            DataFailCause.RRC_CONNECTION_ABORTED_AFTER_HANDOVER,
+-            DataFailCause.RRC_CONNECTION_ABORTED_AFTER_IRAT_CELL_CHANGE,
+-            DataFailCause.RRC_CONNECTION_ABORTED_DURING_IRAT_CELL_CHANGE,
+-            DataFailCause.IMSI_UNKNOWN_IN_HOME_SUBSCRIBER_SERVER,
+-            DataFailCause.IMEI_NOT_ACCEPTED,
+-            DataFailCause.EPS_SERVICES_AND_NON_EPS_SERVICES_NOT_ALLOWED,
+-            DataFailCause.EPS_SERVICES_NOT_ALLOWED_IN_PLMN,
+-            DataFailCause.MSC_TEMPORARILY_NOT_REACHABLE,
+-            DataFailCause.CS_DOMAIN_NOT_AVAILABLE,
+-            DataFailCause.ESM_FAILURE,
+-            DataFailCause.MAC_FAILURE,
+-            DataFailCause.SYNCHRONIZATION_FAILURE,
+-            DataFailCause.UE_SECURITY_CAPABILITIES_MISMATCH,
+-            DataFailCause.SECURITY_MODE_REJECTED,
+-            DataFailCause.UNACCEPTABLE_NON_EPS_AUTHENTICATION,
+-            DataFailCause.CS_FALLBACK_CALL_ESTABLISHMENT_NOT_ALLOWED,
+-            DataFailCause.NO_EPS_BEARER_CONTEXT_ACTIVATED,
+-            DataFailCause.INVALID_EMM_STATE,
+-            DataFailCause.NAS_LAYER_FAILURE,
+-            DataFailCause.MULTIPLE_PDP_CALL_NOT_ALLOWED,
+-            DataFailCause.EMBMS_NOT_ENABLED,
+-            DataFailCause.IRAT_HANDOVER_FAILED,
+-            DataFailCause.EMBMS_REGULAR_DEACTIVATION,
+-            DataFailCause.TEST_LOOPBACK_REGULAR_DEACTIVATION,
+-            DataFailCause.LOWER_LAYER_REGISTRATION_FAILURE,
+-            DataFailCause.DATA_PLAN_EXPIRED,
+-            DataFailCause.UMTS_HANDOVER_TO_IWLAN,
+-            DataFailCause.EVDO_CONNECTION_DENY_BY_GENERAL_OR_NETWORK_BUSY,
+-            DataFailCause.EVDO_CONNECTION_DENY_BY_BILLING_OR_AUTHENTICATION_FAILURE,
+-            DataFailCause.EVDO_HDR_CHANGED,
+-            DataFailCause.EVDO_HDR_EXITED,
+-            DataFailCause.EVDO_HDR_NO_SESSION,
+-            DataFailCause.EVDO_USING_GPS_FIX_INSTEAD_OF_HDR_CALL,
+-            DataFailCause.EVDO_HDR_CONNECTION_SETUP_TIMEOUT,
+-            DataFailCause.FAILED_TO_ACQUIRE_COLOCATED_HDR,
+-            DataFailCause.OTASP_COMMIT_IN_PROGRESS,
+-            DataFailCause.NO_HYBRID_HDR_SERVICE,
+-            DataFailCause.HDR_NO_LOCK_GRANTED,
+-            DataFailCause.DBM_OR_SMS_IN_PROGRESS,
+-            DataFailCause.HDR_FADE,
+-            DataFailCause.HDR_ACCESS_FAILURE,
+-            DataFailCause.UNSUPPORTED_1X_PREV,
+-            DataFailCause.LOCAL_END,
+-            DataFailCause.NO_SERVICE,
+-            DataFailCause.FADE,
+-            DataFailCause.NORMAL_RELEASE,
+-            DataFailCause.ACCESS_ATTEMPT_ALREADY_IN_PROGRESS,
+-            DataFailCause.REDIRECTION_OR_HANDOFF_IN_PROGRESS,
+-            DataFailCause.EMERGENCY_MODE,
+-            DataFailCause.PHONE_IN_USE,
+-            DataFailCause.INVALID_MODE,
+-            DataFailCause.INVALID_SIM_STATE,
+-            DataFailCause.NO_COLLOCATED_HDR,
+-            DataFailCause.UE_IS_ENTERING_POWERSAVE_MODE,
+-            DataFailCause.DUAL_SWITCH,
+-            DataFailCause.PPP_TIMEOUT,
+-            DataFailCause.PPP_AUTH_FAILURE,
+-            DataFailCause.PPP_OPTION_MISMATCH,
+-            DataFailCause.PPP_PAP_FAILURE,
+-            DataFailCause.PPP_CHAP_FAILURE,
+-            DataFailCause.PPP_CLOSE_IN_PROGRESS,
+-            DataFailCause.LIMITED_TO_IPV4,
+-            DataFailCause.LIMITED_TO_IPV6,
+-            DataFailCause.VSNCP_TIMEOUT,
+-            DataFailCause.VSNCP_GEN_ERROR,
+-            DataFailCause.VSNCP_APN_UNAUTHORIZED,
+-            DataFailCause.VSNCP_PDN_LIMIT_EXCEEDED,
+-            DataFailCause.VSNCP_NO_PDN_GATEWAY_ADDRESS,
+-            DataFailCause.VSNCP_PDN_GATEWAY_UNREACHABLE,
+-            DataFailCause.VSNCP_PDN_GATEWAY_REJECT,
+-            DataFailCause.VSNCP_INSUFFICIENT_PARAMETERS,
+-            DataFailCause.VSNCP_RESOURCE_UNAVAILABLE,
+-            DataFailCause.VSNCP_ADMINISTRATIVELY_PROHIBITED,
+-            DataFailCause.VSNCP_PDN_ID_IN_USE,
+-            DataFailCause.VSNCP_SUBSCRIBER_LIMITATION,
+-            DataFailCause.VSNCP_PDN_EXISTS_FOR_THIS_APN,
+-            DataFailCause.VSNCP_RECONNECT_NOT_ALLOWED,
+-            DataFailCause.IPV6_PREFIX_UNAVAILABLE,
+-            DataFailCause.HANDOFF_PREFERENCE_CHANGED,
+-            DataFailCause.SLICE_REJECTED,
+-            DataFailCause.MATCH_ALL_RULE_NOT_ALLOWED,
+-            DataFailCause.ALL_MATCHING_RULES_FAILED,
+-            DataFailCause.OEM_DCFAILCAUSE_1,
+-            DataFailCause.OEM_DCFAILCAUSE_2,
+-            DataFailCause.OEM_DCFAILCAUSE_3,
+-            DataFailCause.OEM_DCFAILCAUSE_4,
+-            DataFailCause.OEM_DCFAILCAUSE_5,
+-            DataFailCause.OEM_DCFAILCAUSE_6,
+-            DataFailCause.OEM_DCFAILCAUSE_7,
+-            DataFailCause.OEM_DCFAILCAUSE_8,
+-            DataFailCause.OEM_DCFAILCAUSE_9,
+-            DataFailCause.OEM_DCFAILCAUSE_10,
+-            DataFailCause.OEM_DCFAILCAUSE_11,
+-            DataFailCause.OEM_DCFAILCAUSE_12,
+-            DataFailCause.OEM_DCFAILCAUSE_13,
+-            DataFailCause.OEM_DCFAILCAUSE_14,
+-            DataFailCause.OEM_DCFAILCAUSE_15,
+-            DataFailCause.REGISTRATION_FAIL,
+-            DataFailCause.GPRS_REGISTRATION_FAIL,
+-            DataFailCause.SIGNAL_LOST,
+-            DataFailCause.PREF_RADIO_TECH_CHANGED,
+-            DataFailCause.RADIO_POWER_OFF,
+-            DataFailCause.TETHERED_CALL_ACTIVE,
+-            DataFailCause.ERROR_UNSPECIFIED,
+-            DataFailCause.UNKNOWN,
+-            DataFailCause.RADIO_NOT_AVAILABLE,
+-            DataFailCause.UNACCEPTABLE_NETWORK_PARAMETER,
+-            DataFailCause.LOST_CONNECTION,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface DataFailureCause {
+-    }
+-
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = {"PRECISE_CALL_STATE_"},
+-            value = {
+-            PreciseCallState.PRECISE_CALL_STATE_NOT_VALID,
+-            PreciseCallState.PRECISE_CALL_STATE_IDLE,
+-            PreciseCallState.PRECISE_CALL_STATE_ACTIVE,
+-            PreciseCallState.PRECISE_CALL_STATE_HOLDING,
+-            PreciseCallState.PRECISE_CALL_STATE_DIALING,
+-            PreciseCallState.PRECISE_CALL_STATE_ALERTING,
+-            PreciseCallState.PRECISE_CALL_STATE_INCOMING,
+-            PreciseCallState.PRECISE_CALL_STATE_WAITING,
+-            PreciseCallState.PRECISE_CALL_STATE_DISCONNECTED,
+-            PreciseCallState.PRECISE_CALL_STATE_DISCONNECTING})
+-    public @interface PreciseCallStates {}
+-
+-    @IntDef(value = {
+-            DisconnectCause.NOT_VALID,
+-            DisconnectCause.NOT_DISCONNECTED,
+-            DisconnectCause.INCOMING_MISSED,
+-            DisconnectCause.NORMAL,
+-            DisconnectCause.LOCAL,
+-            DisconnectCause.BUSY,
+-            DisconnectCause.CONGESTION,
+-            DisconnectCause.MMI,
+-            DisconnectCause.INVALID_NUMBER,
+-            DisconnectCause.NUMBER_UNREACHABLE,
+-            DisconnectCause.SERVER_UNREACHABLE,
+-            DisconnectCause.INVALID_CREDENTIALS,
+-            DisconnectCause.OUT_OF_NETWORK,
+-            DisconnectCause.SERVER_ERROR,
+-            DisconnectCause.TIMED_OUT,
+-            DisconnectCause.LOST_SIGNAL,
+-            DisconnectCause.LIMIT_EXCEEDED,
+-            DisconnectCause.INCOMING_REJECTED,
+-            DisconnectCause.POWER_OFF,
+-            DisconnectCause.OUT_OF_SERVICE,
+-            DisconnectCause.ICC_ERROR,
+-            DisconnectCause.CALL_BARRED,
+-            DisconnectCause.FDN_BLOCKED,
+-            DisconnectCause.CS_RESTRICTED,
+-            DisconnectCause.CS_RESTRICTED_NORMAL,
+-            DisconnectCause.CS_RESTRICTED_EMERGENCY,
+-            DisconnectCause.UNOBTAINABLE_NUMBER,
+-            DisconnectCause.CDMA_LOCKED_UNTIL_POWER_CYCLE,
+-            DisconnectCause.CDMA_DROP,
+-            DisconnectCause.CDMA_INTERCEPT,
+-            DisconnectCause.CDMA_REORDER,
+-            DisconnectCause.CDMA_SO_REJECT,
+-            DisconnectCause.CDMA_RETRY_ORDER,
+-            DisconnectCause.CDMA_ACCESS_FAILURE,
+-            DisconnectCause.CDMA_PREEMPTED,
+-            DisconnectCause.CDMA_NOT_EMERGENCY,
+-            DisconnectCause.CDMA_ACCESS_BLOCKED,
+-            DisconnectCause.ERROR_UNSPECIFIED,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface DisconnectCauses {
+-    }
+-
+-    @IntDef(value = {
+-            PreciseDisconnectCause.NOT_VALID,
+-            PreciseDisconnectCause.NO_DISCONNECT_CAUSE_AVAILABLE,
+-            PreciseDisconnectCause.UNOBTAINABLE_NUMBER,
+-            PreciseDisconnectCause.NORMAL,
+-            PreciseDisconnectCause.BUSY,
+-            PreciseDisconnectCause.NUMBER_CHANGED,
+-            PreciseDisconnectCause.STATUS_ENQUIRY,
+-            PreciseDisconnectCause.NORMAL_UNSPECIFIED,
+-            PreciseDisconnectCause.NO_CIRCUIT_AVAIL,
+-            PreciseDisconnectCause.TEMPORARY_FAILURE,
+-            PreciseDisconnectCause.SWITCHING_CONGESTION,
+-            PreciseDisconnectCause.CHANNEL_NOT_AVAIL,
+-            PreciseDisconnectCause.QOS_NOT_AVAIL,
+-            PreciseDisconnectCause.BEARER_NOT_AVAIL,
+-            PreciseDisconnectCause.ACM_LIMIT_EXCEEDED,
+-            PreciseDisconnectCause.CALL_BARRED,
+-            PreciseDisconnectCause.FDN_BLOCKED,
+-            PreciseDisconnectCause.IMSI_UNKNOWN_IN_VLR,
+-            PreciseDisconnectCause.IMEI_NOT_ACCEPTED,
+-            PreciseDisconnectCause.CDMA_LOCKED_UNTIL_POWER_CYCLE,
+-            PreciseDisconnectCause.CDMA_DROP,
+-            PreciseDisconnectCause.CDMA_INTERCEPT,
+-            PreciseDisconnectCause.CDMA_REORDER,
+-            PreciseDisconnectCause.CDMA_SO_REJECT,
+-            PreciseDisconnectCause.CDMA_RETRY_ORDER,
+-            PreciseDisconnectCause.CDMA_ACCESS_FAILURE,
+-            PreciseDisconnectCause.CDMA_PREEMPTED,
+-            PreciseDisconnectCause.CDMA_NOT_EMERGENCY,
+-            PreciseDisconnectCause.CDMA_ACCESS_BLOCKED,
+-            PreciseDisconnectCause.ERROR_UNSPECIFIED,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface PreciseDisconnectCauses {
+-    }
+-
+-    /**
+-     * Carrier Privilege Status.
+-     */
+-    @IntDef(prefix = { "CARRIER_PRIVILEGE_STATUS_" }, value = {
+-        TelephonyManager.CARRIER_PRIVILEGE_STATUS_HAS_ACCESS,
+-        TelephonyManager.CARRIER_PRIVILEGE_STATUS_NO_ACCESS,
+-        TelephonyManager.CARRIER_PRIVILEGE_STATUS_RULES_NOT_LOADED,
+-        TelephonyManager.CARRIER_PRIVILEGE_STATUS_ERROR_LOADING_RULES,
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface CarrierPrivilegeStatus {
+-    }
+-
+-    /**
+-     * UICC SIM Application Types
+-     */
+-    @IntDef(prefix = { "APPTYPE_" }, value = {
+-            TelephonyManager.APPTYPE_SIM,
+-            TelephonyManager.APPTYPE_USIM,
+-            TelephonyManager.APPTYPE_RUIM,
+-            TelephonyManager.APPTYPE_CSIM,
+-            TelephonyManager.APPTYPE_ISIM
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface UiccAppType{}
+-
+-    /**
+-     * UICC SIM Application Types including UNKNOWN
+-     */
+-    @IntDef(prefix = { "APPTYPE_" }, value = {
+-            TelephonyManager.APPTYPE_UNKNOWN,
+-            TelephonyManager.APPTYPE_SIM,
+-            TelephonyManager.APPTYPE_USIM,
+-            TelephonyManager.APPTYPE_RUIM,
+-            TelephonyManager.APPTYPE_CSIM,
+-            TelephonyManager.APPTYPE_ISIM
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface UiccAppTypeExt{}
+-
+-    /**
+-     * Override network type
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = "OVERRIDE_NETWORK_TYPE_", value = {
+-            TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NONE,
+-            TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_CA,
+-            TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_ADVANCED_PRO,
+-            TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA,
+-            TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED})
+-    public @interface OverrideNetworkType {}
+-
+-    /**
+-     *  Result of a thermal mitigation request.
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "THERMAL_MITIGATION_RESULT_" }, value = {
+-        TelephonyManager.THERMAL_MITIGATION_RESULT_SUCCESS,
+-        TelephonyManager.THERMAL_MITIGATION_RESULT_MODEM_ERROR,
+-        TelephonyManager.THERMAL_MITIGATION_RESULT_INVALID_STATE,
+-        TelephonyManager.THERMAL_MITIGATION_RESULT_UNKNOWN_ERROR})
+-    public @interface ThermalMitigationResult {}
+-
+-    /**
+-     * Per Android API guideline 8.15, annotation can't be public APIs. So duplicate
+-     * android.net.NetworkCapabilities.NetCapability here. Must update here when new capabilities
+-     * are added in {@link NetworkCapabilities}.
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "NET_CAPABILITY_" }, value = {
+-            NetworkCapabilities.NET_CAPABILITY_MMS,
+-            NetworkCapabilities.NET_CAPABILITY_SUPL,
+-            NetworkCapabilities.NET_CAPABILITY_DUN,
+-            NetworkCapabilities.NET_CAPABILITY_FOTA,
+-            NetworkCapabilities.NET_CAPABILITY_IMS,
+-            NetworkCapabilities.NET_CAPABILITY_CBS,
+-            NetworkCapabilities.NET_CAPABILITY_WIFI_P2P,
+-            NetworkCapabilities.NET_CAPABILITY_IA,
+-            NetworkCapabilities.NET_CAPABILITY_RCS,
+-            NetworkCapabilities.NET_CAPABILITY_XCAP,
+-            NetworkCapabilities.NET_CAPABILITY_EIMS,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_METERED,
+-            NetworkCapabilities.NET_CAPABILITY_INTERNET,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED,
+-            NetworkCapabilities.NET_CAPABILITY_TRUSTED,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+-            NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+-            NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING,
+-            NetworkCapabilities.NET_CAPABILITY_FOREGROUND,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED,
+-            NetworkCapabilities.NET_CAPABILITY_OEM_PAID,
+-            NetworkCapabilities.NET_CAPABILITY_MCX,
+-            NetworkCapabilities.NET_CAPABILITY_PARTIAL_CONNECTIVITY,
+-            NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED,
+-            NetworkCapabilities.NET_CAPABILITY_OEM_PRIVATE,
+-            NetworkCapabilities.NET_CAPABILITY_VEHICLE_INTERNAL,
+-            NetworkCapabilities.NET_CAPABILITY_NOT_VCN_MANAGED,
+-            NetworkCapabilities.NET_CAPABILITY_ENTERPRISE,
+-            NetworkCapabilities.NET_CAPABILITY_VSIM,
+-            NetworkCapabilities.NET_CAPABILITY_BIP,
+-            NetworkCapabilities.NET_CAPABILITY_HEAD_UNIT,
+-            NetworkCapabilities.NET_CAPABILITY_MMTEL,
+-            NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_LATENCY,
+-            NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_BANDWIDTH
+-    })
+-    public @interface NetCapability { }
+-
+-
+-    /**
+-     * Representing the transport type.  Apps should generally not care about transport.  A
+-     * request for a fast internet connection could be satisfied by a number of different
+-     * transports.  If any are specified here it will be satisfied a Network that matches
+-     * any of them.  If a caller doesn't care about the transport it should not specify any.
+-     * Must update here when new capabilities are added in {@link NetworkCapabilities}.
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "TRANSPORT_" }, value = {
+-            NetworkCapabilities.TRANSPORT_CELLULAR,
+-            NetworkCapabilities.TRANSPORT_WIFI,
+-            NetworkCapabilities.TRANSPORT_BLUETOOTH,
+-            NetworkCapabilities.TRANSPORT_ETHERNET,
+-            NetworkCapabilities.TRANSPORT_VPN,
+-            NetworkCapabilities.TRANSPORT_WIFI_AWARE,
+-            NetworkCapabilities.TRANSPORT_LOWPAN,
+-            NetworkCapabilities.TRANSPORT_TEST,
+-            NetworkCapabilities.TRANSPORT_USB,
+-            NetworkCapabilities.TRANSPORT_THREAD,
+-            NetworkCapabilities.TRANSPORT_SATELLITE,
+-    })
+-    public @interface ConnectivityTransport { }
+-
+-
+-    /**
+-     * Per Android API guideline 8.15, annotation can't be public APIs. So duplicate
+-     * android.net.NetworkAgent.ValidationStatus here. Must update here when new validation status
+-     * are added in {@link NetworkAgent}.
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "VALIDATION_STATUS_" }, value = {
+-            NetworkAgent.VALIDATION_STATUS_VALID,
+-            NetworkAgent.VALIDATION_STATUS_NOT_VALID
+-    })
+-    public @interface ValidationStatus {}
+-
+-    /**
+-     * IMS call Service types
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "SERVICE_TYPE_" }, value = {
+-            ImsCallProfile.SERVICE_TYPE_NONE,
+-            ImsCallProfile.SERVICE_TYPE_NORMAL,
+-            ImsCallProfile.SERVICE_TYPE_EMERGENCY,
+-    })
+-    public @interface ImsCallServiceType {}
+-
+-    /**
+-     * IMS call types
+-     */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "CALL_TYPE_" }, value = {
+-            ImsCallProfile.CALL_TYPE_NONE,
+-            ImsCallProfile.CALL_TYPE_VOICE_N_VIDEO,
+-            ImsCallProfile.CALL_TYPE_VOICE,
+-            ImsCallProfile.CALL_TYPE_VIDEO_N_VOICE,
+-            ImsCallProfile.CALL_TYPE_VT,
+-            ImsCallProfile.CALL_TYPE_VT_TX,
+-            ImsCallProfile.CALL_TYPE_VT_RX,
+-            ImsCallProfile.CALL_TYPE_VT_NODIR,
+-            ImsCallProfile.CALL_TYPE_VS,
+-            ImsCallProfile.CALL_TYPE_VS_TX,
+-            ImsCallProfile.CALL_TYPE_VS_RX,
+-    })
+-    public @interface ImsCallType {}
+-
+-    @IntDef(prefix = { "TTY_MODE_" }, value = {
+-            TelephonyManager.TTY_MODE_OFF,
+-            TelephonyManager.TTY_MODE_FULL,
+-            TelephonyManager.TTY_MODE_HCO,
+-            TelephonyManager.TTY_MODE_VCO
+-    })
+-    @Retention(RetentionPolicy.SOURCE)
+-    public @interface TtyMode {}
+-
+-    /** @hide */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "NET_CAPABILITY_ENTERPRISE_SUB_LEVEL" }, value = {
+-            NetworkCapabilities.NET_ENTERPRISE_ID_1,
+-            NetworkCapabilities.NET_ENTERPRISE_ID_2,
+-            NetworkCapabilities.NET_ENTERPRISE_ID_3,
+-            NetworkCapabilities.NET_ENTERPRISE_ID_4,
+-            NetworkCapabilities.NET_ENTERPRISE_ID_5
+-    })
+-
+-    public @interface EnterpriseId {}
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentity.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentity.java
+@@ -25,5 +25,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -107,7 +106,5 @@
+ 
+         if ((mMccStr != null && mMncStr == null) || (mMccStr == null && mMncStr != null)) {
+-            AnomalyReporter.reportAnomaly(
+-                    UUID.fromString("e257ae06-ac0a-44c0-ba63-823b9f07b3e4"),
+-                    "CellIdentity Missing Half of PLMN ID");
++            android.util.Log.w(mTag, "CellIdentity missing half of PLMN ID");
+         }
+ 
+@@ -329,5 +326,5 @@
+     /** @hide */
+     protected void log(String s) {
+-        Rlog.w(mTag, s);
++        android.util.Log.w(mTag, s);
+     }
+ 
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityCdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityCdma.java
+@@ -24,6 +24,4 @@
+ import android.telephony.cdma.CdmaCellLocation;
+ 
+-import com.android.internal.telephony.util.TelephonyUtils;
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -262,6 +260,6 @@
+         .append(" mSystemId=").append(mSystemId)
+         .append(" mBasestationId=").append(mBasestationId)
+-        .append(" mLongitude=").append(Rlog.pii(TelephonyUtils.IS_DEBUGGABLE, mLongitude))
+-        .append(" mLatitude=").append(Rlog.pii(TelephonyUtils.IS_DEBUGGABLE, mLatitude))
++        .append(" mLongitude=").append("[****]")
++        .append(" mLatitude=").append("[****]")
+         .append(" mAlphaLong=").append(mAlphaLong)
+         .append(" mAlphaShort=").append(mAlphaShort)
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityGsm.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityGsm.java
+@@ -270,8 +270,8 @@
+     public String toString() {
+         return new StringBuilder(TAG)
+-        .append(":{ mLac=").append(Rlog.pii(TAG, mLac))
+-        .append(" mCid=").append(Rlog.pii(TAG, mCid))
+-        .append(" mArfcn=").append(Rlog.pii(TAG, mArfcn))
+-        .append(" mBsic=").append("0x").append(Rlog.pii(TAG, Integer.toHexString(mBsic)))
++        .append(":{ mLac=").append("[****]")
++        .append(" mCid=").append("[****]")
++        .append(" mArfcn=").append("[****]")
++        .append(" mBsic=").append("0x").append("[****]")
+         .append(" mMcc=").append(mMccStr)
+         .append(" mMnc=").append(mMncStr)
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityLte.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityLte.java
+@@ -340,8 +340,8 @@
+     public String toString() {
+         return new StringBuilder(TAG)
+-        .append(":{ mCi=").append(Rlog.pii(TAG, mCi))
+-        .append(" mPci=").append(Rlog.pii(TAG, mPci))
+-        .append(" mTac=").append(Rlog.pii(TAG, mTac))
+-        .append(" mEarfcn=").append(Rlog.pii(TAG, mEarfcn))
++        .append(":{ mCi=").append("[****]")
++        .append(" mPci=").append("[****]")
++        .append(" mTac=").append("[****]")
++        .append(" mEarfcn=").append("[****]")
+         .append(" mBands=").append(Arrays.toString(mBands))
+         .append(" mBandwidth=").append(mBandwidth)
+@@ -351,5 +351,5 @@
+         .append(" mAlphaShort=").append(mAlphaShort)
+         .append(" mAdditionalPlmns=").append(mAdditionalPlmns)
+-        .append(" mCsgInfo=").append(Rlog.pii(TAG, mCsgInfo))
++        .append(" mCsgInfo=").append("[****]")
+         .append("}").toString();
+     }
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityNr.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityNr.java
+@@ -23,5 +23,4 @@
+ import android.annotation.Nullable;
+ import android.os.Parcel;
+-import android.telephony.AccessNetworkConstants.NgranBands.NgranBand;
+ import android.telephony.gsm.GsmCellLocation;
+ import android.util.ArraySet;
+@@ -79,5 +78,5 @@
+      * @hide
+      */
+-    public CellIdentityNr(int pci, int tac, int nrArfcn, @NonNull @NgranBand int[] bands,
++    public CellIdentityNr(int pci, int tac, int nrArfcn, @NonNull int[] bands,
+                           @Nullable String mccStr, @Nullable String mncStr, long nci,
+                           @Nullable String alphal, @Nullable String alphas,
+@@ -185,5 +184,4 @@
+      * @return Array of band number or empty array if not available.
+      */
+-    @NgranBand
+     @NonNull
+     public int[] getBands() {
+@@ -242,11 +240,11 @@
+     public String toString() {
+         return new StringBuilder(TAG + ":{")
+-                .append(" mPci = ").append(Rlog.pii(TAG, mPci))
+-                .append(" mTac = ").append(Rlog.pii(TAG, mTac))
+-                .append(" mNrArfcn = ").append(Rlog.pii(TAG, mNrArfcn))
++                .append(" mPci = ").append("[****]")
++                .append(" mTac = ").append("[****]")
++                .append(" mNrArfcn = ").append("[****]")
+                 .append(" mBands = ").append(Arrays.toString(mBands))
+                 .append(" mMcc = ").append(mMccStr)
+                 .append(" mMnc = ").append(mMncStr)
+-                .append(" mNci = ").append(Rlog.pii(TAG, mNci))
++                .append(" mNci = ").append("[****]")
+                 .append(" mAlphaLong = ").append(mAlphaLong)
+                 .append(" mAlphaShort = ").append(mAlphaShort)
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityTdscdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityTdscdma.java
+@@ -262,10 +262,10 @@
+         .append(" mAlphaLong=").append(mAlphaLong)
+         .append(" mAlphaShort=").append(mAlphaShort)
+-        .append(" mLac=").append(Rlog.pii(TAG, mLac))
+-        .append(" mCid=").append(Rlog.pii(TAG, mCid))
+-        .append(" mCpid=").append(Rlog.pii(TAG, mCpid))
+-        .append(" mUarfcn=").append(Rlog.pii(TAG, mUarfcn))
++        .append(" mLac=").append("[****]")
++        .append(" mCid=").append("[****]")
++        .append(" mCpid=").append("[****]")
++        .append(" mUarfcn=").append("[****]")
+         .append(" mAdditionalPlmns=").append(mAdditionalPlmns)
+-        .append(" mCsgInfo=").append(Rlog.pii(TAG, mCsgInfo))
++        .append(" mCsgInfo=").append("[****]")
+         .append("}").toString();
+     }
+--- a/frameworks/base/telephony/java/android/telephony/CellIdentityWcdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellIdentityWcdma.java
+@@ -280,8 +280,8 @@
+     public String toString() {
+         return new StringBuilder(TAG)
+-        .append(":{ mLac=").append(Rlog.pii(TAG, mLac))
+-        .append(" mCid=").append(Rlog.pii(TAG, mCid))
+-        .append(" mPsc=").append(Rlog.pii(TAG, mPsc))
+-        .append(" mUarfcn=").append(Rlog.pii(TAG, mUarfcn))
++        .append(":{ mLac=").append("[****]")
++        .append(" mCid=").append("[****]")
++        .append(" mPsc=").append("[****]")
++        .append(" mUarfcn=").append("[****]")
+         .append(" mMcc=").append(mMccStr)
+         .append(" mMnc=").append(mMncStr)
+@@ -289,5 +289,5 @@
+         .append(" mAlphaShort=").append(mAlphaShort)
+         .append(" mAdditionalPlmns=").append(mAdditionalPlmns)
+-        .append(" mCsgInfo=").append(Rlog.pii(TAG, mCsgInfo))
++        .append(" mCsgInfo=").append("[****]")
+         .append("}").toString();
+     }
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoCdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoCdma.java
+@@ -23,5 +23,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.telephony.Rlog;
+ 
+ /**
+@@ -193,5 +192,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoGsm.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoGsm.java
+@@ -23,5 +23,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.telephony.Rlog;
+ 
+ /**
+@@ -175,5 +174,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoLte.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoLte.java
+@@ -23,5 +23,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -204,5 +203,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoNr.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoNr.java
+@@ -20,5 +20,4 @@
+ import android.os.Parcel;
+ 
+-import dalvik.annotation.codegen.CovariantReturnType;
+ 
+ import java.util.Objects;
+@@ -64,5 +63,5 @@
+      * @return a {@link CellIdentityNr} instance.
+      */
+-    @CovariantReturnType(returnType = CellIdentityNr.class, presentAfter = 29)
++
+     @Override
+     @NonNull
+@@ -79,5 +78,5 @@
+      * @return a {@link CellSignalStrengthNr} instance.
+      */
+-    @CovariantReturnType(returnType = CellSignalStrengthNr.class, presentAfter = 29)
++
+     @Override
+     @NonNull
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoTdscdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoTdscdma.java
+@@ -21,5 +21,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -180,5 +179,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellInfoWcdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellInfoWcdma.java
+@@ -20,5 +20,4 @@
+ import android.os.Parcelable;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -173,5 +172,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellLocation.java
++++ b/frameworks/base/telephony/java/android/telephony/CellLocation.java
+@@ -17,14 +17,9 @@
+ package android.telephony;
+ 
+-import android.app.ActivityThread;
+ import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.Context;
+ import android.os.Bundle;
+-import android.os.RemoteException;
+ import android.telephony.cdma.CdmaCellLocation;
+ import android.telephony.gsm.GsmCellLocation;
+ 
+-import com.android.internal.telephony.ITelephony;
+-import com.android.internal.telephony.PhoneConstants;
+ 
+ /**
+@@ -53,22 +48,5 @@
+      */
+     @Deprecated
+-    public static void requestLocationUpdate() {
+-        // Since this object doesn't have a context, this is the best we can do.
+-        final Context appContext = ActivityThread.currentApplication();
+-        if (appContext == null) return; // should never happen
+-
+-        try {
+-            ITelephony phone = ITelephony.Stub.asInterface(
+-                    TelephonyFrameworkInitializer
+-                            .getTelephonyServiceManager()
+-                            .getTelephonyServiceRegisterer()
+-                            .get());
+-            if (phone != null) {
+-                phone.updateServiceLocationWithPackageName(appContext.getOpPackageName());
+-            }
+-        } catch (RemoteException ex) {
+-            // ignore it
+-        }
+-    }
++    public static void requestLocationUpdate() {}
+ 
+     /**
+@@ -84,10 +62,10 @@
+     @UnsupportedAppUsage
+     public static CellLocation newFromBundle(Bundle bundle) {
+-        // TelephonyManager.getDefault().getCurrentPhoneType() handles the case when
++        // TelephonyManager.PHONE_TYPE_NONE handles the case when
+         // ITelephony interface is not up yet.
+-        switch(TelephonyManager.getDefault().getCurrentPhoneType()) {
+-        case PhoneConstants.PHONE_TYPE_CDMA:
++        switch(TelephonyManager.PHONE_TYPE_NONE) {
++        case TelephonyManager.PHONE_TYPE_CDMA:
+             return new CdmaCellLocation(bundle);
+-        case PhoneConstants.PHONE_TYPE_GSM:
++        case TelephonyManager.PHONE_TYPE_GSM:
+             return new GsmCellLocation(bundle);
+         default:
+@@ -123,10 +101,10 @@
+      */
+     public static CellLocation getEmpty() {
+-        // TelephonyManager.getDefault().getCurrentPhoneType() handles the case when
++        // TelephonyManager.PHONE_TYPE_NONE handles the case when
+         // ITelephony interface is not up yet.
+-        switch(TelephonyManager.getDefault().getCurrentPhoneType()) {
+-        case PhoneConstants.PHONE_TYPE_CDMA:
++        switch(TelephonyManager.PHONE_TYPE_NONE) {
++        case TelephonyManager.PHONE_TYPE_CDMA:
+             return new CdmaCellLocation();
+-        case PhoneConstants.PHONE_TYPE_GSM:
++        case TelephonyManager.PHONE_TYPE_GSM:
+             return new GsmCellLocation();
+         default:
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrength.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrength.java
+@@ -28,17 +28,17 @@
+ 
+     public static final int SIGNAL_STRENGTH_NONE_OR_UNKNOWN =
+-            TelephonyProtoEnums.SIGNAL_STRENGTH_NONE_OR_UNKNOWN; // 0
++            0;
+ 
+     public static final int SIGNAL_STRENGTH_POOR =
+-            TelephonyProtoEnums.SIGNAL_STRENGTH_POOR; // 1
++            1;
+ 
+     public static final int SIGNAL_STRENGTH_MODERATE =
+-            TelephonyProtoEnums.SIGNAL_STRENGTH_MODERATE; // 2
++            2;
+ 
+     public static final int SIGNAL_STRENGTH_GOOD =
+-            TelephonyProtoEnums.SIGNAL_STRENGTH_GOOD; // 3
++            3;
+ 
+     public static final int SIGNAL_STRENGTH_GREAT =
+-            TelephonyProtoEnums.SIGNAL_STRENGTH_GREAT; // 4
++            4;
+ 
+     /** @hide */
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthCdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthCdma.java
+@@ -22,5 +22,4 @@
+ import android.os.PersistableBundle;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -465,5 +464,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthGsm.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthGsm.java
+@@ -24,5 +24,4 @@
+ import android.os.PersistableBundle;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -109,5 +108,5 @@
+             rssiThresholds = sRssiThresholds;
+         } else {
+-            rssiThresholds = cc.getIntArray(CarrierConfigManager.KEY_GSM_RSSI_THRESHOLDS_INT_ARRAY);
++            rssiThresholds = cc.getIntArray("gsm_rssi_thresholds_int_array");
+             if (rssiThresholds == null || rssiThresholds.length != NUM_SIGNAL_STRENGTH_THRESHOLDS) {
+                 rssiThresholds = sRssiThresholds;
+@@ -260,5 +259,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthLte.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthLte.java
+@@ -24,5 +24,4 @@
+ import android.os.PersistableBundle;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Arrays;
+@@ -267,20 +266,20 @@
+                 if (DBG) log("updateLevel: from NTN_LTE");
+                 mParametersUseForLevel = cc.getInt(
+-                        CarrierConfigManager.KEY_PARAMETERS_USED_FOR_NTN_LTE_SIGNAL_BAR_INT);
++                        "parameters_used_for_ntn_lte_signal_bar_int");
+                 rsrpThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_LTE_RSRP_THRESHOLDS_INT_ARRAY);
++                        "ntn_lte_rsrp_thresholds_int_array");
+                 rsrqThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_LTE_RSRQ_THRESHOLDS_INT_ARRAY);
++                        "ntn_lte_rsrq_thresholds_int_array");
+                 rssnrThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_LTE_RSSNR_THRESHOLDS_INT_ARRAY);
++                        "ntn_lte_rssnr_thresholds_int_array");
+             } else {
+                 mParametersUseForLevel = cc.getInt(
+-                        CarrierConfigManager.KEY_PARAMETERS_USED_FOR_LTE_SIGNAL_BAR_INT);
++                        "parameters_used_for_lte_signal_bar_int");
+                 rsrpThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_LTE_RSRP_THRESHOLDS_INT_ARRAY);
++                        "lte_rsrp_thresholds_int_array");
+                 rsrqThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_LTE_RSRQ_THRESHOLDS_INT_ARRAY);
++                        "lte_rsrq_thresholds_int_array");
+                 rssnrThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_LTE_RSSNR_THRESHOLDS_INT_ARRAY);
++                        "lte_rssnr_thresholds_int_array");
+             }
+             if (rsrpThresholds == null) rsrpThresholds = sRsrpThresholds;
+@@ -288,14 +287,14 @@
+             if (rssnrThresholds == null) rssnrThresholds = sRssnrThresholds;
+             if (DBG) {
+-                Rlog.i(LOG_TAG, "Using signal strength level: " + mParametersUseForLevel);
+-                Rlog.i(LOG_TAG, "Applying LTE RSRP Thresholds: "
++                android.util.Log.i(LOG_TAG, "Using signal strength level: " + mParametersUseForLevel);
++                android.util.Log.i(LOG_TAG, "Applying LTE RSRP Thresholds: "
+                         + Arrays.toString(rsrpThresholds));
+-                Rlog.i(LOG_TAG, "Applying LTE RSRQ Thresholds: "
++                android.util.Log.i(LOG_TAG, "Applying LTE RSRQ Thresholds: "
+                         + Arrays.toString(rsrqThresholds));
+-                Rlog.i(LOG_TAG, "Applying LTE RSSNR Thresholds: "
++                android.util.Log.i(LOG_TAG, "Applying LTE RSSNR Thresholds: "
+                         + Arrays.toString(rssnrThresholds));
+             }
+             rsrpOnly = cc.getBoolean(
+-                    CarrierConfigManager.KEY_USE_ONLY_RSRP_FOR_LTE_SIGNAL_BAR_BOOL, false);
++                    "use_only_rsrp_for_lte_signal_bar_bool", false);
+         }
+ 
+@@ -323,5 +322,5 @@
+             rsrpLevel = updateLevelWithMeasure(rsrp, rsrpThresholds);
+             if (DBG) {
+-                Rlog.i(LOG_TAG, "Updated 4G LTE RSRP Level: " + rsrpLevel);
++                android.util.Log.i(LOG_TAG, "Updated 4G LTE RSRP Level: " + rsrpLevel);
+             }
+         }
+@@ -329,5 +328,5 @@
+             rsrqLevel = updateLevelWithMeasure(mRsrq, rsrqThresholds);
+             if (DBG) {
+-                Rlog.i(LOG_TAG, "Updated 4G LTE RSRQ Level: " + rsrqLevel);
++                android.util.Log.i(LOG_TAG, "Updated 4G LTE RSRQ Level: " + rsrqLevel);
+             }
+         }
+@@ -335,5 +334,5 @@
+             rssnrLevel = updateLevelWithMeasure(mRssnr, rssnrThresholds);
+             if (DBG) {
+-                Rlog.i(LOG_TAG, "Updated 4G LTE RSSNR Level: " + rssnrLevel);
++                android.util.Log.i(LOG_TAG, "Updated 4G LTE RSSNR Level: " + rssnrLevel);
+             }
+         }
+@@ -605,5 +604,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ 
+@@ -620,5 +619,5 @@
+         if ((rssiAsu < SIGNAL_STRENGTH_LTE_RSSI_VALID_ASU_MIN_VALUE
+                 || rssiAsu > SIGNAL_STRENGTH_LTE_RSSI_VALID_ASU_MAX_VALUE)) {
+-            Rlog.e(LOG_TAG, "convertRssiAsuToDBm: invalid RSSI in ASU=" + rssiAsu);
++            android.util.Log.e(LOG_TAG, "convertRssiAsuToDBm: invalid RSSI in ASU=" + rssiAsu);
+             return CellInfo.UNAVAILABLE;
+         }
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthNr.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthNr.java
+@@ -24,5 +24,4 @@
+ import android.os.PersistableBundle;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.lang.annotation.Retention;
+@@ -410,46 +409,46 @@
+         } else {
+             if (ss != null && ss.isUsingNonTerrestrialNetwork()) {
+-                if (VDBG) Rlog.i(TAG, "updateLevel: from NTN NR");
++                if (VDBG) android.util.Log.i(TAG, "updateLevel: from NTN NR");
+                 mParametersUseForLevel = cc.getInt(
+-                        CarrierConfigManager.KEY_PARAMETERS_USE_FOR_NTN_5G_NR_SIGNAL_BAR_INT,
++                        "parameters_use_for_ntn_5g_nr_signal_bar_int",
+                         USE_SSRSRP);
+                 mSsRsrpThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_5G_NR_SSRSRP_THRESHOLDS_INT_ARRAY);
++                        "ntn_5g_nr_ssrsrp_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying NTN 5G NR SSRSRP Thresholds: "
++                    android.util.Log.i(TAG, "Applying NTN 5G NR SSRSRP Thresholds: "
+                             + Arrays.toString(mSsRsrpThresholds));
+                 }
+                 mSsRsrqThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_5G_NR_SSRSRQ_THRESHOLDS_INT_ARRAY);
++                        "ntn_5g_nr_ssrsrq_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying NTN 5G NR SSRSRQ Thresholds: "
++                    android.util.Log.i(TAG, "Applying NTN 5G NR SSRSRQ Thresholds: "
+                             + Arrays.toString(mSsRsrqThresholds));
+                 }
+                 mSsSinrThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_NTN_5G_NR_SSSINR_THRESHOLDS_INT_ARRAY);
++                        "ntn_5g_nr_sssinr_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying NTN 5G NR SSSINR Thresholds: "
++                    android.util.Log.i(TAG, "Applying NTN 5G NR SSSINR Thresholds: "
+                             + Arrays.toString(mSsSinrThresholds));
+                 }
+             } else {
+                 mParametersUseForLevel = cc.getInt(
+-                        CarrierConfigManager.KEY_PARAMETERS_USE_FOR_5G_NR_SIGNAL_BAR_INT,
++                        "parameters_use_for_5g_nr_signal_bar_int",
+                         USE_SSRSRP);
+                 mSsRsrpThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_5G_NR_SSRSRP_THRESHOLDS_INT_ARRAY);
++                        "5g_nr_ssrsrp_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying 5G NR SSRSRP Thresholds: "
++                    android.util.Log.i(TAG, "Applying 5G NR SSRSRP Thresholds: "
+                             + Arrays.toString(mSsRsrpThresholds));
+                 }
+                 mSsRsrqThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_5G_NR_SSRSRQ_THRESHOLDS_INT_ARRAY);
++                        "5g_nr_ssrsrq_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying 5G NR SSRSRQ Thresholds: "
++                    android.util.Log.i(TAG, "Applying 5G NR SSRSRQ Thresholds: "
+                             + Arrays.toString(mSsRsrqThresholds));
+                 }
+                 mSsSinrThresholds = cc.getIntArray(
+-                        CarrierConfigManager.KEY_5G_NR_SSSINR_THRESHOLDS_INT_ARRAY);
++                        "5g_nr_sssinr_thresholds_int_array");
+                 if (VDBG) {
+-                    Rlog.i(TAG, "Applying 5G NR SSSINR Thresholds: "
++                    android.util.Log.i(TAG, "Applying 5G NR SSSINR Thresholds: "
+                             + Arrays.toString(mSsSinrThresholds));
+                 }
+@@ -466,5 +465,5 @@
+             ssRsrpLevel = updateLevelWithMeasure(mSsRsrp + rsrpBoost, mSsRsrpThresholds);
+             if (VDBG) {
+-                Rlog.i(TAG, "Updated 5G NR SSRSRP Level: " + ssRsrpLevel);
++                android.util.Log.i(TAG, "Updated 5G NR SSRSRP Level: " + ssRsrpLevel);
+             }
+         }
+@@ -472,5 +471,5 @@
+             ssRsrqLevel = updateLevelWithMeasure(mSsRsrq, mSsRsrqThresholds);
+             if (VDBG) {
+-                Rlog.i(TAG, "Updated 5G NR SSRSRQ Level: " + ssRsrqLevel);
++                android.util.Log.i(TAG, "Updated 5G NR SSRSRQ Level: " + ssRsrqLevel);
+             }
+         }
+@@ -478,5 +477,5 @@
+             ssSinrLevel = updateLevelWithMeasure(mSsSinr, mSsSinrThresholds);
+             if (VDBG) {
+-                Rlog.i(TAG, "Updated 5G NR SSSINR Level: " + ssSinrLevel);
++                android.util.Log.i(TAG, "Updated 5G NR SSSINR Level: " + ssSinrLevel);
+             }
+         }
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthTdscdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthTdscdma.java
+@@ -23,5 +23,4 @@
+ import android.os.PersistableBundle;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.Objects;
+@@ -254,5 +253,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/CellSignalStrengthWcdma.java
++++ b/frameworks/base/telephony/java/android/telephony/CellSignalStrengthWcdma.java
+@@ -25,5 +25,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.lang.annotation.Retention;
+@@ -144,9 +143,9 @@
+             // TODO: abstract this entire thing into a series of functions
+             calcMethod = cc.getString(
+-                    CarrierConfigManager.KEY_WCDMA_DEFAULT_SIGNAL_STRENGTH_MEASUREMENT_STRING,
++                    "wcdma_default_signal_strength_measurement_string",
+                     DEFAULT_LEVEL_CALCULATION_METHOD);
+             if (TextUtils.isEmpty(calcMethod)) calcMethod = DEFAULT_LEVEL_CALCULATION_METHOD;
+             rscpThresholds = cc.getIntArray(
+-                    CarrierConfigManager.KEY_WCDMA_RSCP_THRESHOLDS_INT_ARRAY);
++                    "wcdma_rscp_thresholds_int_array");
+             if (rscpThresholds == null || rscpThresholds.length != NUM_SIGNAL_STRENGTH_THRESHOLDS) {
+                 rscpThresholds = sRscpThresholds;
+@@ -331,5 +330,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ 
+@@ -338,5 +337,5 @@
+      */
+     private static void loge(String s) {
+-        Rlog.e(LOG_TAG, s);
++        android.util.Log.e(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/NeighboringCellInfo.java
++++ b/frameworks/base/telephony/java/android/telephony/NeighboringCellInfo.java
+@@ -310,9 +310,9 @@
+         sb.append("[");
+         if (mPsc != UNKNOWN_CID) {
+-            sb.append(Rlog.pii(TAG, Integer.toHexString(mPsc)))
++            sb.append("[****]")
+                     .append("@").append(((mRssi == UNKNOWN_RSSI)? "-" : mRssi));
+         } else if(mLac != UNKNOWN_CID && mCid != UNKNOWN_CID) {
+-            sb.append(Rlog.pii(TAG, Integer.toHexString(mLac)))
+-                    .append(Rlog.pii(TAG, mCid))
++            sb.append("[****]")
++                    .append("[****]")
+                     .append("@").append(((mRssi == UNKNOWN_RSSI)? "-" : mRssi));
+         }
+--- a/frameworks/base/telephony/java/android/telephony/NetworkRegistrationInfo.java
++++ b/frameworks/base/telephony/java/android/telephony/NetworkRegistrationInfo.java
+@@ -17,11 +17,4 @@
+ package android.telephony;
+ 
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_EMTC_NTN;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_LTE_DTC;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_NB_IOT_NTN;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_NR_DTC;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_NR_NTN;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_PROPRIETARY;
+-import static android.telephony.satellite.SatelliteManager.NT_RADIO_TECHNOLOGY_UNKNOWN;
+ 
+ import android.annotation.FlaggedApi;
+@@ -31,5 +24,4 @@
+ import android.annotation.RequiresPermission;
+ import android.annotation.SystemApi;
+-import android.app.compat.CompatChanges;
+ import android.compat.annotation.ChangeId;
+ import android.Manifest;
+@@ -40,8 +32,6 @@
+ import android.telephony.AccessNetworkConstants.TransportType;
+ import android.telephony.Annotation.NetworkType;
+-import android.telephony.satellite.SatelliteManager.NTRadioTechnology;
+ import android.text.TextUtils;
+ 
+-import com.android.internal.telephony.flags.Flags;
+ 
+ import java.lang.annotation.Retention;
+@@ -57,4 +47,12 @@
+  */
+ public final class NetworkRegistrationInfo implements Parcelable {
++    private static final int NT_RADIO_TECHNOLOGY_UNKNOWN = 0;
++    private static final int NT_RADIO_TECHNOLOGY_NB_IOT_NTN = 1;
++    private static final int NT_RADIO_TECHNOLOGY_NR_NTN = 2;
++    private static final int NT_RADIO_TECHNOLOGY_EMTC_NTN = 3;
++    private static final int NT_RADIO_TECHNOLOGY_PROPRIETARY = 4;
++    private static final int NT_RADIO_TECHNOLOGY_LTE_DTC = 5;
++    private static final int NT_RADIO_TECHNOLOGY_NR_DTC = 6;
++
+ 
+     /**
+@@ -78,7 +76,7 @@
+     public static final int DOMAIN_UNKNOWN = 0;
+     /** Circuit switched domain */
+-    public static final int DOMAIN_CS = android.hardware.radio.network.Domain.CS;
++    public static final int DOMAIN_CS = 1;
+     /** Packet switched domain */
+-    public static final int DOMAIN_PS = android.hardware.radio.network.Domain.PS;
++    public static final int DOMAIN_PS = 2;
+     /** Applicable to both CS and PS Domain */
+     public static final int DOMAIN_CS_PS = DOMAIN_CS | DOMAIN_PS;
+@@ -227,5 +225,5 @@
+      * Emergency SMS service
+      */
+-    @FlaggedApi(Flags.FLAG_SATELLITE_26Q2_APIS)
++
+     public static final int SERVICE_TYPE_EMERGENCY_SMS = 7;
+ 
+@@ -295,6 +293,5 @@
+     // Set to {@link NTRadioTechnology#NT_RADIO_TECHNOLOGY_UNKNOWN} if the device
+     // is connected to a terrestrial network or the satellite technology is unknown.
+-    @NTRadioTechnology
+-    private int mSatelliteTech = NT_RADIO_TECHNOLOGY_UNKNOWN;
++private int mSatelliteTech = NT_RADIO_TECHNOLOGY_UNKNOWN;
+ 
+     /**
+@@ -330,5 +327,5 @@
+             @Nullable VoiceSpecificRegistrationInfo voiceSpecificInfo,
+             @Nullable DataSpecificRegistrationInfo dataSpecificInfo,
+-            boolean isNonTerrestrialNetwork, @NTRadioTechnology int satelliteTech) {
++            boolean isNonTerrestrialNetwork, int satelliteTech) {
+         mDomain = domain;
+         mTransportType = transportType;
+@@ -491,13 +488,4 @@
+     @SystemApi
+     public @RegistrationState int getRegistrationState() {
+-        if (mRegistrationState == REGISTRATION_STATE_EMERGENCY) {
+-            if (!CompatChanges.isChangeEnabled(RETURN_REGISTRATION_STATE_EMERGENCY)) {
+-                if (mAccessNetworkTechnology == TelephonyManager.NETWORK_TYPE_LTE) {
+-                    return REGISTRATION_STATE_DENIED;
+-                } else if (mAccessNetworkTechnology == TelephonyManager.NETWORK_TYPE_NR) {
+-                    return REGISTRATION_STATE_NOT_REGISTERED_OR_SEARCHING;
+-                }
+-            }
+-        }
+         return mRegistrationState;
+     }
+@@ -688,5 +676,5 @@
+      * A.S0001 6.2.2.44 for CDMA.
+      */
+-    @FlaggedApi(Flags.FLAG_NETWORK_REGISTRATION_INFO_REJECT_CAUSE)
++
+     public int getRejectCause() {
+         return mRejectCause;
+@@ -741,5 +729,5 @@
+      * @hide
+      */
+-    public void setSatelliteTechnology(@NTRadioTechnology int satelliteTechnology) {
++    public void setSatelliteTechnology(int satelliteTechnology) {
+         mSatelliteTech = satelliteTechnology;
+     }
+@@ -766,6 +754,6 @@
+     @SystemApi
+     @RequiresPermission(Manifest.permission.SATELLITE_COMMUNICATION)
+-    @FlaggedApi(Flags.FLAG_SYSTEM_SELECTION_SPECIFIER_ENHANCEMENT)
+-    @NTRadioTechnology public int getSatelliteTechnology() {
++
++    public int getSatelliteTechnology() {
+         return mSatelliteTech;
+     }
+@@ -879,5 +867,5 @@
+      * @hide
+      */
+-    public static String satelliteTechnologyToString(@NTRadioTechnology int satelliteTechnology) {
++    public static String satelliteTechnologyToString(int satelliteTechnology) {
+         switch(satelliteTechnology) {
+             case NT_RADIO_TECHNOLOGY_NB_IOT_NTN: return "NT_RADIO_TECHNOLOGY_NB_IOT_NTN";
+@@ -1094,6 +1082,5 @@
+         private boolean mIsNonTerrestrialNetwork;
+ 
+-        @NTRadioTechnology
+-        private int mSatelliteTech;
++private int mSatelliteTech;
+ 
+         /**
+@@ -1292,5 +1279,5 @@
+          * @hide
+          */
+-        public @NonNull Builder setSatelliteTechnology(@NTRadioTechnology int satelliteTech) {
++        public @NonNull Builder setSatelliteTechnology(int satelliteTech) {
+             mSatelliteTech = satelliteTech;
+             return this;
+--- a/frameworks/base/telephony/java/android/telephony/PhoneNumberUtils.java
++++ b/frameworks/base/telephony/java/android/telephony/PhoneNumberUtils.java
+@@ -30,8 +30,4 @@
+ import android.net.Uri;
+ import android.os.PersistableBundle;
+-import android.provider.Contacts;
+-import android.provider.ContactsContract;
+-import android.sysprop.TelephonyProperties;
+-import android.telecom.PhoneAccount;
+ import android.text.Editable;
+ import android.text.Spannable;
+@@ -41,10 +37,4 @@
+ import android.util.SparseIntArray;
+ 
+-import com.android.i18n.phonenumbers.NumberParseException;
+-import com.android.i18n.phonenumbers.PhoneNumberUtil;
+-import com.android.i18n.phonenumbers.PhoneNumberUtil.PhoneNumberFormat;
+-import com.android.i18n.phonenumbers.Phonenumber.PhoneNumber;
+-import com.android.internal.telephony.flags.Flags;
+-import com.android.telephony.Rlog;
+ 
+ import java.lang.annotation.Retention;
+@@ -221,54 +211,14 @@
+      */
+     public static String getNumberFromIntent(Intent intent, Context context) {
+-        String number = null;
+-
+         Uri uri = intent.getData();
+-
+-        if (uri == null) {
+-            return null;
+-        }
+-
+-        String scheme = uri.getScheme();
+-        if (scheme == null) {
+-            return null;
+-        }
+-
+-        if (scheme.equals("tel") || scheme.equals("sip")) {
++        if (uri == null) return null;
++        if ("tel".equals(uri.getScheme()) || "sip".equals(uri.getScheme())) {
+             return uri.getSchemeSpecificPart();
+         }
+-
+-        if (context == null) {
+-            return null;
+-        }
+-
+-        String type = intent.resolveType(context);
+-        String phoneColumn = null;
+-
+-        // Correctly read out the phone entry based on requested provider
+-        final String authority = uri.getAuthority();
+-        if (Contacts.AUTHORITY.equals(authority)) {
+-            phoneColumn = Contacts.People.Phones.NUMBER;
+-        } else if (ContactsContract.AUTHORITY.equals(authority)) {
+-            phoneColumn = ContactsContract.CommonDataKinds.Phone.NUMBER;
+-        }
+-
+-        Cursor c = null;
+-        try {
+-            c = context.getContentResolver().query(uri, new String[] { phoneColumn },
+-                    null, null, null);
+-            if (c != null) {
+-                if (c.moveToFirst()) {
+-                    number = c.getString(c.getColumnIndex(phoneColumn));
+-                }
+-            }
+-        } catch (RuntimeException e) {
+-            Rlog.e(LOG_TAG, "Error getting phone number.", e);
+-        } finally {
+-            if (c != null) {
+-                c.close();
+-            }
+-        }
+-
+-        return number;
++        if (context == null) return null;
++        try (Cursor cursor = context.getContentResolver().query(uri,
++                new String[] {"data1"}, null, null, null)) {
++            return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : null;
++        }
+     }
+ 
+@@ -433,5 +383,5 @@
+ 
+     private static void log(String msg) {
+-        Rlog.d(LOG_TAG, msg);
++        android.util.Log.d(LOG_TAG, msg);
+     }
+     /** index of the last character of the network portion
+@@ -1562,9 +1512,12 @@
+      */
+     public static String formatNumberToE164(String phoneNumber, String defaultCountryIso) {
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        return formatNumberInternal(phoneNumber, defaultCountryIso, PhoneNumberFormat.E164);
++        if (phoneNumber == null || phoneNumber.isEmpty()) return null;
++        String digits = normalizeNumber(phoneNumber);
++        if (digits.matches("\\+[1-9][0-9]{2,14}")) return digits;
++        if (getFormatTypeFromCountryCode(defaultCountryIso) == FORMAT_NANP) {
++            if (isNanp(digits)) return "+1" + digits;
++            if (isOneNanp(digits)) return "+" + digits;
++        }
++        return null;
+     }
+ 
+@@ -1577,36 +1530,6 @@
+      */
+     public static String formatNumberToRFC3966(String phoneNumber, String defaultCountryIso) {
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        return formatNumberInternal(phoneNumber, defaultCountryIso, PhoneNumberFormat.RFC3966);
+-    }
+-
+-    /**
+-     * Formats the raw phone number (string) using the specified {@code formatIdentifier}.
+-     * <p>
+-     * The given phone number must have an area code and could have a country code.
+-     * <p>
+-     * The defaultCountryIso is used to validate the given number and generate the formatted number
+-     * if the specified number doesn't have a country code.
+-     *
+-     * @param rawPhoneNumber The phone number to format.
+-     * @param defaultCountryIso The ISO 3166-1 two letters country code.
+-     * @param formatIdentifier The (enum) identifier of the desired format.
+-     * @return the formatted representation, or null if the specified number is not valid.
+-     */
+-    private static String formatNumberInternal(
+-            String rawPhoneNumber, String defaultCountryIso, PhoneNumberFormat formatIdentifier) {
+-
+-        PhoneNumberUtil util = PhoneNumberUtil.getInstance();
+-        try {
+-            PhoneNumber phoneNumber = util.parse(rawPhoneNumber, defaultCountryIso);
+-            if (util.isValidNumber(phoneNumber)) {
+-                return util.format(phoneNumber, formatIdentifier);
+-            }
+-        } catch (NumberParseException ignored) { }
+-
+-        return null;
++        String international = formatNumberToE164(phoneNumber, defaultCountryIso);
++        return international == null ? null : "tel:" + international;
+     }
+ 
+@@ -1621,25 +1544,8 @@
+      */
+     public static boolean isInternationalNumber(String phoneNumber, String defaultCountryIso) {
+-        // If no phone number is provided, it can't be international.
+-        if (TextUtils.isEmpty(phoneNumber)) {
+-            return false;
+-        }
+-
+-        // If it starts with # or * its not international.
+-        if (phoneNumber.startsWith("#") || phoneNumber.startsWith("*")) {
+-            return false;
+-        }
+-
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        PhoneNumberUtil util = PhoneNumberUtil.getInstance();
+-        try {
+-            PhoneNumber pn = util.parseAndKeepRawInput(phoneNumber, defaultCountryIso);
+-            return pn.getCountryCode() != util.getCountryCodeForRegion(defaultCountryIso);
+-        } catch (NumberParseException e) {
+-            return false;
+-        }
++        if (phoneNumber == null) return false;
++        String number = normalizeNumber(phoneNumber);
++        if (!number.startsWith("+")) return false;
++        return getFormatTypeFromCountryCode(defaultCountryIso) != FORMAT_NANP || !number.startsWith("+1");
+     }
+ 
+@@ -1658,33 +1564,7 @@
+      */
+     public static String formatNumber(String phoneNumber, String defaultCountryIso) {
+-        // Do not attempt to format numbers that start with a hash or star symbol.
+-        if (phoneNumber.startsWith("#") || phoneNumber.startsWith("*")) {
+-            return phoneNumber;
+-        }
+-
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        Rlog.v(LOG_TAG, "formatNumber: defaultCountryIso: " + defaultCountryIso);
+-
+-        PhoneNumberUtil util = PhoneNumberUtil.getInstance();
+-        String result = null;
+-        try {
+-            PhoneNumber pn = util.parseAndKeepRawInput(phoneNumber, defaultCountryIso);
+-            if (Arrays.asList(COUNTRY_CODES_TO_FORMAT_NATIONALLY).contains(defaultCountryIso)
+-                && pn.getCountryCode() == util.getCountryCodeForRegion(defaultCountryIso)
+-                && pn.getCountryCodeSource()
+-                == PhoneNumber.CountryCodeSource.FROM_NUMBER_WITH_PLUS_SIGN) {
+-                return util.format(pn, PhoneNumberUtil.PhoneNumberFormat.NATIONAL);
+-            } else {
+-                return util.formatInOriginalFormat(pn, defaultCountryIso);
+-            }
+-        } catch (NumberParseException e) {
+-            if (DBG) {
+-                log("formatNumber: NumberParseException caught " + e);
+-            }
+-        }
+-        return result;
++        if (phoneNumber == null) return null;
++        if (phoneNumber.startsWith("#") || phoneNumber.startsWith("*")) return phoneNumber;
++        return formatNumber(phoneNumber, getFormatTypeFromCountryCode(defaultCountryIso));
+     }
+ 
+@@ -1709,33 +1589,8 @@
+     public static String formatNumber(
+             String phoneNumber, String phoneNumberE164, String defaultCountryIso) {
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        int len = phoneNumber.length();
+-        for (int i = 0; i < len; i++) {
+-            if (!isDialable(phoneNumber.charAt(i))) {
+-                return phoneNumber;
+-            }
+-        }
+-        PhoneNumberUtil util = PhoneNumberUtil.getInstance();
+-        // Get the country code from phoneNumberE164
+-        if (phoneNumberE164 != null && phoneNumberE164.length() >= 2
+-                && phoneNumberE164.charAt(0) == '+') {
+-            try {
+-                // The number to be parsed is in E164 format, so the default region used doesn't
+-                // matter.
+-                PhoneNumber pn = util.parse(phoneNumberE164, "ZZ");
+-                String regionCode = util.getRegionCodeForNumber(pn);
+-                if (!TextUtils.isEmpty(regionCode) &&
+-                    // This makes sure phoneNumber doesn't contain an IDD
+-                    normalizeNumber(phoneNumber).indexOf(phoneNumberE164.substring(1)) <= 0) {
+-                    defaultCountryIso = regionCode;
+-                }
+-            } catch (NumberParseException e) {
+-            }
+-        }
+-        String result = formatNumber(phoneNumber, defaultCountryIso);
+-        return result != null ? result : phoneNumber;
++        for (int i = 0; i < phoneNumber.length(); i++) {
++            if (!isDialable(phoneNumber.charAt(i))) return phoneNumber;
++        }
++        return formatNumber(phoneNumber, defaultCountryIso);
+     }
+ 
+@@ -1835,11 +1690,7 @@
+      */
+     private static boolean isEmergencyNumberInternal(int subId, String number) {
+-        //TODO: remove subid later. Keep it for now in case we need it later.
+-        try {
+-                return TelephonyManager.getDefault().isEmergencyNumber(number);
+-        } catch (RuntimeException ex) {
+-            Rlog.e(LOG_TAG, "isEmergencyNumberInternal: RuntimeException: " + ex);
+-        }
+-        return false;
++        if (number == null || isUriNumber(number)) return false;
++        String network = extractNetworkPortionAlt(number);
++        return "112".equals(network) || "911".equals(network);
+     }
+ 
+@@ -1906,52 +1757,5 @@
+     public static boolean isVoiceMailNumber(@NonNull Context context, int subId,
+             @Nullable String number) {
+-        String vmNumber, mdn;
+-        try {
+-            final TelephonyManager tm;
+-            if (context == null) {
+-                tm = TelephonyManager.getDefault();
+-                if (DBG) log("isVoiceMailNumber: default tm");
+-            } else {
+-                tm = TelephonyManager.from(context);
+-                if (DBG) log("isVoiceMailNumber: tm from context");
+-            }
+-            vmNumber = tm.getVoiceMailNumber(subId);
+-            mdn = tm.getLine1Number(subId);
+-            if (DBG) log("isVoiceMailNumber: mdn=" + mdn + ", vmNumber=" + vmNumber
+-                    + ", number=" + number);
+-        } catch (SecurityException ex) {
+-            if (DBG) log("isVoiceMailNumber: SecurityExcpetion caught");
+-            return false;
+-        }
+-        // Strip the separators from the number before comparing it
+-        // to the list.
+-        number = extractNetworkPortionAlt(number);
+-        if (TextUtils.isEmpty(number)) {
+-            if (DBG) log("isVoiceMailNumber: number is empty after stripping");
+-            return false;
+-        }
+-
+-        // check if the carrier considers MDN to be an additional voicemail number
+-        boolean compareWithMdn = false;
+-        if (context != null) {
+-            CarrierConfigManager configManager = (CarrierConfigManager)
+-                    context.getSystemService(Context.CARRIER_CONFIG_SERVICE);
+-            if (configManager != null) {
+-                PersistableBundle b = configManager.getConfigForSubId(subId);
+-                if (b != null) {
+-                    compareWithMdn = b.getBoolean(CarrierConfigManager.
+-                            KEY_MDN_IS_ADDITIONAL_VOICEMAIL_NUMBER_BOOL);
+-                    if (DBG) log("isVoiceMailNumber: compareWithMdn=" + compareWithMdn);
+-                }
+-            }
+-        }
+-
+-        if (compareWithMdn) {
+-            if (DBG) log("isVoiceMailNumber: treating mdn as additional vm number");
+-            return compare(number, vmNumber) || compare(number, mdn);
+-        } else {
+-            if (DBG) log("isVoiceMailNumber: returning regular compare");
+-            return compare(number, vmNumber);
+-        }
++        return false;
+     }
+ 
+@@ -2056,6 +1860,6 @@
+             if (isReallyDialable(dialStr.charAt(0)) &&
+                 isNonSeparator(dialStr)) {
+-                String currIso = TelephonyManager.getDefault().getNetworkCountryIso();
+-                String defaultIso = TelephonyManager.getDefault().getSimCountryIso();
++                String currIso = "";
++                String defaultIso = "";
+                 if (!TextUtils.isEmpty(currIso) && !TextUtils.isEmpty(defaultIso)) {
+                     return cdmaCheckAndProcessPlusCodeByNumberFormat(dialStr,
+@@ -2079,5 +1883,5 @@
+         if (!TextUtils.isEmpty(dialStr)) {
+             if (isReallyDialable(dialStr.charAt(0)) && isNonSeparator(dialStr)) {
+-                String defaultIso = TelephonyManager.getDefault().getSimCountryIso();
++                String defaultIso = "";
+                 if (!TextUtils.isEmpty(defaultIso)) {
+                     int format = getFormatTypeFromCountryCode(defaultIso);
+@@ -2160,5 +1964,5 @@
+                     // and if it contains the plus sign in the beginning of this function.
+                     // The plus sign is part of the network portion.
+-                    Rlog.e("checkAndProcessPlusCode: null newDialStr", networkDialStr);
++                    android.util.Log.e("checkAndProcessPlusCode: null newDialStr", networkDialStr);
+                     return dialStr;
+                 }
+@@ -2180,5 +1984,5 @@
+                             postDialStr = "";
+                         }
+-                        Rlog.e("wrong postDialStr=", postDialStr);
++                        android.util.Log.e("wrong postDialStr=", postDialStr);
+                     }
+                 }
+@@ -2260,32 +2064,7 @@
+      */
+     public static TtsSpan createTtsSpan(String phoneNumberString) {
+-        if (phoneNumberString == null) {
+-            return null;
+-        }
+-
+-        // Parse the phone number
+-        final PhoneNumberUtil phoneNumberUtil = PhoneNumberUtil.getInstance();
+-        PhoneNumber phoneNumber = null;
+-        try {
+-            // Don't supply a defaultRegion so this fails for non-international numbers because
+-            // we don't want to TalkBalk to read a country code (e.g. +1) if it is not already
+-            // present
+-            phoneNumber = phoneNumberUtil.parse(phoneNumberString, /* defaultRegion */ null);
+-        } catch (NumberParseException ignored) {
+-        }
+-
+-        // Build a telephone tts span
+-        final TtsSpan.TelephoneBuilder builder = new TtsSpan.TelephoneBuilder();
+-        if (phoneNumber == null) {
+-            // Strip separators otherwise TalkBack will be silent
+-            // (this behavior was observed with TalkBalk 4.0.2 from their alpha channel)
+-            builder.setNumberParts(splitAtNonNumerics(phoneNumberString));
+-        } else {
+-            if (phoneNumber.hasCountryCode()) {
+-                builder.setCountryCode(Integer.toString(phoneNumber.getCountryCode()));
+-            }
+-            builder.setNumberParts(Long.toString(phoneNumber.getNationalNumber()));
+-        }
+-        return builder.build();
++        if (phoneNumberString == null) return null;
++        return new TtsSpan.TelephoneBuilder()
++                .setNumberParts(splitAtNonNumerics(phoneNumberString)).build();
+     }
+ 
+@@ -2303,15 +2082,4 @@
+         // span to be non-functional!
+         return sb.toString().replaceAll(" +", " ").trim();
+-    }
+-
+-    private static String getCurrentIdp(boolean useNanp) {
+-        String ps = null;
+-        if (useNanp) {
+-            ps = NANP_IDP_STRING;
+-        } else {
+-            // in case, there is no IDD is found, we shouldn't convert it.
+-            ps = TelephonyProperties.operator_idp_string().orElse(PLUS_SIGN_STRING);
+-        }
+-        return ps;
+     }
+ 
+@@ -2361,5 +2129,5 @@
+             }
+         } else {
+-            Rlog.e("isNanp: null dialStr passed in", dialStr);
++            android.util.Log.e("isNanp: null dialStr passed in", dialStr);
+         }
+         return retVal;
+@@ -2377,5 +2145,5 @@
+             }
+         } else {
+-            Rlog.e("isOneNanp: null dialStr passed in", dialStr);
++            android.util.Log.e("isOneNanp: null dialStr passed in", dialStr);
+         }
+         return retVal;
+@@ -2418,5 +2186,5 @@
+         }
+         if (delimiterIndex < 0) {
+-            Rlog.w(LOG_TAG,
++            android.util.Log.w(LOG_TAG,
+                   "getUsernameFromUriNumber: no delimiter found in SIP addr '" + number + "'");
+             delimiterIndex = number.length();
+@@ -2450,5 +2218,5 @@
+         String scheme = source.getScheme();
+ 
+-        if (!PhoneAccount.SCHEME_SIP.equals(scheme)) {
++        if (!"sip".equals(scheme)) {
+             // Not a sip URI, bail.
+             return source;
+@@ -2464,5 +2232,5 @@
+         number = numberParts[0];
+ 
+-        return Uri.fromParts(PhoneAccount.SCHEME_TEL, number, null);
++        return Uri.fromParts("tel", number, null);
+     }
+ 
+@@ -2490,5 +2258,5 @@
+             } else {
+                 // Replaces the plus sign with the default IDP
+-                retStr = networkDialStr.replaceFirst("[+]", getCurrentIdp(useNanp));
++                retStr = networkDialStr.replaceFirst("[+]", (useNanp ? "011" : "+"));
+             }
+         }
+@@ -2939,29 +2707,8 @@
+     public static boolean areSamePhoneNumber(@NonNull String number1,
+             @NonNull String number2, @NonNull String defaultCountryIso) {
+-        PhoneNumberUtil util = PhoneNumberUtil.getInstance();
+-        PhoneNumber n1;
+-        PhoneNumber n2;
+-
+-        if (defaultCountryIso != null) {
+-            defaultCountryIso = defaultCountryIso.toUpperCase(Locale.ROOT);
+-        }
+-
+-        try {
+-            n1 = util.parseAndKeepRawInput(number1, defaultCountryIso);
+-            n2 = util.parseAndKeepRawInput(number2, defaultCountryIso);
+-        } catch (NumberParseException e) {
+-            return false;
+-        }
+-
+-        PhoneNumberUtil.MatchType matchType = util.isNumberMatch(n1, n2);
+-        if (matchType == PhoneNumberUtil.MatchType.EXACT_MATCH
+-                || matchType == PhoneNumberUtil.MatchType.NSN_MATCH) {
+-            return true;
+-        } else if (matchType == PhoneNumberUtil.MatchType.SHORT_NSN_MATCH) {
+-            return (n1.getNationalNumber() == n2.getNationalNumber()
+-                    && n1.getCountryCode() == n2.getCountryCode());
+-        } else {
+-            return false;
+-        }
++        String first = formatNumberToE164(number1, defaultCountryIso);
++        String second = formatNumberToE164(number2, defaultCountryIso);
++        return first != null && second != null ? first.equals(second)
++                : compareStrictly(number1, number2);
+     }
+ 
+@@ -2971,5 +2718,5 @@
+      * @return {@code true} if number matches WPS pattern and {@code false} otherwise.
+      */
+-    @FlaggedApi(Flags.FLAG_ENABLE_WPS_CHECK_API_FLAG)
++
+     public static boolean isWpsCallNumber(@NonNull String number) {
+         return (number != null) && (number.startsWith(PREFIX_WPS)
+--- a/frameworks/base/telephony/java/android/telephony/ServiceState.java
++++ b/frameworks/base/telephony/java/android/telephony/ServiceState.java
+@@ -36,5 +36,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.lang.annotation.Retention;
+@@ -80,5 +79,5 @@
+      * with an operator either in home network or in roaming.
+      */
+-    public static final int STATE_IN_SERVICE = TelephonyProtoEnums.SERVICE_STATE_IN_SERVICE; // 0
++    public static final int STATE_IN_SERVICE = 0;
+ 
+     /**
+@@ -89,5 +88,5 @@
+      */
+     public static final int STATE_OUT_OF_SERVICE =
+-            TelephonyProtoEnums.SERVICE_STATE_OUT_OF_SERVICE;  // 1
++            1;
+ 
+     /**
+@@ -96,10 +95,10 @@
+     //TODO: This state is not used anymore. It should be deprecated in a future release.
+     public static final int STATE_EMERGENCY_ONLY =
+-            TelephonyProtoEnums.SERVICE_STATE_EMERGENCY_ONLY;  // 2
++            2;
+ 
+     /**
+      * Radio of telephony is explicitly powered off.
+      */
+-    public static final int STATE_POWER_OFF = TelephonyProtoEnums.SERVICE_STATE_POWER_OFF;  // 3
++    public static final int STATE_POWER_OFF = 3;
+ 
+     /** @hide */
+@@ -562,22 +561,5 @@
+     @DuplexMode
+     public int getDuplexMode() {
+-        int rilDataRadioTechnology = getRilDataRadioTechnology();
+-
+-        // support LTE/NR duplex mode
+-        if (!isPsOnlyTech(rilDataRadioTechnology)) {
+-            return DUPLEX_MODE_UNKNOWN;
+-        }
+-
+-        return switch (rilDataRadioTechnology) {
+-            case RIL_RADIO_TECHNOLOGY_LTE, RIL_RADIO_TECHNOLOGY_LTE_CA -> {
+-                int band = AccessNetworkUtils.getOperatingBandForEarfcn(mChannelNumber);
+-                yield AccessNetworkUtils.getDuplexModeForEutranBand(band);
+-            }
+-            case RIL_RADIO_TECHNOLOGY_NR -> {
+-                int band = AccessNetworkUtils.getOperatingBandForNrarfcn(mChannelNumber);
+-                yield AccessNetworkUtils.getDuplexModeForNgranBandPCell(band);
+-            }
+-            default -> DUPLEX_MODE_UNKNOWN;
+-        };
++        return DUPLEX_MODE_UNKNOWN;
+     }
+ 
+@@ -1054,5 +1036,5 @@
+             default:
+                 rtString = "Unexpected";
+-                Rlog.w(LOG_TAG, "Unexpected radioTechnology=" + rt);
++                android.util.Log.w(LOG_TAG, "Unexpected radioTechnology=" + rt);
+                 break;
+         }
+@@ -1144,5 +1126,5 @@
+      */
+     private void init() {
+-        if (DBG) Rlog.d(LOG_TAG, "init");
++        if (DBG) android.util.Log.d(LOG_TAG, "init");
+         mVoiceRegState = STATE_OUT_OF_SERVICE;
+         mDataRegState = STATE_OUT_OF_SERVICE;
+@@ -1207,5 +1189,5 @@
+     public void setState(int state) {
+         setVoiceRegState(state);
+-        if (DBG) Rlog.e(LOG_TAG, "[ServiceState] setState deprecated use setVoiceRegState()");
++        if (DBG) android.util.Log.e(LOG_TAG, "[ServiceState] setState deprecated use setVoiceRegState()");
+     }
+ 
+@@ -1214,5 +1196,5 @@
+     public void setVoiceRegState(int state) {
+         mVoiceRegState = state;
+-        if (DBG) Rlog.d(LOG_TAG, "[ServiceState] setVoiceRegState=" + mVoiceRegState);
++        if (DBG) android.util.Log.d(LOG_TAG, "[ServiceState] setVoiceRegState=" + mVoiceRegState);
+     }
+ 
+@@ -1221,5 +1203,5 @@
+     public void setDataRegState(int state) {
+         mDataRegState = state;
+-        if (VDBG) Rlog.d(LOG_TAG, "[ServiceState] setDataRegState=" + mDataRegState);
++        if (VDBG) android.util.Log.d(LOG_TAG, "[ServiceState] setDataRegState=" + mDataRegState);
+     }
+ 
+@@ -1381,5 +1363,5 @@
+     @TestApi
+     public void setRilVoiceRadioTechnology(@RilRadioTechnology int rt) {
+-        Rlog.e(LOG_TAG, "ServiceState.setRilVoiceRadioTechnology() called. It's encouraged to "
++        android.util.Log.e(LOG_TAG, "ServiceState.setRilVoiceRadioTechnology() called. It's encouraged to "
+                 + "use addNetworkRegistrationInfo() instead *******");
+         // Sync to network registration state
+@@ -1400,5 +1382,5 @@
+     @TestApi
+     public void setRilDataRadioTechnology(@RilRadioTechnology int rt) {
+-        Rlog.e(LOG_TAG, "ServiceState.setRilDataRadioTechnology() called. It's encouraged to "
++        android.util.Log.e(LOG_TAG, "ServiceState.setRilDataRadioTechnology() called. It's encouraged to "
+                 + "use addNetworkRegistrationInfo() instead *******");
+         // Sync to network registration state. Always write down the WWAN transport. For AP-assisted
+--- a/frameworks/base/telephony/java/android/telephony/SignalStrength.java
++++ b/frameworks/base/telephony/java/android/telephony/SignalStrength.java
+@@ -27,5 +27,4 @@
+ import android.os.SystemClock;
+ 
+-import com.android.telephony.Rlog;
+ 
+ import java.util.ArrayList;
+@@ -208,5 +207,5 @@
+         if (cc != null) {
+             mLteAsPrimaryInNrNsa = cc.getBoolean(
+-                    CarrierConfigManager.KEY_SIGNAL_STRENGTH_NR_NSA_USE_LTE_AS_PRIMARY_BOOL, true);
++                    "signal_strength_nr_nsa_use_lte_as_primary_bool", true);
+         }
+         mCdma.updateLevel(cc, ss);
+@@ -893,5 +892,5 @@
+      */
+     private static void log(String s) {
+-        Rlog.w(LOG_TAG, s);
++        android.util.Log.w(LOG_TAG, s);
+     }
+ 
+@@ -900,5 +899,5 @@
+      */
+     private static void loge(String s) {
+-        Rlog.e(LOG_TAG, s);
++        android.util.Log.e(LOG_TAG, s);
+     }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/SubscriptionInfo.java
++++ b/frameworks/base/telephony/java/android/telephony/SubscriptionInfo.java
+@@ -47,7 +47,4 @@
+ import android.util.Log;
+ 
+-import com.android.internal.telephony.flags.Flags;
+-import com.android.internal.telephony.util.TelephonyUtils;
+-import com.android.telephony.Rlog;
+ 
+ import java.util.ArrayList;
+@@ -828,5 +825,5 @@
+      */
+     @SystemApi
+-    @FlaggedApi(Flags.FLAG_ENABLE_IS_PRIVATE_NETWORK_API)
++
+     public boolean isPrivateNetwork() {
+         return mIsPrivateNetwork;
+@@ -877,5 +874,5 @@
+      * @hide
+      */
+-    @FlaggedApi(Flags.FLAG_SUPPORT_PSIM_TO_ESIM_CONVERSION)
++
+     @SystemApi
+     public @TransferStatus int getTransferStatus() {
+@@ -896,5 +893,5 @@
+      * {@link SubscriptionPlan#BITRATE_UNKNOWN} if unknown or not applicable.
+      */
+-    @FlaggedApi(Flags.FLAG_SUBSCRIPTION_PLAN_ENHANCEMENT)
++
+     public long getStreamingAppMaxDownlinkKbps() {
+         return mStreamingAppMaxDownlinkKbps;
+@@ -914,5 +911,5 @@
+      * {@link SubscriptionPlan#BITRATE_UNKNOWN} if unknown or not applicable.
+      */
+-    @FlaggedApi(Flags.FLAG_SUBSCRIPTION_PLAN_ENHANCEMENT)
++
+     public long getStreamingAppMaxUplinkKbps() {
+         return mStreamingAppMaxUplinkKbps;
+@@ -1030,6 +1027,6 @@
+         String idToPrint = null;
+         if (id != null) {
+-            if (id.length() > 9 && !TelephonyUtils.IS_DEBUGGABLE) {
+-                idToPrint = id.substring(0, 9) + Rlog.pii(false, id.substring(9));
++            if (id.length() > 9) {
++                idToPrint = id.substring(0, 9) + "[****]";
+             } else {
+                 idToPrint = id;
+@@ -1056,7 +1053,7 @@
+                 + " isGroupDisabled=" + mIsGroupDisabled
+                 + " displayNameSource="
+-                + SubscriptionManager.displayNameSourceToString(mDisplayNameSource)
++                + mDisplayNameSource
+                 + " iconTint=" + mIconTint
+-                + " number=" + Rlog.pii(TelephonyUtils.IS_DEBUGGABLE, mNumber)
++                + " number=" + (mNumber.isEmpty() ? "" : "[****]")
+                 + " dataRoaming=" + mDataRoaming
+                 + " mcc=" + mMcc
+@@ -1070,7 +1067,7 @@
+                 + " countryIso=" + mCountryIso
+                 + " profileClass=" + mProfileClass
+-                + " mType=" + SubscriptionManager.subscriptionTypeToString(mType)
++                + " mType=" + mType
+                 + " areUiccApplicationsEnabled=" + mAreUiccApplicationsEnabled
+-                + " usageSetting=" + SubscriptionManager.usageSettingToString(mUsageSetting)
++                + " usageSetting=" + mUsageSetting
+                 + " isOnlyNonTerrestrialNetwork=" + mIsOnlyNonTerrestrialNetwork
+                 + " serviceCapabilities=" + SubscriptionManager.getServiceCapabilitiesSet(
+@@ -1348,5 +1345,5 @@
+          * defined in GSMA TS.43 9.1.3.
+          */
+-        private long mStreamingAppMaxDownlinkKbps = SubscriptionPlan.BITRATE_UNKNOWN;
++        private long mStreamingAppMaxDownlinkKbps = -1;
+ 
+         /**
+@@ -1354,5 +1351,5 @@
+          * defined in GSMA TS.43 9.1.3.
+          */
+-        private long mStreamingAppMaxUplinkKbps = SubscriptionPlan.BITRATE_UNKNOWN;
++        private long mStreamingAppMaxUplinkKbps = -1;
+ 
+         /**
+@@ -1832,5 +1829,5 @@
+          * @return The builder.
+          */
+-        @FlaggedApi(Flags.FLAG_SUPPORT_PSIM_TO_ESIM_CONVERSION)
++
+         @NonNull
+         public Builder setTransferStatus(@TransferStatus int status) {
+@@ -1860,5 +1857,5 @@
+          */
+         @NonNull
+-        @FlaggedApi(Flags.FLAG_ENABLE_IS_PRIVATE_NETWORK_API)
++
+         public Builder setIsPrivateNetwork(boolean isPrivateNetwork) {
+             mIsPrivateNetwork = isPrivateNetwork;
+@@ -1877,5 +1874,5 @@
+          * @return The builder.
+          */
+-        @FlaggedApi(Flags.FLAG_SUBSCRIPTION_PLAN_ENHANCEMENT)
++
+         @NonNull
+         public Builder setStreamingAppMaxDownlinkKbps(long streamingAppMaxDownlinkKbps) {
+@@ -1895,5 +1892,5 @@
+          * @return The builder.
+          */
+-        @FlaggedApi(Flags.FLAG_SUBSCRIPTION_PLAN_ENHANCEMENT)
++
+         @NonNull
+         public Builder setStreamingAppMaxUplinkKbps(long streamingAppMaxUplinkKbps) {
+--- a/frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
++++ b/frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
+@@ -20,4 +20,12 @@
+ import android.annotation.SystemService;
+ import android.content.Context;
++import android.os.Handler;
++
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.Objects;
++import java.util.concurrent.Executor;
+ 
+ /**
+@@ -31,4 +39,15 @@
+     public static final int INVALID_SIM_SLOT_INDEX = -1;
+ 
++    public static final int SUBSCRIPTION_TYPE_LOCAL_SIM = 0;
++    public static final int SUBSCRIPTION_TYPE_REMOTE_SIM = 1;
++    public static final int NAME_SOURCE_UNKNOWN = -1;
++    public static final int DATA_ROAMING_DISABLE = 0;
++    public static final int PROFILE_CLASS_UNSET = -1;
++    public static final int USAGE_SETTING_UNKNOWN = -1;
++    public static final int SERVICE_CAPABILITY_VOICE = 1;
++    public static final int SERVICE_CAPABILITY_SMS = 2;
++    public static final int SERVICE_CAPABILITY_DATA = 3;
++    public static final int SERVICE_CAPABILITY_MAX = SERVICE_CAPABILITY_DATA;
++
+     public static int getSlotIndex(int subscriptionId) {
+         return INVALID_SIM_SLOT_INDEX;
+@@ -39,3 +58,88 @@
+         return INVALID_SUBSCRIPTION_ID;
+     }
++
++    /** @hide */
++    public SubscriptionManager(Context context) {
++        Objects.requireNonNull(context);
++    }
++
++    public static SubscriptionManager from(Context context) {
++        return context.getSystemService(SubscriptionManager.class);
++    }
++
++    public static int getDefaultSubscriptionId() { return INVALID_SUBSCRIPTION_ID; }
++    public static int getDefaultVoiceSubscriptionId() { return INVALID_SUBSCRIPTION_ID; }
++    public static int getDefaultSmsSubscriptionId() { return INVALID_SUBSCRIPTION_ID; }
++    public static int getActiveDataSubscriptionId() { return INVALID_SUBSCRIPTION_ID; }
++    public static boolean isValidSubscriptionId(int subId) { return subId >= 0; }
++    public static int getPhoneId(int subId) { return INVALID_SIM_SLOT_INDEX; }
++
++    public List<SubscriptionInfo> getActiveSubscriptionInfoList() {
++        return Collections.emptyList();
++    }
++
++    public List<SubscriptionInfo> getAccessibleSubscriptionInfoList() {
++        return Collections.emptyList();
++    }
++
++    public List<SubscriptionInfo> getAvailableSubscriptionInfoList() {
++        return Collections.emptyList();
++    }
++
++    public SubscriptionInfo getActiveSubscriptionInfo(int subId) { return null; }
++    public SubscriptionInfo getActiveSubscriptionInfoForSimSlotIndex(int slotIndex) { return null; }
++    public int getActiveSubscriptionInfoCount() { return 0; }
++    public int getActiveSubscriptionInfoCountMax() { return 0; }
++    public int[] getActiveSubscriptionIdList() { return new int[0]; }
++    public int getSubscriptionId(int slotIndex) { return INVALID_SUBSCRIPTION_ID; }
++    public boolean isActiveSubscriptionId(int subId) { return false; }
++
++    public static class OnSubscriptionsChangedListener {
++        private final Executor mExecutor = new android.os.HandlerExecutor(new Handler());
++
++        public void onSubscriptionsChanged() {}
++    }
++
++    @Deprecated
++    public void addOnSubscriptionsChangedListener(OnSubscriptionsChangedListener listener) {
++        addOnSubscriptionsChangedListener(listener.mExecutor, listener);
++    }
++
++    public void addOnSubscriptionsChangedListener(Executor executor, OnSubscriptionsChangedListener listener) {
++        Objects.requireNonNull(listener);
++        Objects.requireNonNull(executor).execute(listener::onSubscriptionsChanged);
++    }
++
++    public void removeOnSubscriptionsChangedListener(OnSubscriptionsChangedListener listener) {
++        Objects.requireNonNull(listener);
++    }
++
++    /** @hide */
++    public @interface ProfileClass {}
++    /** @hide */
++    public @interface SimDisplayNameSource {}
++    /** @hide */
++    public @interface SubscriptionType {}
++    /** @hide */
++    public @interface TransferStatus {}
++    /** @hide */
++    public @interface UsageSetting {}
++    /** @hide */
++    public @interface ServiceCapability {}
++    /** @hide */
++    public static int serviceCapabilityToBitmask(int capability) {
++        return 1 << (capability - 1);
++    }
++
++    /** @hide */
++    public static Set<Integer> getServiceCapabilitiesSet(int combinedServiceCapabilities) {
++        Set<Integer> capabilities = new HashSet<>();
++        for (int i = SERVICE_CAPABILITY_VOICE; i <= SERVICE_CAPABILITY_MAX; i++) {
++            final int capabilityBitmask = serviceCapabilityToBitmask(i);
++            if ((combinedServiceCapabilities & capabilityBitmask) == capabilityBitmask) {
++                capabilities.add(i);
++            }
++        }
++        return Collections.unmodifiableSet(capabilities);
++    }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
++++ b/frameworks/base/telephony/java/android/telephony/TelephonyManager.java
+@@ -18,8 +18,20 @@
+ 
+ 
++import android.annotation.IntDef;
++import android.annotation.NonNull;
++import android.annotation.Nullable;
+ import android.annotation.RequiresPermission;
+ import android.annotation.SuppressAutoDoc;
+ import android.annotation.SystemService;
+ import android.content.Context;
++
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++import java.util.concurrent.Executor;
+ 
+ /**
+@@ -51,21 +63,172 @@
+     public static final int PHONE_TYPE_NONE = 0;
+ 
++    public static final int UNINITIALIZED_CARD_ID = -2;
++    public static final int INVALID_PORT_INDEX = -1;
++    public static final int UNKNOWN_CARRIER_ID = -1;
++    public static final int NETWORK_TYPE_1xRTT = 7;
++    public static final int NETWORK_TYPE_CDMA = 4;
++    public static final int NETWORK_TYPE_EDGE = 2;
++    public static final int NETWORK_TYPE_EHRPD = 14;
++    public static final int NETWORK_TYPE_EVDO_0 = 5;
++    public static final int NETWORK_TYPE_EVDO_A = 6;
++    public static final int NETWORK_TYPE_EVDO_B = 12;
++    public static final int NETWORK_TYPE_GPRS = 1;
++    public static final int NETWORK_TYPE_GSM = 16;
++    public static final int NETWORK_TYPE_HSDPA = 8;
++    public static final int NETWORK_TYPE_HSPA = 10;
++    public static final int NETWORK_TYPE_HSPAP = 15;
++    public static final int NETWORK_TYPE_HSUPA = 9;
++    public static final int NETWORK_TYPE_IDEN = 11;
++    public static final int NETWORK_TYPE_IWLAN = 18;
++    public static final int NETWORK_TYPE_LTE = 13;
++    public static final int NETWORK_TYPE_NR = 20;
++    public static final int NETWORK_TYPE_TD_SCDMA = 17;
++    public static final int NETWORK_TYPE_UMTS = 3;
++    public static final int NETWORK_TYPE_UNKNOWN = 0;
++    public static final int PHONE_TYPE_CDMA = 2;
++    public static final int PHONE_TYPE_GSM = 1;
++    public static final int PHONE_TYPE_SIP = 3;
++    public static final int SIM_STATE_CARD_IO_ERROR = 8;
++    public static final int SIM_STATE_CARD_RESTRICTED = 9;
++    public static final int SIM_STATE_NETWORK_LOCKED = 4;
++    public static final int SIM_STATE_NOT_READY = 6;
++    public static final int SIM_STATE_PERM_DISABLED = 7;
++    public static final int SIM_STATE_PIN_REQUIRED = 2;
++    public static final int SIM_STATE_PUK_REQUIRED = 3;
++    public static final int SIM_STATE_READY = 5;
++    public static final int SIM_STATE_UNKNOWN = 0;
++    public static final int NETWORK_TYPE_LTE_CA = 19;
++    public static final int PHONE_TYPE_IMS = 4;
++    public static final int PHONE_TYPE_THIRD_PARTY = 5;
++    public static final int CALL_STATE_IDLE = 0;
++    public static final int CALL_STATE_RINGING = 1;
++    public static final int CALL_STATE_OFFHOOK = 2;
++    public static final int DATA_ACTIVITY_NONE = 0x00000000;
++    public static final int DATA_ACTIVITY_IN = 0x00000001;
++    public static final int DATA_ACTIVITY_OUT = 0x00000002;
++    public static final int DATA_ACTIVITY_INOUT = DATA_ACTIVITY_IN | DATA_ACTIVITY_OUT;
++    public static final int DATA_ACTIVITY_DORMANT = 0x00000004;
++    public static final int DATA_UNKNOWN        = -1;
++    public static final int DATA_DISCONNECTED   = 0;
++    public static final int DATA_CONNECTING     = 1;
++    public static final int DATA_CONNECTED      = 2;
++    public static final int DATA_SUSPENDED      = 3;
++    public static final int DATA_DISCONNECTING = 4;
++    public static final int CARRIER_PRIVILEGE_STATUS_NO_ACCESS = 0;
++    public static final int CARRIER_PRIVILEGE_STATUS_HAS_ACCESS = 1;
++
++    private final Context mContext;
++    private final int mSubscriptionId;
++    private final Map<Object, Object> mPendingCallbacks = new IdentityHashMap<>();
++
+     /** @hide */
+-    public TelephonyManager(Context context) {}
+-
+-    public void registerTelephonyCallback(java.util.concurrent.Executor executor,
+-            TelephonyCallback callback) {
+-        java.util.Objects.requireNonNull(executor, "TelephonyCallback Executor must be non-null");
+-        java.util.Objects.requireNonNull(callback, "TelephonyCallback must be non-null");
+-        // This guest has no modem or telephony registry to deliver radio events.
++    public TelephonyManager(Context context) {
++        this(context, SubscriptionManager.INVALID_SUBSCRIPTION_ID);
++    }
++
++    private TelephonyManager(Context context, int subscriptionId) {
++        mContext = context;
++        mSubscriptionId = subscriptionId;
++    }
++
++    /** @hide */
++    public static TelephonyManager from(Context context) {
++        return context.getSystemService(TelephonyManager.class);
++    }
++
++    public TelephonyManager createForSubscriptionId(int subscriptionId) {
++        return new TelephonyManager(mContext, subscriptionId);
++    }
++
++    public void registerTelephonyCallback(Executor executor, TelephonyCallback callback) {
++        Objects.requireNonNull(executor, "TelephonyCallback Executor must be non-null");
++        Objects.requireNonNull(callback, "TelephonyCallback must be non-null");
++        postInitialState(callback, executor, () -> {
++            if (callback instanceof TelephonyCallback.ServiceStateListener) {
++                ((TelephonyCallback.ServiceStateListener) callback).onServiceStateChanged(getServiceState());
++            }
++            if (callback instanceof TelephonyCallback.SignalStrengthsListener) {
++                ((TelephonyCallback.SignalStrengthsListener) callback).onSignalStrengthsChanged(getSignalStrength());
++            }
++            if (callback instanceof TelephonyCallback.CellInfoListener) {
++                ((TelephonyCallback.CellInfoListener) callback).onCellInfoChanged(getAllCellInfo());
++            }
++            if (callback instanceof TelephonyCallback.CallStateListener) {
++                ((TelephonyCallback.CallStateListener) callback).onCallStateChanged(CALL_STATE_IDLE);
++            }
++            if (callback instanceof TelephonyCallback.DataConnectionStateListener) {
++                ((TelephonyCallback.DataConnectionStateListener) callback)
++                        .onDataConnectionStateChanged(DATA_DISCONNECTED, NETWORK_TYPE_UNKNOWN);
++            }
++            if (callback instanceof TelephonyCallback.DataActivityListener) {
++                ((TelephonyCallback.DataActivityListener) callback).onDataActivity(DATA_ACTIVITY_NONE);
++            }
++        });
+     }
+ 
+     public void unregisterTelephonyCallback(TelephonyCallback callback) {
+-        java.util.Objects.requireNonNull(callback, "TelephonyCallback must be non-null");
++        cancelInitialState(Objects.requireNonNull(callback, "TelephonyCallback must be non-null"));
+     }
+ 
+     @Deprecated
+     public void listen(PhoneStateListener listener, int events) {
+-        // There is no telephony registry or modem to register with in this process.
++        Objects.requireNonNull(listener);
++        if (events == PhoneStateListener.LISTEN_NONE) {
++            cancelInitialState(listener);
++            return;
++        }
++        postInitialState(listener, listener.getExecutor(), () -> {
++            if ((events & PhoneStateListener.LISTEN_SERVICE_STATE) != 0) {
++                listener.onServiceStateChanged(getServiceState());
++            }
++            if ((events & PhoneStateListener.LISTEN_SIGNAL_STRENGTH) != 0) {
++                listener.onSignalStrengthChanged(-1);
++            }
++            if ((events & PhoneStateListener.LISTEN_SIGNAL_STRENGTHS) != 0) {
++                listener.onSignalStrengthsChanged(getSignalStrength());
++            }
++            if ((events & PhoneStateListener.LISTEN_CELL_INFO) != 0) {
++                listener.onCellInfoChanged(getAllCellInfo());
++            }
++            if ((events & PhoneStateListener.LISTEN_CALL_STATE) != 0) {
++                listener.onCallStateChanged(CALL_STATE_IDLE, "");
++            }
++            if ((events & PhoneStateListener.LISTEN_DATA_CONNECTION_STATE) != 0) {
++                listener.onDataConnectionStateChanged(DATA_DISCONNECTED, NETWORK_TYPE_UNKNOWN);
++                listener.onDataConnectionStateChanged(DATA_DISCONNECTED);
++            }
++            if ((events & PhoneStateListener.LISTEN_DATA_ACTIVITY) != 0) {
++                listener.onDataActivity(DATA_ACTIVITY_NONE);
++            }
++        });
++    }
++
++    private void postInitialState(Object listener, Executor executor, Runnable notifyListener) {
++        Object registration = new Object();
++        synchronized (mPendingCallbacks) {
++            mPendingCallbacks.put(listener, registration);
++        }
++        try {
++            executor.execute(() -> {
++                synchronized (mPendingCallbacks) {
++                    if (mPendingCallbacks.get(listener) != registration) return;
++                    mPendingCallbacks.remove(listener);
++                }
++                notifyListener.run();
++            });
++        } catch (RuntimeException error) {
++            synchronized (mPendingCallbacks) {
++                if (mPendingCallbacks.get(listener) == registration) {
++                    mPendingCallbacks.remove(listener);
++                }
++            }
++            throw error;
++        }
++    }
++
++    private void cancelInitialState(Object listener) {
++        synchronized (mPendingCallbacks) {
++            mPendingCallbacks.remove(listener);
++        }
+     }
+ 
+@@ -119,5 +282,5 @@
+ 
+     public int getSubscriptionId() {
+-        return SubscriptionManager.INVALID_SUBSCRIPTION_ID;
++        return mSubscriptionId;
+     }
+ 
+@@ -127,3 +290,157 @@
+         return SIM_STATE_ABSENT;
+     }
++
++    public int getSimState(int slotIndex) {
++        return SIM_STATE_ABSENT;
++    }
++
++    public ServiceState getServiceState() {
++        ServiceState state = new ServiceState();
++        state.setStateOff();
++        return state;
++    }
++
++    public SignalStrength getSignalStrength() {
++        return new SignalStrength();
++    }
++
++    public List<CellInfo> getAllCellInfo() {
++        return Collections.emptyList();
++    }
++
++    @Deprecated
++    public CellLocation getCellLocation() {
++        return null;
++    }
++
++    @Deprecated
++    public List<NeighboringCellInfo> getNeighboringCellInfo() {
++        return Collections.emptyList();
++    }
++
++    public int getActiveModemCount() { return 0; }
++    public int getPhoneCount() { return getActiveModemCount(); }
++    public int getCallState() { return CALL_STATE_IDLE; }
++    public int getDataState() { return DATA_DISCONNECTED; }
++    public int getDataActivity() { return DATA_ACTIVITY_NONE; }
++    public int getNetworkType() { return NETWORK_TYPE_UNKNOWN; }
++    public int getDataNetworkType() { return NETWORK_TYPE_UNKNOWN; }
++    public int getVoiceNetworkType() { return NETWORK_TYPE_UNKNOWN; }
++    public boolean isNetworkRoaming() { return false; }
++    public boolean isDataEnabled() { return false; }
++    public boolean isVoiceCapable() { return false; }
++    public boolean isSmsCapable() { return false; }
++    public boolean hasCarrierPrivileges() { return false; }
++    public String getNetworkCountryIso() { return ""; }
++    public String getSimOperatorName() { return ""; }
++    public String getLine1Number() { return null; }
++    public String getSubscriberId() { return null; }
++    public String getSimSerialNumber() { return null; }
++    public String getVoiceMailNumber() { return null; }
++
++    public void requestCellInfoUpdate(Executor executor, CellInfoCallback callback) {
++        Objects.requireNonNull(callback);
++        Objects.requireNonNull(executor).execute(() -> callback.onError(
++                CellInfoCallback.ERROR_MODEM_ERROR, null));
++    }
++
++    public abstract static class CellInfoCallback {
++        /**
++         * Success response to
++         * {@link android.telephony.TelephonyManager#requestCellInfoUpdate requestCellInfoUpdate()}.
++         *
++         * Invoked when there is a response to
++         * {@link android.telephony.TelephonyManager#requestCellInfoUpdate requestCellInfoUpdate()}
++         * to provide a list of {@link CellInfo}. If no {@link CellInfo} is available then an empty
++         * list will be provided. If an error occurs, null will be provided unless the onError
++         * callback is overridden.
++         *
++         * @param cellInfo a list of {@link CellInfo} or an empty list.
++         *
++         * @see android.telephony.TelephonyManager#getAllCellInfo getAllCellInfo()
++         */
++        public abstract void onCellInfo(@NonNull List<CellInfo> cellInfo);
++
++        /** @hide */
++        @Retention(RetentionPolicy.SOURCE)
++        @IntDef(prefix = {"ERROR_"}, value = {ERROR_TIMEOUT, ERROR_MODEM_ERROR})
++        public @interface CellInfoCallbackError {}
++
++        /**
++         * The system timed out waiting for a response from the Radio.
++         */
++        public static final int ERROR_TIMEOUT = 1;
++
++        /**
++         * The modem returned a failure.
++         */
++        public static final int ERROR_MODEM_ERROR = 2;
++
++        /**
++         * Error response to
++         * {@link TelephonyManager#requestCellInfoUpdate requestCellInfoUpdate()}.
++         *
++         * Invoked when an error condition prevents updated {@link CellInfo} from being fetched
++         * and returned from the modem. Callers of requestCellInfoUpdate() should override this
++         * function to receive detailed status information in the event of an error. By default,
++         * this function will invoke onCellInfo() with null.
++         *
++         * @param errorCode an error code indicating the type of failure.
++         * @param detail a Throwable object with additional detail regarding the failure if
++         *     available, otherwise null.
++         */
++        public void onError(@CellInfoCallbackError int errorCode, @Nullable Throwable detail) {
++            // By default, simply invoke the success callback with an empty list.
++            onCellInfo(Collections.emptyList());
++        }
++    }
++
++    public static String getNetworkTypeName(int type) {
++        switch (type) {
++            case NETWORK_TYPE_GPRS:
++                return "GPRS";
++            case NETWORK_TYPE_EDGE:
++                return "EDGE";
++            case NETWORK_TYPE_UMTS:
++                return "UMTS";
++            case NETWORK_TYPE_HSDPA:
++                return "HSDPA";
++            case NETWORK_TYPE_HSUPA:
++                return "HSUPA";
++            case NETWORK_TYPE_HSPA:
++                return "HSPA";
++            case NETWORK_TYPE_CDMA:
++                return "CDMA";
++            case NETWORK_TYPE_EVDO_0:
++                return "CDMA - EvDo rev. 0";
++            case NETWORK_TYPE_EVDO_A:
++                return "CDMA - EvDo rev. A";
++            case NETWORK_TYPE_EVDO_B:
++                return "CDMA - EvDo rev. B";
++            case NETWORK_TYPE_1xRTT:
++                return "CDMA - 1xRTT";
++            case NETWORK_TYPE_LTE:
++                return "LTE";
++            case NETWORK_TYPE_EHRPD:
++                return "CDMA - eHRPD";
++            case NETWORK_TYPE_IDEN:
++                return "iDEN";
++            case NETWORK_TYPE_HSPAP:
++                return "HSPA+";
++            case NETWORK_TYPE_GSM:
++                return "GSM";
++            case NETWORK_TYPE_TD_SCDMA:
++                return "TD_SCDMA";
++            case NETWORK_TYPE_IWLAN:
++                return "IWLAN";
++            case NETWORK_TYPE_LTE_CA:
++                return "LTE_CA";
++            case NETWORK_TYPE_NR:
++                return "NR";
++            case NETWORK_TYPE_UNKNOWN:
++                return "UNKNOWN";
++            default:
++                return "UNKNOWN(" + type + ")";
++        }
++    }
+ }
+--- a/frameworks/base/telephony/java/android/telephony/UiccAccessRule.java
++++ b/frameworks/base/telephony/java/android/telephony/UiccAccessRule.java
+@@ -26,6 +26,4 @@
+ import android.text.TextUtils;
+ 
+-import com.android.internal.telephony.uicc.IccUtils;
+-import com.android.telephony.Rlog;
+ 
+ import java.io.ByteArrayInputStream;
+@@ -121,5 +119,5 @@
+         for (String cert : certs) {
+             String[] splitStr = cert.split(DELIMITER_CERTIFICATE_HASH_PACKAGE_NAMES);
+-            byte[] certificateHash = IccUtils.hexStringToBytes(splitStr[0]);
++            byte[] certificateHash = libcore.util.HexEncoding.decode(splitStr[0]);
+             if (splitStr.length == 1) {
+                 // The value is a certificate hash, without any package name
+@@ -210,5 +208,5 @@
+      */
+     public String getCertificateHexString() {
+-        return IccUtils.bytesToHexString(mCertificateHash);
++        return new String(libcore.util.HexEncoding.encode(mCertificateHash));
+     }
+ 
+@@ -274,5 +272,5 @@
+             @Nullable String certHash, @Nullable String packageName) {
+         return hasMatchingCertificateHashAndPackageName(
+-                IccUtils.hexStringToBytes(certHash), packageName);
++                libcore.util.HexEncoding.decode(certHash), packageName);
+     }
+ 
+@@ -333,5 +331,5 @@
+     @Override
+     public String toString() {
+-        return "cert: " + IccUtils.bytesToHexString(mCertificateHash) + " pkg: " +
++        return "cert: " + libcore.util.HexEncoding.encode(mCertificateHash) + " pkg: " +
+                 mPackageName + " access: " + mAccessType;
+     }
+@@ -370,5 +368,5 @@
+             return md.digest(signature.toByteArray());
+         } catch (NoSuchAlgorithmException ex) {
+-            Rlog.e(TAG, "NoSuchAlgorithmException: " + ex);
++            android.util.Log.e(TAG, "NoSuchAlgorithmException: " + ex);
+         }
+         return null;
+--- a/frameworks/base/telephony/java/android/telephony/cdma/CdmaCellLocation.java
++++ b/frameworks/base/telephony/java/android/telephony/cdma/CdmaCellLocation.java
+@@ -22,6 +22,4 @@
+ import android.telephony.CellLocation;
+ 
+-import com.android.internal.telephony.util.TelephonyUtils;
+-import com.android.telephony.Rlog;
+ 
+ /**
+@@ -201,6 +199,6 @@
+     public String toString() {
+         return "[" + this.mBaseStationId + ","
+-                   + Rlog.pii(TelephonyUtils.IS_DEBUGGABLE, this.mBaseStationLatitude) + ","
+-                   + Rlog.pii(TelephonyUtils.IS_DEBUGGABLE, this.mBaseStationLongitude) + ","
++                   + "[****]" + ","
++                   + "[****]" + ","
+                    + this.mSystemId + ","
+                    + this.mNetworkId + "]";
+--- a/frameworks/base/telephony/java/android/telephony/gsm/GsmCellLocation.java
++++ b/frameworks/base/telephony/java/android/telephony/gsm/GsmCellLocation.java
+@@ -21,5 +21,4 @@
+ import android.os.Bundle;
+ import android.telephony.CellLocation;
+-import android.telephony.Rlog;
+ 
+ /**
+@@ -131,7 +130,7 @@
+     public String toString() {
+         return "["
+-                + Rlog.pii(TAG, mLac) + ","
+-                + Rlog.pii(TAG, mCid) + ","
+-                + Rlog.pii(TAG, mPsc) + "]";
++                + "[****]" + ","
++                + "[****]" + ","
++                + "[****]" + "]";
+     }
+ 

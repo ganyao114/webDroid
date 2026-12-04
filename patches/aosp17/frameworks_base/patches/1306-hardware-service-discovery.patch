@@ -1,0 +1,46 @@
+--- a/frameworks/base/core/java/android/content/Context.java
++++ b/frameworks/base/core/java/android/content/Context.java
+@@ -5045,4 +5045,8 @@
+     }
+ 
++    private android.hardware.usb.UsbManager mEmbeddedUsbManager;
++    private android.telephony.SubscriptionManager mEmbeddedSubscriptions;
++    private android.nfc.NfcManager mEmbeddedNfcManager;
++
+     protected Object getEmbeddedFallbackSystemService(String name) {
+         // A device without a vibration backend still provides a Vibrator.
+@@ -5057,4 +5061,26 @@
+         if (FINGERPRINT_SERVICE.equals(name)) {
+             return new android.hardware.fingerprint.FingerprintManager(this);
++        }
++        if (USB_SERVICE.equals(name)) {
++            synchronized (this) {
++                if (mEmbeddedUsbManager == null) {
++                    mEmbeddedUsbManager = new android.hardware.usb.UsbManager(this);
++                }
++                return mEmbeddedUsbManager;
++            }
++        }
++        if (TELEPHONY_SUBSCRIPTION_SERVICE.equals(name)) {
++            if (mEmbeddedSubscriptions == null) {
++                mEmbeddedSubscriptions = new android.telephony.SubscriptionManager(this);
++            }
++            return mEmbeddedSubscriptions;
++        }
++        if (NFC_SERVICE.equals(name)) {
++            synchronized (this) {
++                if (mEmbeddedNfcManager == null) {
++                    mEmbeddedNfcManager = new android.nfc.NfcManager(this);
++                }
++                return mEmbeddedNfcManager;
++            }
+         }
+         return null;
+@@ -5093,4 +5119,7 @@
+             case "android.text.ClipboardManager":
+                 return CLIPBOARD_SERVICE;
++            case "android.hardware.usb.UsbManager": return USB_SERVICE;
++            case "android.telephony.SubscriptionManager": return TELEPHONY_SUBSCRIPTION_SERVICE;
++            case "android.nfc.NfcManager": return NFC_SERVICE;
+             case "android.telephony.TelephonyManager": return TELEPHONY_SERVICE;
+             case "android.os.PowerManager": return POWER_SERVICE;

@@ -4,6 +4,7 @@
 import argparse
 import base64
 from collections import defaultdict
+import gzip
 import hashlib
 import json
 import os
@@ -71,13 +72,127 @@ CONNECTIVITY_PROJECT = "packages/modules/Connectivity"
 WIFI_PROJECT = "packages/modules/Wifi"
 WIFI_REVISION = "67beff9acf0e91046d2a9a36a68cb06ef263d1f1"  # android-17.0.0_r1
 WIFI_SOURCES = {
+    "AnqpInformationElement.java": "565f496f653ac76d3c6a75da4512ba37388fd3726cdf85e676f1615da58e5661",
+    "WifiSsid.java": "a7a2bbcc8769f6bfe14d0ad7affccb8da16d9aed72132cda3d1b0f56184aa287",
+    "SupplicantState.java": "9ed6f5c024cc878f6a42be069fb241cc0ee3f7ebb98093767f02c94df66519f4",
+    "ScanResult.java": "087a746525cc1c012f0ccbe0794cd1b7f0aa9964c7b75553f299390555d2fc5f",
+    "MloLink.java": "61c4ae155d97ba8d54becd2e0e2e3b3ca220906dd0343cd50055c0b747e4ddcf",
     "WifiInfo.java": "a81a51deac8a566f83f83c2e45c109867ea0bdce685cfec8438f985946a19728",
     "WifiManager.java": "c48f5c3282136520698aae59e00615b1bb3c9169641ede5643c78287aba40d6f",
+}
+BLUETOOTH_PROJECT = "packages/modules/Bluetooth"
+NFC_PROJECT = "packages/modules/Nfc"
+# Pin the Java files used from the release when these modular projects are absent
+# from the sparse checkout.
+MODULAR_JAVA_SOURCES = {
+    BLUETOOTH_PROJECT: {
+        "framework/java/android/bluetooth/le/TransportDiscoveryData.java":
+            "859e2517ea15ee821e2a52762b05c8b4dde03b50d171ec2ae026c84deb71d0b4",
+        "framework/java/android/bluetooth/le/TransportBlock.java":
+            "bcdb0fd958af06e7f2036eefd2f2830c5f33027303ea473f74b755f87f75c452",
+        "framework/java/android/bluetooth/BluetoothGattIncludedService.java":
+            "91121777131a6a038218fb64313351288088a32774487cbf7533245be361b477",
+        "framework/java/android/bluetooth/BluetoothAdapter.java":
+            "c6bb4a8825a4d03e1e3b302cfc1726dcc4c175aba930b8d7f5f6fdf3054e0abf",
+        "framework/java/android/bluetooth/BluetoothClass.java":
+            "751150d7ffe940aa70b5be482f6faf1bb90721c7968f02e33fbdbc0b3337b06f",
+        "framework/java/android/bluetooth/BluetoothDevice.java":
+            "fc45652341e67ac437e9fd3787a33ce3f2739ee44a40cdbc9ee266f11c1b410a",
+        "framework/java/android/bluetooth/BluetoothGatt.java":
+            "7aef283b80883257316d139ec5ccaed26bd1c82f624bde22bd88c2b8f24dcf08",
+        "framework/java/android/bluetooth/BluetoothGattCallback.java":
+            "2d7e4dda6a695df5824e315f5c5fee5ac82a5e7c2e2d04d1ea7d4914f741b110",
+        "framework/java/android/bluetooth/BluetoothGattCharacteristic.java":
+            "253aac5910668487d9e1ce9c82eb90ab0f360f0f73cbb5610396f2f4e6e80965",
+        "framework/java/android/bluetooth/BluetoothGattDescriptor.java":
+            "eb5f1a543fa7dca95578bb3587e0763303cc70631eb0c1b2e7519c0cf4b65ec9",
+        "framework/java/android/bluetooth/BluetoothGattServer.java":
+            "00ea07f8a86885eb14869b53330eec1f88ffa70323d3babbe57f8cbf4bf9b122",
+        "framework/java/android/bluetooth/BluetoothGattServerCallback.java":
+            "c749c60fef7d5798602b6ab9569530e6ef70f8d1ebc315d3c673181446b1d8e5",
+        "framework/java/android/bluetooth/BluetoothGattService.java":
+            "7bff5672fd6b82029a4d14f5ae0d94efcc45cd47eece8b371361a9cd46c74994",
+        "framework/java/android/bluetooth/BluetoothHeadset.java":
+            "ca679b23f2cdcb92d895f819727933851ecf3873eae8f3517d23ba0a07dc10dd",
+        "framework/java/android/bluetooth/BluetoothManager.java":
+            "6e9f2d0fe15d8aa2243c2885ad3624d8255c9eb0f49f190dda6469a232765adc",
+        "framework/java/android/bluetooth/BluetoothProfile.java":
+            "aaa82fc7a9ce55071383a1952155195c4e9b8ccb2be0bc267987d4b025fe8c45",
+        "framework/java/android/bluetooth/BluetoothSocket.java":
+            "bbb88ad38e2dc6871b3c590fb75e3af24216ee204c8ba18999b8d96df31328f4",
+        "framework/java/android/bluetooth/BluetoothStatusCodes.java":
+            "31a33dc117a460a2ad2b4f375247607e43af85379e9a09c3465dd817abb58477",
+        "framework/java/android/bluetooth/BluetoothUuid.java":
+            "abc1ca83e880ada8eb57ec7b7e678e879cfbd6bbfc07a7c36eb9d7f6d00d27dd",
+        "framework/java/android/bluetooth/le/AdvertiseCallback.java":
+            "9ec92e1edbecd7a3c28f4f2797626c28460ac5d728efb420b596a760000f690b",
+        "framework/java/android/bluetooth/le/AdvertiseData.java":
+            "0333621e557ceb1d6a19c4c6a8d96630d7f785f2319aa15f898835685f7dbb9a",
+        "framework/java/android/bluetooth/le/AdvertiseSettings.java":
+            "55c120ca0f2259f2569ccdf936070860db9a8832ddd624dccca6d5098fc55854",
+        "framework/java/android/bluetooth/le/BluetoothLeAdvertiser.java":
+            "eab90c6fb4d2ff4aa2d5d4f2235e33e66e5f424155093f90328ba6ff10143ff0",
+        "framework/java/android/bluetooth/le/BluetoothLeScanner.java":
+            "4ed66da2acc99b313b72bae30bd724bf6a51d6bc5c28b4615843c7deac3ca618",
+        "framework/java/android/bluetooth/le/BluetoothLeUtils.java":
+            "903cc8ef0cdfcc2a5da555928fd7cb48ffbeafd3efbbaecaee22ef57412f9bd9",
+        "framework/java/android/bluetooth/le/ScanCallback.java":
+            "72fc8c94480052a9c41bb7f55146591234195f32e86b33e68e6f13825e5366f9",
+        "framework/java/android/bluetooth/le/ScanFilter.java":
+            "c51a9bcae4c6f48d179d8714fd2df28f20ae470b1d9b9f09c3a5496a3435ed88",
+        "framework/java/android/bluetooth/le/ScanRecord.java":
+            "5b313a61d803d7fa7cdb0f4a1b7eceab53501dc01f27bc9baca7bc1ad89849cc",
+        "framework/java/android/bluetooth/le/ScanResult.java":
+            "35c4886cd57a83f8097c07ffa7311444b58936e758ae9cfc79026859383bbdd7",
+        "framework/java/android/bluetooth/le/ScanSettings.java":
+            "427f63f33a5aad98cd123fbdd378501c56c956c75f0fa9474e76915da74c6cb9",
+    },
+    NFC_PROJECT: {
+        "framework/java/android/nfc/AvailableNfcAntenna.java":
+            "2d197c7f7969039ac83b60f567bec30160e04e99f0a31fb12a7a5a810c71d54a",
+        "framework/java/android/nfc/FormatException.java":
+            "a53a110de073269d35ada87ed7df3ca61137086dd994ccc5b1f6a6c486f59cd5",
+        "framework/java/android/nfc/NdefMessage.java":
+            "51c27643a468992bd56bd9c407134339987af562cb4f3c9983e6e222001fc930",
+        "framework/java/android/nfc/NdefRecord.java":
+            "33c75dad962041e27eaae26ac32905009c0d9a4b9277bce43b6c9d64134d3e59",
+        "framework/java/android/nfc/NfcAdapter.java":
+            "8561a6f230460a6f72ed3d4ac364e2ad2efd95ab6b0046fab6af9602be2f3835",
+        "framework/java/android/nfc/NfcAntennaInfo.java":
+            "ab270d84cef02977c2d2e668c43c6ac0178c47308aac562139f5d2120ee99bca",
+        "framework/java/android/nfc/NfcManager.java":
+            "7aa262d6dc36176eb3695e857fa3f6b9ad2467a611734fe7d7b32bca44354333",
+        "framework/java/android/nfc/Tag.java":
+            "a65a3e95ee6bd1cdc2aeea91f0ae45941226b1466fd0390be7ab46409c19bf14",
+        "framework/java/android/nfc/TagLostException.java":
+            "c5079b0ea149e413e53d1c3f2382e31974f34ce7b421d26668dbd9f2c2824027",
+        "framework/java/android/nfc/tech/BasicTagTechnology.java":
+            "5594698c5faa8f11e2140d3701a81e67f0a47cad5cf50e1042a1568c4d907193",
+        "framework/java/android/nfc/tech/IsoDep.java":
+            "15b962ad57391844dff08b75840fac5ff01829a608e031d053420449211816f7",
+        "framework/java/android/nfc/tech/MifareClassic.java":
+            "54f9caaaaadb968ec221fed88845a98f6f3f4a4566612ee87293f05d7c6b2d07",
+        "framework/java/android/nfc/tech/MifareUltralight.java":
+            "1f432f82106b61e89d4dbd4583cbd2cf33e8ea6a703d825c896ca77433dfa14b",
+        "framework/java/android/nfc/tech/Ndef.java":
+            "0460ed9c4b4b083ba4594f50733ccf214a9411d57bddda892c19af944ccbee01",
+        "framework/java/android/nfc/tech/NfcA.java":
+            "c3e2c3b246e15da0aa0bdba0408ab98598bf778fafb99fa71f8303a475a00ebd",
+        "framework/java/android/nfc/tech/NfcB.java":
+            "5d3aedb607d9b70a68074bf4c0b9d63b762ceb431253fb25bf364ad48a00d4b7",
+        "framework/java/android/nfc/tech/NfcF.java":
+            "a5f62eeec487a83ee5cede9f69e1305dc9b2c2e5643338de732548d27427e18c",
+        "framework/java/android/nfc/tech/NfcV.java":
+            "87ca4c160d2c8ca21448a56c86d2ce7045395ef947bb3aabb6454c70edb0a47b",
+        "framework/java/android/nfc/tech/TagTechnology.java":
+            "6fe7451829bd6c39dbfdf473e23a6d0da1595f23bfff57daf01b23e88fcd26f1",
+    },
 }
 APACHE_HTTP_PROJECT = "external/apache-http"
 MEDIA_PROVIDER_PROJECT = "packages/providers/MediaProvider"
 UPSTREAM_JAVA_PROJECTS = ("frameworks/base/", "libcore/", CONNECTIVITY_PROJECT + "/",
-                          WIFI_PROJECT + "/", APACHE_HTTP_PROJECT + "/", MEDIA_PROVIDER_PROJECT + "/")
+                          WIFI_PROJECT + "/", BLUETOOTH_PROJECT + "/", NFC_PROJECT + "/",
+                          APACHE_HTTP_PROJECT + "/", MEDIA_PROVIDER_PROJECT + "/")
 PROGRAM_GROUPS = ("framework", "java-base", "java-xml", "services")
 SPARSE_CONNECTIVITY_ROOT = CONNECTIVITY_PROJECT + "/staticlibs/framework"
 CONNECTIVITY_FRAMEWORK_T = CONNECTIVITY_PROJECT + "/framework-t/src"
@@ -374,6 +489,12 @@ def read_upstream_java(args, name, inputs):
         tree_path = Path(name).relative_to(WIFI_PROJECT).as_posix()
         url = f"https://android.googlesource.com/platform/{WIFI_PROJECT}/+/{WIFI_REVISION}/{tree_path}?format=TEXT"
         return cached_upstream_source(args, inputs, url, expected, matches)
+    for project, sources in MODULAR_JAVA_SOURCES.items():
+        if name.startswith(project + "/"):
+            relative = Path(name).relative_to(project).as_posix()
+            expected = sources.get(relative)
+            if expected is not None:
+                return read_release_source(args, inputs, project, relative, expected)
     if not path.is_file():
         for project, roots in SPARSE_SOURCE_ROOTS.items():
             for root in roots:
@@ -802,6 +923,46 @@ def vibrator_capabilities(args, stage, inputs):
     return path, record
 
 
+def compressed_java_data(method, data):
+    """Keep embedded data compact even after the guest inflates the DEX archive."""
+    payload = gzip.compress(data, compresslevel=9, mtime=0)
+    # D8 emits primitive array initializers as array-data payloads. Bound each
+    # initializer so its javac bytecode fits in a single classfile method.
+    chunks = [payload[offset:offset + 4096] for offset in range(0, len(payload), 4096)]
+    if len(chunks) == 1:
+        methods = [method]
+        code = []
+    else:
+        methods = [f"{method}{index}" for index in range(len(chunks))]
+        code = [f"    private static byte[] {method}() {{",
+                f"        byte[] data = new byte[{len(payload)}];"]
+        for index, (name, chunk) in enumerate(zip(methods, chunks)):
+            code.append(f"        System.arraycopy({name}(), 0, data, {index * 4096}, {len(chunk)});")
+        code.extend(("        return data;", "    }"))
+    for name, chunk in zip(methods, chunks):
+        code.extend((f"    private static byte[] {name}() {{", "        return new byte[] {"))
+        for offset in range(0, len(chunk), 24):
+            literals = (str(value if value < 128 else value - 256) for value in chunk[offset:offset + 24])
+            code.append("            " + ", ".join(literals) + ",")
+        code.extend(("        };", "    }"))
+    return code
+
+
+def pack_date_time_binary(path):
+    """Compress the JDK resource emitted by GenerateDateTimeData."""
+    source = path.read_text(encoding="utf-8")
+    header, marker, body = source.partition("    static java.io.InputStream open() {")
+    fragments = re.findall(r'^        data\.append\("([A-Za-z0-9+/=]+)"\);$', body, re.MULTILINE)
+    if not marker or not fragments:
+        raise ValueError(f"{path}: expected a generated date and time resource")
+    data = base64.b64decode("".join(fragments), validate=True)
+    code = [header.rstrip(),
+            "    static java.io.InputStream open() throws java.io.IOException {",
+            "        return new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(payload()));",
+            "    }", *compressed_java_data("payload", data), "}", ""]
+    path.write_text("\n".join(code), encoding="utf-8")
+
+
 def mime_type_tables(args, stage, inputs):
     """Use the stock minimized MIME tables with the upstream parser."""
     project = "external/mime-support"
@@ -818,9 +979,11 @@ def mime_type_tables(args, stage, inputs):
         tables.append((name, path, data))
 
     code = ["package android.content.type;", "import java.io.ByteArrayInputStream;",
-            "import java.io.InputStream;", "import java.nio.charset.StandardCharsets;",
+            "import java.io.IOException;", "import java.io.InputStream;",
+            "import java.io.UncheckedIOException;", "import java.util.zip.GZIPInputStream;",
             "final class EmbeddedMimeTypes {", "    static InputStream open(String name) {",
-            "        String data = switch (name) {"]
+            "        byte[] data = switch (name) {"]
+    payloads = []
     records = []
     for name, path, data in tables:
         rows = []
@@ -830,11 +993,16 @@ def mime_type_tables(args, stage, inputs):
                 if name == "vendor.mime.types":
                     fields = ["?" + field.removeprefix("?") for field in fields]
                 rows.append(" ".join(fields) + "\n")
-        code.append(f"            case {json.dumps(name)} -> {json.dumps(''.join(rows))};")
+        method = name.partition(".")[0] + "Payload"
+        code.append(f"            case {json.dumps(name)} -> {method}();")
+        payloads.extend(compressed_java_data(method, "".join(rows).encode("ascii")))
         records.append({"path": path, "kind": "mime_data", "sha256": digest(data)})
     code.extend(("            default -> throw new IllegalArgumentException(name);", "        };",
-                 "        return new ByteArrayInputStream(data.getBytes(StandardCharsets.US_ASCII));",
-                 "    }", "}", ""))
+                 "        try {",
+                 "            return new GZIPInputStream(new ByteArrayInputStream(data));",
+                 "        } catch (IOException invalidData) {",
+                 "            throw new UncheckedIOException(invalidData);",
+                 "        }", "    }", *payloads, "}", ""))
     path = stage_java(stage, "android/content/type/EmbeddedMimeTypes.java", "\n".join(code).encode())
     return path, records
 
@@ -1113,6 +1281,8 @@ def build(args, stage):
         for relative in ("sun/util/locale/provider/DateTimeLocaleData.java", "java/time/zone/EmbeddedTzdb.java",
                          "java/time/chrono/EmbeddedHijrahConfig.java"):
             file = java_base / relative
+            if file.name != "DateTimeLocaleData.java":
+                pack_date_time_binary(file)
             staged["java-base"].append(file)
             generated.append({"path": relative, "generator": "jdk_date_time_data", "sha256": digest(file.read_bytes())})
     provider_dir = COMPATIBILITY / "provider"
