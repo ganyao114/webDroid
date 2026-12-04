@@ -40,7 +40,7 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
 
     void Retain(JNIEnv* env, jobject peer, jlong handle) {
         const auto it = peers_.find(handle);
-        if (it == peers_.end() || it->second.retained) {
+        if (it == peers_.end() || it->second.owner) {
             Throw(env, "java/lang/IllegalStateException", "Invalid native graphics allocation");
             return;
         }
@@ -49,7 +49,18 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
         };
         interp::JniBridge::From(env).RetainNativePeer(
             peer, std::shared_ptr<void>(&it->second.data, std::move(release)));
-        it->second.retained = true;
+        it->second.owner = interp::JniBridge::Read(peer);
+    }
+
+    void Release(JNIEnv* env, jlong handle) {
+        const auto it = peers_.find(handle);
+        if (it == peers_.end()) return;
+        if (it->second.owner) {
+            // The retained peer's deleter erases this handle after unregistering it.
+            interp::JniBridge::From(env).ReleaseNativePeer(it->second.owner, &it->second.data);
+        } else {
+            Erase(handle);
+        }
     }
 
     void Erase(jlong handle) {
@@ -63,7 +74,7 @@ class GraphicsPeers : public std::enable_shared_from_this<GraphicsPeers<T>> {
   private:
     struct Entry {
         T data;
-        bool retained = false;
+        interp::Object* owner = nullptr;
     };
     jlong next_ = 1;
     jlong last_handle_ = 0;

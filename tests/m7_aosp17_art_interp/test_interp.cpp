@@ -245,6 +245,13 @@ void CheckPartitionedGc() {
   auto resource = std::make_shared<int>(1);
   std::weak_ptr<int> native_resource = resource;
   jni.RetainNativePeer(native_peer, std::move(resource));
+  auto early_resource = std::make_shared<int>(3);
+  const auto* early_address = early_resource.get();
+  std::weak_ptr<int> released_resource = early_resource;
+  jni.RetainNativePeer(native_peer, std::move(early_resource));
+  jni.ReleaseNativePeer(jni.Read(native_peer), early_address);
+  Expect(released_resource.expired() && !native_resource.expired(),
+         "Explicit release removes only the matching native resource");
   env->DeleteLocalRef(native_peer);
 
   auto* cycle = allocate();

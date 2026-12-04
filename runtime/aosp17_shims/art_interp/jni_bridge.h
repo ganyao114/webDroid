@@ -22,6 +22,7 @@ class JniBridge {
   Value InvokePlatform(Method& method, Object* receiver, std::span<const Value> args);
   void VisitRoots(const std::function<void(Object*)>& mark) const;
   void RetainNativePeer(jobject peer, std::shared_ptr<void> allocation);
+  void ReleaseNativePeer(Object* owner, const void* allocation);
   void ReleaseNativePeers(Object* object);
   void SweepWeakGlobals(bool major, size_t survivor_end);
   uint64_t Calls(std::string_view owner) const;

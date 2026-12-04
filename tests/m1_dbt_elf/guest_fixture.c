@@ -334,6 +334,24 @@ int wa_native_workers_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)
     return (int)(uintptr_t)result;
 }
 
+static void* PlaybackResidencyThread(void* arg) {
+    const struct ResidencyFixture* fixture = arg;
+    for (uint64_t call = 0; call < 3; ++call) {
+        if (fixture->foreground(call) != (call ^ 0x4827)) return (void*)1;
+    }
+    if (fixture->on_pool()) return (void*)2;
+    if (!wa_native_worker_compute(0x913, 1 << 18) || !fixture->on_pool()) return (void*)3;
+    return NULL;
+}
+
+int wa_native_workers_playback_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
+    struct ResidencyFixture fixture = {foreground, on_pool};
+    pthread_t thread;
+    void* result = NULL;
+    if (pthread_create(&thread, NULL, PlaybackResidencyThread, &fixture) || pthread_join(thread, &result)) return 4;
+    return (int)(uintptr_t)result;
+}
+
 uint64_t wa_native_worker_start(void* (*entry)(void*), void* argument) {
     pthread_t thread;
     return pthread_create(&thread, NULL, entry, argument) ? 0 : (uint64_t)thread;

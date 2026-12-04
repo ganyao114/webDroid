@@ -1067,6 +1067,7 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
     const ResumableHostCall::Scope resumable(resumable_callback ? &call : nullptr);
 #ifdef __EMSCRIPTEN__
     const bool foreground_call = slice && !reason.empty();
+    const bool playback_jni = foreground_call && library == "JNIEnv" && dbt.bionic->media_playing;
     const bool retry = thread.wait.kind != WaitKind::None;
     if (foreground_call) slice->Charge(thread, Clock::now());
 #endif
@@ -1107,7 +1108,9 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
     }
     if (foreground_call) {
         const auto now = Clock::now();
-        if (IsResidencyCall(reason)) thread.foreground_residency.NoteCall(now, retry);
+        // Keep nearby JNI calls on the VM owner. During playback, give the pool
+        // back a thread as soon as its JNI calls are too far apart to promote.
+        if (IsResidencyCall(reason)) thread.foreground_residency.NoteCall(now, retry, playback_jni);
         slice->Restart(thread, now);
     }
 #endif

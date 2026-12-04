@@ -119,7 +119,7 @@ struct ForegroundResidency {
 
     bool ComputeLimitReached(uint64_t instructions, Clock::duration elapsed) const noexcept {
         const auto total = instructions_since_call + instructions;
-        return resident && (total >= kHardComputeLimit ||
+        return resident && (total >= (prefer_pool ? kPromotionGap : kHardComputeLimit) ||
                             (total >= kComputeLimit && compute_since_call + elapsed >= kComputeTime));
     }
 
@@ -138,15 +138,17 @@ struct ForegroundResidency {
         if (streak && now - last_call >= kQuietTime) *this = {};
     }
 
-    void NoteCall(Deadline now, bool retry) noexcept {
+    void NoteCall(Deadline now, bool retry, bool playback_jni) noexcept {
         if (!retry && streak < kPromotionCalls) resident = ++streak == kPromotionCalls;
         if (!streak) return;
+        prefer_pool = playback_jni;
         last_call = now;
         instructions_since_call = 0;
         compute_since_call = {};
     }
 
     bool resident = false;
+    bool prefer_pool = false;
     unsigned streak = 0;
     uint64_t instructions_since_call = 0;
     Clock::duration compute_since_call{};

@@ -479,8 +479,42 @@ NativeBitmap AccessNativeBitmap(JNIEnv* env, jobject bitmap) {
             !data.immutable};
 }
 
+namespace {
+
+void CopyRgba8888(detail::BitmapData& bitmap, uint8_t* bytes, bool write) {
+    const bool opaque = !bitmap.has_alpha;
+    const bool premultiplied = !opaque && bitmap.premultiplied;
+    if (write) {
+        for (auto& color : bitmap.pixels) {
+            uint32_t pixel;
+            std::memcpy(&pixel, bytes, sizeof(pixel));
+            const auto alpha = opaque ? 255u : pixel >> 24;
+            color = premultiplied && alpha != 0 && alpha != 255
+                ? detail::UnpackBitmapPixel(bitmap, pixel)
+                : static_cast<jint>(detail::SwapBitmapRedBlue(pixel, alpha));
+            bytes += sizeof(pixel);
+        }
+        bitmap.Changed();
+        return;
+    }
+    for (uint32_t color : bitmap.pixels) {
+        const auto alpha = opaque ? 255u : color >> 24;
+        const auto pixel = premultiplied && alpha != 255
+            ? static_cast<uint32_t>(detail::PackBitmapPixel(bitmap, color))
+            : detail::SwapBitmapRedBlue(color, alpha);
+        std::memcpy(bytes, &pixel, sizeof(pixel));
+        bytes += sizeof(pixel);
+    }
+}
+
+} // namespace
+
 void CopyNativeBitmapPixels(const NativeBitmap& bitmap, std::span<uint8_t> buffer, bool write) {
     auto& data = *bitmap.data;
+    if (data.config == 5) {
+        CopyRgba8888(data, buffer.data(), write);
+        return;
+    }
     const size_t size = detail::BytesPerPixel(data.config);
     for (auto& color : data.pixels) {
         if (write) {

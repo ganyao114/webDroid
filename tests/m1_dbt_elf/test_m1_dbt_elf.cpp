@@ -285,6 +285,21 @@ void TestGuestHeap(wa_guest_arch_t arch) {
     free(joined);
     free(barrier);
 
+    const auto split = call("mmap", {0, 4 * page, 3, 0x22, UINT32_MAX, 0});
+    CHECK(split && split != UINT64_MAX);
+    Write(mmu.get(), split, uint8_t{1});
+    Write(mmu.get(), split + 2 * page, uint8_t{2});
+    Write(mmu.get(), split + 3 * page, uint8_t{3});
+    CHECK(call("munmap", {split + page, page}) == 0);
+    CHECK(Read<uint8_t>(mmu.get(), split) == 1);
+    CHECK(Read<uint8_t>(mmu.get(), split + 2 * page) == 2);
+    CHECK(Read<uint8_t>(mmu.get(), split + 3 * page) == 3);
+    CHECK(call("munmap", {split, 4 * page}) == 0);
+    CHECK(!dbt->heap.ContainsPageAllocation(split));
+    uint8_t unmapped = 0;
+    for (uint64_t offset = 0; offset < 4 * page; offset += page)
+        CHECK(wa_softmmu_read(mmu.get(), split + offset, &unmapped, sizeof(unmapped)) == WA_ERR_FAULT);
+
     free(0);
     const auto marker = uint64_t{0x12345678abcdef00};
     const auto small = call("realloc", {0, 33});
@@ -2295,6 +2310,11 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         std::cout << "bursts [" << turns[0] << ',' << turns[1] << ',' << turns[2] << ',' << turns[3] << "]\n";
         const auto [min, max] = std::ranges::minmax(turns);
         CHECK(turns[0] + turns[1] + turns[2] + turns[3] == 72 && min * 4 >= max * 3);
+
+        uint64_t jni_stub = 0;
+        OK(wa::dbt::RegisterHost(*dbt, "JNIEnv", "CallIntMethodV", Callback::Invoke, &callback, false, &jni_stub));
+        const auto playback_residency = Find(dbt.get(), "wa_native_workers_playback_residency");
+        CHECK(Call(dbt.get(), playback_residency, {jni_stub, probe}) == 0 && callback.calls == 20);
     }
     dbt.reset();
     wa_kern_set_ui_thread(0);

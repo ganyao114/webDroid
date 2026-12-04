@@ -287,9 +287,14 @@ void UnmapCall(wa_host_call_ctx_t& ctx) {
     }
     auto cursor = pages.lower_bound(address);
     while (cursor != pages.end() && cursor->first < end) {
-        const auto page = cursor->first;
-        Unmap(dbt, page, WA_PAGE_SIZE);
-        cursor = pages.upper_bound(page);
+        const auto start = cursor++->first;
+        auto limit = start + WA_PAGE_SIZE;
+        // Batch the MMU invalidation and allocation lookups for contiguous pages.
+        while (limit < end && cursor != pages.end() && cursor->first == limit) {
+            ++cursor;
+            limit += WA_PAGE_SIZE;
+        }
+        Unmap(dbt, start, limit - start);
     }
 }
 

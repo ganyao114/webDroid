@@ -13,25 +13,25 @@ int TilePixel(double coordinate, int size, jint mode) {
 uint32_t SampleBitmap(const BitmapData& bitmap, jint tile_x, jint tile_y, bool filter,
                       float x, float y, uint32_t paint_color) {
     if (bitmap.pixels.empty() || !std::isfinite(x) || !std::isfinite(y)) return 0;
-    const auto pixel = [&](double px, double py) -> uint32_t {
-        const int sx = TilePixel(px, bitmap.width, tile_x);
-        const int sy = TilePixel(py, bitmap.height, tile_y);
+    const auto pixel = [&](int sx, int sy) -> uint32_t {
         if (sx < 0 || sy < 0) return 0;
         const auto color = static_cast<uint32_t>(bitmap.pixels[static_cast<size_t>(sy) * bitmap.width + sx]);
         if (bitmap.config == 1) return (color & 0xff000000u) | (paint_color & 0xffffffu);
         return bitmap.has_alpha ? color : color | 0xff000000u;
     };
-    if (!filter) return pixel(std::floor(x), std::floor(y));
+    if (!filter) return pixel(TilePixel(std::floor(x), bitmap.width, tile_x),
+                              TilePixel(std::floor(y), bitmap.height, tile_y));
     const double px = double(x) - 0.5, py = double(y) - 0.5;
     const double left = std::floor(px), top = std::floor(py);
     const double fx = px - left, fy = py - top;
+    const int x0 = TilePixel(left, bitmap.width, tile_x), y0 = TilePixel(top, bitmap.height, tile_y);
     if (fx == 0 && fy == 0) {
         // At a pixel center the other samples have zero weight.
-        const auto color = pixel(left, top);
+        const auto color = pixel(x0, y0);
         return color >> 24 ? color : 0;
     }
-    const std::array colors{pixel(left, top), pixel(left + 1, top),
-                            pixel(left, top + 1), pixel(left + 1, top + 1)};
+    const int x1 = TilePixel(left + 1, bitmap.width, tile_x), y1 = TilePixel(top + 1, bitmap.height, tile_y);
+    const std::array colors{pixel(x0, y0), pixel(x1, y0), pixel(x0, y1), pixel(x1, y1)};
     const std::array weights{(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
     return InterpolateColors(colors, weights);
 }
@@ -399,7 +399,8 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
     if (l >= r || t >= b) return;
     const auto snapshot = &bitmap == &target ? std::optional<BitmapData>(bitmap) : std::nullopt;
     const auto& source = snapshot ? *snapshot : bitmap;
-    const auto clips = RasterTransform(frame);
+    const bool has_complex_clip = !frame.raster_clips.empty() || !frame.masks.empty();
+    const auto clips = has_complex_clip ? RasterTransform(frame) : std::vector<float>{};
     const float opacity = frame.alpha * (paint.color >> 24) / 255.f;
     const auto* table = bitmap.config != 1 ? paint.CoverageTable() : nullptr;
     const float mask_opacity = table ? (*table)[255] / 255.f : 1.f;
@@ -424,7 +425,9 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
             const float sx = std::lerp(src.l, src.r, (px - dst.l) / (dst.r - dst.l));
             const float sy = std::lerp(src.t, src.b, (py - dst.t) / (dst.b - dst.t));
             if (!(sx >= 0 && sx < source.width && sy >= 0 && sy < source.height)) continue;
-            const auto coverage = ClipOpacity(frame, clips, device_x, device_y) * mask_opacity;
+            // The raster bounds already account for the rectangular clip.
+            const auto coverage = has_complex_clip ? ClipOpacity(frame, clips, device_x, device_y) * mask_opacity
+                                                   : mask_opacity;
             if (coverage == 0) continue;
             const auto color = SamplePaintBitmap(source, paint, sx, sy);
             auto& out = target.pixels[static_cast<size_t>(y) * target.width + x];

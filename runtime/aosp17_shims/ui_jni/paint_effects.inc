@@ -175,7 +175,7 @@ jlong CreateSweepGradient(JNIEnv* env, jclass, jlong matrix, jfloat x, jfloat y,
     return StoreGradient(env, matrix, 3, 0, {x, y, 0, 0}, colors, positions);
 }
 void ReleaseShader(JNIEnv* env, jclass, jlong id) {
-    if (auto* state = GetState(env); state && state->shaders) state->shaders->Erase(id);
+    if (auto* state = GetState(env); state && state->shaders) state->shaders->Release(env, id);
 }
 jobject RetainShader(JNIEnv* env, jclass cls, jobject peer, jlong id) {
     RetainPeer<ShaderPeer, &State::shaders>(env, cls, peer, id);

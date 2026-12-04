@@ -96,7 +96,8 @@ struct InvokeRegisters {
   bool range;
   uint8_t count;
   uint16_t first = 0;
-  std::array<uint32_t, art::Instruction::kMaxVarArgRegs> registers{};
+  // The non-range DEX format encodes each register in four bits.
+  std::array<uint8_t, art::Instruction::kMaxVarArgRegs> registers{};
 };
 
 struct InvokeCache {
@@ -105,9 +106,10 @@ struct InvokeCache {
     Method* target = nullptr;
   };
 
-  explicit InvokeCache(InvokeRegisters operands) : operands(operands) {}
+  InvokeCache(InvokeRegisters operands, bool moves_result) : operands(operands), moves_result(moves_result) {}
 
   InvokeRegisters operands;
+  bool moves_result;
   Class* owner = nullptr;
   Method* declaration = nullptr;
   std::array<Dispatch, 4> receivers{};

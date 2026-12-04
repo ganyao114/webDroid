@@ -21,7 +21,11 @@ InvokeRegisters::InvokeRegisters(const art::Instruction& instruction, bool range
     first = instruction.VRegC_3rc();
   } else {
     count = instruction.VRegA_35c();
-    if (count <= registers.size()) instruction.GetVarArgs(registers.data());
+    if (count <= registers.size()) {
+      std::array<uint32_t, art::Instruction::kMaxVarArgRegs> decoded;
+      instruction.GetVarArgs(decoded.data());
+      std::copy_n(decoded.begin(), count, registers.begin());
+    }
   }
 }
 
@@ -312,20 +316,25 @@ Value InvokeInstruction(Runtime& runtime, ShadowFrame& f, const Method& caller, 
       RememberExecutorSubmission(receiver, arg[0].ref());
     return runtime.Invoke<true>(*target, receiver, arg);
   }
-  std::array<Value, I::kMaxVarArgRegs> local;
-  std::vector<Value> overflow(count > local.size() ? count : 0);
-  const std::span<Value> args(overflow.empty() ? local.data() : overflow.data(), count);
-  for (size_t i = 0; i < count; ++i) {
-    const char type = target->shorty[i + 1];
-    const size_t words = IsWide(type) ? 2 : 1;
-    if (pos + words > registers.size() || (words == 2 && registers[pos + 1] != registers[pos] + 1)) {
-      runtime.Fail("Ljava/lang/VerifyError;", "Invalid invoke registers for " + target->QualifiedName());
+  const auto invoke = [&](std::span<Value> args) {
+    for (size_t i = 0; i < args.size(); ++i) {
+      const char type = target->shorty[i + 1];
+      const size_t words = IsWide(type) ? 2 : 1;
+      if (pos + words > registers.size() || (words == 2 && registers[pos + 1] != registers[pos] + 1)) {
+        runtime.Fail("Ljava/lang/VerifyError;", "Invalid invoke registers for " + target->QualifiedName());
+      }
+      args[i] = f.Read(registers[pos], type);
+      pos += words;
     }
-    args[i] = f.Read(registers[pos], type);
-    pos += words;
+    if (pos != registers.size()) runtime.Fail("Ljava/lang/VerifyError;", "Excess invoke registers");
+    return runtime.Invoke<true>(*target, receiver, args);
+  };
+  if (count <= I::kMaxVarArgRegs) {
+    std::array<Value, I::kMaxVarArgRegs> args;
+    return invoke(std::span(args).first(count));
   }
-  if (pos != registers.size()) runtime.Fail("Ljava/lang/VerifyError;", "Excess invoke registers");
-  return runtime.Invoke<true>(*target, receiver, args);
+  std::vector<Value> args(count);
+  return invoke(args);
 }
 
 [[gnu::noinline]] Field* ResolveField(Runtime& runtime, const art::DexFile& dex, uint16_t index,
@@ -482,7 +491,9 @@ void ExecuteInvoke(Runtime& runtime, ShadowFrame& frame, Method& method, const I
       ? InvokeInstruction(runtime, frame, method, insn, op, site->operands, site)
       : InvokeInstruction(runtime, frame, method, insn, op, InvokeRegisters(insn, op >= I::INVOKE_VIRTUAL_RANGE),
                           nullptr);
-  if (HasMoveResultAt(method.code_cache->code, pc + insn.SizeInCodeUnits())) frame.Result() = result;
+  const bool moves_result = site ? site->moves_result
+                                 : HasMoveResultAt(method.code_cache->code, pc + insn.SizeInCodeUnits());
+  if (moves_result) frame.Result() = result;
 }
 
 }  // namespace
@@ -668,7 +679,8 @@ void MethodCodeCache::PrepareSites() {
       if (indices.empty()) indices.resize(code.InsnsSizeInCodeUnits(), UINT32_MAX);
       if (invoke) {
         indices[pc] = invokes.size();
-        invokes.emplace_back(InvokeRegisters(instruction, op >= I::INVOKE_VIRTUAL_RANGE));
+        invokes.emplace_back(InvokeRegisters(instruction, op >= I::INVOKE_VIRTUAL_RANGE),
+                             HasMoveResultAt(code, pc + width));
       } else {
         indices[pc] = members.size();
         members.emplace_back();
@@ -884,11 +896,14 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
           case I::INVOKE_VIRTUAL ... I::INVOKE_INTERFACE:
           case I::INVOKE_VIRTUAL_RANGE ... I::INVOKE_INTERFACE_RANGE: {
             Value result;
+            bool moves_result;
             if (indices) {
               if (indices[pc] == UINT32_MAX) Fail("Ljava/lang/VerifyError;", "Invalid invoke instruction");
               auto& site = cache.invokes[indices[pc]];
+              moves_result = site.moves_result;
               result = InvokeInstruction(*this, f, method, insn, op, site.operands, &site);
             } else {
+              moves_result = HasMoveResultAt(code, next);
               const InvokeRegisters registers(insn, op >= I::INVOKE_VIRTUAL_RANGE);
               result = InvokeInstruction(*this, f, method, insn, op, registers, nullptr);
             }
@@ -896,7 +911,7 @@ Value Runtime::InterpretFrame(Method& method, ShadowFrame& f, uint32_t& pc,
               if (dex_exit == DexExit::Exception) goto handle_exception;
               return {};
             }
-            if (HasMoveResultAt(code, next)) f.Result() = result;
+            if (moves_result) f.Result() = result;
             break;
           }
           case I::NEG_INT ... I::INT_TO_SHORT: Unary(f, insn); break;

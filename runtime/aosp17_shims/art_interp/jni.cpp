@@ -767,6 +767,17 @@ void JniBridge::RetainNativePeer(jobject peer, std::shared_ptr<void> allocation)
   object.has_native_resources = true;
 }
 
+void JniBridge::ReleaseNativePeer(Object* owner, const void* allocation) {
+  const auto [first, last] = native_peers_.equal_range(owner);
+  for (auto it = first; it != last; ++it) {
+    if (it->second.get() == allocation) {
+      auto resource = std::move(it->second);
+      native_peers_.erase(it);
+      return;
+    }
+  }
+}
+
 void JniBridge::ReleaseNativePeers(Object* object) {
   native_peers_.erase(object);
 }
