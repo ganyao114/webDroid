@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <utility>
 
 namespace {
 
@@ -103,10 +104,11 @@ struct Pump {
 
 struct Frame {
     uint32_t video = 0;
+    float alpha = 0;
     bool command = false, overlay = false, complete = false, stopped = false, error_handled = false;
 };
 
-Frame ReadFrame(wa_sf_t* scene, bool texture_view) {
+Frame ReadFrame(wa_sf_t* scene, bool rotated) {
     const auto* packet = wa_sf_frame_acquire(scene);
     Require(packet, "SurfaceFlinger packet");
     Frame result;
@@ -125,9 +127,9 @@ Frame ReadFrame(wa_sf_t* scene, bool texture_view) {
             if (header.opcode == WA_CANVAS_DRAW_VIDEO) {
                 wa_canvas_video_t draw;
                 std::memcpy(&draw, list + p + sizeof(header), sizeof(draw));
-                Require(draw.rotation_deg == (texture_view ? 90 : 0) && draw.alpha > 0 &&
+                Require(draw.rotation_deg == (rotated ? 90 : 0) && draw.alpha > 0 &&
                     draw.alpha <= 1 && draw.dst.r == 256 && draw.dst.b == 240, "View video geometry");
-                if (texture_view) Require(draw.alpha < 0.85f, "TextureView alpha reaches the video draw");
+                result.alpha = draw.alpha;
                 result.command = true;
             }
             if (header.opcode == WA_CANVAS_DRAW_TEXT) {
@@ -159,7 +161,14 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
     auto* scene = wa_system_app_sf_ctx();
     Pump pump{scene, kind, config | WA_CODEC_MANAGED_OUTPUT};
     const bool rebind = suffix == "$Rebind";
-    const int64_t last_frame = rebind ? 245 : 205;
+    const bool control = suffix == "$SurfaceControlHandoff";
+    const uint32_t extra = rebind ? 36 : control ? 18 : 0;
+    const int64_t last_frame = rebind ? 245 : 205 + extra;
+    constexpr std::array handoffs{
+        std::pair{1u, false}, std::pair{3u, true}, std::pair{7u, false}, std::pair{10u, true},
+        std::pair{13u, false}, std::pair{15u, true}, std::pair{17u, false}, std::pair{19u, true},
+    };
+    size_t handoff = 0;
     bool drew_rebind = false;
     for (int64_t frame = 1; frame <= last_frame; ++frame) {
         Check(wa_system_app_tick(frame * 16'666'667), "Decode video on frame " + std::to_string(frame));
@@ -171,12 +180,23 @@ void Run(char** assets, const char* path, const std::string& suffix, uint32_t ki
                     "A rebind during background drawing must reach the next display list");
             drew_rebind = true;
         }
+        if (control && handoff < handoffs.size() && pump.configured == 1 &&
+                pump.rendered == handoffs[handoff].first) {
+            const auto [rendered, visible] = handoffs[handoff++];
+            const auto active = ReadFrame(scene, true);
+            Require(visible ? pump.streams.contains(active.video) && active.command && active.overlay : !active.video,
+                    "SurfaceControl visibility after releasing " + std::to_string(rendered) + " frames");
+            if (visible && rendered < 19) {
+                Require(active.alpha > 0.49f && active.alpha < 0.51f, "Transaction alpha reaches the video draw");
+            }
+        }
     }
     Require(!rebind || drew_rebind, "Checked the TextureView handoff before flush");
+    Require(!control || handoff == handoffs.size(), "Checked each SurfaceControl handoff before flush");
     const auto frame = ReadFrame(scene, texture);
     Require(frame.video && pump.streams.contains(frame.video) && frame.command && frame.overlay && frame.complete,
         "Active video layer and later UI overlay at EOS: " + State());
-    const uint32_t extra = rebind ? 36 : 0;
+    if (texture && !control) Require(frame.alpha < 0.85f, "TextureView alpha reaches the video draw");
     Require(pump.configured == 2 && pump.closed == 1 && pump.eos == 1 && pump.decoded >= 186 + extra &&
         pump.rendered == 184 + extra && pump.discarded == 2, "Decoded, discarded and rendered negotiated video buffers");
 
@@ -220,6 +240,7 @@ int main(int argc, char** argv) try {
     Run(argv + 1, argv[4], "$AsyncAvc", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$AsyncHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
     Run(argv + 1, argv[4], "$Rebind", WA_CODEC_H264, 0, true);
+    Run(argv + 1, argv[4], "$SurfaceControlHandoff", WA_CODEC_H264, 0, true);
     RunAsyncError(argv + 1, argv[4]);
     for (const auto* apk : {argv[4], argv[5]}) {
         Run(argv + 1, apk, "$NdkAvc", WA_CODEC_H264, WA_CODEC_AVCC, false);

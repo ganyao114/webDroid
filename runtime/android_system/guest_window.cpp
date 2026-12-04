@@ -175,6 +175,7 @@ std::unique_ptr<CodecSurface> CodecSurface::FromJava(JNIEnv* env, jobject surfac
     peer->unbind = env->GetMethodID(texture_type, "unbindEmbeddedVideo", "(I)V");
     peer->present = env->GetMethodID(texture_type, "postEmbeddedVideoFrame", "(IJ)V");
     if (!peer->bind || !peer->unbind || !peer->present) return {};
+    // A SurfaceControl can move between views while this producer stays connected.
     peer->texture = env->NewGlobalRef(texture);
     if (!peer->texture) return {};
     return std::unique_ptr<CodecSurface>(new CodecSurface(std::move(peer)));

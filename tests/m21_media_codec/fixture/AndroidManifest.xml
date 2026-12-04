@@ -11,6 +11,7 @@
         <activity android:name=".MediaActivity$AsyncHevc" android:exported="true"/>
         <activity android:name=".MediaActivity$AsyncError" android:exported="true"/>
         <activity android:name=".MediaActivity$DisplayHandoff" android:exported="true"/>
+        <activity android:name=".MediaActivity$SurfaceControlHandoff" android:exported="true"/>
         <activity android:name=".MediaActivity$Rebind" android:exported="true"/>
         <activity android:name=".MediaActivity$RebindControls"
             android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen"/>

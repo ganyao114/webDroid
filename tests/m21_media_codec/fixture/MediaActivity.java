@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Point;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
@@ -47,6 +49,7 @@ public class MediaActivity extends Activity {
     private static final int VIDEO_X = 16;
     private static final int VIDEO_Y = 32;
     private static final int FLUSH_AFTER = 6;
+    private static final int CONTROL_FLUSH_AFTER = 24;
     private static final int DECODE_AHEAD = 4;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private ByteBuffer[] legacy;
@@ -57,6 +60,7 @@ public class MediaActivity extends Activity {
     private final short[] tone = new short[800];
     private final Choreographer.FrameCallback frame = this::tick;
     private Surface ownedSurface;
+    private SurfaceControl videoControl;
     private DummyOutput dummy;
     private SurfaceView surfaceView;
     private TextureView textureView;
@@ -98,6 +102,10 @@ public class MediaActivity extends Activity {
 
     public static class DisplayHandoff extends MediaActivity {
         @Override boolean rebindFromMainMessage() { return true; }
+    }
+
+    public static class SurfaceControlHandoff extends MediaActivity {
+        @Override boolean surfaceControlHandoff() { return true; }
     }
 
     public static class Rebind extends MediaActivity {
@@ -148,6 +156,7 @@ public class MediaActivity extends Activity {
     boolean expectDecoderError() { return false; }
     boolean rebindFromMainMessage() { return false; }
     boolean rebindDuringDraw() { return false; }
+    boolean surfaceControlHandoff() { return false; }
 
     private static final class Output {
         final int index;
@@ -274,13 +283,21 @@ public class MediaActivity extends Activity {
         } : new FrameLayout(this);
         root.setBackgroundColor(0xff101010);
         if (ndk() || (hevc() && !async())) System.loadLibrary("m21_codec");
-        if (ndk()) {
+        if (ndk() || surfaceControlHandoff()) {
             SurfaceView view = surfaceView = new SurfaceView(this);
             view.getHolder().addCallback(new SurfaceHolder.Callback() {
                 @Override public void surfaceCreated(SurfaceHolder holder) {
                     SurfaceControl control = view.getSurfaceControl();
                     check(control != null && control.isValid(), "Surface control is live in surfaceCreated");
-                    open(holder.getSurface());
+                    if (surfaceControlHandoff()) {
+                        videoControl = new SurfaceControl.Builder().setName("Detached decoder output")
+                                .setBufferSize(1, 1).build();
+                        ownedSurface = new Surface(videoControl);
+                        check(videoControl.isValid() && ownedSurface.isValid(), "Detached producer is valid");
+                        open(ownedSurface);
+                    } else {
+                        open(holder.getSurface());
+                    }
                 }
                 @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
                 @Override public void surfaceDestroyed(SurfaceHolder holder) { stop(); }
@@ -387,7 +404,7 @@ public class MediaActivity extends Activity {
                 MediaCodecInfo.CodecCapabilities caps = hardware.getCapabilitiesForType(mime);
                 check(caps.colorFormats[0] == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                         && caps.isFormatSupported(format), "Surface capabilities");
-                if (!hevc()) dummy = new DummyOutput();
+                if (!hevc() && !surfaceControlHandoff()) dummy = new DummyOutput();
                 Surface output = dummy == null ? surface : dummy.surface;
                 if (async()) prepareCallback(format, output);
                 javaCodec.configure(format, output, null, 0);
@@ -565,6 +582,57 @@ public class MediaActivity extends Activity {
         moveOutputToView();
     }
 
+    private void advanceSurfaceControlHandoff() {
+        SurfaceControl parent = surfaceView.getSurfaceControl();
+        try (SurfaceControl.Transaction transaction = new SurfaceControl.Transaction()) {
+            switch (dequeued) {
+                case 3:
+                    try (SurfaceControl.Transaction attachment = new SurfaceControl.Transaction()) {
+                        attachment.reparent(videoControl, parent).setBufferSize(videoControl, 256, 240)
+                                .setVisibility(videoControl, true).setLayer(videoControl, 1)
+                                .setAlpha(videoControl, 0.5f).setPosition(videoControl, 8, 6)
+                                .setCrop(videoControl, new Rect(0, 0, 236, 220))
+                                .setGeometry(videoControl, null, new Rect(4, 4, 252, 236), Surface.ROTATION_0);
+                        transaction.merge(attachment);
+                        attachment.apply();
+                    }
+                    transaction.apply();
+                    Point size = (Point) Surface.class.getMethod("getDefaultSize").invoke(ownedSurface);
+                    check(size.x == 256 && size.y == 240, "Reparent resizes the original producer");
+                    transaction.setVisibility(videoControl, false); // Closing discards the unapplied hide.
+                    break;
+                case 7:
+                    transaction.reparent(videoControl, null).apply();
+                    check(videoControl.isValid() && ownedSurface.isValid(), "Detach preserves the producer");
+                    break;
+                case 10:
+                    transaction.reparent(videoControl, parent).setVisibility(videoControl, true).apply();
+                    break;
+                case 13:
+                    transaction.setVisibility(videoControl, false).apply();
+                    break;
+                case 15:
+                    transaction.setVisibility(videoControl, true).apply();
+                    break;
+                case 17:
+                    videoControl.release();
+                    check(!videoControl.isValid() && !ownedSurface.isValid(), "Release invalidates the producer");
+                    break;
+                case 19:
+                    videoControl = new SurfaceControl.Builder().setName("Replacement decoder output")
+                            .setBufferSize(256, 240).setParent(parent).setHidden(false).build();
+                    Surface.class.getMethod("copyFrom", SurfaceControl.class).invoke(ownedSurface, videoControl);
+                    check(ownedSurface.isValid(), "Copy a live SurfaceControl producer");
+                    javaCodec.setOutputSurface(ownedSurface);
+                    break;
+                default:
+                    break;
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
     private synchronized void tick(long time) {
         if (!running) return;
         audio.write(tone, 0, tone.length, AudioTrack.WRITE_NON_BLOCKING);
@@ -574,7 +642,11 @@ public class MediaActivity extends Activity {
                 javaCodec.start();
             }
             // Give the decoder a head start and release at most one frame per vsync.
-            if (submitted >= DECODE_AHEAD) drainFrame();
+            if (submitted >= DECODE_AHEAD) {
+                int before = dequeued;
+                drainFrame();
+                if (surfaceControlHandoff() && !flushed && dequeued != before) advanceSurfaceControlHandoff();
+            }
 
             if (dummy != null && dequeued >= 3 && !rebindRequested) {
                 rebindRequested = true;
@@ -588,7 +660,7 @@ public class MediaActivity extends Activity {
                 }
             }
 
-            int flushAfter = rebindDuringDraw() ? 42 : FLUSH_AFTER;
+            int flushAfter = surfaceControlHandoff() ? CONTROL_FLUSH_AFTER : rebindDuringDraw() ? 42 : FLUSH_AFTER;
             if (rebindFromMainMessage()) flushAfter += 2;
             if (!flushed && dequeued == flushAfter && (!async() || callbackInput >= 0)) {
                 if (ndk()) check(nativeFlush(ndkCodec) == 0, "Flush NDK decoder");
@@ -653,6 +725,10 @@ public class MediaActivity extends Activity {
         if (ownedSurface != null) {
             ownedSurface.release();
             ownedSurface = null;
+        }
+        if (videoControl != null) {
+            videoControl.release();
+            videoControl = null;
         }
         status.setText("Playback stopped");
     }

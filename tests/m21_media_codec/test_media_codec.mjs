@@ -99,10 +99,11 @@ async function run(suffix, hevc, record, apk, path) {
   const bridge = new MediaCodecBridge(memory, module._wa_sf_codec_requests(scene), module._wa_sf_codec_events(scene),
     { VideoDecoder: Decoder, EncodedVideoChunk: class { constructor(value) { Object.assign(this, value); } } });
   const rebind = suffix === '$Rebind';
-  const extra = rebind ? 36 : 0;
+  const control = suffix === '$SurfaceControlHandoff';
+  const extra = rebind ? 36 : control ? 18 : 0;
   let drewRebind = false;
   try {
-    for (let i = 1; i <= (rebind ? 245 : 205); ++i) {
+    for (let i = 1; i <= (rebind ? 245 : 205 + extra); ++i) {
       abi.tick(i * 1000 / 60);
       bridge.pump();
       await setImmediate();
@@ -136,6 +137,7 @@ await run('$JavaHevc', true, true, arm64, arm64Path);
 await run('$AsyncAvc', false, false, arm64, arm64Path);
 await run('$AsyncHevc', true, true, arm64, arm64Path);
 await run('$Rebind', false, false, arm64, arm64Path);
+await run('$SurfaceControlHandoff', false, false, arm64, arm64Path);
 for (const [apk, path] of [[arm64, arm64Path], [arm32, arm32Path]]) {
   await run('$NdkAvc', false, true, apk, path);
   await run('$NdkHevc', true, false, apk, path);

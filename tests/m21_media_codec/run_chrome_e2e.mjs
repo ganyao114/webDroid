@@ -15,7 +15,8 @@ const output = resolve(process.env.WA_REPORT_DIR ?? build);
 await mkdir(output, { recursive: true });
 const root = await mkdtemp(join(output, 'm21-browser-'));
 const system = join(build, 'runtime/android_system');
-const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc', '$AsyncAvc', '$AsyncHevc', '$Rebind', '$DisplayHandoff'];
+const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc', '$AsyncAvc', '$AsyncHevc', '$Rebind', '$DisplayHandoff',
+  '$SurfaceControlHandoff'];
 assert(values.case === undefined || cases.includes(values.case));
 let browser, server;
 
@@ -67,7 +68,7 @@ try {
     for (const type of ['mousePressed', 'mouseReleased'])
       await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, x, y });
   }
-  const appWorkers = new Set();
+  const appWorkerUrl = /\/web\/(?:launcher\/foreground_worker|surfaceflinger\/compositor_worker)\.mjs$/;
   const fixtureWorkers = async () => {
     const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{ type: 'worker' }] });
     return targetInfos.filter(({ url }) => url.startsWith(`${server.origin}/`) ||
@@ -76,18 +77,14 @@ try {
   let compositorSession, compositorTiming;
   cdp.on('Target.attachedToTarget', ({ sessionId: child, targetInfo }, parent) => {
     if (parent === sessionId && targetInfo.type === 'worker' &&
-        /\/web\/(?:launcher\/foreground_worker|surfaceflinger\/compositor_worker)\.mjs$/.test(targetInfo.url)) {
-      appWorkers.add(child);
-      if (targetInfo.url.endsWith('/compositor_worker.mjs')) {
-        compositorSession = child;
-        compositorTiming = cdp.send('Runtime.enable', {}, child).then(() =>
-          evaluate('void (globalThis.waCompositorVideoTiming = [])', child));
-        void compositorTiming.catch(() => {});
-      }
+        targetInfo.url.endsWith('/web/surfaceflinger/compositor_worker.mjs')) {
+      compositorSession = child;
+      compositorTiming = cdp.send('Runtime.enable', {}, child).then(() =>
+        evaluate('void (globalThis.waCompositorVideoTiming = [])', child));
+      void compositorTiming.catch(() => {});
     }
   });
   cdp.on('Target.detachedFromTarget', ({ sessionId: child }) => {
-    appWorkers.delete(child);
     if (child === compositorSession) compositorSession = undefined;
   });
   await send('Page.enable');
@@ -100,6 +97,7 @@ try {
     const ndk = suffix.startsWith('$Ndk');
     const rebind = suffix === '$Rebind';
     const displayHandoff = suffix === '$DisplayHandoff';
+    const controlHandoff = suffix === '$SurfaceControlHandoff';
     const trace = new Map();
     const collect = ({ value }) => {
       for (const event of value) {
@@ -124,6 +122,12 @@ try {
       await waitFor('surface handoff after normalizing a view offset with system display metrics',
         ({ stats }) => stats?.videoUploads >= 4, 15_000);
     }
+    if (controlHandoff) {
+      await waitFor('video on the reparented SurfaceControl before flush', ({ stats }) => {
+        assert((stats?.configured ?? 0) <= 1, 'Reparenting must show the existing decoder stream');
+        return stats?.videoUploads >= 3;
+      });
+    }
     const muted = await waitFor('muted video and advancing PCM before any gesture', ({ stats }) =>
       stats?.presented >= 30 && stats.videoUploads >= 30 && stats.audio_frames >= 4800);
     assert.equal(await evaluate('navigator.userActivation.hasBeenActive'), false);
@@ -147,9 +151,9 @@ try {
     assert.equal(done.stats.audio_error, undefined);
     assert.equal(done.stats.audio_sample_rate, 48000);
     const { decoded, presented, videoUploads } = done.stats;
-    const extra = rebind ? 36 : 0;
+    const extra = rebind ? 36 : controlHandoff ? 18 : 0;
     assert(decoded >= 186 + extra + (displayHandoff ? 2 : 0) &&
-      presented >= 184 + extra && videoUploads >= 177 + extra,
+      presented >= 184 + extra && videoUploads >= 177 + (rebind ? extra : 0),
       `${name} decoded ${decoded}, released for display ${presented}, uploaded ${videoUploads}`);
     const screenshot = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     const pixels = await evaluate(`(async () => {
@@ -178,18 +182,18 @@ try {
     assert(stop, JSON.stringify(done.labels));
     await click(stop.x, stop.y);
     await waitFor('stop and release', ({ labels }) => labels?.some(({ text }) => text === 'Playback stopped'));
-    assert.equal(appWorkers.size, 2, 'Expected separate foreground and compositor workers');
+    assert.equal((await fixtureWorkers()).filter(({ url }) => appWorkerUrl.test(url)).length, 2,
+      'Expected separate foreground and compositor workers');
     await evaluate('globalThis.mediaTest.close()');
     const shutdownDeadline = performance.now() + 5_000;
     let remaining = await fixtureWorkers();
-    while ((appWorkers.size || remaining.length) && performance.now() < shutdownDeadline) {
+    while (remaining.length && performance.now() < shutdownDeadline) {
       await delay(25);
       remaining = await fixtureWorkers();
     }
-    assert.equal(appWorkers.size, 0, 'Closing the app must release its Chrome workers');
-    assert.deepEqual(remaining, [], 'Closing the app must also release its nested Chrome workers');
+    assert.deepEqual(remaining.map(({ url }) => url), [], 'Closing the app must release all Chrome workers');
     await writeFile(join(output, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
-    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, workersAfterClose: appWorkers.size,
+    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, workersAfterClose: remaining.length,
       decoderTrace: Object.fromEntries(trace),
       ...done.stats }));
   }
