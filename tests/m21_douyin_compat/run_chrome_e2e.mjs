@@ -129,7 +129,10 @@ async function run() {
       void (async () => {
         await cdp.send('Runtime.enable', {}, child);
         await cdp.send('Target.setAutoAttach', autoAttach, child);
-      })().catch(error => captureError(error.message));
+      })().catch(error => {
+        // A worker can exit between attachment and either of these commands.
+        if (!error.message.endsWith(': Session with given id not found.')) captureError(error.message);
+      });
     });
     cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
       foregroundSessions.delete(sessionId);
@@ -303,11 +306,16 @@ async function run() {
     });
     report.video1 = first.metrics;
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
+    const uploadsBeforeSwipe = last.stats.videoUploads;
+    const swipeAt = await evaluate('performance.now()');
     const swipeStarted = performance.now();
     await swipe(.78, .27);
-    const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats }) =>
-      stats.inputEventsProcessed >= inputBeforeSwipe + 3 && stats.configured >= 2 &&
-      feedAuthor(labels) !== first.author);
+    const second = await playback('video 2 after upward swipe', hardwareEnabled, ({ labels, stats, time }) => {
+      const nextVideo = stats.inputEventsProcessed >= inputBeforeSwipe + 3 && stats.configured >= 2 &&
+        feedAuthor(labels) !== first.author;
+      if (nextVideo && stats.videoUploads > uploadsBeforeSwipe) report.swipeFirstVideoMs ??= time - swipeAt;
+      return nextVideo;
+    });
     report.video2 = second.metrics;
     report.video2TransitionMs = performance.now() - swipeStarted;
     report.lastMetrics = metrics(last.stats);
@@ -485,6 +493,9 @@ async function run() {
         labels: globalThis.douyinTest?.app?.labels() ?? [], errors: globalThis.douyinTest?.errors ?? [] })`);
       last.mark = mark;
       last.errors.forEach(captureError);
+      const boot = report[warmBoot ? 'warm' : 'cold'];
+      if (boot?.timeOrigin === last.timeOrigin && last.stats?.videoUploads > 0)
+        boot.firstVideoMs ??= last.time;
       if (warmBoot) {
         if (guestLoginAttempt && !hasGuestLogin(last) && hasRecommendationFeed(last.labels)) {
           if (last.stats?.inputEventsProcessed >= guestLoginAttempt.input)
@@ -551,7 +562,8 @@ async function run() {
       assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
       assert(stats.javaTier1CacheLoaded > 0 && stats.javaTier1CacheHits > 0, 'Warm boot missed the Java Wasm JIT cache');
     } else assert.equal(stats.appDataRestoredFiles, 0, 'Cold boot restored private app data');
-    return { firstFrameMs: state.ready, timeOrigin: state.timeOrigin, ...metrics(stats) };
+    return { firstFrameMs: state.ready, firstVideoMs: stats.videoUploads > 0 ? state.time : undefined,
+      timeOrigin: state.timeOrigin, ...metrics(stats) };
   }
 
   function touch(type, point) {
@@ -971,9 +983,10 @@ async function run() {
 }
 
 function metrics(stats) {
-  const keys = ['bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
+  const keys = ['preBootMs', 'bootCacheLoadMs', 'bootMs', 'dexLoadMs', 'loadedDexFiles', 'loadedDexBytes', 'dexClassCacheHits',
     'dexCacheHits', 'jitCacheHits', 'jitCacheLoaded', 'bootHeapEndBytes', 'wasmLinearBytes', 'freeHeadroomBytes',
     'appDataRestoredFiles', 'appDataRestoredBytes', 'appDataSavedFiles', 'appDataFlushes',
+    'elfCacheHits', 'elfCacheMisses', 'elfCacheBytes',
     'javaTier1Attempts', 'javaTier1Compiles', 'javaTier1Calls', 'javaTier1Bytes', 'javaTier1CompileMs',
     'javaTier1ModuleCount', 'javaTier1CacheLoaded', 'javaTier1CacheHits', 'javaTier1CacheMisses',
     'gcLive', 'gcCollections', 'gcMinorCount', 'gcMajorCount', 'gcPauseP95Ms', 'gcPauseMaxMs',

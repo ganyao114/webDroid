@@ -11,13 +11,12 @@ function parent(path) {
   return slash < 0 ? '' : path.slice(0, slash);
 }
 
-export async function readAppDataArchive(file, loadBytes = false) {
+async function readArchiveIndex(file) {
   if (file.size < 4) throw new Error('Missing app data header');
   const header = new DataView(await file.slice(0, 4).arrayBuffer());
   const dataStart = 4 + header.getUint32(0, true);
   if (dataStart > file.size) throw new Error('Truncated app data header');
   const manifest = JSON.parse(decoder.decode(await file.slice(4, dataStart).arrayBuffer()));
-  const bytes = loadBytes ? new Uint8Array(await file.arrayBuffer()) : undefined;
   const entries = new Map();
   let offset = dataStart;
   for (const [name, size, mode, modified] of manifest) {
@@ -26,7 +25,7 @@ export async function readAppDataArchive(file, loadBytes = false) {
         !Number.isInteger(mode) || mode < 0 || mode > 0o777 || !Number.isSafeInteger(modified)) {
       throw new Error('Invalid app data entry');
     }
-    const data = size < 0 ? null : bytes ? bytes.subarray(offset, offset + size) : file.slice(offset, offset + size);
+    const data = size < 0 ? null : { offset, size };
     entries.set(name, { mode, modified, data });
     offset += Math.max(0, size);
   }
@@ -36,13 +35,45 @@ export async function readAppDataArchive(file, loadBytes = false) {
   return entries;
 }
 
-function makeArchive(entries) {
+export async function readAppDataArchive(file, loadBytes = false, include) {
+  const entries = await readArchiveIndex(file);
+  const bytes = loadBytes ? new Uint8Array(await file.arrayBuffer()) : undefined;
+  for (const [name, entry] of entries) {
+    if (include && !include(name)) {
+      entries.delete(name);
+    } else if (entry.data) {
+      const { offset, size } = entry.data;
+      entry.data = bytes ? bytes.subarray(offset, offset + size) : file.slice(offset, offset + size);
+    }
+  }
+  return entries;
+}
+
+function makeArchive(entries, previous) {
   const manifest = [];
   const payload = [];
+  let start, end;
+  const appendSavedRange = () => {
+    if (start !== undefined) payload.push(previous.slice(start, end));
+    start = end = undefined;
+  };
   for (const [name, { mode, modified, data }] of entries) {
-    manifest.push([name, data === null ? -1 : data.size ?? data.byteLength, mode, modified]);
-    if (data !== null) payload.push(data);
+    const size = data?.size ?? data?.byteLength ?? -1;
+    manifest.push([name, size, mode, modified]);
+    if (size <= 0) continue;
+    if (data.offset !== undefined) {
+      // Copy contiguous unchanged bytes with one OPFS-backed Blob slice.
+      if (end !== data.offset) {
+        appendSavedRange();
+        start = data.offset;
+      }
+      end = data.offset + size;
+    } else {
+      appendSavedRange();
+      payload.push(data);
+    }
   }
+  appendSavedRange();
   const metadata = encoder.encode(JSON.stringify(manifest));
   const header = new Uint8Array(4);
   new DataView(header.buffer).setUint32(0, metadata.byteLength, true);
@@ -160,20 +191,21 @@ function setEntry(entries, path, entry, source) {
   const directory = parent(path);
   if (directory && entries.get(directory)?.data !== null) setEntry(entries, directory, source.get(directory), source);
   if (entry.data !== null) removeTree(entries, path);
+  // Append changed files after the existing archive ranges.
   entries.set(path, entry);
 }
 
-function withArchiveLock(locks, name, operation) {
-  return locks?.request(`${archiveDirectory}/${name}`, operation) ?? operation();
+function withArchiveLock(locks, name, operation, mode = 'exclusive') {
+  return locks?.request(`${archiveDirectory}/${name}`, { mode }, operation) ?? operation();
 }
 
-async function readStoredArchive(root, name, loadBytes) {
+async function readStoredArchive(root, name, read) {
   try {
     const directory = await root.getDirectoryHandle(archiveDirectory);
     const handle = await directory.getFileHandle(name);
     const file = await handle.getFile();
     if (file.size) {
-      try { return { entries: await readAppDataArchive(file, loadBytes), corrupt: false }; }
+      try { return { entries: await read(file), file, corrupt: false }; }
       catch { return { entries: new Map(), corrupt: true }; }
     }
   } catch (error) {
@@ -182,19 +214,19 @@ async function readStoredArchive(root, name, loadBytes) {
   return { entries: new Map(), corrupt: false };
 }
 
-export function inspectSavedAppData(packageName, inspect) {
+export function inspectSavedAppData(packageName, inspect, include) {
   const name = `${packageName}.bin`;
   return withArchiveLock(navigator.locks, name, async () => {
     const root = await navigator.storage.getDirectory();
-    const { entries } = await readStoredArchive(root, name, false);
+    const { entries } = await readStoredArchive(root, name, file => readAppDataArchive(file, false, include));
     return inspect(entries);
-  });
+  }, 'shared');
 }
 
 export function saveAppDataArchive({ root, name, entries, removed, changed }, locks, closed = () => false) {
   return withArchiveLock(locks, name, async () => {
     if (closed()) return;
-    const { entries: saved, corrupt } = await readStoredArchive(root, name, false);
+    const { entries: saved, file, corrupt } = await readStoredArchive(root, name, readArchiveIndex);
     for (const path of removed) removeTree(saved, path);
     for (const [path, entry] of changed) setEntry(saved, path, entry, entries);
     const directory = await root.getDirectoryHandle(archiveDirectory, { create: true });
@@ -202,7 +234,7 @@ export function saveAppDataArchive({ root, name, entries, removed, changed }, lo
     const output = await handle.createWritable();
     let committed = false;
     try {
-      await output.write(makeArchive(saved));
+      await output.write(makeArchive(saved, file));
       if (closed()) return;
       await output.close();
       committed = true;
@@ -322,10 +354,10 @@ export class AppDataCache {
     this.#load = withArchiveLock(locks, this.#name, async () => {
       const root = await this.storage;
       if (!root) return;
-      const { entries, corrupt } = await readStoredArchive(root, this.#name, true);
+      const { entries, corrupt } = await readStoredArchive(root, this.#name, file => readAppDataArchive(file, true));
       if (corrupt) ++stats.appDataErrors;
       return entries;
-    }).catch(() => { ++stats.appDataErrors; });
+    }, 'shared').catch(() => { ++stats.appDataErrors; });
   }
 
   async hydrate(module) {

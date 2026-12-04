@@ -2,6 +2,8 @@ import { inspectSavedAppData } from './app_data.mjs';
 
 export const douyinPackageName = 'com.ss.android.ugc.aweme';
 const key = 'bitrate_manager_sp_rate_setting';
+const preferenceName = `shared_prefs/${key}.xml`;
+const isKevaSettings = name => name.includes(key) && name.endsWith('.blk');
 
 export function usesHardwareDecoder(settings) {
   const decoder = settings?.decoder;
@@ -21,16 +23,16 @@ export function readDouyinRateSettings() {
         latestWithDecoder = result;
       }
     }
-    const preference = entries.get(`shared_prefs/${key}.xml`);
+    const preference = entries.get(preferenceName);
     if (preference?.data) {
       const document = new DOMParser().parseFromString(await preference.data.text(), 'application/xml');
       const value = Array.from(document.getElementsByTagName('string'))
         .find(node => node.getAttribute('name') === key)?.textContent;
-      if (value) consider(parseSettings(value), `shared_prefs/${key}.xml`, preference.modified, 'shared_prefs');
+      if (value) consider(parseSettings(value), preferenceName, preference.modified, 'shared_prefs');
     }
     // Keva can store the same preference in an mmap-backed repository.
     for (const [name, entry] of entries) {
-      if (!name.includes(key) || !name.endsWith('.blk') || !entry.data) continue;
+      if (!isKevaSettings(name) || !entry.data) continue;
       const bytes = await entry.data.text();
       if (!bytes.includes(key)) continue;
       for (const { response, offset } of kevaJsonRecords(bytes)) {
@@ -38,7 +40,7 @@ export function readDouyinRateSettings() {
       }
     }
     return latestWithDecoder ?? latest ?? null;
-  });
+  }, name => name === preferenceName || isKevaSettings(name));
 }
 
 function parseSettings(value) {

@@ -212,9 +212,12 @@ class StreamSocket {
       const count = Math.min(target.byteLength - copied, chunk.byteLength - head);
       target.set(chunk.subarray(head, head + count), copied);
       copied += count;
+      // TLS can consume a record header separately from its body. Reopen
+      // the byte window even while this chunk still occupies a queue entry.
+      credit += count;
       head += count;
       if (head === chunk.byteLength) {
-        credit += chunk.byteLength + frameOverhead;
+        credit += frameOverhead;
         ++index;
         head = 0;
       }
@@ -425,17 +428,16 @@ class NetBridge {
     return network.async ? Promise.race([network.value, handoff.value]) : network.value;
   }
 
-  async ready(timeout = 3000) {
+  async ready(timeout = Infinity) {
+    // Proxy startup shares the browser with APK staging and Wasm compilation.
+    // A timed observer can return while the transport continues connecting.
     const deadline = performance.now() + timeout;
     for (;;) {
       const observed = this.clientSignal();
       const state = Atomics.load(this.signals, Signal.STATE);
       if (state !== BridgeState.STARTING) return state === BridgeState.OPEN;
       const remaining = deadline - performance.now();
-      if (remaining <= 0) {
-        this.close();
-        return false;
-      }
+      if (remaining <= 0) return false;
       await Atomics.waitAsync(this.signals, Signal.CLIENT, observed, remaining).value;
     }
   }

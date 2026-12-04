@@ -25,6 +25,7 @@ const mime = {
   '.json': 'application/json; charset=utf-8',
   '.ttf': 'font/ttf',
 };
+const assetReadBufferBytes = 1024 * 1024;
 
 function respond(response, code, message) {
   response.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -91,7 +92,10 @@ export async function startServer({ port = 0, root = WORKTREE, buildDir = DEFAUL
         'Content-Length': file.size,
       });
       if (request.method === 'HEAD') return response.end();
-      const stream = createReadStream(file.actual);
+      // Large APK responses otherwise need thousands of filesystem callbacks.
+      const stream = createReadStream(file.actual, {
+        highWaterMark: Math.min(Math.max(1, file.size), assetReadBufferBytes),
+      });
       stream.on('error', error => response.destroy(error));
       response.on('close', () => stream.destroy());
       stream.pipe(response);

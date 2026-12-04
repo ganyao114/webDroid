@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer as createHttpServer, request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +10,10 @@ import { test } from 'node:test';
 
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { createNetBridge } from '../../web/launcher/net_bridge.mjs';
-import { BridgeState, Errno, FrameRing, Net, Signal, maxFrameBytes, netFrame, readEndpoints, readFrame,
-  targetBody, uintBody, wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, endpointBody, frameOverhead,
+  maxFrameBytes, netFrame, readEndpoints, readFrame, readUint, targetBody, uintBody, wake,
+  wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+import { runNetworkWorker } from '../../web/launcher/net_bridge_worker.mjs';
 
 test('the staged shell is the default page when the root has no index', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wa-browser-root-'));
@@ -67,6 +70,44 @@ test('reading a failed stream after SO_ERROR still reports the transport error',
   }
 });
 
+test('partial TLS record reads return byte credit and peeks leave the window unchanged', () => {
+  const worker = { postMessage() {}, terminate() {} };
+  const bridge = createNetBridge({ url: 'ws://localhost/ws-net', worker });
+  try {
+    Atomics.store(bridge.signals, Signal.STATE, BridgeState.OPEN);
+    const stream = {};
+    assert.equal(bridge.attach(stream, 2, {}), 0);
+    const socket = stream.waNetSocket;
+    const peer = { address: '127.0.0.1', port: 443 };
+    assert.equal(socket.connect(2, peer.address, peer.port), -Errno.EINPROGRESS);
+    assert.equal(readFrame(bridge.outgoing.read()).type, Net.TCP_CONNECT);
+    assert(bridge.incoming.write(netFrame(Net.CONNECTED, socket.id,
+      endpointBody({ address: '127.0.0.1', port: 51000 }, peer))));
+    const record = Uint8Array.of(22, 3, 3, 0, 4, 14, 0, 0, 0);
+    assert(bridge.incoming.write(netFrame(Net.DATA, socket.id, record)));
+    const header = new Uint8Array(5);
+    assert.equal(socket.receive(header, 2, true), header.length);
+    assert.equal(bridge.outgoing.read(), undefined);
+
+    assert.equal(socket.receive(header, 0, true), header.length);
+    assert.deepEqual(header, record.subarray(0, header.length));
+    const first = readFrame(bridge.outgoing.read());
+    assert.equal(first.type, Net.TCP_CREDIT);
+    assert.equal(first.id, socket.id);
+    assert.equal(readUint(first.body), header.length);
+
+    const body = new Uint8Array(4);
+    assert.equal(socket.receive(body, 0, true), body.length);
+    assert.deepEqual(body, record.subarray(header.length));
+    const last = readFrame(bridge.outgoing.read());
+    assert.equal(last.type, Net.TCP_CREDIT);
+    assert.equal(last.id, socket.id);
+    assert.equal(readUint(last.body), body.length + frameOverhead);
+  } finally {
+    bridge.close();
+  }
+});
+
 test('a browser network wait also wakes for a foreground handoff', async () => {
   const bridge = createNetBridge({ url: 'ws://localhost/ws-net', worker: { postMessage() {}, terminate() {} } });
   const foreground = new Int32Array(new SharedArrayBuffer(8));
@@ -92,6 +133,84 @@ test('a browser network wait also wakes for a foreground handoff', async () => {
       'timed-out');
   } finally {
     bridge.close();
+  }
+});
+
+test('a proxy can connect after a caller stops waiting for startup', async () => {
+  const server = await startServer();
+  let options, running;
+  const bridge = createNetBridge({
+    url: `${server.origin}/ws-net`,
+    worker: { postMessage(data) { options = data; }, terminate() {} },
+  });
+  try {
+    assert.equal(await bridge.ready(0), false);
+    assert.equal(Atomics.load(bridge.signals, Signal.STATE), BridgeState.STARTING);
+    const ready = bridge.ready();
+    await new Promise(resolve => setTimeout(resolve, 3100));
+    running = runNetworkWorker(options, null);
+    assert.equal(await ready, true);
+    assert.equal(bridge.connected, true);
+  } finally {
+    bridge.close();
+    await running;
+    await server.close();
+  }
+});
+
+test('WebSocket close publishes queued data after the event ring drains', { timeout: 5000 }, async t => {
+  const payload = new Uint8Array(maxFrameBytes - 5).fill(0xa5);
+  const data = netFrame(Net.DATA, 1, payload);
+  const frame = Buffer.alloc(10 + data.length);
+  frame[0] = 0x82;
+  frame[1] = 127;
+  frame.writeBigUInt64BE(BigInt(data.length), 2);
+  frame.set(data, 10);
+  const closing = Buffer.from([0x88, 2, 0x03, 0xe8]);
+  const server = createHttpServer();
+  let peer;
+  server.on('upgrade', ({ headers }, socket) => {
+    peer = socket;
+    socket.resume();
+    const accept = createHash('sha1')
+      .update(headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.end(Buffer.concat([frame, frame, closing]));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const closed = Promise.withResolvers();
+  const Socket = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Socket {
+    constructor(url) {
+      super(url);
+      this.addEventListener('close', closed.resolve, { once: true });
+    }
+  };
+  t.after(() => { globalThis.WebSocket = Socket; });
+  const signals = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+  const events = FrameRing.allocate(128 * 1024);
+  const incoming = new FrameRing(events);
+  const worker = runNetworkWorker({
+    url: `ws://127.0.0.1:${server.address().port}/ws-net`,
+    control: signals.buffer, commands: FrameRing.allocate(), events,
+  }, null);
+  try {
+    await closed.promise;
+    assert.equal(Atomics.load(signals, Signal.STATE), BridgeState.OPEN);
+    assert.deepEqual(incoming.read(), data);
+    wake(signals, Signal.WORKER);
+    await worker;
+    assert.deepEqual(incoming.read(), data);
+    assert.equal(incoming.read(), undefined);
+    assert.equal(Atomics.load(signals, Signal.STATE), BridgeState.CLOSED);
+  } finally {
+    closeNetworkTransport(signals);
+    await worker;
+    peer?.destroy();
+    await new Promise(done => server.close(done));
   }
 });
 

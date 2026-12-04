@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 
-import { readAppDataArchive } from '../../web/launcher/app_data.mjs';
+import { inspectSavedAppData, readAppDataArchive, saveAppDataArchive } from '../../web/launcher/app_data.mjs';
 import { CACHE_SCHEMA_VERSION, JIT_FORMAT_VERSION, createBootCache, deriveApkKey } from '../../web/launcher/boot_cache.mjs';
 
 const packageName = 'org.wasmandroid.cachetest';
@@ -1238,6 +1238,50 @@ test('MEMFS hydration shares archive bytes until writes and restores metadata us
 });
 
 const largeSystem = new URL('../../build-wasm/android_system_large.mjs', import.meta.url);
+
+test('app data commits reuse archive ranges and preference reads slice only selected files', async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  const { locks } = storage.navigator;
+  const root = await storage.navigator.storage.getDirectory();
+  const name = `${packageName}.bin`;
+  const payloads = Array.from({ length: 96 }, (_, i) => Uint8Array.of(i, 0xff));
+  const paths = payloads.map((_, i) => `files/keva-${i}.blk`);
+  const initial = [['files', { mode: 0o700, modified: 1, data: null }],
+    ...paths.map((path, i) => [path, { mode: 0o600, modified: 1, data: payloads[i] }])];
+  const entries = new Map(initial);
+  await saveAppDataArchive({ root, name, entries, removed: new Set(), changed: initial }, locks);
+
+  const handle = storage.directories.get('wa-app-data-v1').get(name);
+  const getFile = handle.getFile;
+  const slices = [];
+  t.mock.method(handle, 'getFile', async () => {
+    const file = await getFile();
+    const slice = file.slice.bind(file);
+    file.slice = (start, end) => {
+      slices.push([start, end]);
+      return slice(start, end);
+    };
+    return file;
+  });
+  const path = paths[34];
+  const change = { mode: 0o600, modified: 2, data: Uint8Array.of(0x53, 0x48, 0x56) };
+  await saveAppDataArchive({ root, name, entries, removed: new Set(), changed: [[path, change]] }, locks);
+  // A manifest and two contiguous ranges suffice even with many files.
+  assert.equal(slices.length, 4);
+  slices.length = 0;
+  const selected = await inspectSavedAppData(packageName, data => data, name => name === path);
+  assert.deepEqual([...selected.keys()], [path]);
+  assert.equal(selected.get(path).modified, 2);
+  assert.deepEqual(new Uint8Array(await selected.get(path).data.arrayBuffer()), change.data);
+  assert.equal(slices.length, 3);
+
+  const restored = await readAppDataArchive(await getFile(), true);
+  assert.equal(restored.size, entries.size);
+  for (const [i, entry] of paths.entries())
+    assert.deepEqual(restored.get(entry).data, entry === path ? change.data : payloads[i]);
+});
+
 test('compiled MEMFS preserves the app data archive through filesystem and mmap writes', {
   skip: !fs.existsSync(largeSystem) && 'Build android_system_large to run this test',
 }, async t => {

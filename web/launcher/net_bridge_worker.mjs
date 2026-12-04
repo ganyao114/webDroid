@@ -9,7 +9,7 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
   const outgoing = new FrameRing(commands);
   const incoming = new FrameRing(events);
   const pending = [];
-  let socket, nativeSignal;
+  let socket, nativeSignal, ended = false;
   const work = () => wake(signals, Signal.WORKER);
   const publish = dns => wakeClient(signals, dns ? nativeSignal : undefined);
   const stop = () => closeNetworkTransport(signals, nativeSignal);
@@ -31,7 +31,10 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
         publish();
       }
     };
-    socket.onerror = socket.onclose = stop;
+    socket.onerror = socket.onclose = () => {
+      ended = true;
+      work();
+    };
     socket.onmessage = ({ data }) => {
       const frame = new Uint8Array(data);
       if (!readFrame(frame)) {
@@ -56,7 +59,7 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
         moved = true;
       }
       if (received) pending.splice(0, received);
-      if (socket.readyState === WebSocket.OPEN) {
+      if (!ended && socket.readyState === WebSocket.OPEN) {
         while (socket.bufferedAmount < webSocketHighWater) {
           const frame = outgoing.read();
           if (!frame) break;
@@ -65,10 +68,12 @@ export async function runNetworkWorker({ url, control, commands, events }, port 
         }
       }
       if (moved) publish(dns);
-      if (Atomics.load(signals, Signal.STATE) === BridgeState.CLOSED) break;
+      // WebSocket close follows its last message. Publish any frames that
+      // arrived while the event ring was full before closing the transport.
+      if ((ended && !pending.length) || Atomics.load(signals, Signal.STATE) === BridgeState.CLOSED) break;
       // The socket needs its event loop while WASM waits on the other side.
       // WebSocket has no drain event, so check its bufferedAmount after backpressure.
-      const retry = socket.bufferedAmount >= webSocketHighWater ? 2 : Infinity;
+      const retry = !ended && socket.bufferedAmount >= webSocketHighWater ? 2 : Infinity;
       await Atomics.waitAsync(signals, Signal.WORKER, notified, retry).value;
     }
   } finally {
