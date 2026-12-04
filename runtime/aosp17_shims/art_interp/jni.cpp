@@ -172,7 +172,12 @@ Return Call(JNIEnv* env, jobject object, jclass cls, jmethodID id, Args values) 
     if (method->IsStatic() != (kind == Dispatch::Static)) {
       vm.Fail("Ljava/lang/IncompatibleClassChangeError;", method->QualifiedName());
     }
-    Value result = vm.Invoke(*method, receiver, Arguments(bridge, *method, values));
+    const auto args = Arguments(bridge, *method, values);
+    const auto* call = dbt::ResumableHostCall::Current();
+    const bool attached = call && vm.attached_native_callbacks &&
+        (!vm.active_worker || vm.active_worker->thread != vm.current_thread_field->value.ref());
+    const auto result = attached ? vm.InvokeAttachedCallback(*call, *method, receiver, args)
+                                 : vm.Invoke(*method, receiver, args);
     if constexpr (!std::is_void_v<Return>) return ToNative<Return>(bridge, result);
   });
 }

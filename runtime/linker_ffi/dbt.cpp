@@ -3,6 +3,7 @@
 #include "boot_profile.h"
 #include "guest_callback.h"
 #include "native_workers.h"
+#include "resumable_host_call.h"
 #include "wasm_jit.h"
 
 #include "runtime/arch/arm32/numeric.h"
@@ -59,6 +60,7 @@ constinit std::atomic<uint32_t> next_sync_domain{1};
 constinit std::array<std::atomic<bool>, UINT16_MAX + 1> sync_domains{};
 thread_local const wa_dbt* current_dbt = nullptr;
 thread_local wa::dbt::GuestThread* current_thread = nullptr;
+thread_local std::optional<wa::dbt::Deadline> resumable_callback_turn;
 #ifdef __EMSCRIPTEN__
 thread_local wa::dbt::GuestThread* native_slice_thread = nullptr;
 #endif
@@ -971,6 +973,7 @@ struct ForegroundSlice {
     bool allow_callbacks;
     uint64_t initial_steps;
     Deadline start;
+    Deadline end;
 
     void Charge(GuestThread& thread, Deadline now) const noexcept {
         thread.foreground_residency.Charge(initial_steps - thread.steps_left, now - start);
@@ -1038,10 +1041,41 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
     context.sp = sp;
     const BootProfile::HostCall profile(name);
 #ifdef __EMSCRIPTEN__
+    const bool foreground_owner = !on_pool;
+#else
+    constexpr bool foreground_owner = true;
+#endif
+    const bool retry_managed = thread.wait.kind == WaitKind::ManagedCallback;
+    const bool resumable_callback = foreground_owner && !builtin && defer && !worker_safe && thread.resumable &&
+        thread.cpu && &thread != &dbt.bionic->main &&
+        (retry_managed || (resumable_callback_turn && thread.wait.kind == WaitKind::None));
+    const ResumableHostCall call{
+        {&dbt, thread.id, [](void* owner, uint64_t id) {
+            Wake(*static_cast<wa_dbt*>(owner), WaitKind::ManagedCallback, id, false);
+        }},
+        [](void* owner, Deadline until) {
+            auto& dbt = *static_cast<wa_dbt*>(owner);
+            ArmWait(dbt, WaitKind::ManagedCallback, CurrentThread(dbt)->id, until);
+        },
+#ifdef __EMSCRIPTEN__
+        slice && resumable_callback_turn ? slice->end : resumable_callback_turn.value_or(kNoDeadline),
+#else
+        kNoDeadline,
+#endif
+        resumable_callback_turn.has_value(),
+    };
+    const ResumableHostCall::Scope resumable(resumable_callback ? &call : nullptr);
+#ifdef __EMSCRIPTEN__
     const bool foreground_call = slice && !reason.empty();
     const bool retry = thread.wait.kind != WaitKind::None;
     if (foreground_call) slice->Charge(thread, Clock::now());
 #endif
+    if (resumable_callback && retry_managed) {
+        thread.wait = {};
+#ifdef __EMSCRIPTEN__
+        if (dbt.native_workers) dbt.native_workers->Disarm(thread);
+#endif
+    }
     int32_t status;
     try {
         status = function(&context, user);
@@ -1058,14 +1092,18 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
         if (handoff.syscall) thread.handoff_symbol += '(' + std::to_string(handoff.syscall) + ')';
         return kThreadForeground;
 #endif
+    } catch (const ResumableHostCall::Parked&) {
+        thread.callback_deferred = true;
+        status = kThreadParked;
     } catch (const GuestFault& fault) {
         status = fault.status;
     }
 #ifdef __EMSCRIPTEN__
     if (status == kThreadParked && native_slice_thread == &thread && thread.resumable && !on_pool) {
         // This trap still owns its wait. Retry it on the required worker.
-        thread.foreground_wait = !reason.empty() || wa::fd::posix_fd(thread.fd_wait);
-        thread.defer_handoff = thread.foreground_wait && requires_callbacks;
+        const bool managed_callback = thread.wait.kind == WaitKind::ManagedCallback;
+        thread.foreground_wait = managed_callback || !reason.empty() || wa::fd::posix_fd(thread.fd_wait);
+        thread.defer_handoff = thread.foreground_wait && (requires_callbacks || managed_callback);
     }
     if (foreground_call) {
         const auto now = Clock::now();
@@ -1876,6 +1914,7 @@ bool ExpireWaits(wa_dbt& dbt) {
 Deadline NextWaitCheck(const GuestThread& thread, Deadline now) {
     const auto& wait = thread.wait;
     if (wait.reacquire_mutex) return kNoDeadline;
+    if (wait.kind == WaitKind::ManagedCallback) return wait.deadline;
     const auto deadline = std::min(wait.deadline, thread.fd_probe);
     return IsPollWait(wait.kind) || wait.kind == WaitKind::Dns
         ? std::min(deadline, now + kIoPollInterval) : deadline;
@@ -2368,7 +2407,7 @@ int32_t wa::dbt::RunNativeGuest(wa_dbt& dbt, GuestThread& thread, Deadline deadl
                 const auto now = Clock::now();
                 auto& residency = thread.foreground_residency;
                 residency.ExpireQuiet(now);
-                ForegroundSlice slice{allow_callbacks, thread.steps_left, now};
+                ForegroundSlice slice{allow_callbacks, thread.steps_left, now, deadline};
                 const bool pending_call = std::exchange(thread.foreground_call_pending, false);
                 const bool retry_wait = std::exchange(thread.foreground_wait, false);
                 const bool startup = !dbt.bionic->media_playing;
@@ -2523,6 +2562,19 @@ bool wa::dbt::HasDeadlineHandoff(const wa_dbt& dbt, Deadline now) {
 
 bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_callbacks,
                              [[maybe_unused]] Deadline deadline) {
+    // A synchronous native caller might be waiting for this pthread. Its
+    // wait loop cannot dispatch Java workers once the callback parks.
+    struct CallbackTurn {
+        std::optional<Deadline> previous;
+        ~CallbackTurn() { resumable_callback_turn = previous; }
+    } turn{std::exchange(resumable_callback_turn, std::nullopt)};
+    if (allow_callbacks && !CurrentThread(dbt)->running) {
+#ifdef __EMSCRIPTEN__
+        resumable_callback_turn = deadline;
+#else
+        resumable_callback_turn = kNoDeadline;
+#endif
+    }
 #ifdef __EMSCRIPTEN__
     if (!dbt.native_workers_initialized && BrowserEventLoopTurn::Active() &&
         CurrentThread(dbt) == &dbt.bionic->main &&

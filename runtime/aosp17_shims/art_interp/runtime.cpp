@@ -87,6 +87,7 @@ Runtime::~Runtime() {
 
 void Runtime::ReleaseGuestNativeSource() noexcept {
   if (guest_native) guest_native->Shutdown();
+  attached_workers.clear();
   direct_arrays.reset();
   guest_native.reset();
   guest_native_factory = nullptr;
@@ -174,6 +175,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
     Object* monitor;
     char reflected_return = 0;
     const Method* proxy_return = nullptr;
+    Object* constructed_result = nullptr;
     const ClassInitialization* initializer = nullptr;
   };
   // Validate the stack before copying registers. A JNI caller may attempt to
@@ -215,6 +217,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
       if (!validate_only) {
         captures.back().reflected_return = reflection->return_type;
         captures.back().proxy_return = reflection->proxy_method;
+        captures.back().constructed_result = reflection->constructed_result;
       }
       --depth;
     }
@@ -223,7 +226,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
   std::vector<SuspendedFrame> frames;
   frames.reserve(captures.size());
   for (auto it = captures.rbegin(); it != captures.rend(); ++it) {
-    const auto& [frame, monitor, reflected_return, proxy_return, init] = *it;
+    const auto& [frame, monitor, reflected_return, proxy_return, constructed_result, init] = *it;
     std::span<const Value> slots;
 #ifdef __EMSCRIPTEN__
     if (frame->jit_frame) slots = frame->jit_frame->Slots();
@@ -232,7 +235,7 @@ std::optional<std::vector<Runtime::SuspendedFrame>> Runtime::CaptureSuspendedFra
       slots = frame->frame_roots->borrowed;
     const auto monitors = frame->Monitors();
     frames.push_back({frame->method, *frame->dex_pc, {slots.begin(), slots.end()}, {monitors.begin(), monitors.end()},
-                      monitor, false, reflected_return, proxy_return});
+                      monitor, false, reflected_return, proxy_return, constructed_result});
 #ifdef __EMSCRIPTEN__
     if (frame->jit_frame) frame->jit_frame->ClearDeadReferences(frames.back().slots);
 #endif
@@ -285,7 +288,7 @@ Value Runtime::ResumeSuspendedLoop(std::span<const SuspendedFrame> frames, bool 
   }
   if (frame.reflected_return) {
     CallDepth depth(call_depth);
-    return ReflectiveCall(frame.reflected_return, resume);
+    return ReflectiveCall(frame.reflected_return, resume, frame.constructed_result);
   }
   if (frame.proxy_return) {
     CallDepth depth(call_depth);
@@ -299,7 +302,7 @@ void Runtime::StartThread(Object* thread) {
 }
 
 bool Runtime::HasThread(const Object* thread) const {
-  return std::ranges::any_of(workers, [thread](const Worker& worker) {
+  return attached_workers.contains(thread) || std::ranges::any_of(workers, [thread](const Worker& worker) {
     return worker.thread == thread && !worker.finished;
   });
 }
@@ -323,8 +326,11 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
     return true;
   }
 #endif
-  const auto worker = std::ranges::find(workers, thread, &Worker::thread);
-  if (worker == workers.end() || worker->running || worker->finished || worker->frames.empty() ||
+  const auto managed = std::ranges::find(workers, thread, &Worker::thread);
+  const auto attached = attached_workers.find(thread);
+  auto* worker = managed != workers.end() ? &*managed :
+      attached != attached_workers.end() ? &attached->second : nullptr;
+  if (!worker || worker->running || worker->finished || worker->frames.empty() ||
       (worker->acquire && !worker->interruptible) || (worker->interruptible && !interrupt)) return false;
   if (!interrupt && !worker->parked) {
     // A suspended continuation may have been preempted just before park().
@@ -337,6 +343,8 @@ bool Runtime::WakeThread(Object* thread, bool interrupt) {
   worker->wake_order = ++worker_wake_order;
   worker->interrupted = worker->interruptible && interrupt;
   if (worker->interrupted) worker->monitor = nullptr;
+  if (worker->native_wakeup && (!worker->acquire || !worker->acquire->monitor_depth))
+    worker->native_wakeup->Signal();
   return true;
 }
 
@@ -378,7 +386,17 @@ void Runtime::EnterMonitor(Object& monitor, std::optional<size_t> native_frames)
 }
 
 void Runtime::ExitMonitor(Object& monitor) {
-  if (HoldsMonitor(monitor) && --monitor.monitor_depth == 0) monitor.monitor_owner = nullptr;
+  if (HoldsMonitor(monitor) && --monitor.monitor_depth == 0) ReleaseMonitor(monitor);
+}
+
+void Runtime::ReleaseMonitor(Object& monitor) {
+  monitor.monitor_depth = 0;
+  monitor.monitor_owner = nullptr;
+  if (attached_workers.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& [thread, worker] : attached_workers) {
+    if (worker.acquire == &monitor && worker.RunnableAt(now)) worker.native_wakeup->Signal();
+  }
 }
 
 void Runtime::UnwindFrameMonitor(Object& monitor) {
@@ -400,12 +418,19 @@ void Runtime::NotifyWaiters(Object& monitor, bool all) {
     suspended_main_dispatch->ready = true;
     if (!all) return;
   }
-  for (auto& worker : workers) {
-    if (worker.monitor != &monitor || worker.running || worker.finished || (worker.due && now >= *worker.due)) continue;
+  const auto notify = [&](Worker& worker) {
+    if (worker.monitor != &monitor || worker.running || worker.finished || (worker.due && now >= *worker.due))
+      return false;
     worker.monitor = nullptr;
     worker.due = std::chrono::steady_clock::time_point::min();
     worker.wake_order = ++worker_wake_order;
-    if (!all) break;
+    return true;
+  };
+  for (auto& worker : workers) {
+    if (notify(worker) && !all) return;
+  }
+  for (auto& [thread, worker] : attached_workers) {
+    if (notify(worker) && !all) return;
   }
 }
 
@@ -487,14 +512,16 @@ void Runtime::DrawWhileWorkerWaits() {
 }
 #endif
 
+bool Runtime::CanSuspendWorker() const {
+  if (!worker_dispatch || current_thread_field->value.ref() != active_worker->thread) return false;
+  if (!active_worker->native_wakeup) return true;
+  const auto* call = dbt::ResumableHostCall::Current();
+  return call && call->can_park;
+}
+
 bool Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                                Object* acquire, size_t native_frames, bool parked) {
-  if (!worker_dispatch) return false;
-#ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && current_thread_field->value.ref() != active_worker->thread) return false;
-#else
-  if (current_thread_field->value.ref() != active_worker->thread) return false;
-#endif
+  if (!CanSuspendWorker()) return false;
   auto frames = CaptureSuspendedFrames(*worker_dispatch, true, native_frames);
   if (!frames) return false;
   using Clock = std::chrono::steady_clock;
@@ -510,6 +537,8 @@ bool Runtime::TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptib
 }
 
 void Runtime::SaveWorkerSuspension(WorkerSuspension suspension) {
+  // Allocate the saved callback's slot before unwinding its Java frames.
+  if (active_worker->native_wakeup) attached_workers.try_emplace(active_worker->thread);
   active_worker->unwinding_for_suspend = true;
   active_worker->releasing = suspension.monitor;
   active_worker->suspension.emplace(std::move(suspension));
@@ -527,6 +556,87 @@ void Runtime::Worker::ApplySuspension() {
   suspension.reset();
   unwinding_for_suspend = false;
   releasing = nullptr;
+}
+
+struct Runtime::WorkerTurn {
+  Runtime& vm;
+  Worker& worker;
+  Worker* outer_worker;
+  const LoopDispatch* outer_dispatch;
+  const Value* outer_park_permit;
+  std::chrono::steady_clock::time_point outer_deadline;
+  bool outer_cpu_timed;
+  unsigned outer_checkpoints;
+
+  WorkerTurn(Runtime& vm, Worker& worker, const LoopDispatch& dispatch, const Value* permit,
+             std::chrono::steady_clock::time_point deadline, bool cpu_timed)
+      : vm(vm), worker(worker), outer_worker(std::exchange(vm.active_worker, &worker)),
+        outer_dispatch(std::exchange(vm.worker_dispatch, &dispatch)),
+        outer_park_permit(std::exchange(vm.worker_park_permit, permit)),
+        outer_deadline(std::exchange(vm.worker_deadline, deadline)),
+        outer_cpu_timed(std::exchange(vm.worker_uses_cpu_time, cpu_timed)),
+        outer_checkpoints(std::exchange(vm.worker_checkpoints, 0)) {
+    worker.running = true;
+  }
+
+  ~WorkerTurn() {
+    worker.running = false;
+    vm.active_worker = outer_worker;
+    vm.worker_dispatch = outer_dispatch;
+    vm.worker_park_permit = outer_park_permit;
+    vm.worker_deadline = outer_deadline;
+    vm.worker_uses_cpu_time = outer_cpu_timed;
+    vm.worker_checkpoints = outer_checkpoints;
+  }
+};
+
+Value Runtime::InvokeAttachedCallback(const dbt::ResumableHostCall& call, Method& method,
+                                      Object* receiver, std::span<const Value> args) {
+  using Clock = std::chrono::steady_clock;
+  auto* thread = current_thread_field->value.ref();
+  const auto saved = attached_workers.find(thread);
+  const bool resuming = saved != attached_workers.end();
+  Worker fresh{.thread = thread, .native_wakeup = call.wakeup};
+  auto& worker = resuming ? saved->second : fresh;
+  if (resuming) {
+    const auto now = Clock::now();
+    if (!worker.RunnableAt(now)) {
+      // A timeout can expire while another thread owns the wait monitor.
+      const auto due = worker.due.value_or(Clock::time_point::max());
+      if (due > now) call.ParkUntil(due);
+      // JNI monitor exits can release a monitor without a Java owner or an
+      // interpreter wakeup. Recheck those monitors on a native timer.
+      if (worker.acquire && !worker.acquire->monitor_owner) call.ParkUntil(now + kManagedWaitSlice);
+      call.ParkUntil(Clock::time_point::max());
+    }
+  }
+
+  const LoopDispatch dispatch{active_trace, call_depth};
+  Value result;
+  try {
+    WorkerTurn turn(*this, worker, dispatch, nullptr, call.turn_end, false);
+    if (resuming) {
+      worker.monitor = nullptr;
+      if (std::exchange(worker.interrupted, false)) {
+        const auto& flag = linker.FindField(*current_thread_field->owner, "interrupted", "Z", false);
+        thread->fields[flag.slot] = {};
+        exception = MakeException("Ljava/lang/InterruptedException;", {});
+      }
+      result = ResumeSuspendedLoop(worker.frames);
+    } else {
+      result = Invoke(method, receiver, args);
+    }
+  } catch (const WorkerSuspended&) {
+    worker.ApplySuspension();
+    const auto deadline = worker.due.value_or(Clock::time_point::max());
+    if (!resuming) attached_workers.find(thread)->second = std::move(fresh);
+    call.ParkUntil(deadline);
+  } catch (...) {
+    attached_workers.erase(thread);
+    throw;
+  }
+  if (resuming) attached_workers.erase(saved);
+  return result;
 }
 
 void Runtime::CheckForegroundBudget() {
@@ -574,7 +684,7 @@ void Runtime::CheckForegroundBudget() {
 
 #ifdef __EMSCRIPTEN__
 bool Runtime::SuspendWorkerForDns(std::chrono::steady_clock::time_point deadline, int32_t observed) {
-  if (!worker_dispatch) return false;
+  if (!CanSuspendWorker() || active_worker->native_wakeup) return false;
   auto frames = CaptureSuspendedFrames(*worker_dispatch, true, 1);
   if (!frames) return false;
   frames->back().repeat_instruction = true;
@@ -604,10 +714,7 @@ bool Runtime::TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock:
   suspended_main_dispatch.emplace(SuspendedMainDispatch{std::move(*frames), monitor,
       current_thread_field->value.ref(), deadline, waiting && monitor ? monitor->monitor_depth : 0, !waiting,
       dependency});
-  if (waiting && monitor) {
-    monitor->monitor_depth = 0;
-    monitor->monitor_owner = nullptr;
-  }
+  if (waiting && monitor) ReleaseMonitor(*monitor);
   unwinding_main_wait = true;
   dex_exit = DexExit::ForegroundPaused;
   return true;
@@ -637,8 +744,9 @@ bool Runtime::WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout) {
       }
       runtime.monitor_wait = wait.previous;
     }
-  } restore{*this, wait, std::exchange(monitor.monitor_depth, 0), std::exchange(monitor.monitor_owner, nullptr)};
+  } restore{*this, wait, monitor.monitor_depth, monitor.monitor_owner};
   monitor_wait = &wait;
+  ReleaseMonitor(monitor);
   while (!wait.ready && Clock::now() < deadline) {
     const auto network_signal = ObserveBrowserNetwork();
     const auto native_wakeup = RunReadyNativeThreads(NativeWorkerMode::ManagedWait);
@@ -778,34 +886,18 @@ void Runtime::RunReadyThreads(const Value* park_permit, const Value* interrupt_f
     const Value previous = std::exchange(current.value, Value::Ref(worker->thread));
     struct Reset {
       Runtime& vm;
+      Worker& worker;
       Field& current;
       const Field& native_peer;
       Value previous;
       Object* previous_exception;
-      Worker* outer_worker;
-      const LoopDispatch* outer_dispatch;
-      const Value* outer_park_permit;
-      Clock::time_point outer_deadline;
-      bool outer_cpu_timed;
-      unsigned outer_checkpoints;
       ~Reset() {
-        if (vm.active_worker->finished) vm.active_worker->thread->fields[native_peer.slot] = Value::Long(0);
-        vm.active_worker->running = false;
+        if (worker.finished) worker.thread->fields[native_peer.slot] = Value::Long(0);
         current.value = previous;
         vm.exception = previous_exception;
-        vm.active_worker = outer_worker;
-        vm.worker_dispatch = outer_dispatch;
-        vm.worker_park_permit = outer_park_permit;
-        vm.worker_deadline = outer_deadline;
-        vm.worker_uses_cpu_time = outer_cpu_timed;
-        vm.worker_checkpoints = outer_checkpoints;
       }
-    } reset{*this, current, native_peer, previous, previous_exception, std::exchange(active_worker, &*worker),
-            std::exchange(worker_dispatch, &dispatch), std::exchange(worker_park_permit, locked_caller_permit),
-            std::exchange(worker_deadline, deadline),
-            std::exchange(worker_uses_cpu_time, cpu_timed),
-            std::exchange(worker_checkpoints, 0)};
-    worker->running = true;
+    } reset{*this, *worker, current, native_peer, previous, previous_exception};
+    WorkerTurn turn(*this, *worker, dispatch, locked_caller_permit, deadline, cpu_timed);
     worker->monitor = nullptr;
     worker->wake_order = 0;
     try {
@@ -869,15 +961,8 @@ std::optional<std::chrono::steady_clock::time_point> Runtime::RunReadyNativeThre
     NativeWorkerMode mode, std::chrono::milliseconds budget, bool allow_callbacks) {
   if (!guest_native) return std::nullopt;
 #ifdef __EMSCRIPTEN__
-  if (options.browser_worker_scheduling && allow_callbacks &&
-      (active_worker || foreground_message_deadline || attached_native_callbacks)) {
-    // A synchronous Java wait can otherwise enter another blocking JNI
-    // callback while a native producer is ready to release the waiter.
-    const auto wakes = worker_wake_order;
-    const auto wakeup = RunNativeWorkers(budget, true, NativeWorkerMode::Deadline);
-    if (wakeup) return wakeup;
-    if (worker_wake_order != wakes) return std::chrono::steady_clock::now();
-  }
+  if (options.browser_worker_scheduling && mode == NativeWorkerMode::ManagedWait)
+    budget = std::min(budget, kManagedWaitSlice);
 #endif
   return RunNativeWorkers(budget, allow_callbacks, mode);
 }
@@ -936,6 +1021,7 @@ Value Runtime::DispatchMainMessage(Object& looper, Value now) {
           }
           for (Value monitor : frame.monitors) roots.Hold(monitor);
           roots.Hold(frame.method_monitor);
+          roots.Hold(frame.constructed_result);
         }
         if (wait.depth) {
           wait.monitor->monitor_owner = wait.thread;
@@ -989,13 +1075,16 @@ Object* Runtime::AllocateUninitialized(Class& type) {
   return heap.Allocate(*this, type);
 }
 
-Object* Runtime::NewObject(Class& cls, Method& constructor, std::span<const Value> args) {
+Object* Runtime::NewObject(Class& cls, Method& constructor, std::span<const Value> args,
+                          bool reflected_constructor) {
   RootScope pinned(*this, args);
   linker.Initialize(cls);
   if ((cls.flags & (art::kAccInterface | art::kAccAbstract)) != 0 || cls.IsArray() || cls.IsPrimitive()) {
     Fail("Ljava/lang/InstantiationError;", cls.descriptor);
   }
   Object* object = pinned.Hold(heap.Allocate(*this, cls));
+  std::optional<ScopedReflectionCall> reflect;
+  if (reflected_constructor) reflect.emplace(*this, 'L', nullptr, object);
   Invoke(constructor, object, args);
   return object;
 }

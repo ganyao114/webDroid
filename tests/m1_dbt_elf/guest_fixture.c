@@ -5,6 +5,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -341,6 +342,15 @@ uint64_t wa_native_worker_start(void* (*entry)(void*), void* argument) {
 void* wa_native_worker_run(void* argument) {
     uint64_t (*call)(void) = argument;
     return (void*)(uintptr_t)call();
+}
+
+void* wa_native_worker_gated_call(void* argument) {
+    const struct {
+        uint64_t entry;
+        uint32_t ready;
+    }* call = argument;
+    while (!__atomic_load_n(&call->ready, __ATOMIC_ACQUIRE)) sched_yield();
+    return (void*)(uintptr_t)((uint64_t (*)(void))(uintptr_t)call->entry)();
 }
 
 void* wa_native_worker_sleep(void* argument) {

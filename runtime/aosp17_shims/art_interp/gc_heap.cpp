@@ -478,6 +478,7 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
       for (const auto& value : frame.slots) mark(value.ref());
       for (const auto& monitor : frame.monitors) mark(monitor.ref());
       mark(frame.method_monitor);
+      mark(frame.constructed_result);
     }
   };
   // Monitor owners are managed threads rooted by the scheduler and its
@@ -495,7 +496,7 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     mark(wait->dependency);
     mark_frames(wait->frames);
   }
-  for (const auto& worker : runtime.workers) {
+  const auto mark_worker = [&](const Runtime::Worker& worker) {
     mark(worker.thread);
     mark(worker.monitor);
     mark(worker.acquire);
@@ -506,7 +507,9 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
       mark(worker.suspension->acquire);
       mark_frames(worker.suspension->frames);
     }
-  }
+  };
+  for (const auto& worker : runtime.workers) mark_worker(worker);
+  for (const auto& [thread, worker] : runtime.attached_workers) mark_worker(worker);
   const auto literal_begin = major ? 0 : old_literal_end_;
   for (auto* string : std::span(runtime.dex_literals).subspan(literal_begin)) mark(string);
   const std::function<void(Object*)> mark_root = std::cref(mark);

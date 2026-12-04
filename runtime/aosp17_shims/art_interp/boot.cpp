@@ -1405,7 +1405,7 @@ void InstallReflection(Runtime& vm, Class& cls) {
         const auto arguments = ReflectArguments(vm, method, a[0].ref());
         vm.linker.Initialize(type);
         try {
-          return Value::Ref(vm.NewObject(type, method, arguments));
+          return Value::Ref(vm.NewObject(type, method, arguments, /*reflected_constructor=*/true));
         } catch (const ManagedException&) {
           Object* cause = vm.exception;
           vm.exception = vm.MakeException("Ljava/lang/reflect/InvocationTargetException;", {});

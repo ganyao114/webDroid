@@ -663,7 +663,8 @@ int HostedDnsStatus(int result) {
 
 std::optional<int> LookupBrowserAddress(Runtime& vm, const char* host, const addrinfo& hints, addrinfo** list) {
   auto* worker = vm.active_worker;
-  if (!vm.options.browser_worker_scheduling || !worker || vm.current_thread_field->value.ref() != worker->thread)
+  if (!vm.options.browser_worker_scheduling || !worker || worker->native_wakeup ||
+      vm.current_thread_field->value.ref() != worker->thread)
     return std::nullopt;
   using Clock = std::chrono::steady_clock;
   using namespace std::chrono_literals;
@@ -1684,15 +1685,7 @@ const Field& InstallThread(Runtime& vm) {
   cl.AddMethod(context, "suspendMainLooper", "()V", art::kAccStatic,
       [](Runtime& vm, Object*, Values) { vm.SuspendMainLooper(); return Value{}; });
   cl.AddMethod(context, "canSuspendWorker", "()Z", art::kAccStatic, [](Runtime& vm, Object*, Values) {
-    // A JNI callback may be nested under a Java worker and still have a native
-    // frame on the stack. Its Looper can dispatch pending work without parking.
-#ifdef __EMSCRIPTEN__
-    if (vm.options.browser_worker_scheduling && vm.active_worker &&
-        vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
-#else
-    if (vm.active_worker && vm.current_thread_field->value.ref() != vm.active_worker->thread) return Value::Int(0);
-#endif
-    return Value::Int(vm.worker_dispatch &&
+    return Value::Int(vm.CanSuspendWorker() &&
         vm.CaptureSuspendedFrames(*vm.worker_dispatch, true, 1, /*budget_preemption=*/false,
                                   /*validate_only=*/true).has_value());
   });
@@ -1786,11 +1779,13 @@ const Field& InstallThread(Runtime& vm) {
         } else if (time < 0) {
           return Value{};
         }
+        auto* blocker = active.fields[park_blocker.slot].ref();
+        const bool attached = vm.active_worker && vm.active_worker->native_wakeup;
+        if (attached && ReadyToAcquireLock(vm, blocker, &active)) return Value{};
         if (vm.TrySuspendWorker(delay_ns, false, nullptr, nullptr, 1, true)) return Value{};
         // A synchronous wait can run a known dependency directly, even when
         // the Java stack crosses a class initializer or native call.
-        auto* blocker = active.fields[park_blocker.slot].ref();
-        if (ReadyToAcquireLock(vm, blocker, &active)) return Value{};
+        if (!attached && ReadyToAcquireLock(vm, blocker, &active)) return Value{};
         auto* owner = ParkDependency(vm, blocker, executor, executor_task);
         // Keep a native or locked caller on the stack and let other guest
         // workers run, as when the foreground thread waits for a guest task.

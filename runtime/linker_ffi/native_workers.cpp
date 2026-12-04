@@ -289,6 +289,11 @@ void NativeWorkers::ParkThread(GuestThread& thread) {
 void NativeWorkers::Publish(GuestThread& thread) {
     thread.queue_position = ready_.insert(ready_.end(), &thread);
     thread.queue = GuestThread::Queue::Ready;
+    if (thread.wait.kind == WaitKind::ManagedCallback) {
+        thread.foreground_wait = true;
+        thread.defer_handoff = true;
+        if (thread.wait.ready) return PushForeground(thread);
+    }
     if (thread.wait.kind != WaitKind::None && !thread.wait.ready) {
         Arm(thread);
         if (thread.wait.kind == WaitKind::Dns) {
@@ -729,16 +734,16 @@ bool NativeWorkers::HasForegroundWork(bool allow_callbacks) const {
 Deadline NativeWorkers::NextForegroundWake(bool allow_callbacks, bool include_native_progress) const {
     std::lock_guard lock(dbt.scheduler_mutex);
     if (HasForegroundWorkLocked(allow_callbacks)) return Clock::now();
-    if (include_native_progress) {
-        if (!ready_.empty() || !priority_.empty() || std::ranges::any_of(running_, [](const auto* thread) {
-            return !thread->foreground_running;
-        })) return std::min(next_deadline_, Clock::now() + 2ms);
-        if (dbt.bionic->browser_network && std::ranges::any_of(parked_, [](const auto* thread) {
-            const auto kind = thread->wait.kind;
-            return kind == WaitKind::Connect || kind == WaitKind::Epoll || kind == WaitKind::Io;
-        })) return std::min(next_deadline_, Clock::now() + 8ms);
-        return next_deadline_;
-    }
+    if (!include_native_progress) return kNoDeadline;
+    // The pool owns native deadlines. A foreground handoff signals the
+    // browser wait directly, so unrelated pool timers need no poll here.
+    const auto retry = Clock::now() + 8ms;
+    if (!ready_.empty() || !priority_.empty() || next_deadline_ != kNoDeadline ||
+        std::ranges::any_of(running_, [](const auto* thread) { return !thread->foreground_running; })) return retry;
+    if (dbt.bionic->browser_network && std::ranges::any_of(parked_, [](const auto* thread) {
+        const auto kind = thread->wait.kind;
+        return kind == WaitKind::Connect || kind == WaitKind::Epoll || kind == WaitKind::Io;
+    })) return retry;
     return kNoDeadline;
 }
 

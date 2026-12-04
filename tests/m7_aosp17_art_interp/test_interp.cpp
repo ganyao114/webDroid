@@ -13,6 +13,7 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <thread>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -23,6 +24,14 @@ namespace wa::interp::test {
 InstallWasm WasmExecutor();
 
 namespace {
+
+#if defined(__has_feature)
+constexpr bool kCheckGcLatency = !__has_feature(thread_sanitizer);
+#elif defined(__SANITIZE_THREAD__)
+constexpr bool kCheckGcLatency = false;
+#else
+constexpr bool kCheckGcLatency = true;
+#endif
 
 constexpr auto kPackage = "org.wasmandroid.pm.fixture";
 constexpr auto kSplit = "feature.metrics";
@@ -65,6 +74,102 @@ void CheckParkPermit(Vm& vm) {
   runtime.workers.pop_back();
   Expect(!consumed_while_runnable, "Unpark preserves the permit for a preempted continuation");
   Expect(woke_parked_thread, "Unpark resumes an already parked continuation");
+}
+
+void CheckAttachedCallbackWaits(Vm& vm) {
+  using Clock = std::chrono::steady_clock;
+  auto* env = vm.JniEnv();
+  auto& runtime = JniBridge::From(env).Vm();
+  Expect(env->PushLocalFrame(8) == JNI_OK, "JNI callback fixture local frame");
+  ScopedHandleScope roots(vm);
+  const auto type = "Lorg/wasmandroid/interp/ManagedWaitProbe;";
+  const auto cls = env->FindClass("org/wasmandroid/interp/ManagedWaitProbe");
+  const auto park = env->GetStaticMethodID(cls, "parkAndNotify", "(Ljava/lang/Object;J)I");
+  const auto wait = env->GetStaticMethodID(cls, "waitForSignal", "(Ljava/lang/Object;J)I");
+  const auto sleep = env->GetStaticMethodID(cls, "sleep", "(Ljava/lang/Object;J)I");
+  const auto construct = env->GetStaticMethodID(cls, "reflectivelyConstruct", "(Ljava/lang/Object;J)I");
+  auto* lock = roots.Hold(vm.NewObject("Ljava/lang/Object;"));
+  auto* first = roots.Hold(vm.NewObject("Ljava/lang/Thread;"));
+  auto* second = roots.Hold(vm.NewObject("Ljava/lang/Thread;"));
+  const auto lock_ref = JniBridge::From(env).Local(lock);
+
+  struct Trap {
+    Clock::time_point due{};
+    unsigned signals = 0;
+    wa::dbt::ResumableHostCall call{
+        {this, 0, [](void* self, uint64_t) { ++static_cast<Trap*>(self)->signals; }},
+        [](void* self, Clock::time_point due) { static_cast<Trap*>(self)->due = due; },
+        Clock::time_point::max()};
+  } a, b;
+  const auto invoke = [&](Trap& trap, Object* thread, jmethodID method, jlong duration) -> std::optional<jint> {
+    auto& current = runtime.current_thread_field->value;
+    struct Restore {
+      Runtime& runtime;
+      Value& current;
+      Value saved;
+      ~Restore() { current = saved; --runtime.attached_native_callbacks; }
+    } restore{runtime, current, std::exchange(current, Value::Ref(thread))};
+    ++runtime.attached_native_callbacks;
+    const wa::dbt::ResumableHostCall::Scope scope(&trap.call);
+    try {
+      const auto result = env->CallStaticIntMethod(cls, method, lock_ref, duration);
+      Expect(!env->ExceptionCheck(), vm.ExceptionSummary());
+      return result;
+    } catch (const wa::dbt::ResumableHostCall::Parked&) {
+      Expect(!env->ExceptionCheck(), "Suspension must leave the JNI exception state clear");
+      return std::nullopt;
+    }
+  };
+
+  Expect(!invoke(a, first, park, 0) && a.due == Clock::time_point::max(), "Attached park yields its JNI trap");
+  Expect(!invoke(b, second, wait, 0) && !lock->monitor_depth, "Object.wait releases both monitor acquisitions");
+  Expect(runtime.attached_workers.size() == 2 && !vm.NextManagedWorkerWakeup(),
+         "Waiting JNI callbacks do not occupy the managed pump");
+  vm.Collect();
+  vm.CallStatic(type, "startUnparker", "(Ljava/lang/Thread;)V", std::array{Value::Ref(first)});
+  vm.PumpManagedWorkers(std::chrono::milliseconds(20));
+  Equal(a.signals, 1, "A cooperative Java producer wakes the parked native trap");
+  Equal(invoke(a, first, park, 0).value_or(-1), 19, "The first JNI callback continues after park");
+  Equal(b.signals, 1, "Its notify wakes the second native trap after monitor exit");
+  Equal(invoke(b, second, wait, 0).value_or(-1), 23, "Object.wait reacquires the recursive monitor");
+  Expect(!lock->monitor_depth, "The resumed synchronized blocks release their monitor");
+
+  Expect(!invoke(b, second, wait, 12), "Timed Object.wait suspends its JNI trap");
+  const auto timer = b.due;
+  runtime.EnterMonitor(*lock, std::nullopt);
+  std::this_thread::sleep_until(timer);
+  Expect(!invoke(b, second, wait, 12) && b.due == Clock::time_point::max(),
+         "An expired wait parks again while the monitor is held");
+  runtime.ExitMonitor(*lock);
+  Equal(b.signals, 2, "Monitor exit releases the timed-out waiter");
+  Equal(invoke(b, second, wait, 12).value_or(-1), 23, "Timed Object.wait resumes without a notify");
+
+  Expect(!invoke(b, second, wait, 12), "A second timed wait suspends its JNI trap");
+  // The JNI bridge can hold and release a monitor without a Java owner.
+  lock->monitor_depth = 1;
+  std::this_thread::sleep_until(b.due);
+  Expect(!invoke(b, second, wait, 12) && b.due != Clock::time_point::max(),
+         "A monitor held by JNI retains a wake deadline");
+  lock->monitor_depth = 0;
+  std::this_thread::sleep_until(b.due);
+  Equal(invoke(b, second, wait, 12).value_or(-1), 23, "A JNI-only monitor exit releases the timed-out waiter");
+
+  Expect(!invoke(a, first, sleep, 10'000), "Thread.sleep leaves the foreground pump before its timer expires");
+  const auto sleep_deadline = a.due;
+  Expect(!invoke(a, first, sleep, 10'000) && a.due == sleep_deadline,
+         "An early retry preserves the original sleep deadline");
+  vm.CallVirtual(first, "interrupt", "()V");
+  Equal(a.signals, 2, "Interrupt cancels the native trap's sleep timer");
+  Equal(invoke(a, first, sleep, 10'000).value_or(-2), -1, "Sleep throws InterruptedException and clears the flag");
+  Expect(!invoke(b, second, construct, 0), "A reflected constructor can park its native trap");
+  vm.Collect();
+  vm.CallStatic("Lorg/wasmandroid/ui/ThreadContext;", "unpark", "(Ljava/lang/Thread;)V",
+                std::array{Value::Ref(second)});
+  Equal(invoke(b, second, construct, 0).value_or(-1), 37, "Reflection returns the original constructed instance");
+  Equal(vm.ReadStaticField(type, "calls", "I").i(), 6, "A resumed JNI call does not replay its Java entry");
+  Expect(runtime.attached_workers.empty() && !runtime.active_worker, "No saved callback remains after return");
+  env->PopLocalFrame(nullptr);
+  std::puts("JNI callback park, notify, timeout and interrupt verified");
 }
 
 void CheckPartitionedGc() {
@@ -333,7 +438,9 @@ void CheckLargeHeapMinorGc() {
   Equal(after.minor_count - before.minor_count, kSamples, "Minor collections run throughout large heap churn");
   std::printf("GC stress %zu old objects, %zu dirty holders, %zu nursery allocations per minor, p95 %.3f ms\n",
               kOld, kDirty, kNursery, after.minor_pause_p95_ms);
-  Expect(after.minor_pause_p95_ms < 5.0, "Minor p95 stays below 5 ms with one million old objects");
+  // ThreadSanitizer instruments the collector's memory accesses.
+  if constexpr (kCheckGcLatency)
+    Expect(after.minor_pause_p95_ms < 5.0, "Minor p95 stays below 5 ms with one million old objects");
 }
 
 void CheckSlidingWindowMinorGc() {
@@ -398,7 +505,8 @@ void CheckSlidingWindowMinorGc() {
   const auto* retained = jni.Read(permanent);
   Expect(retained && retained->type == &plain && !runtime.heap.IsYoung(retained),
          "The global root survives and promotes");
-  Expect(after.minor_pause_p95_ms < 6.0, "Sliding-window minor p95 stays below 6 ms");
+  if constexpr (kCheckGcLatency)
+    Expect(after.minor_pause_p95_ms < 6.0, "Sliding-window minor p95 stays below 6 ms");
 }
 
 void CheckMajorDeferral() {
@@ -1021,14 +1129,15 @@ void CheckAssetManager(Vm& vm, const char* base) {
 }
 
 void Run(Vm& vm, char** argv) {
+  CheckVerifiedLoad(vm, argv[1]);
+  vm.LoadDexFile(argv[2]);
+  CheckAttachedCallbackWaits(vm);
   CheckBuiltinGenericReflection();
   CheckPartitionedGc();
   CheckLargeHeapMinorGc();
   CheckSlidingWindowMinorGc();
   CheckMajorDeferral();
   CheckParkPermit(vm);
-  CheckVerifiedLoad(vm, argv[1]);
-  vm.LoadDexFile(argv[2]);
   vm.RegisterResourceNatives();
   CheckInterpretedWriteBarriers(vm);
   vm.Collect();

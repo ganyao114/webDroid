@@ -4,6 +4,7 @@
 #include "dex_wasm_jit.h"
 #include "native_thunk.h"
 #include "fd_table.h"
+#include "../../linker_ffi/resumable_host_call.h"
 #include "../../softmmu_opfs/boot_profile.h"
 
 #include <array>
@@ -666,6 +667,7 @@ struct Runtime {
     bool repeat_instruction = false;
     char reflected_return = 0;
     const Method* proxy_return = nullptr;
+    Object* constructed_result = nullptr;
     bool repeat_after_child = false;
     std::vector<Class*> initializers;
   };
@@ -674,36 +676,39 @@ struct Runtime {
     size_t depth;
     char return_type;
     const Method* proxy_method = nullptr;
+    Object* constructed_result = nullptr;
   };
   const ReflectionCall* reflection_call = nullptr;
+  struct ScopedReflectionCall {
+    Runtime& runtime;
+    const ReflectionCall frame;
+
+    ScopedReflectionCall(Runtime& vm, char type, const Method* proxy = nullptr, Object* constructed = nullptr)
+        : runtime(vm), frame{vm.reflection_call, vm.call_depth, type, proxy, constructed} {
+      runtime.reflection_call = &frame;
+    }
+    ~ScopedReflectionCall() { runtime.reflection_call = frame.caller; }
+    ScopedReflectionCall(const ScopedReflectionCall&) = delete;
+    ScopedReflectionCall& operator=(const ScopedReflectionCall&) = delete;
+  };
   Value BoxReflectionResult(Value value, char type);
   Value UnboxProxyResult(Value value, const Method& method);
 
   template<class InvokeTarget> Value ProxyCall(const Method& method, const InvokeTarget& invoke_target) {
-    const ReflectionCall frame{reflection_call, call_depth, 0, &method};
-    struct Restore {
-      const ReflectionCall*& active;
-      const ReflectionCall* caller;
-      ~Restore() { active = caller; }
-    } restore{reflection_call, std::exchange(reflection_call, &frame)};
+    const ScopedReflectionCall reflect(*this, 0, &method);
     return UnboxProxyResult(invoke_target(), method);
   }
 
-  template<class InvokeTarget> Value ReflectiveCall(char type, const InvokeTarget& invoke_target) {
-    const ReflectionCall frame{reflection_call, call_depth, type};
-    struct Restore {
-      const ReflectionCall*& active;
-      const ReflectionCall* caller;
-      ~Restore() { active = caller; }
-    } restore{reflection_call, reflection_call};
-    reflection_call = &frame;
+  template<class InvokeTarget> Value ReflectiveCall(char type, const InvokeTarget& invoke_target,
+                                                    Object* constructed = nullptr) {
+    const ScopedReflectionCall reflect(*this, type, nullptr, constructed);
     Value result;
     try {
       result = invoke_target();
     } catch (const ManagedException&) {
       Fail("Ljava/lang/reflect/InvocationTargetException;", {}, exception);
     }
-    return BoxReflectionResult(result, type);
+    return constructed ? Value::Ref(constructed) : BoxReflectionResult(result, type);
   }
   template<bool dex_caller = false>
   [[gnu::always_inline]] Value Invoke(Method& method, Object* receiver, std::span<const Value> args) {
@@ -783,6 +788,7 @@ struct Runtime {
   bool HoldsMonitor(const Object& monitor) const;
   void EnterMonitor(Object& monitor, std::optional<size_t> native_frames);
   void ExitMonitor(Object& monitor);
+  void ReleaseMonitor(Object& monitor);
   void UnwindFrameMonitor(Object& monitor);
   void NotifyWaiters(Object& monitor, bool all);
   bool WaitOnMonitor(Object& monitor, std::optional<int64_t> timeout);
@@ -801,7 +807,8 @@ struct Runtime {
   void WaitUntil(std::chrono::steady_clock::time_point until, std::optional<int32_t> network_signal);
   void Promote(Method& method);
   Object* AllocateUninitialized(Class& type);
-  Object* NewObject(Class& cls, Method& constructor, std::span<const Value> args);
+  Object* NewObject(Class& cls, Method& constructor, std::span<const Value> args,
+                    bool reflected_constructor = false);
   Object* NewArray(Class& cls, int32_t length);
   Object* NewNonMovableArray(Class& cls, int32_t length);
   Object* NewString(std::u16string text);
@@ -974,6 +981,7 @@ struct Runtime {
       bool allow_monitors, size_t native_frames, bool budget_preemption = false, bool validate_only = false);
   bool TrySuspendMainDispatch(Object* monitor, std::chrono::steady_clock::time_point deadline,
                               bool waiting, size_t native_frames, Object* dependency = nullptr);
+  bool CanSuspendWorker() const;
   bool TrySuspendWorker(std::optional<int64_t> delay_ns, bool interruptible, Object* monitor,
                         Object* acquire = nullptr, size_t native_frames = 1, bool parked = false);
   void CheckForegroundBudget();
@@ -1051,6 +1059,7 @@ struct Runtime {
     bool parked = false;
   };
   void SaveWorkerSuspension(WorkerSuspension suspension);
+  struct WorkerTurn;
   struct Worker {
     Object* thread;
     uint64_t wake_order = 0;
@@ -1067,6 +1076,7 @@ struct Runtime {
     bool unwinding_for_suspend = false;
     const Object* releasing = nullptr;
     std::optional<WorkerSuspension> suspension;
+    std::optional<dbt::ResumableHostCall::Wakeup> native_wakeup;
 #ifdef __EMSCRIPTEN__
     uint32_t dns_request = 0;
     int32_t dns_observed = 0;
@@ -1084,6 +1094,10 @@ struct Runtime {
     }
     void ApplySuspension();
   };
+  Value InvokeAttachedCallback(const dbt::ResumableHostCall& call, Method& method, Object* receiver,
+                               std::span<const Value> args);
+  // Native traps own the wake deadlines and resume these frames through JNI.
+  std::map<const Object*, Worker> attached_workers;
   std::list<Worker> workers;
   std::list<Worker>::iterator next_worker = workers.end();
   uint64_t worker_wake_order = 0;

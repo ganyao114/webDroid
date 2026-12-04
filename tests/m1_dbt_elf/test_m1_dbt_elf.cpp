@@ -2,6 +2,7 @@
 #include "bionic_internal.h"
 #include "boot_profile.h"
 #include "elf_image.h"
+#include "resumable_host_call.h"
 #include "runtime/arch/arm64/numeric.h"
 #include "softmmu_internal.h"
 
@@ -15,13 +16,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <sys/stat.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -33,7 +37,6 @@
 #include <emscripten/proxying.h>
 #include <emscripten/threading.h>
 #include <pthread.h>
-#include <thread>
 extern "C" void wa_dbt_configure_native_workers(unsigned count);
 #endif
 #include <emscripten.h>
@@ -660,6 +663,75 @@ void TestArm64FusedMath() {
     check(0x7fa01234, 0x3f800000, 0, 0, 0x7fe01234, 1);
 }
 
+void TestResumableHostCalls(wa_dbt& dbt, const std::function<void()>& drive_pool = {}) {
+    using namespace wa::dbt;
+    using namespace std::chrono_literals;
+    struct Callback {
+        bool timed = false;
+        unsigned calls = 0;
+        std::optional<ResumableHostCall::Wakeup> wakeup;
+        Deadline due = kNoDeadline;
+
+        static int32_t Invoke(wa_host_call_ctx_t* ctx, void* arg) {
+            auto& self = *static_cast<Callback*>(arg);
+            const auto* call = ResumableHostCall::Current();
+            CHECK(call && call->wakeup.thread == CurrentThread(*ctx->dbt)->id);
+            if (++self.calls == 1) {
+                self.wakeup = call->wakeup;
+                if (self.timed) self.due = Clock::now() + 30ms;
+                call->ParkUntil(self.due);
+            }
+            CHECK(self.calls == 2 && (!self.timed || Clock::now() >= self.due));
+            ctx->ret0 = 43;
+            return WA_OK;
+        }
+    } signaled, timed{.timed = true};
+    const auto start = Find(&dbt, "wa_native_worker_start");
+    const auto run = Find(&dbt, "wa_native_worker_gated_call");
+    const auto gate = AllocateGuest(dbt, 32);
+    CHECK(gate);
+    const auto spawn = [&](const char* name, Callback& callback, uint64_t args) {
+        uint64_t stub = 0;
+        OK(RegisterHost(dbt, "", name, Callback::Invoke, &callback, false, &stub));
+        Write(dbt.mmu, args, stub);
+        Write(dbt.mmu, args + 8, uint32_t{0});
+        const auto thread = Call(&dbt, start, {run, args});
+        CHECK(thread);
+        // pthread_create can give the new thread a turn on the native caller's stack.
+        Write(dbt.mmu, args + 8, uint32_t{1});
+        return thread;
+    };
+    const auto step = [&](bool allow_callbacks) {
+        if (drive_pool) drive_pool();
+        RunReadyWorker(dbt, WorkerSelection::Any, allow_callbacks, Clock::now() + 10ms);
+        CHECK(!ResumableHostCall::Current());
+    };
+    const auto until = [&](const auto& ready) {
+        const auto limit = Clock::now() + 2s;
+        while (!ready() && Clock::now() < limit) step(true);
+        CHECK(ready());
+    };
+    const auto finished = [&](uint64_t id) {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        return dbt.bionic->threads.at(id).exited;
+    };
+
+    const auto first = spawn("wa_test_signaled_host_wait", signaled, gate);
+    until([&] { return signaled.calls == 1; });
+    const auto second = spawn("wa_test_timed_host_wait", timed, gate + 16);
+    until([&] { return timed.calls == 1; });
+    CHECK(!finished(first) && signaled.calls == 1);
+    CHECK(signaled.wakeup->thread == first);
+    signaled.wakeup->Signal();
+    step(false);
+    CHECK(signaled.calls == 1);
+    until([&] { return finished(first); });
+    std::this_thread::sleep_until(timed.due);
+    until([&] { return finished(second); });
+    CHECK(dbt.bionic->threads.at(first).result == 43 && dbt.bionic->threads.at(second).result == 43);
+    FreeGuest(dbt, gate);
+}
+
 void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output) {
     const auto arch_name = arch == WA_ARCH_ARM32 ? "armeabi-v7a" : "arm64-v8a";
     std::cout << "Testing " << arch_name << std::endl;
@@ -817,6 +889,7 @@ void TestELF(wa_guest_arch_t arch, const char* fixture, const char* wasm_output)
         CHECK(after.jit_entries > stats.jit_entries);
         CHECK(after.tier0_insns - stats.tier0_insns < instructions / 20);
 #endif
+        TestResumableHostCalls(*dbt);
     }
     std::cout << arch_name << " passed with " << faults << " file faults across "
               << memory.shared_pages_mapped << " shared mappings and " << stats.reverse_callbacks
@@ -1997,6 +2070,9 @@ void TestNativeWorkerTimers(const char* fixture) {
     compute.release.store(true);
     owner.join();
     CHECK(dbt->bionic->threads.at(busy).result != 0);
+    TestResumableHostCalls(*dbt, [&] {
+        for (unsigned index = 0; index < 3; ++index) pool.Turn(index);
+    });
     dbt.reset();
     wa_kern_set_ui_thread(0);
     std::cout << "Native worker timer handoff passed\n";
@@ -2026,6 +2102,7 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         static int32_t Invoke(wa_host_call_ctx_t* ctx, void* arg) {
             auto& self = *static_cast<Callback*>(arg);
             CHECK(pthread_equal(pthread_self(), self.owner));
+            CHECK(!wa::dbt::ResumableHostCall::Current());
             CHECK(Call(ctx->dbt, self.nested_entry) == 19);
             ++self.calls;
             ctx->ret0 = ctx->args[0] ^ 0x4827;
