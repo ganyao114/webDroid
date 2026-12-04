@@ -105,6 +105,7 @@ class MediaCodecs {
         uint32_t handle_ = 0;
         bool input_ = false;
     };
+    void PumpNativeWaiters(wa_dbt_t& dbt);
     void WakeNativeWaiters(wa_dbt_t& dbt);
     static void WaitForJavaDequeue(wa_dbt_t& dbt, _JNIEnv* env, _jobject* owner,
                                    bool input, int64_t timeout_us, int32_t result);
@@ -116,6 +117,7 @@ class MediaCodecs {
         uint32_t action, stream;
         wa_codec_desc_t desc{};
         uint32_t flags = 0, token = 0;
+        // Access unit PTS in microseconds or render deadline in monotonic nanoseconds.
         int64_t timestamp = 0;
         std::vector<uint8_t> bytes;
     };

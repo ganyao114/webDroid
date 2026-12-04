@@ -1,10 +1,14 @@
 #include "foreground_test.h"
 #include "foreground_test_access.h"
+#include "guest_media.h"
+#include "jni_bridge.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -231,10 +235,68 @@ void RunAsyncError(char** assets, const char* path) {
         pump.streams.empty(), "One async CodecException callback releases the failed stream: " + State());
 }
 
+void RunTimedRelease(char** assets, const char* path) {
+    Foreground foreground(assets[0], assets[1], assets[2]);
+    Check(foreground.Boot(path, "com.wasmandroid.video.MediaActivity"), "Boot timed codec release test");
+    Check(wa::system::RunForegroundVmProbe([](wa::interp::Vm& vm) {
+        using namespace std::chrono;
+        using wa::system::MediaCodecs;
+        auto* scene = wa_system_app_sf_ctx();
+        auto* env = vm.JniEnv();
+        auto* media = MediaCodecs::Find(env);
+        const auto* avc = wa::system::FindVideoDecoder("video/avc", true);
+        const auto handle = media->Create(*avc);
+        auto& codec = *media->Get(handle);
+        wa::interp::ScopedHandleScope roots(vm);
+        auto* texture = roots.Hold(vm.NewObject("Landroid/graphics/SurfaceTexture;", "(I)V",
+                                               std::array{wa::interp::Value::Int(0)}));
+        auto* surface = roots.Hold(vm.NewObject("Landroid/view/Surface;", "(Landroid/graphics/SurfaceTexture;)V",
+                                               std::array{wa::interp::Value::Ref(texture)}));
+        auto& jni = wa::interp::JniBridge::From(env);
+        const auto local = jni.Local(surface);
+        auto peer = wa::system::CodecSurface::FromJava(env, local);
+        jni.DeleteLocal(local);
+        Check(media->Configure(codec, {.mime = avc->mime, .width = 320, .height = 180}, std::move(peer)),
+              "Configure timed codec");
+        Check(media->Start(codec), "Start timed codec");
+        const auto input = media->DequeueInput(codec);
+        Require(input >= 0, "Lease one input for the timed release");
+        Check(media->QueueInput(codec, input, {1}, 0, MediaCodecs::KeyFrame), "Submit timed codec input");
+
+        auto& ring = *wa_sf_codec_requests(scene);
+        const auto next = ring.header.write_index;
+        const auto stream = ring.entries[(next - 1) % WA_CODEC_REQUEST_CAPACITY].decoder_id;
+        ring.header.read_index = next;
+        const wa_codec_event_t event{stream, WA_CODEC_DECODED, 320, 180, 0, 1};
+        Check(wa_codec_push_event(scene, &event), "Deliver timed codec output");
+        MediaCodecs::BufferInfo info;
+        Require(media->DequeueOutput(codec, info) == MediaCodecs::FormatChanged, "Deliver timed codec format");
+        const auto slot = media->DequeueOutput(codec, info);
+        Require(slot >= 0, "Lease the timed codec output");
+
+        for (uint32_t i = 0; i < WA_CODEC_REQUEST_CAPACITY; ++i)
+            Check(wa_codec_control(scene, stream, WA_CODEC_FLUSH), "Fill codec request ring");
+        const auto due = steady_clock::now() + milliseconds(500);
+        Check(media->ReleaseOutput(codec, slot, true, duration_cast<nanoseconds>(due.time_since_epoch()).count()),
+              "Release timed output while the request ring is full");
+        std::this_thread::sleep_until(due);
+        const auto release = ring.header.write_index;
+        ring.header.read_index = release;
+        media->Pump();
+        const auto& request = ring.entries[release % WA_CODEC_REQUEST_CAPACITY];
+        Require(ring.header.write_index == release + 1 && request.action == WA_CODEC_RELEASE_OUTPUT &&
+                    request.timestamp_us == 0,
+                "Overdue queued frame should be ready to present immediately. Delay in microseconds was " +
+                    std::to_string(request.timestamp_us));
+        media->Delete(handle);
+    }), "Check a timed release after codec backpressure");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
     Require(argc == 6, "Expected upstream/fallback DEX, framework resources, and ARM64/ARMv7 APKs");
+    RunTimedRelease(argv + 1, argv[4]);
     Run(argv + 1, argv[4], "", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
     Run(argv + 1, argv[4], "$AsyncAvc", WA_CODEC_H264, 0, true);

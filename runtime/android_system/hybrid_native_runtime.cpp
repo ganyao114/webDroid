@@ -333,6 +333,15 @@ class HybridNativeRuntime {
 
 #ifdef __EMSCRIPTEN__
     bool ForegroundThreadAvailable() const { return !dbt_->bionic->main.running; }
+
+    void PollCodecWaiters() {
+        if (!dbt_->bionic->pump_wait_media) return;
+        auto* media = MediaCodecs::Find(managed_->jni->Env());
+        // Managed checkpoints can occur inside a long-running guest call.
+        // Drain WebCodecs events and wake native decoders without entering Java.
+        if (media) media->PumpNativeWaiters(*dbt_);
+        dbt_->bionic->media_playing = media && media->HasVideoStreams();
+    }
 #endif
 
     std::optional<dbt::Deadline> RunReadyThreads(std::chrono::milliseconds budget, bool allow_callbacks,
@@ -353,7 +362,9 @@ class HybridNativeRuntime {
             if (checkpoint) turn_budget = std::min(budget, 1ms);
             else if (dbt_->bionic->media_playing) turn_budget = std::min(budget, deadline_only ? 3ms : 5ms);
             const auto end = dbt::Clock::now() + turn_budget;
-            if (!deadline_only && !checkpoint && dbt_->bionic->pump_wait_media)
+            if (checkpoint || deadline_only)
+                PollCodecWaiters();
+            else if (dbt_->bionic->pump_wait_media)
                 dbt_->bionic->pump_wait_media();
             auto selection = deadline_only ? dbt::WorkerSelection::Deadline :
                              checkpoint ? dbt::WorkerSelection::Io : dbt::WorkerSelection::Any;
@@ -401,6 +412,7 @@ class HybridNativeRuntime {
         const auto start = worker_time();
 #ifdef __EMSCRIPTEN__
         if (mode == interp::NativeWorkerMode::Checkpoint) {
+            PollCodecWaiters();
             if (browser_network && dbt::PumpBrowserCriticalWorkers(*dbt_, allow_callbacks, start + budget))
                 return dbt::Clock::now();
             return std::nullopt;

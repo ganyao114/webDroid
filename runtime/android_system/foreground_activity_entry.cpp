@@ -1424,17 +1424,24 @@ int32_t wa_system_app_pump_workers(void) {
         const bool playing = s.media.HasVideoStreams();
 #ifdef __EMSCRIPTEN__
         s.vm.SetGcLatencySensitive(playing);
-        // Keep the deadline turn off the drawing stack and give managed
-        // producers a turn even when native work uses its full budget.
-        if (s.vm.PumpNativeDeadlineWorkers(milliseconds(8))) {
+        // Keep startup I/O off the drawing stack. During playback the regular
+        // native turn arbitrates between I/O deadlines and media handoffs.
+        if (!playing && s.vm.PumpNativeDeadlineWorkers(milliseconds(8))) {
             s.vm.PumpManagedWorkers(milliseconds(2));
             return 0;
         }
 #endif
         s.vm.CollectIfNeeded();
-        s.vm.PumpManagedWorkers(milliseconds(playing ? 3 : 6));
-        const auto native = s.vm.PumpNativeWorkers(milliseconds(playing ? 9 : 4));
-        // A native callback can wake Java after the managed turn has ended.
+        std::optional<Clock::time_point> native;
+        if (playing) {
+            // Service ready media handoffs before a managed call can hold
+            // the foreground turn. Both producers get a turn during playback.
+            native = s.vm.PumpNativeWorkers(milliseconds(9));
+            s.vm.PumpManagedWorkers(milliseconds(3));
+        } else {
+            s.vm.PumpManagedWorkers(milliseconds(6));
+            native = s.vm.PumpNativeWorkers(milliseconds(4));
+        }
         const auto next_managed = s.vm.NextManagedWorkerWakeup();
         const auto wakeup = std::min(native.value_or(Clock::time_point::max()),
                                      next_managed.value_or(Clock::time_point::max()));

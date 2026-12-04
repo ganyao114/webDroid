@@ -44,13 +44,21 @@ size_t CsdSize(std::span<const std::vector<uint8_t>> buffers) {
     return size;
 }
 
-int64_t PresentationDelay(int64_t time_ns) {
-    if (!time_ns) return 0;
+int64_t SystemTimeNs() {
     using namespace std::chrono;
-    const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t PresentationDeadline(int64_t time_ns) {
+    if (!time_ns) return 0;
+    const auto now = SystemTimeNs();
     constexpr int64_t one_second = 1'000'000'000;
     // MediaCodec treats timestamps far from the system clock as immediate.
-    return time_ns > now && time_ns <= now + one_second ? (time_ns - now) / 1000 : 0;
+    return time_ns > now && time_ns <= now + one_second ? time_ns : 0;
+}
+
+int64_t PresentationDelay(int64_t deadline_ns) {
+    return deadline_ns ? std::max<int64_t>(0, deadline_ns - SystemTimeNs()) / 1000 : 0;
 }
 
 int64_t SurfaceTimestamp(int64_t timestamp_us) {
@@ -313,7 +321,7 @@ void MediaCodecs::SendRequests() {
                 break;
             case WA_CODEC_RELEASE_OUTPUT:
                 result = wa_codec_release_output(scene_, request.stream, request.token,
-                    request.flags, request.timestamp);
+                    request.flags, PresentationDelay(request.timestamp));
                 break;
             default:
                 result = wa_codec_control(scene_, request.stream, request.action);
@@ -385,6 +393,11 @@ bool MediaCodecs::CanDequeueOutput(const Decoder& codec) {
 }
 
 #ifdef __EMSCRIPTEN__
+void MediaCodecs::PumpNativeWaiters(wa_dbt_t& dbt) {
+    PollEvents();
+    WakeNativeWaiters(dbt);
+}
+
 bool MediaCodecs::DeferInputWaitForOutput(uint32_t handle) {
     auto* codec = Get(handle);
     if (!codec || codec->outputs.size() < OutputBufferCount || !CanDequeueOutput(*codec) ||
@@ -503,8 +516,9 @@ int32_t MediaCodecs::ReleaseOutput(Decoder& codec, uint64_t index, bool render, 
     if (found == codec.dequeued.end()) return InvalidParameter;
     const auto event = found->second;
     if (event.detail) {
+        // Convert to the browser's relative delay when the request can enter the ring.
         requests_.push_back({WA_CODEC_RELEASE_OUTPUT, codec.stream, {}, render, event.detail,
-                             PresentationDelay(time_ns)});
+                             PresentationDeadline(time_ns)});
         SendRequests();
     }
     codec.dequeued.erase(found);
