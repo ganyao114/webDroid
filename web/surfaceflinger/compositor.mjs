@@ -93,7 +93,8 @@ class SurfaceFlingerCompositor {
     module._wa_sf_retain_identical_frames?.(scene);
     const codecRequests = module._wa_sf_active_codec_requests
       ? () => module._wa_sf_active_codec_requests(scene) : module._wa_sf_codec_requests(scene);
-    this.codec = new MediaCodecBridge(this.memory, codecRequests, module._wa_sf_codec_events(scene));
+    this.codec = new MediaCodecBridge(this.memory, codecRequests, module._wa_sf_codec_events(scene), globalThis,
+      { compositorVsync: true });
     this.codec.onProgress = onCodecProgress;
     this.webview = webviewHost && new BrowserIframeWebViewProvider(this.memory,
       module._wa_sf_webview_requests(scene), module._wa_sf_webview_events(scene), webviewHost,
@@ -184,6 +185,7 @@ class SurfaceFlingerCompositor {
       const data = this.renderer;
       const packet = this.readFrame ? this.readFrame() : p && data.packet.read(p);
       if (!packet) return false;
+      this.codec.advancePresentation(time);
       const geometry = data.geometryChanged(packet, this.scale)
         ? TextureUpdate.GEOMETRY : data.textures.refresh();
       const rebuilt = geometry === TextureUpdate.GEOMETRY;
@@ -286,6 +288,8 @@ class SurfaceFlingerCompositor {
       bitmap_uploads: this.renderer.textures.bitmapUploads,
       draw_calls: this.drawCalls, input_dropped: this.input.ring.dropped,
       ...this.codec.telemetry,
+      videoPresentationCanceled: this.codec.presentationCanceled,
+      videoPresentationDrops: this.codec.presentationDrops,
       videoUploads: this.renderer.textures.videoUploads,
     };
   }

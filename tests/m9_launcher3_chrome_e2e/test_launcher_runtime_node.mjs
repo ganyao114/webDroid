@@ -13,11 +13,13 @@ import { stageApk } from '../../web/launcher/foreground_worker_apk.mjs';
 import { LauncherHost } from '../../web/launcher/launcher_host.mjs';
 import { SceneLabelReader } from '../../web/launcher/scene_labels.mjs';
 import { mountLauncherPlayground } from '../../web/shell/launcher_playground.mjs';
-import { Action, encoder, Flag, HEADER_SIZE, Input, INPUT_CAPACITY, INPUT_SIZE, LAYER_SIZE, Memory, Op,
-  PAYLOAD_OFFSET, Surface } from '../../web/surfaceflinger/abi.mjs';
+import { Action, Codec, CodecAction, CodecFlag, CodecStatus, CODEC_AU_SIZE, CODEC_REQUEST_CAPACITY, encoder,
+  Flag, HEADER_SIZE, Input, INPUT_CAPACITY, INPUT_SIZE, LAYER_SIZE, Memory, Op,
+  PAYLOAD_OFFSET, Ring, Surface } from '../../web/surfaceflinger/abi.mjs';
 import { canvasFont, loadAospRoboto } from '../../web/surfaceflinger/atlas_cache.mjs';
 import { DisplayListRenderer } from '../../web/surfaceflinger/display_list.mjs';
 import { AndroidInputWriter } from '../../web/surfaceflinger/input_ime.mjs';
+import { MediaCodecBridge } from '../../web/surfaceflinger/mediacodec_bridge.mjs';
 import { sharedSurfaceFlingerReader } from '../../web/surfaceflinger/shared_scene.mjs';
 import { connectWorkerHost, hostWorkers } from '../../web/workers/worker_host.mjs';
 import { createMilestones, runLauncher3E2E } from './launcher3_e2e.mjs';
@@ -42,6 +44,195 @@ function node(args, options = {}) {
   assert.equal(status, 0, stderr);
   return stdout;
 }
+
+function mockCodecBridge(t) {
+  const requestPointer = 16;
+  const stride = 88 + CODEC_AU_SIZE;
+  const eventPointer = requestPointer + 16 + CODEC_REQUEST_CAPACITY * stride;
+  const memory = new Memory({ HEAPU8: new Uint8Array(new SharedArrayBuffer(eventPointer + 16 + 64 * 32)) });
+  const requests = new Ring(memory, requestPointer, CODEC_REQUEST_CAPACITY, stride);
+  const events = new Ring(memory, eventPointer, 64, 32);
+  let now = 0;
+  class VideoDecoder {
+    static async isConfigSupported(config) { return { config, supported: true }; }
+    constructor({ output }) {
+      this.output = output;
+      this.state = 'unconfigured';
+      this.decodeQueueSize = 0;
+      this.submitted = [];
+    }
+    configure() { this.state = 'configured'; }
+    decode(chunk) { ++this.decodeQueueSize; this.submitted.push(chunk); }
+    flush() {
+      this.flushedAt = this.submitted.length;
+      return this.flushResult ?? Promise.resolve();
+    }
+    close() { this.state = 'closed'; }
+  }
+  const bridge = new MediaCodecBridge(memory, requestPointer, eventPointer, {
+    VideoDecoder, performance: { now: () => now },
+    EncodedVideoChunk: class {
+      constructor({ data, ...properties }) { Object.assign(this, properties, { data: data.slice() }); }
+    },
+  }, { compositorVsync: true });
+  t.after(() => bridge.dispose());
+  function request(action, id = 1, { flags = 0, token = 0, timestamp = 0, data = [] } = {}) {
+    const slot = requests.reserve();
+    assert.notEqual(slot, -1);
+    const p = requests.offset(slot);
+    memory.bytes.fill(0, p, p + 88);
+    memory.words.set([action, id, Codec.VP9, flags, 320, 180, data.length, token], p / 4);
+    memory.view.setBigInt64(p + 32, BigInt(timestamp), true);
+    memory.bytes.set(data, p + 88);
+    requests.publish();
+  }
+  function output(id, timestamp) {
+    const frame = { timestamp, displayWidth: 320, displayHeight: 180, closes: 0, close() { ++this.closes; } };
+    bridge.latest(id).decoder.output(frame);
+    return frame;
+  }
+  function statuses() {
+    const result = [];
+    for (let p; (p = events.peek()); events.consume()) result.push([memory.u32(p), memory.u32(p + 4)]);
+    return result;
+  }
+  return { bridge, request, requests, output, statuses, setTime: time => { now = time; } };
+}
+
+test('codec releases present one frame per vsync and keep scheduled frames until due', async t => {
+  const { bridge, request, output, setTime } = mockCodecBridge(t);
+  request(CodecAction.CONFIGURE, 1, { flags: CodecFlag.MANAGED_OUTPUT });
+  request(CodecAction.CONFIGURE, 2);
+  bridge.pump();
+  await new Promise(setImmediate);
+  const frames = [0, 33333, 66666, 100000].map(timestamp => output(1, timestamp));
+  const unmanaged = [0, 33333].map(timestamp => output(2, timestamp));
+
+  request(CodecAction.RELEASE_OUTPUT, 1, { flags: CodecFlag.RENDER, token: 3, timestamp: 45_000 });
+  request(CodecAction.RELEASE_OUTPUT, 1, { flags: CodecFlag.RENDER, token: 1 });
+  bridge.pump();
+  request(CodecAction.RELEASE_OUTPUT, 1, { flags: CodecFlag.RENDER, token: 2 });
+  request(CodecAction.RELEASE_OUTPUT, 1, { token: 4 });
+  bridge.pump();
+  assert.equal(bridge.latest(1).frame, null);
+  assert.equal(bridge.latest(2).frame, null);
+  assert.equal(bridge.serial, 0);
+  assert.deepEqual(frames.map(frame => frame.closes), [0, 0, 0, 1]);
+
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[0]);
+  assert.equal(bridge.latest(2).frame, unmanaged[0]);
+  bridge.advancePresentation();
+  assert.equal(bridge.serial, 2, 'Repeated presentation within the same vsync cannot advance a stream');
+  setTime(16.67);
+  bridge.pump();
+  assert.equal(bridge.latest(1).frame, frames[0]);
+  assert.equal(frames[0].closes, 0);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[0], 'A 30 FPS burst keeps its media cadence');
+  setTime(33.33);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[1]);
+  assert.equal(bridge.latest(2).frame, unmanaged[1]);
+  assert.equal(frames[0].closes, 1);
+  setTime(44);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[1]);
+  setTime(50);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[2]);
+  assert.equal(bridge.telemetry.presented, 5);
+  assert.equal(bridge.presentationDrops, 0);
+  bridge.dispose();
+  assert.deepEqual([...frames, ...unmanaged].map(frame => frame.closes), [1, 1, 1, 1, 1, 1]);
+});
+
+test('codec catch-up closes and counts only stale queued frames', async t => {
+  const { bridge, request, output, setTime } = mockCodecBridge(t);
+  request(CodecAction.CONFIGURE);
+  bridge.pump();
+  await new Promise(setImmediate);
+  const frames = [0, 30, 120, 150].map(time => {
+    setTime(time);
+    return output(1, time * 1000);
+  });
+  setTime(150);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[1]);
+  assert.deepEqual(frames.map(frame => frame.closes), [1, 0, 0, 0]);
+  assert.equal(bridge.presentationDrops, 1);
+  setTime(167);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frames[2]);
+});
+
+test('codec releases and other streams pass saturated input without consuming its ring slot', async t => {
+  const { bridge, request, requests, output, statuses } = mockCodecBridge(t);
+  for (const id of [1, 2, 3]) request(CodecAction.CONFIGURE, id, { flags: CodecFlag.MANAGED_OUTPUT });
+  bridge.pump();
+  await new Promise(setImmediate);
+  statuses();
+  const decoder = bridge.latest(1).decoder;
+  const frame = output(1, 0);
+  decoder.decodeQueueSize = 8;
+  Atomics.store(requests.memory.words, requests.index, 0xfffffffd);
+  Atomics.store(requests.memory.words, requests.index + 1, 0xfffffffd);
+  const head = requests.readIndex;
+  request(CodecAction.AU, 1, { data: [0x10], timestamp: 1000 });
+  request(CodecAction.AU, 1, { data: [0x20], timestamp: 2000 });
+  request(CodecAction.RELEASE_OUTPUT, 1, { flags: CodecFlag.RENDER, token: 1 });
+  request(CodecAction.FLUSH, 2);
+  request(CodecAction.CLOSE, 3);
+  bridge.pump();
+  await new Promise(setImmediate);
+  assert.equal(requests.readIndex, head);
+  assert.deepEqual(decoder.submitted, []);
+  assert.deepEqual(statuses(), [[1, CodecStatus.DECODED], [3, CodecStatus.CLOSED], [2, CodecStatus.FLUSHED]]);
+  bridge.advancePresentation();
+  assert.equal(bridge.latest(1).frame, frame);
+
+  decoder.decodeQueueSize = 6;
+  decoder.ondequeue();
+  assert.equal(requests.readIndex, requests.writeIndex);
+  assert.deepEqual(decoder.submitted.map(chunk => [chunk.timestamp, ...chunk.data]), [[1000, 0x10], [2000, 0x20]]);
+  assert.deepEqual(statuses(), [], 'Bypassed requests must run only once');
+
+  request(CodecAction.AU, 1, { data: [0x30] });
+  request(CodecAction.CLOSE, 1);
+  bridge.pump();
+  assert.equal(decoder.submitted.length, 2, 'Closing a saturated decoder cancels its waiting input');
+  assert.equal(decoder.state, 'closed');
+  assert.equal(frame.closes, 1);
+  assert.equal(requests.readIndex, requests.writeIndex);
+});
+
+test('codec flush submits waiting access units before the fence and lets releases pass', async t => {
+  const { bridge, request, requests, output, statuses } = mockCodecBridge(t);
+  request(CodecAction.CONFIGURE, 1, { flags: CodecFlag.MANAGED_OUTPUT });
+  bridge.pump();
+  await new Promise(setImmediate);
+  const decoder = bridge.latest(1).decoder;
+  decoder.decodeQueueSize = 8;
+  const flush = Promise.withResolvers();
+  decoder.flushResult = flush.promise;
+  const frame = output(1, 0);
+  statuses();
+  request(CodecAction.AU, 1, { data: [0x10] });
+  request(CodecAction.FLUSH, 1);
+  request(CodecAction.AU, 1, { data: [0x20], flags: CodecFlag.KEY });
+  request(CodecAction.RELEASE_OUTPUT, 1, { token: 1 });
+  bridge.pump();
+  assert.equal(decoder.flushedAt, 1);
+  assert.equal(decoder.submitted.length, 1);
+  assert.equal(frame.closes, 1);
+  assert.deepEqual(statuses(), []);
+  decoder.decodeQueueSize = 0;
+  flush.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(statuses(), [[1, CodecStatus.FLUSHED]]);
+  assert.deepEqual(decoder.submitted.map(chunk => [chunk.type, ...chunk.data]), [['delta', 0x10], ['key', 0x20]]);
+  assert.equal(requests.readIndex, requests.writeIndex);
+});
 
 test('the page releases completed foreground helpers and terminates the rest on close', { timeout: 5_000 }, async t => {
   const workers = [];

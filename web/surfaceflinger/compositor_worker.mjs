@@ -6,7 +6,7 @@ import { CodecProgress, sharedSurfaceFlingerReader, signalCompositorProgress, Vs
 let graphics, compositor, viewport, fontPort, codecSignal, codecWatch;
 
 function errorMessage(error) {
-  self.postMessage({ type: 'error', message: error?.stack ?? String(error) });
+  self.postMessage({ type: 'error', message: error?.stack ?? error?.message ?? String(error) });
 }
 
 async function watchCodec(instance, signal) {

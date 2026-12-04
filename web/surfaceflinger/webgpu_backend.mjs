@@ -224,6 +224,23 @@ class WebGPUBackend {
     this.viewData[2] = width / physicalWidth;
     this.viewData[3] = height / physicalHeight;
     d.queue.writeBuffer(this.uniform, 0, this.viewData);
+
+    let blurs = 0;
+    for (let i = 0; i < data.batchCount; ++i) {
+      const radius = data.batches[i].blur;
+      if (!radius) continue;
+      const step = Math.min(radius, 128) / 3.25;
+      const p = blurs * 2 * this.blurStride;
+      this.blurData[p] = step / width;
+      this.blurData[p + 1] = 0;
+      this.blurData[p + this.blurStride] = 0;
+      this.blurData[p + this.blurStride + 1] = step / height;
+      ++blurs;
+    }
+    if (blurs) {
+      this.ensureBlur();
+      d.queue.writeBuffer(this.blurUniform, 0, this.blurData, 0, blurs * 2 * this.blurStride);
+    }
   }
 
   blur(encoder, index) {
@@ -243,22 +260,6 @@ class WebGPUBackend {
     const w = this.canvas.width, h = this.canvas.height;
     this.resize(w, h);
     if (rebuilt || resized) this.prepare(data, width, height, w, h);
-    let blurs = 0;
-    for (let i = 0; i < data.batchCount; ++i) {
-      const radius = data.batches[i].blur;
-      if (!radius) continue;
-      const step = Math.min(radius, 128) / 3.25;
-      const p = blurs * 2 * this.blurStride;
-      this.blurData[p] = step / width;
-      this.blurData[p + 1] = 0;
-      this.blurData[p + this.blurStride] = 0;
-      this.blurData[p + this.blurStride + 1] = step / height;
-      ++blurs;
-    }
-    if (blurs && (rebuilt || resized)) {
-      this.ensureBlur();
-      this.device.queue.writeBuffer(this.blurUniform, 0, this.blurData, 0, blurs * 2 * this.blurStride);
-    }
     const encoder = this.device.createCommandEncoder();
     const descriptor = { colorAttachments: [{ view: this.scene.view, loadOp: 'clear', storeOp: 'store' }] };
     let pipeline;

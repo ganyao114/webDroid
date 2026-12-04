@@ -138,8 +138,8 @@ export class Ring {
     return read === Atomics.load(words, this.index) ? 0 : this.offset(read);
   }
 
-  consume() {
-    Atomics.add(this.memory.refresh().words, this.index + 1, 1);
+  consume(count = 1) {
+    Atomics.add(this.memory.refresh().words, this.index + 1, count);
   }
 
   reserve(count = 1, countDropped = true) {

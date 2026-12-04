@@ -138,16 +138,31 @@ try {
       stats.audio_frames - muted.stats.audio_frames >= 48000 && stats.audio_state === 'running');
     // Measure from presentation timestamps so CDP polling and message coalescing cannot skew the window.
     const samples = await evaluate('globalThis.waCompositorVideoTiming', compositorSession);
-    const start = samples.find(([, uploads]) => uploads >= 30);
-    const end = start && samples.find(([, uploads]) => uploads >= start[1] + 108);
+    const uploads = samples.filter(([, count], i) => i && count > samples[i - 1][1]);
+    const firstUpload = uploads.findIndex(([, count]) => count >= 30);
+    const start = uploads[firstUpload];
+    const end = start && uploads.find(([, count]) => count >= start[1] + 108);
     assert(end, 'Expected 108 more video uploads after the first 30');
     const videoFps = (end[1] - start[1]) * 1000 / (end[0] - start[0]);
     assert(videoFps >= 54 && videoFps <= 66, `${name} video presentation ${videoFps.toFixed(2)} FPS`);
+    const videoIntervals = [];
+    let previous = start;
+    for (const upload of uploads.slice(firstUpload + 1)) {
+      if (upload[1] > end[1]) break;
+      assert.equal(upload[1] - previous[1], 1, 'Only one video frame may advance per compositor vsync');
+      videoIntervals.push(upload[0] - previous[0]);
+      previous = upload;
+    }
+    videoIntervals.sort((a, b) => a - b);
+    const videoIntervalMs = { p50: videoIntervals[Math.ceil(videoIntervals.length * .50) - 1],
+      p95: videoIntervals[Math.ceil(videoIntervals.length * .95) - 1], max: videoIntervals.at(-1) };
+    assert(videoIntervalMs.p95 <= 35, `${name} video upload interval p95 was ${videoIntervalMs.p95} ms`);
     assert.equal(done.stats.backend, 'webgpu');
     assert.equal(done.stats.compositorWorker, true);
     assert.equal(done.stats.configured, 2);
     assert.equal(done.stats.errors, 0);
     assert.equal(done.stats.unsupported, 0);
+    assert.equal(done.stats.videoPresentationDrops, 0, `${name} discarded a queued frame during playback`);
     assert.equal(done.stats.audio_error, undefined);
     assert.equal(done.stats.audio_sample_rate, 48000);
     const { decoded, presented, videoUploads } = done.stats;
@@ -155,6 +170,28 @@ try {
     assert(decoded >= 186 + extra + (displayHandoff ? 2 : 0) &&
       presented >= 184 + extra && videoUploads >= 177 + (rebind ? extra : 0),
       `${name} decoded ${decoded}, released for display ${presented}, uploaded ${videoUploads}`);
+    if (name === 'JavaAvc') {
+      // UI changes can redraw one retained VideoToolbox frame in several GPU submissions.
+      const replayed = await evaluate(`(async () => {
+        const { TextureSources, TextureUpdate } = await import(new URL('./display_list.mjs', self.location.href));
+        const refresh = TextureSources.prototype.refresh;
+        let redraws = 0;
+        TextureSources.prototype.refresh = function () {
+          const update = refresh.call(this);
+          if (update !== TextureUpdate.UNCHANGED || !this.videoRefs.size) return update;
+          ++redraws;
+          return TextureUpdate.IMAGE;
+        };
+        try {
+          for (let i = 0; i < 6; ++i) await new Promise(resolve => requestAnimationFrame(resolve));
+          return redraws;
+        } finally {
+          TextureSources.prototype.refresh = refresh;
+        }
+      })()`, compositorSession);
+      assert(replayed >= 2, 'Expected repeated submissions of a retained VideoFrame');
+      await waitFor('redrawn retained video', ({ stats }) => stats?.drawnFrames >= done.stats.drawnFrames + 2);
+    }
     const screenshot = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     const pixels = await evaluate(`(async () => {
       const img = await createImageBitmap(await (await fetch('data:image/png;base64,${screenshot.data}')).blob());
@@ -193,7 +230,7 @@ try {
     }
     assert.deepEqual(remaining.map(({ url }) => url), [], 'Closing the app must release all Chrome workers');
     await writeFile(join(output, `m21_${name}.png`), Buffer.from(screenshot.data, 'base64'));
-    console.log(JSON.stringify({ chrome, case: name, videoFps, pixels, workersAfterClose: remaining.length,
+    console.log(JSON.stringify({ chrome, case: name, videoFps, videoIntervalMs, pixels, workersAfterClose: remaining.length,
       decoderTrace: Object.fromEntries(trace),
       ...done.stats }));
   }

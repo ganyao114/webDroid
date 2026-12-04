@@ -61,7 +61,6 @@ export class TextureSources {
     this.codec = codec;
     this.external = new Map();
     this.cached = new Map();
-    this.raw = new Uint8Array(0);
     this.frame = 0;
     this.bitmapUploads = 0;
     this.videoUploads = 0;
@@ -144,29 +143,22 @@ export class TextureSources {
     if (!refresh && old?.frame === this.frame) return old.texture;
     const p = this.module._wa_bitmap_acquire(this.bitmaps, id) >>> 0;
     if (!p) return null;
-    let width, height, generation, upload;
     try {
       const m = this.memory.refresh();
-      width = m.u32(p + 4);
-      height = m.u32(p + 8);
-      generation = m.u32(p + 16);
-      if (!old || old.generation !== generation || old.texture.width !== width || old.texture.height !== height) {
+      const entry = this.entry(id, m.u32(p + 4), m.u32(p + 8));
+      if (!entry) return null;
+      const generation = m.u32(p + 16);
+      if (entry.generation !== generation) {
+        // The backend consumes the bytes synchronously while the immutable view is pinned.
         const bytes = m.u32(p + 20);
-        if (this.raw.length < bytes) this.raw = new Uint8Array(2 ** Math.ceil(Math.log2(bytes)));
-        this.raw.set(m.bytes.subarray(p + 24, p + 24 + bytes));
-        upload = this.raw.subarray(0, bytes);
+        this.backend.uploadBytes(entry.texture, m.bytes.subarray(p + 24, p + 24 + bytes));
+        entry.generation = generation;
+        ++this.bitmapUploads;
       }
+      return entry.texture;
     } finally {
       this.module._wa_bitmap_release(this.bitmaps, p);
     }
-    const entry = this.entry(id, width, height);
-    if (!entry) return null;
-    if (upload) {
-      this.backend.uploadBytes(entry.texture, upload);
-      entry.generation = generation;
-      ++this.bitmapUploads;
-    }
-    return entry.texture;
   }
 
   source(id, video) {
