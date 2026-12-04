@@ -1,0 +1,75 @@
+--- a/frameworks/base/media/java/android/media/AudioManager.java
++++ b/frameworks/base/media/java/android/media/AudioManager.java
+@@ -113 +113,5 @@
+-    private int mMode = MODE_NORMAL;
++    private volatile int mMode = MODE_NORMAL;
++    private final java.util.Map<OnModeChangedListener, java.util.concurrent.Executor> mModeListeners =
++            new java.util.IdentityHashMap<>();
++    private final java.util.Map<OnCommunicationDeviceChangedListener, java.util.concurrent.Executor>
++            mCommunicationDeviceListeners = new java.util.IdentityHashMap<>();
+@@ -275,0 +280,56 @@
++    public interface OnModeChangedListener {
++        void onModeChanged(int mode);
++    }
++
++    public void addOnModeChangedListener(java.util.concurrent.Executor executor, OnModeChangedListener listener) {
++        addEmbeddedListener(mModeListeners, executor, listener);
++    }
++
++    public void removeOnModeChangedListener(OnModeChangedListener listener) {
++        removeEmbeddedListener(mModeListeners, listener);
++    }
++
++    public interface OnCommunicationDeviceChangedListener {
++        void onCommunicationDeviceChanged(AudioDeviceInfo device);
++    }
++
++    public void addOnCommunicationDeviceChangedListener(java.util.concurrent.Executor executor,
++            OnCommunicationDeviceChangedListener listener) {
++        addEmbeddedListener(mCommunicationDeviceListeners, executor, listener);
++    }
++
++    public void removeOnCommunicationDeviceChangedListener(OnCommunicationDeviceChangedListener listener) {
++        removeEmbeddedListener(mCommunicationDeviceListeners, listener);
++    }
++
++    public java.util.List<AudioDeviceInfo> getAvailableCommunicationDevices() {
++        return java.util.Collections.emptyList();
++    }
++
++    public AudioDeviceInfo getCommunicationDevice() { return null; }
++
++    public boolean setCommunicationDevice(AudioDeviceInfo device) {
++        java.util.Objects.requireNonNull(device);
++        return false;
++    }
++
++    public void clearCommunicationDevice() {}
++
++    private static <T> void addEmbeddedListener(java.util.Map<T, java.util.concurrent.Executor> listeners,
++            java.util.concurrent.Executor executor, T listener) {
++        java.util.Objects.requireNonNull(executor);
++        java.util.Objects.requireNonNull(listener);
++        synchronized (listeners) {
++            if (listeners.containsKey(listener)) throw new IllegalArgumentException("Listener already registered");
++            listeners.put(listener, executor);
++        }
++    }
++
++    private static <T> void removeEmbeddedListener(java.util.Map<T, java.util.concurrent.Executor> listeners,
++            T listener) {
++        java.util.Objects.requireNonNull(listener);
++        synchronized (listeners) {
++            if (listeners.remove(listener) == null) throw new IllegalArgumentException("Listener was not registered");
++        }
++    }
++
+@@ -283 +343,7 @@
+-        mMode = mode;
++        java.util.Map<OnModeChangedListener, java.util.concurrent.Executor> listeners;
++        synchronized (mModeListeners) {
++            if (mMode == mode) return;
++            mMode = mode;
++            listeners = new java.util.IdentityHashMap<>(mModeListeners);
++        }
++        listeners.forEach((listener, executor) -> executor.execute(() -> listener.onModeChanged(mode)));

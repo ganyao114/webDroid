@@ -24,12 +24,14 @@ import android.content.ContentProviderResult;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.OperationApplicationException;
 import android.content.UriPermission;
 import android.content.pm.ConfigurationInfo;
 import android.content.pm.FeatureInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.PermissionInfo;
 import android.content.pm.ShortcutInfo;
 import android.database.Cursor;
@@ -38,6 +40,7 @@ import android.database.CursorWindow;
 import android.database.MatrixCursor;
 import android.database.MergeCursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteCursor;
 import android.database.sqlite.SQLiteQueryBuilder;
 import android.database.sqlite.SQLiteTransactionListener;
 import android.graphics.Bitmap;
@@ -45,15 +48,23 @@ import android.graphics.BitmapRegionDecoder;
 import android.graphics.Canvas;
 import android.graphics.ImageDecoder;
 import android.graphics.ImageFormat;
+import android.graphics.Movie;
 import android.graphics.ColorMatrix;
 import android.graphics.Rect;
 import android.hardware.GeomagneticField;
+import android.hardware.fingerprint.FingerprintManager;
+import android.hardware.input.InputManager;
+import android.icu.util.ULocale;
 import android.media.CamcorderProfile;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.ExifInterface;
 import android.media.ImageReader;
 import android.media.MediaDataSource;
+import android.media.MediaDescrambler;
+import android.media.MediaDescription;
+import android.media.MediaCasException;
 import android.media.MediaExtractor;
 import android.media.MediaActionSound;
 import android.media.MediaFormat;
@@ -67,6 +78,7 @@ import android.media.SoundPool;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AudioEffect;
 import android.media.audiofx.NoiseSuppressor;
+import android.media.browse.MediaBrowser;
 import android.media.projection.MediaProjectionManager;
 import android.media.session.MediaSessionManager;
 import android.net.DhcpInfo;
@@ -76,19 +88,26 @@ import android.net.http.SslCertificate;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
+import android.os.Binder;
+import android.os.CancellationSignal;
 import android.os.DeadObjectException;
 import android.os.DropBoxManager;
 import android.os.Parcel;
+import android.os.Handler;
+import android.os.Message;
 import android.os.ParcelFileDescriptor;
 import android.os.ParcelUuid;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
+import android.os.ServiceManager;
 import android.os.SharedMemory;
 import android.os.TransactionTooLargeException;
 import android.os.VibrationEffect;
 import android.os.VibratorManager;
 import android.os.WorkSource;
 import android.os.health.TimerStat;
+import android.opengl.EGL14;
+import android.opengl.EGLExt;
 import android.preference.CheckBoxPreference;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
@@ -113,6 +132,11 @@ import android.view.ContextThemeWrapper;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.view.InputDevice;
+import android.view.textservice.SpellCheckerSession;
+import android.view.textservice.TextServicesManager;
+import android.webkit.WebSettings;
+import android.webkit.WebViewFactory;
+import android.webkit.WebViewFactoryProvider;
 import android.view.LayoutInflater;
 import android.view.SearchEvent;
 import android.view.View;
@@ -227,6 +251,7 @@ final class UpstreamPackagesProbe {
 
     static void verifyLibcore() throws Exception {
         verifyDecimalFormats();
+        verifyIcuBridges();
         verifyZip();
         verifySecurity();
         verifyNetworking();
@@ -279,6 +304,7 @@ final class UpstreamPackagesProbe {
 
     static void verifyFramework(Activity activity) throws Exception {
         verifySdkContracts(activity);
+        verifyEmbeddedPlatformContracts(activity);
         verifyDatabaseAndServiceContracts(activity);
         verifyDynamicArchives(activity);
         verifyAdditionalSdkValues(activity);
@@ -320,6 +346,134 @@ final class UpstreamPackagesProbe {
                 "java.nio.MappedByteBuffer", "javax.xml.transform.Transformer",
                 "javax.microedition.khronos.opengles.GL10"}) {
             check(Class.forName(name, false, activity.getClassLoader()).getName().equals(name), "Link " + name);
+        }
+    }
+
+    private static void verifyIcuBridges() throws Exception {
+        ULocale french = new ULocale("fr_FR");
+        check(french.toLocale().equals(Locale.FRANCE) && "fr-FR".equals(french.toLanguageTag())
+                && "Hant".equals(ULocale.addLikelySubtags(new ULocale("zh_TW")).getScript()),
+                "ICU locale bridge resolves an identifier and likely script");
+
+        android.icu.util.TimeZone utc = android.icu.util.TimeZone.getTimeZone("UTC");
+        android.icu.util.Calendar calendar = android.icu.util.Calendar.getInstance(utc, french);
+        calendar.clear();
+        calendar.set(2024, android.icu.util.Calendar.FEBRUARY, 29, 13, 5);
+        android.icu.text.DateFormat date = new android.icu.text.SimpleDateFormat("d MMMM yyyy HH:mm", french);
+        date.setTimeZone(utc);
+        String text = date.format(calendar.getTime());
+        check("29 février 2024 13:05".equals(text), "ICU date format uses the localized month symbols, got " + text);
+        long parsedTime = date.parse(text).getTime();
+        check(parsedTime == calendar.getTimeInMillis(), "ICU date format round-trips the time, got " + parsedTime);
+        check(android.icu.text.DateFormat.getDateInstance(android.icu.text.DateFormat.SHORT, french)
+                instanceof android.icu.text.SimpleDateFormat, "ICU date factory returns a pattern formatter");
+
+        android.icu.text.DecimalFormat decimal = new android.icu.text.DecimalFormat("0.00",
+                new android.icu.text.DecimalFormatSymbols(french));
+        check("12,50".equals(decimal.format(12.5)) && decimal.parse("12,50").doubleValue() == 12.5
+                && android.icu.text.NumberFormat.getIntegerInstance(french).format(42).equals("42"),
+                "ICU number format uses the embedded number symbols and parser");
+
+        android.icu.text.BreakIterator graphemes = android.icu.text.BreakIterator.getCharacterInstance(french);
+        graphemes.setText("e\u0301x");
+        check(graphemes.first() == 0 && graphemes.next() == 2 && !graphemes.isBoundary(1)
+                && graphemes.last() == 3 && graphemes.previous() == 2, "ICU BreakIterator keeps grapheme clusters intact");
+    }
+
+    private static void verifyEmbeddedPlatformContracts(Activity activity) throws Exception {
+        InputManager input = activity.getSystemService(InputManager.class);
+        check(input != null && activity.getSystemService(Context.INPUT_SERVICE) == input
+                && Arrays.equals(input.getInputDeviceIds(), InputDevice.getDeviceIds()),
+                "InputManager shares the guest input device inventory");
+        for (int id : input.getInputDeviceIds()) {
+            check(input.getInputDevice(id) != null, "InputManager resolves a listed device");
+        }
+
+        TextServicesManager textServices = activity.getSystemService(TextServicesManager.class);
+        check(textServices != null && !textServices.isSpellCheckerEnabled()
+                && textServices.getCurrentSpellCheckerInfo() == null && textServices.getEnabledSpellCheckerInfos().isEmpty(),
+                "TextServicesManager reports unavailable spell checking");
+        SpellCheckerSession.SpellCheckerSessionParams params = new SpellCheckerSession.SpellCheckerSessionParams.Builder()
+                .setLocale(Locale.FRANCE).setSupportedAttributes(1).build();
+        check(Locale.FRANCE.equals(params.getLocale()) && params.getSupportedAttributes() == 1,
+                "SpellCheckerSession retains the session parameters");
+
+        MediaBrowser browser = new MediaBrowser(activity, new ComponentName(activity, "ProbeMediaService"),
+                new MediaBrowser.ConnectionCallback() {}, null);
+        browser.connect();
+        browser.disconnect();
+        check(!browser.isConnected(), "MediaBrowser reports its disconnected state");
+        MediaBrowser.MediaItem item = new MediaBrowser.MediaItem(new MediaDescription.Builder().setMediaId("song").build(),
+                MediaBrowser.MediaItem.FLAG_PLAYABLE);
+        check(item.isPlayable() && !item.isBrowsable() && "song".equals(item.getMediaId()), "MediaBrowser item contract");
+        try (MediaDescrambler unused = new MediaDescrambler(1)) {
+            throw new AssertionError("The guest must report unavailable conditional access");
+        } catch (MediaCasException.UnsupportedCasException expected) {
+            // The embedded media service has no conditional access plugin.
+        }
+
+        Context audioContext = new ContextWrapper(activity) {
+            @Override public int checkCallingOrSelfPermission(String permission) {
+                return "android.permission.MODIFY_AUDIO_SETTINGS".equals(permission) ? PackageManager.PERMISSION_GRANTED
+                        : super.checkCallingOrSelfPermission(permission);
+            }
+        };
+        AudioManager audio = new AudioManager(audioContext);
+        int originalMode = audio.getMode();
+        int[] newMode = {-1};
+        AudioManager.OnModeChangedListener modeListener = mode -> newMode[0] = mode;
+        audio.addOnModeChangedListener(Runnable::run, modeListener);
+        int nextMode = originalMode == AudioManager.MODE_RINGTONE ? AudioManager.MODE_NORMAL : AudioManager.MODE_RINGTONE;
+        audio.setMode(nextMode);
+        check(newMode[0] == nextMode, "AudioManager dispatches mode " + audio.getMode() + ", callback received " + newMode[0]);
+        audio.removeOnModeChangedListener(modeListener);
+        audio.setMode(originalMode);
+        check(newMode[0] == nextMode, "AudioManager stops notifying a removed listener");
+        AudioManager.OnCommunicationDeviceChangedListener routeListener = device -> {
+            throw new AssertionError("Unexpected communication route");
+        };
+        audio.addOnCommunicationDeviceChangedListener(Runnable::run, routeListener);
+        check(audio.getCommunicationDevice() == null && audio.getAvailableCommunicationDevices().isEmpty(),
+                "AudioManager reports available communication routes");
+        audio.removeOnCommunicationDeviceChangedListener(routeListener);
+
+        WebViewFactoryProvider provider = WebViewFactory.getProvider();
+        check(provider != null && !WebViewFactory.isWebViewSupported() && WebViewFactory.getLoadedPackageInfo() == null
+                && provider == WebViewFactory.getProvider()
+                && WebSettings.getDefaultUserAgent(activity).equals(provider.getStatics().getDefaultUserAgent(activity)),
+                "WebViewFactory exposes embedded statics and reports the platform WebView package state");
+
+        Binder binder = new Binder();
+        ServiceManager.addService("uismoke.probe", binder);
+        check(ServiceManager.getServiceOrThrow("uismoke.probe") == binder
+                && ServiceManager.checkService("uismoke.missing") == null, "ServiceManager resolves local Binder services");
+
+        FingerprintManager fingerprint = activity.getSystemService(FingerprintManager.class);
+        check(fingerprint != null && !fingerprint.isHardwareDetected() && !fingerprint.hasEnrolledFingerprints(),
+                "FingerprintManager reports absent hardware and enrollment");
+        int[] fingerprintError = {0};
+        FingerprintManager.AuthenticationCallback authentication = new FingerprintManager.AuthenticationCallback() {
+            @Override public void onAuthenticationError(int error, CharSequence message) { fingerprintError[0] = error; }
+        };
+        Handler immediate = new Handler(activity.getMainLooper()) {
+            @Override public boolean sendMessageAtTime(Message message, long time) {
+                dispatchMessage(message);
+                return true;
+            }
+        };
+        fingerprint.authenticate(null, null, 0, authentication, immediate);
+        check(fingerprintError[0] == FingerprintManager.FINGERPRINT_ERROR_HW_NOT_PRESENT,
+                "Fingerprint authentication dispatches the unavailable error");
+        CancellationSignal canceled = new CancellationSignal();
+        canceled.cancel();
+        fingerprint.authenticate(null, canceled, 0, authentication, immediate);
+        check(fingerprintError[0] == FingerprintManager.FINGERPRINT_ERROR_CANCELED,
+                "Fingerprint authentication honors cancellation");
+
+        check(!EGLExt.eglPresentationTimeANDROID(EGL14.EGL_NO_DISPLAY, EGL14.EGL_NO_SURFACE, 1)
+                && EGL14.eglGetError() == EGL14.EGL_BAD_DISPLAY, "EGLExt reports an invalid EGL display");
+        try (var fence = EGLExt.eglDupNativeFenceFDANDROID(EGL14.EGL_NO_DISPLAY, null)) {
+            check(!fence.isValid() && fence.awaitForever(), "EGLExt returns an empty fence for an unsupported sync");
         }
     }
 
@@ -604,6 +758,10 @@ final class UpstreamPackagesProbe {
             } finally {
                 region.recycle();
             }
+        }
+        try (InputStream input = activity.getResources().openRawResource(R.drawable.single_pixel_patch)) {
+            Movie movie = Movie.decodeStream(input);
+            check(movie != null && movie.width() > 0 && movie.duration() == 0, "Movie decodes a still image from an asset");
         }
     }
 
@@ -1007,6 +1165,7 @@ final class UpstreamPackagesProbe {
             query.setStrictGrammar(true);
             Cursor first = query.query(db, new String[]{"title"}, "_id = ?", new String[]{"1"}, null, null, null);
             Cursor second = query.query(db, new String[]{"title"}, "_id = ?", new String[]{"2"}, null, null, null);
+            check(first instanceof SQLiteCursor && second instanceof SQLiteCursor, "SQLiteQueryBuilder creates upstream cursors");
             try (CrossProcessCursorWrapper cross = new CrossProcessCursorWrapper(
                          new MergeCursor(new Cursor[]{first, second}));
                  CursorWindow window = new CursorWindow("merged")) {

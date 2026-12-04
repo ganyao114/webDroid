@@ -38,8 +38,9 @@ uint32_t SampleBitmap(const BitmapData& bitmap, jint tile_x, jint tile_y, bool f
 
 uint32_t SamplePaintBitmap(const BitmapData& bitmap, const PaintData& paint, float x, float y) {
     const auto color = SampleBitmap(bitmap, 0, 0, paint.flags & PaintData::kFilterBitmap, x, y, paint.color);
-    if (bitmap.config != 1 || !paint.mask_table) return color;
-    const uint32_t alpha = (*paint.mask_table)[color >> 24];
+    const auto* table = bitmap.config == 1 ? paint.CoverageTable() : nullptr;
+    if (!table) return color;
+    const uint32_t alpha = (*table)[color >> 24];
     return alpha << 24 | (paint.color & 0xffffffu);
 }
 
@@ -126,6 +127,10 @@ struct RasterBounds {
 
 RasterBounds PathRasterBounds(const CanvasData& canvas, const PathGeometry& path, const PaintData& paint) {
     auto bounds = canvas.frame.clip;
+    if (const auto* emboss = paint.Emboss()) {
+        const auto margin = std::ceil(emboss->radius) + 1;
+        bounds = {bounds.l - margin, bounds.t - margin, bounds.r + margin, bounds.b + margin};
+    }
     if (path.fill < 2) {
         auto shape = path.Bounds();
         const float stroke = paint.style == 0 ? 0.f : paint.stroke_width * std::max(1.f, paint.miter) / 2;
@@ -138,6 +143,14 @@ RasterBounds PathRasterBounds(const CanvasData& canvas, const PathGeometry& path
     return {int(std::max(0.f, std::floor(bounds.l))), int(std::max(0.f, std::floor(bounds.t))),
             int(std::min(float(canvas.width), std::ceil(bounds.r))),
             int(std::min(float(canvas.height), std::ceil(bounds.b)))};
+}
+
+std::vector<uint8_t> BlurCoverage(std::span<const uint8_t> coverage, int width, int height, float blur) {
+    const int radius = std::min<double>(std::ceil(blur), std::max(width, height));
+    std::vector<uint8_t> horizontal(coverage.size()), blurred(coverage.size());
+    interp::software_raster::BoxBlur(coverage, horizontal, height, width, 1, width, radius);
+    interp::software_raster::BoxBlur(horizontal, blurred, width, height, width, 1, radius);
+    return blurred;
 }
 
 std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData& paint,
@@ -201,16 +214,13 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
                 result[column] = (result[column] * 255 + area / 2) / area;
         }
     }
-    if (paint.mask_table) {
-        for (auto& alpha : coverage) alpha = (*paint.mask_table)[alpha];
+    if (const auto* table = paint.CoverageTable()) {
+        for (auto& alpha : coverage) alpha = (*table)[alpha];
         return coverage;
     }
     const float blur = paint.BlurRadius();
     if (blur > 0 && std::isfinite(blur)) {
-        const int radius = std::min<double>(std::ceil(blur), std::max(width, height));
-        std::vector<uint8_t> horizontal(coverage.size()), blurred(coverage.size());
-        BoxBlur(coverage, horizontal, height, width, 1, width, radius);
-        BoxBlur(horizontal, blurred, width, height, width, 1, radius);
+        auto blurred = BlurCoverage(coverage, width, height, blur);
         const auto style = (uint64_t(paint.mask_filter) >> 32) - 1;
         for (size_t i = 0; i < coverage.size(); ++i) {
             if (style == 1) blurred[i] = std::max(blurred[i], coverage[i]);
@@ -221,13 +231,60 @@ std::vector<uint8_t> RasterizeCoverage(const PathGeometry& path, const PaintData
     return coverage;
 }
 
+uint32_t EmbossColor(const EmbossMaskData& emboss, std::span<const uint8_t> height, int width, int rows,
+                     int x, int y, uint32_t color) {
+    const auto sample = [&](int sx, int sy) -> int {
+        return sx >= 0 && sx < width && sy >= 0 && sy < rows ? height[size_t(sy) * width + sx] : 0;
+    };
+    // The gradient of the blurred alpha height field supplies the surface normal.
+    const float nx = sample(x - 1, y) - sample(x + 1, y);
+    const float ny = sample(x, y - 1) - sample(x, y + 1);
+    constexpr float nz = 128;
+    const float inverse = 1.f / std::sqrt(nx * nx + ny * ny + nz * nz);
+    const auto& light = emboss.light;
+    const float diffuse = std::clamp((nx * light[0] + ny * light[1] + nz * light[2]) * inverse, 0.f, 1.f);
+    const float illumination = emboss.ambient + (1.f - emboss.ambient) * diffuse;
+    float highlight = 0;
+    if (emboss.specular > 0 && diffuse > 0) {
+        const float reflection = std::clamp(2 * diffuse * nz * inverse - light[2], 0.f, 1.f);
+        highlight = 255 * std::pow(reflection, emboss.specular);
+    }
+    uint32_t shaded = color & 0xff000000u;
+    for (int channel = 0; channel < 24; channel += 8) {
+        const auto value = ((color >> channel) & 255) * illumination + highlight;
+        shaded |= uint32_t(std::lround(std::min(255.f, value))) << channel;
+    }
+    return shaded;
+}
+
 template <class Sample>
 void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::span<const uint8_t> coverage,
-                       const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {}) {
+                       const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {},
+                       bool sample_alpha = false) {
     const auto& frame = canvas.data->frame;
     const auto inverse = Inverse(frame.matrix);
     const int width = bounds.Width(), height = bounds.Height();
     if (!inverse || width <= 0 || height <= 0) return;
+
+    const auto* emboss = paint.Emboss();
+    std::vector<uint8_t> sampled_height, blurred_height;
+    auto height_field = coverage;
+    if (emboss && sample_alpha) {
+        sampled_height.resize(coverage.size());
+        for (int row = 0; row < height; ++row) {
+            for (int column = 0; column < width; ++column) {
+                const size_t index = size_t(row) * width + column;
+                if (coverage[index] == 0) continue;
+                const auto local = MapPoint(*inverse, bounds.left + column + .5f, bounds.top + row + .5f);
+                sampled_height[index] = (coverage[index] * (sample(local[0], local[1]) >> 24) + 127) / 255;
+            }
+        }
+        height_field = sampled_height;
+    }
+    if (emboss && emboss->radius > 0) {
+        blurred_height = BlurCoverage(height_field, width, height, emboss->radius);
+        height_field = blurred_height;
+    }
 
     const auto clips = RasterTransform(frame);
     std::vector<jint> pixels(coverage.size());
@@ -249,7 +306,9 @@ void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::spa
                 opacity *= mask[static_cast<size_t>(y) * canvas.bitmap->width + x] / 255.0;
             if (opacity == 0) continue;
             const auto local = MapPoint(*inverse, x + .5f, y + .5f);
-            const auto color = sample(local[0], local[1]);
+            auto color = sample(local[0], local[1]);
+            if (emboss && color >> 24)
+                color = EmbossColor(*emboss, height_field, width, height, column, row, color);
             if (original) {
                 auto& pixel = output[column];
                 pixel = canvas.bitmap->PutColor(BlendWithCoverage(color, pixel, paint.blend, opacity));
@@ -294,7 +353,7 @@ void CompositeCoverage(const CanvasTarget& canvas, RasterBounds bounds, std::spa
 template <class Sample>
 void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
                           const PaintData& paint, Sample&& sample, std::span<const uint8_t> mask = {},
-                          bool antialias = false) {
+                          bool antialias = false, bool sample_alpha = false) {
     auto bounds = PathRasterBounds(*canvas.data, path, paint);
     if (canvas.bitmap) {
         bounds.right = std::min(bounds.right, canvas.bitmap->width);
@@ -302,10 +361,10 @@ void RasterizePaintedPath(const CanvasTarget& canvas, const PathGeometry& path,
     }
     if (bounds.Width() <= 0 || bounds.Height() <= 0 || (!canvas.bitmap && !canvas.display)) return;
     const bool draw_filter_aa = paint.flags & canvas.data->set_paint_flags & PaintData::kAntiAlias;
-    const bool table_aa = paint.mask_table && (paint.flags & PaintData::kAntiAlias);
+    const bool mask_aa = paint.mask_transform && (paint.flags & PaintData::kAntiAlias);
     const auto coverage = RasterizeCoverage(path, paint, canvas.data->frame.matrix, bounds,
-                                            antialias || draw_filter_aa || table_aa);
-    CompositeCoverage(canvas, bounds, coverage, paint, std::forward<Sample>(sample), mask);
+                                            antialias || draw_filter_aa || mask_aa);
+    CompositeCoverage(canvas, bounds, coverage, paint, std::forward<Sample>(sample), mask, sample_alpha);
 }
 
 auto PaintSampler(const CanvasTarget& canvas, const PaintData& paint, const GradientData* gradient = nullptr) {
@@ -342,7 +401,8 @@ void RasterizeBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, wa_re
     const auto& source = snapshot ? *snapshot : bitmap;
     const auto clips = RasterTransform(frame);
     const float opacity = frame.alpha * (paint.color >> 24) / 255.f;
-    const float mask_opacity = paint.mask_table && bitmap.config != 1 ? (*paint.mask_table)[255] / 255.f : 1.f;
+    const auto* table = bitmap.config != 1 ? paint.CoverageTable() : nullptr;
+    const float mask_opacity = table ? (*table)[255] / 255.f : 1.f;
     const float half_width = (dst.r - dst.l) / 2, half_height = (dst.b - dst.t) / 2;
     const float corner = std::clamp(radius, 0.f, std::min(half_width, half_height));
     const auto inside = [&](float x, float y) {

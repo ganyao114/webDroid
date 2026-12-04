@@ -610,7 +610,7 @@ public final class UiRuntime {
                 if (accessibility == null) accessibility = new android.view.accessibility.AccessibilityManager();
                 return accessibility;
             }
-            return null;
+            return getEmbeddedFallbackSystemService(name);
         }
     }
     private static final class Manifest {

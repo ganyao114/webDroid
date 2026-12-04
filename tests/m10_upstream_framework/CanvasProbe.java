@@ -7,13 +7,16 @@ import android.graphics.Camera;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.ColorSpace;
 import android.graphics.ComposePathEffect;
 import android.graphics.CornerPathEffect;
 import android.graphics.DashPathEffect;
 import android.graphics.DiscretePathEffect;
+import android.graphics.EmbossMaskFilter;
 import android.graphics.ImageFormat;
 import android.graphics.LightingColorFilter;
 import android.graphics.Matrix;
+import android.graphics.Movie;
 import android.graphics.Paint;
 import android.graphics.PaintFlagsDrawFilter;
 import android.graphics.Path;
@@ -547,6 +550,131 @@ public final class CanvasProbe {
         check(Math.abs((color >>> 16 & 255) - red) <= 6
                 && Math.abs((color >>> 8 & 255) - green) <= 6
                 && Math.abs((color & 255) - blue) <= 6, operation);
+    }
+
+    private static byte[] animatedGif() {
+        // GIF89a, 3 x 2, with red and blue frames lasting 40 ms and 90 ms.
+        return Base64.getDecoder().decode("R0lGODlhAwACAIEAAAAAAP8AAAD/AAAA/yH5BAQEAAAALAAAAAADAAIAAAICjF8A"
+                + "IfkEBAkAAAAsAAAAAAMAAgAAAgKcXwA7");
+    }
+
+    public static void movieFrames() {
+        byte[] gif = animatedGif();
+        byte[] padded = new byte[gif.length + 5];
+        System.arraycopy(gif, 0, padded, 3, gif.length);
+        Movie movie = Movie.decodeByteArray(padded, 3, gif.length);
+        check(movie != null && movie.width() == 3 && movie.height() == 2 && movie.isOpaque()
+                && movie.duration() == 130, "Movie decodes both GIF frames and their delays");
+
+        Bitmap image = bitmap(9, 4);
+        Canvas canvas = new Canvas(image);
+        movie.setTime(0);
+        movie.draw(canvas, 1, 1);
+        check(!movie.setTime(39) && movie.setTime(40) && !movie.setTime(129), "Select GIF frames at delay boundaries");
+        movie.draw(canvas, 5, 1, new Paint());
+        check(image.getPixel(2, 2) == 0xffff0000 && image.getPixel(6, 2) == 0xff0000ff
+                && image.getPixel(4, 2) == 0, "Draw both GIF frames at the requested positions");
+        check(movie.setTime(0), "Movie can seek back to its first frame");
+
+        // Four subframes exercise transparent pixels, restore-previous, and restore-background.
+        byte[] disposal = Base64.getDecoder().decode("R0lGODlhAwABAIEAAAAAAP8AAAD/AAAA/yH5BAUBAAAALAAAAAADAAEAAAIDDEEU"
+                + "ACH5BA0BAAAALAAAAAACAAEAAAICFFUAIfkECQEAAAAsAQAAAAIAAQAAAgIcUQAsAgAAAAEAAQAAAgJUAQA7");
+        Movie transparent = Movie.decodeStream(new ByteArrayInputStream(disposal));
+        check(transparent != null && !transparent.isOpaque() && transparent.duration() == 30,
+                "Decode GIF stream transparency and frame controls");
+        Bitmap row = bitmap(3, 1);
+        Canvas rowCanvas = new Canvas(row);
+        int[][] expected = {{0xffff0000, 0, 0}, {0xff00ff00, 0xff00ff00, 0},
+                {0xffff0000, 0xff0000ff, 0}, {0xffff0000, 0, 0xff00ff00}};
+        for (int i = 0; i < expected.length; i++) {
+            row.eraseColor(0);
+            transparent.setTime(10 * i);
+            transparent.draw(rowCanvas, 0, 0);
+            check(Arrays.equals(pixels(row), expected[i]), "Composite GIF subframe " + i);
+        }
+        check(Movie.decodeByteArray(gif, 0, gif.length - 3) == null, "Reject truncated GIF image data");
+
+        byte[] legacy = Base64.getDecoder().decode("R0lGODdhAwACAIEAAAAAAP8AAAD/AAAA/ywAAAAAAwACAAACAoxfACwAAAAAAwACAAACApxfADs=");
+        Movie gif87a = Movie.decodeByteArray(legacy, 0, legacy.length);
+        check(gif87a != null && gif87a.duration() == 200 && gif87a.setTime(100),
+                "GIF87a images without timing receive a playback interval");
+
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        check(row.compress(Bitmap.CompressFormat.PNG, 100, png), "Encode a still image for Movie");
+        Movie still = Movie.decodeStream(new ByteArrayInputStream(png.toByteArray()));
+        check(still != null && still.width() == 3 && still.height() == 1 && still.duration() == 0,
+                "Movie accepts a still PNG");
+        row.eraseColor(0);
+        still.draw(rowCanvas, 0, 0);
+        check(Arrays.equals(pixels(row), expected[3]), "Draw the still PNG through Movie");
+    }
+
+    public static void recordMovie(Canvas canvas) {
+        byte[] gif = animatedGif();
+        Movie movie = Movie.decodeByteArray(gif, 0, gif.length);
+        movie.setTime(0);
+        movie.draw(canvas, 1, 1);
+        movie.setTime(40);
+        movie.draw(canvas, 7, 1);
+    }
+
+    public static void embossMask() {
+        Bitmap target = bitmap(24, 14);
+        Canvas canvas = new Canvas(target);
+        Paint paint = new Paint();
+        paint.setColor(0xffa0a0a0);
+        paint.setMaskFilter(new EmbossMaskFilter(new float[] {4, 0, 1}, 0.2f, 0, 2));
+        canvas.drawRect(5, 3, 19, 11, paint);
+        int shadow = target.getPixel(5, 7), lit = target.getPixel(18, 7);
+        check(target.getPixel(4, 7) == 0 && shadow >>> 24 == 255 && lit >>> 24 == 255
+                && (lit & 255) - (shadow & 255) > 30, "Emboss shades both edges within the mask");
+        Paint reversed = new Paint(paint);
+        reversed.setMaskFilter(new EmbossMaskFilter(new float[] {-8, 0, 2}, 0.2f, 0, 2));
+        target.eraseColor(0);
+        canvas.drawRect(5, 3, 19, 11, reversed);
+        check(target.getPixel(5, 7) == lit && target.getPixel(18, 7) == shadow,
+                "Reversing the normalized light reverses the lit edges");
+
+        Bitmap alpha = Bitmap.createBitmap(24, 14, Bitmap.Config.ALPHA_8);
+        Paint fill = new Paint();
+        new Canvas(alpha).drawRect(5, 3, 19, 11, fill);
+        target.eraseColor(0);
+        canvas.drawBitmap(alpha, 0, 0, paint);
+        check(target.getPixel(4, 7) == 0 && target.getPixel(5, 7) == shadow && target.getPixel(18, 7) == lit,
+                "Emboss uses the alpha bitmap's coverage as the height field");
+
+        paint.setMaskFilter(new EmbossMaskFilter(new float[] {0, 0, 1}, 0.2f, 8, 2));
+        canvas.drawRect(5, 3, 19, 11, paint);
+        check(target.getPixel(12, 7) == 0xffffffff, "A specular highlight brightens the directly lit surface");
+    }
+
+    public static void yuvJpegR() {
+        int width = 16, height = 12;
+        YuvImage hdr = new YuvImage(new byte[width * height * 3], ImageFormat.YCBCR_P010, width, height,
+                null, ColorSpace.get(ColorSpace.Named.BT2020_HLG));
+        byte[] exif = {'I', 'I', 42, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (int format : new int[] {ImageFormat.NV21, ImageFormat.YUY2, ImageFormat.YUV_420_888}) {
+            boolean packed = format == ImageFormat.YUY2;
+            byte[] sdr = new byte[width * height * (packed ? 4 : 3) / 2];
+            Arrays.fill(sdr, (byte) 128);
+            for (int i = 0; i < width * height; i++) sdr[packed ? 2 * i : i] = 84;
+            YuvImage image = new YuvImage(sdr, format, width, height, null);
+            JpegOutput stream = new JpegOutput();
+            check(packed ? hdr.compressToJpegR(image, 95, stream) : hdr.compressToJpegR(image, 95, stream, exif),
+                    "Encode an SDR JPEG base image from YUV format " + format);
+            byte[] bytes = stream.toByteArray();
+            check((bytes[0] & 255) == 255 && (bytes[1] & 255) == 216 && (bytes[bytes.length - 1] & 255) == 217,
+                    "JPEG/R fallback has JPEG markers");
+            if (!packed) {
+                check((bytes[3] & 255) == 225 && bytes[6] == 'E' && bytes[9] == 'f'
+                        && Arrays.equals(exif, Arrays.copyOfRange(bytes, 12, 12 + exif.length)),
+                        "JPEG/R fallback preserves the supplied EXIF TIFF payload");
+            }
+            Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            check(decoded != null && decoded.getWidth() == width && decoded.getHeight() == height,
+                    "Decode the JPEG/R SDR base dimensions");
+            checkRgb(decoded.getPixel(8, 6), 84, 84, 84, "JPEG/R preserves SDR luma");
+        }
     }
 
     public static void yuvJpeg() {

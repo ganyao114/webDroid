@@ -1,0 +1,3345 @@
+--- a/frameworks/base/core/java/android/content/Context.java
++++ b/frameworks/base/core/java/android/content/Context.java
+@@ -5047 +5047 @@
+-    Object getEmbeddedFallbackSystemService(String name) {
++    protected Object getEmbeddedFallbackSystemService(String name) {
+@@ -5052,0 +5053,7 @@
++        if (INPUT_SERVICE.equals(name)) return android.hardware.input.InputManager.getInstance();
++        if (TEXT_SERVICES_MANAGER_SERVICE.equals(name)) {
++            return android.view.textservice.TextServicesManager.getInstance();
++        }
++        if (FINGERPRINT_SERVICE.equals(name)) {
++            return new android.hardware.fingerprint.FingerprintManager(this);
++        }
+@@ -5066,0 +5074,3 @@
++        if (type == android.hardware.input.InputManager.class) return INPUT_SERVICE;
++        if (type == android.view.textservice.TextServicesManager.class) return TEXT_SERVICES_MANAGER_SERVICE;
++        if (type == android.hardware.fingerprint.FingerprintManager.class) return FINGERPRINT_SERVICE;
+--- a/frameworks/base/core/java/android/hardware/input/InputManager.java
++++ b/frameworks/base/core/java/android/hardware/input/InputManager.java
+@@ -19,27 +18,0 @@
+-import static com.android.input.flags.Flags.FLAG_INPUT_DEVICE_VIEW_BEHAVIOR_API;
+-import static com.android.input.flags.Flags.FLAG_DEVICE_ASSOCIATIONS;
+-import static com.android.hardware.input.Flags.enableCustomizableInputGestures;
+-import static com.android.hardware.input.Flags.keyboardGlyphMap;
+-
+-import android.Manifest;
+-import android.annotation.FlaggedApi;
+-import android.annotation.FloatRange;
+-import android.annotation.IntDef;
+-import android.annotation.NonNull;
+-import android.annotation.Nullable;
+-import android.annotation.RequiresPermission;
+-import android.annotation.SdkConstant;
+-import android.annotation.SdkConstant.SdkConstantType;
+-import android.annotation.SuppressLint;
+-import android.annotation.SystemApi;
+-import android.annotation.SystemService;
+-import android.annotation.TestApi;
+-import android.annotation.UserHandleAware;
+-import android.annotation.UserIdInt;
+-import android.compat.annotation.ChangeId;
+-import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.Context;
+-import android.graphics.PointF;
+-import android.graphics.drawable.Drawable;
+-import android.hardware.BatteryState;
+-import android.os.Build;
+@@ -47,8 +19,0 @@
+-import android.os.IBinder;
+-import android.os.InputEventInjectionSync;
+-import android.os.RemoteException;
+-import android.os.SystemClock;
+-import android.os.Vibrator;
+-import android.ravenwood.annotation.RavenwoodKeepWholeClass;
+-import android.util.Log;
+-import android.view.Display;
+@@ -57,10 +21,0 @@
+-import android.view.InputMonitor;
+-import android.view.KeyEvent;
+-import android.view.MotionEvent;
+-import android.view.PointerIcon;
+-import android.view.VerifiedInputEvent;
+-import android.view.View;
+-import android.view.View.PointerCaptureMode;
+-import android.view.WindowManager.LayoutParams;
+-import android.view.inputmethod.InputMethodInfo;
+-import android.view.inputmethod.InputMethodSubtype;
+@@ -68,5 +22,0 @@
+-import java.lang.annotation.Retention;
+-import java.lang.annotation.RetentionPolicy;
+-import java.util.ArrayList;
+-import java.util.List;
+-import java.util.Map;
+@@ -74 +23,0 @@
+-import java.util.concurrent.Executor;
+@@ -76,9 +25 @@
+-/**
+- * Provides information about input devices and available key layouts.
+- */
+-@SystemService(Context.INPUT_SERVICE)
+-@RavenwoodKeepWholeClass(conditional = true, comment = """
+-        Need to provide an implementation of IInputManager and initialize with
+-        InputManagerGlobal#createTestSession before using any of its methods.
+-        The behavior of this class fully depends on the provided IInputManager.
+-        """)
++/** Access to the embedded input device inventory. */
+@@ -86,3 +27,3 @@
+-    private static final String TAG = "InputManager";
+-    // To enable these logs, run: 'adb shell setprop log.tag.InputManager DEBUG' (requires restart)
+-    private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
++    public static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
++    public static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1;
++    public static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2;
+@@ -90,2 +31 @@
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+-    private final IInputManager mIm;
++    private static final InputManager INSTANCE = new InputManager();
+@@ -93,142 +33 @@
+-    /**
+-     * Whether a PointerIcon is shown for stylus pointers.
+-     * Obtain using {@link #isStylusPointerIconEnabled()}.
+-     */
+-    @Nullable
+-    private Boolean mIsStylusPointerIconEnabled = null;
+-
+-    /**
+-     * Broadcast Action: Query available keyboard layouts.
+-     * <p>
+-     * The input manager service locates available keyboard layouts
+-     * by querying broadcast receivers that are registered for this action.
+-     * An application can offer additional keyboard layouts to the user
+-     * by declaring a suitable broadcast receiver in its manifest.
+-     * </p><p>
+-     * Here is an example broadcast receiver declaration that an application
+-     * might include in its AndroidManifest.xml to advertise keyboard layouts.
+-     * The meta-data specifies a resource that contains a description of each keyboard
+-     * layout that is provided by the application.
+-     * <pre><code>
+-     * &lt;receiver android:name=".InputDeviceReceiver"
+-     *         android:label="@string/keyboard_layouts_label">
+-     *     &lt;intent-filter>
+-     *         &lt;action android:name="android.hardware.input.action.QUERY_KEYBOARD_LAYOUTS" />
+-     *     &lt;/intent-filter>
+-     *     &lt;meta-data android:name="android.hardware.input.metadata.KEYBOARD_LAYOUTS"
+-     *             android:resource="@xml/keyboard_layouts" />
+-     * &lt;/receiver>
+-     * </code></pre>
+-     * </p><p>
+-     * In the above example, the <code>@xml/keyboard_layouts</code> resource refers to
+-     * an XML resource whose root element is <code>&lt;keyboard-layouts></code> that
+-     * contains zero or more <code>&lt;keyboard-layout></code> elements.
+-     * Each <code>&lt;keyboard-layout></code> element specifies the name, label, and location
+-     * of a key character map for a particular keyboard layout.  The label on the receiver
+-     * is used to name the collection of keyboard layouts provided by this receiver in the
+-     * keyboard layout settings.
+-     * <pre><code>
+-     * &lt;?xml version="1.0" encoding="utf-8"?>
+-     * &lt;keyboard-layouts xmlns:android="http://schemas.android.com/apk/res/android">
+-     *     &lt;keyboard-layout android:name="keyboard_layout_english_us"
+-     *             android:label="@string/keyboard_layout_english_us_label"
+-     *             android:keyboardLayout="@raw/keyboard_layout_english_us" />
+-     * &lt;/keyboard-layouts>
+-     * </pre></code>
+-     * </p><p>
+-     * The <code>android:name</code> attribute specifies an identifier by which
+-     * the keyboard layout will be known in the package.
+-     * The <code>android:label</code> attribute specifies a human-readable descriptive
+-     * label to describe the keyboard layout in the user interface, such as "English (US)".
+-     * The <code>android:keyboardLayout</code> attribute refers to a
+-     * <a href="https://source.android.com/docs/core/interaction/input/key-character-map-files">
+-     * key character map</a> resource that defines the keyboard layout.
+-     * The <code>android:keyboardLocale</code> attribute specifies a comma separated list of BCP 47
+-     * language tags depicting the locales supported by the keyboard layout. This attribute is
+-     * optional and will be used for auto layout selection for external physical keyboards.
+-     * The <code>android:keyboardLayoutType</code> attribute specifies the layoutType for the
+-     * keyboard layout. This can be either empty or one of the following supported layout types:
+-     * qwerty, qwertz, azerty, dvorak, colemak, workman, extended, turkish_q, turkish_f. This
+-     * attribute is optional and will be used for auto layout selection for external physical
+-     * keyboards.
+-     * </p>
+-     */
+-    @SdkConstant(SdkConstantType.BROADCAST_INTENT_ACTION)
+-    public static final String ACTION_QUERY_KEYBOARD_LAYOUTS =
+-            "android.hardware.input.action.QUERY_KEYBOARD_LAYOUTS";
+-
+-    /**
+-     * Metadata Key: Keyboard layout metadata associated with
+-     * {@link #ACTION_QUERY_KEYBOARD_LAYOUTS}.
+-     * <p>
+-     * Specifies the resource id of a XML resource that describes the keyboard
+-     * layouts that are provided by the application.
+-     * </p>
+-     */
+-    public static final String META_DATA_KEYBOARD_LAYOUTS =
+-            "android.hardware.input.metadata.KEYBOARD_LAYOUTS";
+-
+-    /**
+-     * Broadcast Action: Query available keyboard glyph maps.
+-     * <p>
+-     * The input manager service locates available keyboard glyph maps
+-     * by querying broadcast receivers that are registered for this action.
+-     * An application can offer additional keyboard glyph maps to the user
+-     * by declaring a suitable broadcast receiver in its manifest.
+-     * </p>
+-     *
+-     * @hide
+-     */
+-    @SdkConstant(SdkConstantType.BROADCAST_INTENT_ACTION)
+-    public static final String ACTION_QUERY_KEYBOARD_GLYPH_MAPS =
+-            "android.hardware.input.action.QUERY_KEYBOARD_GLYPH_MAPS";
+-
+-    /**
+-     * Metadata Key: Keyboard glyph map metadata associated with
+-     * {@link #ACTION_QUERY_KEYBOARD_GLYPH_MAPS}.
+-     * <p>
+-     * Specifies the resource id of a XML resource that describes the keyboard
+-     * glyph maps that are provided by the application.
+-     * </p>
+-     *
+-     * @hide
+-     */
+-    public static final String META_DATA_KEYBOARD_GLYPH_MAPS =
+-            "android.hardware.input.metadata.KEYBOARD_GLYPH_MAPS";
+-
+-    /**
+-     * Prevent touches from being consumed by apps if these touches passed through a non-trusted
+-     * window from a different UID and are considered unsafe.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @ChangeId
+-    public static final long BLOCK_UNTRUSTED_TOUCHES = 158002302L;
+-
+-    /**
+-     * Input Event Injection Synchronization Mode: None.
+-     * Never blocks.  Injection is asynchronous and is assumed always to be successful.
+-     * @hide
+-     */
+-    public static final int INJECT_INPUT_EVENT_MODE_ASYNC = InputEventInjectionSync.NONE;
+-
+-    /**
+-     * Input Event Injection Synchronization Mode: Wait for result.
+-     * Waits for previous events to be dispatched so that the input dispatcher can
+-     * determine whether input event injection will be permitted based on the current
+-     * input focus.  Does not wait for the input event to finish being handled
+-     * by the application.
+-     * @hide
+-     */
+-    public static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT =
+-            InputEventInjectionSync.WAIT_FOR_RESULT;
+-
+-    /**
+-     * Input Event Injection Synchronization Mode: Wait for finish.
+-     * Waits for the event to be delivered to the application and handled.
+-     * @hide
+-     */
+-    @UnsupportedAppUsage(trackingBug = 171972397)
+-    public static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH =
+-            InputEventInjectionSync.WAIT_FOR_FINISHED;
++    private InputManager() {}
+@@ -237,7 +36,3 @@
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "SWITCH_STATE_" }, value = {
+-            SWITCH_STATE_UNKNOWN,
+-            SWITCH_STATE_OFF,
+-            SWITCH_STATE_ON
+-    })
+-    public @interface SwitchState {}
++    public static InputManager getInstance() { return INSTANCE; }
++
++    public InputDevice getInputDevice(int id) { return InputDevice.getDevice(id); }
+@@ -246,22 +41,18 @@
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "REMAPPABLE_MODIFIER_KEY_" }, value = {
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_CTRL_LEFT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_CTRL_RIGHT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_META_LEFT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_META_RIGHT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_ALT_LEFT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_ALT_RIGHT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_SHIFT_LEFT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_SHIFT_RIGHT,
+-            RemappableModifierKey.REMAPPABLE_MODIFIER_KEY_CAPS_LOCK,
+-    })
+-    public @interface RemappableModifierKey {
+-        int REMAPPABLE_MODIFIER_KEY_CTRL_LEFT = KeyEvent.KEYCODE_CTRL_LEFT;
+-        int REMAPPABLE_MODIFIER_KEY_CTRL_RIGHT = KeyEvent.KEYCODE_CTRL_RIGHT;
+-        int REMAPPABLE_MODIFIER_KEY_META_LEFT = KeyEvent.KEYCODE_META_LEFT;
+-        int REMAPPABLE_MODIFIER_KEY_META_RIGHT = KeyEvent.KEYCODE_META_RIGHT;
+-        int REMAPPABLE_MODIFIER_KEY_ALT_LEFT = KeyEvent.KEYCODE_ALT_LEFT;
+-        int REMAPPABLE_MODIFIER_KEY_ALT_RIGHT = KeyEvent.KEYCODE_ALT_RIGHT;
+-        int REMAPPABLE_MODIFIER_KEY_SHIFT_LEFT = KeyEvent.KEYCODE_SHIFT_LEFT;
+-        int REMAPPABLE_MODIFIER_KEY_SHIFT_RIGHT = KeyEvent.KEYCODE_SHIFT_RIGHT;
+-        int REMAPPABLE_MODIFIER_KEY_CAPS_LOCK = KeyEvent.KEYCODE_CAPS_LOCK;
++    public InputDevice getInputDeviceByDescriptor(String descriptor) {
++        Objects.requireNonNull(descriptor);
++        for (int id : getInputDeviceIds()) {
++            InputDevice device = getInputDevice(id);
++            if (device != null && descriptor.equals(device.getDescriptor())) return device;
++        }
++        return null;
++    }
++
++    public int[] getInputDeviceIds() { return InputDevice.getDeviceIds(); }
++
++    public void registerInputDeviceListener(InputDeviceListener listener, Handler handler) {
++        // The guest input inventory is fixed for the lifetime of the process.
++        Objects.requireNonNull(listener);
++    }
++
++    public void unregisterInputDeviceListener(InputDeviceListener listener) {
++        Objects.requireNonNull(listener);
+@@ -271,30 +62,6 @@
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = {"CONTROLLER_BUTTON_"}, value = {
+-            ControllerButton.CONTROLLER_BUTTON_A,
+-            ControllerButton.CONTROLLER_BUTTON_B,
+-            ControllerButton.CONTROLLER_BUTTON_X,
+-            ControllerButton.CONTROLLER_BUTTON_Y,
+-            ControllerButton.CONTROLLER_BUTTON_L1,
+-            ControllerButton.CONTROLLER_BUTTON_R1,
+-            ControllerButton.CONTROLLER_BUTTON_L2,
+-            ControllerButton.CONTROLLER_BUTTON_R2,
+-            ControllerButton.CONTROLLER_BUTTON_SELECT,
+-            ControllerButton.CONTROLLER_BUTTON_START,
+-            ControllerButton.CONTROLLER_BUTTON_MODE,
+-            ControllerButton.CONTROLLER_BUTTON_THUMBSTICK_LEFT,
+-            ControllerButton.CONTROLLER_BUTTON_THUMBSTICK_RIGHT,
+-    })
+-    public @interface ControllerButton {
+-        int CONTROLLER_BUTTON_A = KeyEvent.KEYCODE_BUTTON_A;
+-        int CONTROLLER_BUTTON_B = KeyEvent.KEYCODE_BUTTON_B;
+-        int CONTROLLER_BUTTON_X = KeyEvent.KEYCODE_BUTTON_X;
+-        int CONTROLLER_BUTTON_Y = KeyEvent.KEYCODE_BUTTON_Y;
+-        int CONTROLLER_BUTTON_L1 = KeyEvent.KEYCODE_BUTTON_L1;
+-        int CONTROLLER_BUTTON_R1 = KeyEvent.KEYCODE_BUTTON_R1;
+-        int CONTROLLER_BUTTON_L2 = KeyEvent.KEYCODE_BUTTON_L2;
+-        int CONTROLLER_BUTTON_R2 = KeyEvent.KEYCODE_BUTTON_R2;
+-        int CONTROLLER_BUTTON_SELECT = KeyEvent.KEYCODE_BUTTON_SELECT;
+-        int CONTROLLER_BUTTON_START = KeyEvent.KEYCODE_BUTTON_START;
+-        int CONTROLLER_BUTTON_MODE = KeyEvent.KEYCODE_BUTTON_MODE;
+-        int CONTROLLER_BUTTON_THUMBSTICK_LEFT = KeyEvent.KEYCODE_BUTTON_THUMBL;
+-        int CONTROLLER_BUTTON_THUMBSTICK_RIGHT = KeyEvent.KEYCODE_BUTTON_THUMBR;
++    public boolean injectInputEvent(InputEvent event, int mode) {
++        Objects.requireNonNull(event);
++        if (mode < INJECT_INPUT_EVENT_MODE_ASYNC || mode > INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH) {
++            throw new IllegalArgumentException("Invalid input injection mode " + mode);
++        }
++        return false;
+@@ -303,1747 +69,0 @@
+-    /**
+-     * Custom input gesture result success
+-     *
+-     * @hide
+-     */
+-    public static final int CUSTOM_INPUT_GESTURE_RESULT_SUCCESS = 1;
+-
+-    /**
+-     * Custom input gesture error: Input gesture already exists
+-     *
+-     * @hide
+-     */
+-    public static final int CUSTOM_INPUT_GESTURE_RESULT_ERROR_ALREADY_EXISTS = 2;
+-
+-    /**
+-     * Custom input gesture error: Input gesture does not exist
+-     *
+-     * @hide
+-     */
+-    public static final int CUSTOM_INPUT_GESTURE_RESULT_ERROR_DOES_NOT_EXIST = 3;
+-
+-    /**
+-     * Custom input gesture error: Input gesture is reserved for system action
+-     *
+-     * @hide
+-     */
+-    public static final int CUSTOM_INPUT_GESTURE_RESULT_ERROR_RESERVED_GESTURE = 4;
+-
+-    /**
+-     * Custom input gesture error: Failure error code for all other errors/warnings
+-     *
+-     * @hide
+-     */
+-    public static final int CUSTOM_INPUT_GESTURE_RESULT_ERROR_OTHER = 5;
+-
+-    /** @hide */
+-    @Retention(RetentionPolicy.SOURCE)
+-    @IntDef(prefix = { "CUSTOM_INPUT_GESTURE_RESULT_" }, value = {
+-            CUSTOM_INPUT_GESTURE_RESULT_SUCCESS,
+-            CUSTOM_INPUT_GESTURE_RESULT_ERROR_ALREADY_EXISTS,
+-            CUSTOM_INPUT_GESTURE_RESULT_ERROR_DOES_NOT_EXIST,
+-            CUSTOM_INPUT_GESTURE_RESULT_ERROR_RESERVED_GESTURE,
+-            CUSTOM_INPUT_GESTURE_RESULT_ERROR_OTHER,
+-    })
+-    public @interface CustomInputGestureResult {}
+-
+-    /**
+-     * Switch State: Unknown.
+-     *
+-     * The system has yet to report a valid value for the switch.
+-     * @hide
+-     */
+-    public static final int SWITCH_STATE_UNKNOWN = -1;
+-
+-    /**
+-     * Switch State: Off.
+-     * @hide
+-     */
+-    public static final int SWITCH_STATE_OFF = 0;
+-
+-    /**
+-     * Switch State: On.
+-     * @hide
+-     */
+-    public static final int SWITCH_STATE_ON = 1;
+-
+-    private final InputManagerGlobal mGlobal;
+-    private final Context mContext;
+-
+-    /** @hide */
+-    public InputManager(Context context) {
+-        mGlobal = InputManagerGlobal.getInstance();
+-        mIm = mGlobal.getInputManagerService();
+-        mContext = context;
+-    }
+-
+-    /**
+-     * Get the current VelocityTracker strategy.
+-     * @hide
+-     */
+-    public String getVelocityTrackerStrategy() {
+-        return mGlobal.getVelocityTrackerStrategy();
+-    }
+-
+-    /**
+-     * Gets information about the input device with the specified id.
+-     * @param id The device id.
+-     * @return The input device or null if not found.
+-     */
+-    @Nullable
+-    public InputDevice getInputDevice(int id) {
+-        return mGlobal.getInputDevice(id);
+-    }
+-
+-    /**
+-     * Gets the {@link InputDevice.ViewBehavior} of the input device with a given {@code id}.
+-     *
+-     * <p>Use this API to query a fresh view behavior instance whenever the input device
+-     * changes.
+-     *
+-     * @param deviceId the id of the input device whose view behavior is being requested.
+-     * @return the view behavior of the input device with the provided id, or {@code null} if there
+-     *      is not input device with the provided id.
+-     */
+-    @FlaggedApi(FLAG_INPUT_DEVICE_VIEW_BEHAVIOR_API)
+-    @Nullable
+-    public InputDevice.ViewBehavior getInputDeviceViewBehavior(int deviceId) {
+-        InputDevice device = getInputDevice(deviceId);
+-        return device == null ? null : device.getViewBehavior();
+-    }
+-
+-    /**
+-     * Gets information about the input device with the specified descriptor.
+-     * @param descriptor The input device descriptor.
+-     * @return The input device or null if not found.
+-     * @hide
+-     */
+-    public InputDevice getInputDeviceByDescriptor(String descriptor) {
+-        return mGlobal.getInputDeviceByDescriptor(descriptor);
+-    }
+-
+-    /**
+-     * Gets the ids of all input devices in the system.
+-     * @return The input device ids.
+-     */
+-    public int[] getInputDeviceIds() {
+-        return mGlobal.getInputDeviceIds();
+-    }
+-
+-    /**
+-     * Enables an InputDevice.
+-     * <p>
+-     * Requires {@link android.Manifest.permission#DISABLE_INPUT_DEVICE}.
+-     * </p>
+-     *
+-     * @param id The input device Id.
+-     *
+-     * @hide
+-     */
+-    public void enableInputDevice(int id) {
+-        mGlobal.enableInputDevice(id);
+-    }
+-
+-    /**
+-     * Disables an InputDevice.
+-     * <p>
+-     * Requires {@link android.Manifest.permission#DISABLE_INPUT_DEVICE}.
+-     * </p>
+-     *
+-     * @param id The input device Id.
+-     *
+-     * @hide
+-     */
+-    public void disableInputDevice(int id) {
+-        mGlobal.disableInputDevice(id);
+-    }
+-
+-    /**
+-     * Registers an input device listener to receive notifications about when
+-     * input devices are added, removed or changed.
+-     *
+-     * @param listener The listener to register.
+-     * @param handler The handler on which the listener should be invoked, or null
+-     * if the listener should be invoked on the calling thread's looper.
+-     *
+-     * @see #unregisterInputDeviceListener
+-     */
+-    public void registerInputDeviceListener(InputDeviceListener listener, Handler handler) {
+-        mGlobal.registerInputDeviceListener(listener, handler);
+-    }
+-
+-    /**
+-     * Unregisters an input device listener.
+-     *
+-     * @param listener The listener to unregister.
+-     *
+-     * @see #registerInputDeviceListener
+-     */
+-    public void unregisterInputDeviceListener(InputDeviceListener listener) {
+-        mGlobal.unregisterInputDeviceListener(listener);
+-    }
+-
+-    /**
+-     * Queries whether the device is in tablet mode.
+-     *
+-     * @return The tablet switch state which is one of {@link #SWITCH_STATE_UNKNOWN},
+-     * {@link #SWITCH_STATE_OFF} or {@link #SWITCH_STATE_ON}.
+-     * @hide
+-     */
+-    @SwitchState
+-    public int isInTabletMode() {
+-        try {
+-            return mIm.isInTabletMode();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Register a tablet mode changed listener.
+-     *
+-     * @param listener The listener to register.
+-     * @param handler The handler on which the listener should be invoked, or null
+-     * if the listener should be invoked on the calling thread's looper.
+-     * @hide
+-     */
+-    public void registerOnTabletModeChangedListener(
+-            OnTabletModeChangedListener listener, Handler handler) {
+-        mGlobal.registerOnTabletModeChangedListener(listener, handler);
+-    }
+-
+-    /**
+-     * Unregister a tablet mode changed listener.
+-     *
+-     * @param listener The listener to unregister.
+-     * @hide
+-     */
+-    public void unregisterOnTabletModeChangedListener(OnTabletModeChangedListener listener) {
+-        mGlobal.unregisterOnTabletModeChangedListener(listener);
+-    }
+-
+-    /**
+-     * Queries whether the device's microphone is muted
+-     *
+-     * @return The mic mute switch state which is one of {@link #SWITCH_STATE_UNKNOWN},
+-     * {@link #SWITCH_STATE_OFF} or {@link #SWITCH_STATE_ON}.
+-     * @hide
+-     */
+-    @SwitchState
+-    public int isMicMuted() {
+-        try {
+-            return mIm.isMicMuted();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Gets information about all supported keyboard layouts.
+-     * <p>
+-     * The input manager consults the built-in keyboard layouts as well
+-     * as all keyboard layouts advertised by applications using a
+-     * {@link #ACTION_QUERY_KEYBOARD_LAYOUTS} broadcast receiver.
+-     * </p>
+-     *
+-     * @return A list of all supported keyboard layouts.
+-     *
+-     * @hide
+-     */
+-    public KeyboardLayout[] getKeyboardLayouts() {
+-        try {
+-            return mIm.getKeyboardLayouts();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Returns the descriptors of all supported keyboard layouts.
+-     * <p>
+-     * The input manager consults the built-in keyboard layouts as well as all keyboard layouts
+-     * advertised by applications using a {@link #ACTION_QUERY_KEYBOARD_LAYOUTS} broadcast receiver.
+-     * </p>
+-     *
+-     * @return The ids of all keyboard layouts which are supported by the specified input device.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @NonNull
+-    @SuppressLint("UnflaggedApi")
+-    public List<String> getKeyboardLayoutDescriptors() {
+-        KeyboardLayout[] layouts = getKeyboardLayouts();
+-        List<String> res = new ArrayList<>();
+-        for (KeyboardLayout kl : layouts) {
+-            res.add(kl.getDescriptor());
+-        }
+-        return res;
+-    }
+-
+-    /**
+-     * Returns the layout type of the queried layout
+-     * <p>
+-     * The input manager consults the built-in keyboard layouts as well as all keyboard layouts
+-     * advertised by applications using a {@link #ACTION_QUERY_KEYBOARD_LAYOUTS} broadcast receiver.
+-     * </p>
+-     *
+-     * @param layoutDescriptor The layout descriptor of the queried layout
+-     * @return layout type of the queried layout
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @NonNull
+-    public String getKeyboardLayoutTypeForLayoutDescriptor(@NonNull String layoutDescriptor) {
+-        KeyboardLayout layout = getKeyboardLayout(layoutDescriptor);
+-        return layout == null ? "" : layout.getLayoutType();
+-    }
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    @NonNull
+-    public KeyboardLayout[] getKeyboardLayoutsForInputDevice(
+-            @NonNull InputDeviceIdentifier identifier) {
+-        return new KeyboardLayout[0];
+-    }
+-
+-    /**
+-     * Gets the keyboard layout with the specified descriptor.
+-     *
+-     * @param keyboardLayoutDescriptor The keyboard layout descriptor, as returned by
+-     * {@link KeyboardLayout#getDescriptor()}.
+-     * @return The keyboard layout, or null if it could not be loaded.
+-     *
+-     * @hide
+-     */
+-    @Nullable
+-    public KeyboardLayout getKeyboardLayout(String keyboardLayoutDescriptor) {
+-        if (keyboardLayoutDescriptor == null) {
+-            throw new IllegalArgumentException("keyboardLayoutDescriptor must not be null");
+-        }
+-
+-        try {
+-            return mIm.getKeyboardLayout(keyboardLayoutDescriptor);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    @Nullable
+-    public String getCurrentKeyboardLayoutForInputDevice(
+-            @NonNull InputDeviceIdentifier identifier) {
+-        return null;
+-    }
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    public void setCurrentKeyboardLayoutForInputDevice(@NonNull InputDeviceIdentifier identifier,
+-            @NonNull String keyboardLayoutDescriptor) {}
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    public String[] getEnabledKeyboardLayoutsForInputDevice(InputDeviceIdentifier identifier) {
+-        return new String[0];
+-    }
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    public void addKeyboardLayoutForInputDevice(InputDeviceIdentifier identifier,
+-            String keyboardLayoutDescriptor) {
+-    }
+-
+-    /**
+-     * TODO(b/330517633): Cleanup the unsupported API
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.SET_KEYBOARD_LAYOUT)
+-    public void removeKeyboardLayoutForInputDevice(@NonNull InputDeviceIdentifier identifier,
+-            @NonNull String keyboardLayoutDescriptor) {
+-    }
+-
+-    /**
+-     * Remaps modifier keys. Remapping a modifier key to itself will clear any previous remappings
+-     * for that key.
+-     *
+-     * @param fromKey The modifier key getting remapped.
+-     * @param toKey The modifier key that it is remapped to.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @RequiresPermission(Manifest.permission.REMAP_MODIFIER_KEYS)
+-    public void remapModifierKey(@RemappableModifierKey int fromKey,
+-            @RemappableModifierKey int toKey) {
+-        try {
+-            mIm.remapModifierKey(fromKey, toKey);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Clears all existing modifier key remappings
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @RequiresPermission(Manifest.permission.REMAP_MODIFIER_KEYS)
+-    public void clearAllModifierKeyRemappings() {
+-        try {
+-            mIm.clearAllModifierKeyRemappings();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Provides the current modifier key remapping
+-     *
+-     * @return a {fromKey, toKey} map that contains the existing modifier key remappings..
+-     * {@link RemappableModifierKey}
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @NonNull
+-    @SuppressWarnings("unchecked")
+-    @RequiresPermission(Manifest.permission.REMAP_MODIFIER_KEYS)
+-    public Map<Integer, Integer> getModifierKeyRemapping() {
+-        try {
+-            return mIm.getModifierKeyRemapping();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Remaps a controller button.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromButton The controller button getting remapped. This represents the positional
+-     *                   code for the key.
+-     * @param toKeyCode The key code that it is mapped to.
+-     *
+-     * @throws IllegalArgumentException if the provided fromButton is not a valid controller button
+-     * @throws IllegalArgumentException if the provided toKeycode is not a valid gamepad keycode.
+-     * @see KeyEvent#isGamepadButton(int)
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void remapControllerButton(@NonNull InputDeviceIdentifier identifier,
+-            @ControllerButton int fromButton, int toKeyCode) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.remapControllerButton(mContext.getUserId(), identifier, fromButton, toKeyCode);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Removes controller button remapping.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromButton The controller button getting remapped. This represents the positional code
+-     *                for the button.
+-     *
+-     * @throws IllegalArgumentException if the provided fromButton is not a valid controller button
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void removeControllerButtonRemapping(@NonNull InputDeviceIdentifier identifier,
+-            @ControllerButton int fromButton) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.removeControllerButtonRemapping(mContext.getUserId(), identifier, fromButton);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Clears all existing controller button remappings for a given device.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void clearAllControllerButtonRemappings(@NonNull InputDeviceIdentifier identifier) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.clearAllControllerButtonRemappings(mContext.getUserId(), identifier);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Provides the current controller button remappings for a given device.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @return a {fromButton, toKeycode} map that contains the existing controller button remapping.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @NonNull
+-    @SuppressWarnings("unchecked")
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public Map<Integer, Integer> getControllerButtonRemappings(
+-            @NonNull InputDeviceIdentifier identifier) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            return mIm.getControllerButtonRemappings(mContext.getUserId(), identifier);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Remaps a controller button to an axis.
+-     *
+-     * <p>This makes pressing the button produce motion events with the specified axis value of
+-     * either 0 or 1.
+-     *
+-     * <p>Only physical controller devices with {@link InputDevice#getSources()} containing both
+-     * {@link InputDevice#SOURCE_CLASS_JOYSTICK} and {@link InputDevice#SOURCE_CLASS_BUTTON} can be
+-     * remapped. Virtual controller devices are not supported.
+-     *
+-     * <p>Only <i>controller</i> buttons can be remapped. Attempt to remap non-controller buttons
+-     * such as keyboard or mouse buttons will fail.
+-     *
+-     * <p>If the button is not supported by the device the operation is a no-op.
+-     *
+-     * <p>If the axis is not supported by the device it starts behaving as if it is supported, i.e.
+-     * reported by {@link InputDevice#getMotionRange(int)} and {@link
+-     * InputDevice#getAxisValue(int)}.
+-     *
+-     * <p>If the button is already mapped to an axis, the existing mapping gets replaced.
+-     *
+-     * <p>The existing button to button or axis to axis remappings are both not affected by this
+-     * operation and in return don't affect this operation, i.e. the button will start producing
+-     * both key and motion events.
+-     *
+-     * <p>The mappings are <i>not</i> transitive:
+-     *
+-     * <ul>
+-     *   <li>If the button is mapped to axis A, and the axis A is mapped to axis B, pressing the
+-     *       button will produce motion events for the axis A, but not for B.
+-     *   <li>If button A is mapped to button B, and button B is mapped to an axis, pressing the
+-     *       button A will produce key events for B, but not produce any motion events for the axis.
+-     * </ul>
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromButton The controller button getting remapped. This represents the positional code
+-     *     for the key.
+-     * @param toAxis The axis that it is mapped to.
+-     * @hide
+-     */
+-    @TestApi // Effectively hidden, useful for being tested in isolation.
+-    @SuppressWarnings("UnflaggedApi")
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void remapControllerButtonToAxis(
+-            @NonNull InputDeviceIdentifier identifier,
+-            @ControllerButton int fromButton,
+-            @MotionEvent.Axis int toAxis) {
+-        try {
+-            mIm.remapControllerButtonToAxis(mContext.getUserId(), identifier, fromButton, toAxis);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Removes a controller button to axis remapping.
+-     *
+-     * <p>Stops the button from producing motion events. If the button is not mapped to an axis, the
+-     * operation is a no-op.
+-     *
+-     * <p>The existing button to button or axis to axis remappings are not affected.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromButton The controller button getting remapped. This represents the positional code
+-     *     for the button.
+-     * @throws IllegalArgumentException if the provided fromButton is not a valid controller button
+-     * @hide
+-     */
+-    @TestApi // Effectively hidden, useful for being tested in isolation.
+-    @SuppressWarnings("UnflaggedApi")
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void removeControllerButtonToAxisRemapping(
+-            @NonNull InputDeviceIdentifier identifier, @ControllerButton int fromButton) {
+-        try {
+-            mIm.removeControllerButtonToAxisRemapping(mContext.getUserId(), identifier, fromButton);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Clears all existing controller button to axis remappings for a given device.
+-     *
+-     * <p>Semantically equivalent to calling {@link #removeControllerButtonToAxisRemapping} for all
+-     * possible controller buttons.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @hide
+-     */
+-    @TestApi // Effectively hidden, useful for being tested in isolation.
+-    @SuppressWarnings("UnflaggedApi")
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void clearAllControllerButtonToAxisRemappings(
+-            @NonNull InputDeviceIdentifier identifier) {
+-        try {
+-            mIm.clearAllControllerButtonToAxisRemappings(mContext.getUserId(), identifier);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Remaps a controller axis.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromAxis The controller axis getting remapped.
+-     * @param toAxis The controller axis that it is mapped to, or {@link MotionEvent#AXIS_DISABLED}
+-     *               to disable the axis.
+-     *
+-     * @throws IllegalArgumentException if the provided fromAxis or toAxis is not a valid axis
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void remapControllerAxis(@NonNull InputDeviceIdentifier identifier,
+-            @MotionEvent.Axis int fromAxis, @MotionEvent.Axis int toAxis) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.remapControllerAxis(mContext.getUserId(), identifier, fromAxis, toAxis);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Removes a controller axis remapping.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @param fromAxis The controller axis getting remapped.
+-     *
+-     * @throws IllegalArgumentException if the provided fromAxis is not a valid axis
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void removeControllerAxisRemapping(@NonNull InputDeviceIdentifier identifier,
+-            @MotionEvent.Axis int fromAxis) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.removeControllerAxisRemapping(mContext.getUserId(), identifier, fromAxis);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Clears all existing controller axis remappings for a given device.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public void clearAllControllerAxisRemappings(@NonNull InputDeviceIdentifier identifier) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            mIm.clearAllControllerAxisRemappings(mContext.getUserId(), identifier);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Provides the current controller axis remappings for a given device.
+-     *
+-     * @param identifier The unique identifier for the device.
+-     * @return a {fromAxis, toAxis} map that contains the existing controller axis remappings, where
+-     * fromAxis and toAxis are {@link MotionEvent.Axis}.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CONTROLLER_REMAPPING)
+-    @NonNull
+-    @SuppressWarnings("unchecked")
+-    @RequiresPermission(Manifest.permission.CONTROLLER_REMAPPING)
+-    public Map<Integer, Integer> getControllerAxisRemappings(
+-            @NonNull InputDeviceIdentifier identifier) {
+-        Objects.requireNonNull(identifier, "Device identifier must not be null");
+-        try {
+-            return mIm.getControllerAxisRemappings(mContext.getUserId(), identifier);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Gets the TouchCalibration applied to the specified input device's coordinates.
+-     *
+-     * @param inputDeviceDescriptor The input device descriptor.
+-     * @return The TouchCalibration currently assigned for use with the given
+-     * input device. If none is set, an identity TouchCalibration is returned.
+-     *
+-     * @hide
+-     */
+-    public TouchCalibration getTouchCalibration(String inputDeviceDescriptor, int surfaceRotation) {
+-        try {
+-            return mIm.getTouchCalibrationForInputDevice(inputDeviceDescriptor, surfaceRotation);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Sets the TouchCalibration to apply to the specified input device's coordinates.
+-     * <p>
+-     * This method may have the side-effect of causing the input device in question
+-     * to be reconfigured. Requires {@link android.Manifest.permission#SET_INPUT_CALIBRATION}.
+-     * </p>
+-     *
+-     * @param inputDeviceDescriptor The input device descriptor.
+-     * @param calibration The calibration to be applied
+-     *
+-     * @hide
+-     */
+-    public void setTouchCalibration(String inputDeviceDescriptor, int surfaceRotation,
+-            TouchCalibration calibration) {
+-        try {
+-            mIm.setTouchCalibrationForInputDevice(inputDeviceDescriptor, surfaceRotation, calibration);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Gets the keyboard layout descriptor for the specified input device, userId, imeInfo and
+-     * imeSubtype.
+-     *
+-     * @param identifier Identifier for the input device
+-     * @param userId user profile ID
+-     * @param imeInfo contains IME information like imeId, etc.
+-     * @param imeSubtype contains IME subtype information like input languageTag, layoutType, etc.
+-     * @return The keyboard layout descriptor, or null if no keyboard layout has been set.
+-     *
+-     * @hide
+-     */
+-    @NonNull
+-    public KeyboardLayoutSelectionResult getKeyboardLayoutForInputDevice(
+-            @NonNull InputDeviceIdentifier identifier, @UserIdInt int userId,
+-            @NonNull InputMethodInfo imeInfo, @Nullable InputMethodSubtype imeSubtype) {
+-        try {
+-            return mIm.getKeyboardLayoutForInputDevice(identifier, userId, imeInfo, imeSubtype);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Sets the keyboard layout descriptor for the specified input device, userId, imeInfo and
+-     * imeSubtype.
+-     *
+-     * <p>
+-     * This method may have the side-effect of causing the input device in question to be
+-     * reconfigured.
+-     * </p>
+-     *
+-     * @param identifier The identifier for the input device.
+-     * @param userId user profile ID
+-     * @param imeInfo contains IME information like imeId, etc.
+-     * @param imeSubtype contains IME subtype information like input languageTag, layoutType, etc.
+-     * @param keyboardLayoutDescriptor The keyboard layout descriptor to use, must not be null.
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.SET_KEYBOARD_LAYOUT)
+-    public void setKeyboardLayoutForInputDevice(@NonNull InputDeviceIdentifier identifier,
+-            @UserIdInt int userId, @NonNull InputMethodInfo imeInfo,
+-            @Nullable InputMethodSubtype imeSubtype, @NonNull String keyboardLayoutDescriptor) {
+-        if (identifier == null) {
+-            throw new IllegalArgumentException("identifier must not be null");
+-        }
+-        if (keyboardLayoutDescriptor == null) {
+-            throw new IllegalArgumentException("keyboardLayoutDescriptor must not be null");
+-        }
+-
+-        try {
+-            mIm.setKeyboardLayoutForInputDevice(identifier, userId, imeInfo, imeSubtype,
+-                    keyboardLayoutDescriptor);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Gets all keyboard layouts that are enabled for the specified input device, userId, imeInfo
+-     * and imeSubtype.
+-     *
+-     * @param identifier The identifier for the input device.
+-     * @param userId user profile ID
+-     * @param imeInfo contains IME information like imeId, etc.
+-     * @param imeSubtype contains IME subtype information like input languageTag, layoutType, etc.
+-     * @return The keyboard layout descriptors.
+-     *
+-     * @hide
+-     */
+-    public KeyboardLayout[] getKeyboardLayoutListForInputDevice(InputDeviceIdentifier identifier,
+-            @UserIdInt int userId, @NonNull InputMethodInfo imeInfo,
+-            @Nullable InputMethodSubtype imeSubtype) {
+-        if (identifier == null) {
+-            throw new IllegalArgumentException("inputDeviceDescriptor must not be null");
+-        }
+-
+-        try {
+-            return mIm.getKeyboardLayoutListForInputDevice(identifier, userId, imeInfo, imeSubtype);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Returns the mouse pointer speed.
+-     *
+-     * <p>The pointer speed is a value between {@link InputSettings#MIN_POINTER_SPEED} and
+-     * {@link InputSettings#MAX_POINTER_SPEED}, the default value being
+-     * {@link InputSettings#DEFAULT_POINTER_SPEED}.
+-     *
+-     * <p> Note that while setting the mouse pointer speed, it's possible that the input reader has
+-     * only received this value and has not yet completed reconfiguring itself with this value.
+-     *
+-     * @hide
+-     */
+-    @SuppressLint("UnflaggedApi") // TestApi without associated feature.
+-    @TestApi
+-    public int getMousePointerSpeed() {
+-        try {
+-            return mIm.getMousePointerSpeed();
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Changes the mouse pointer speed temporarily, but does not save the setting.
+-     * <p>
+-     * Requires {@link android.Manifest.permission#SET_POINTER_SPEED}.
+-     * </p>
+-     *
+-     * @param speed The pointer speed as a value between {@link InputSettings#MIN_POINTER_SPEED} and
+-     * {@link InputSettings#MAX_POINTER_SPEED}, or the default value {@link InputSettings#DEFAULT_POINTER_SPEED}.
+-     *
+-     * @hide
+-     */
+-    public void tryPointerSpeed(int speed) {
+-        if (speed < InputSettings.MIN_POINTER_SPEED || speed > InputSettings.MAX_POINTER_SPEED) {
+-            throw new IllegalArgumentException("speed out of range");
+-        }
+-
+-        try {
+-            mIm.tryPointerSpeed(speed);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Returns the maximum allowed obscuring opacity per UID to propagate touches.
+-     *
+-     * <p>For certain window types (eg. {@link LayoutParams#TYPE_APPLICATION_OVERLAY}), the decision
+-     * of honoring {@link LayoutParams#FLAG_NOT_TOUCHABLE} or not depends on the combined obscuring
+-     * opacity of the windows above the touch-consuming window, per UID. Check documentation of
+-     * {@link LayoutParams#FLAG_NOT_TOUCHABLE} for more details.
+-     *
+-     * <p>The value returned is between 0 (inclusive) and 1 (inclusive).
+-     *
+-     * @see LayoutParams#FLAG_NOT_TOUCHABLE
+-     */
+-    @FloatRange(from = 0, to = 1)
+-    public float getMaximumObscuringOpacityForTouch() {
+-        return InputSettings.getMaximumObscuringOpacityForTouch(mContext);
+-    }
+-
+-    /**
+-     * Queries the framework about whether any physical keys exist on any currently attached input
+-     * devices that are capable of producing the given array of key codes.
+-     *
+-     * @param keyCodes The array of key codes to query.
+-     * @return A new array of the same size as the key codes array whose elements
+-     * are set to true if at least one attached keyboard supports the corresponding key code
+-     * at the same index in the key codes array.
+-     *
+-     * @hide
+-     */
+-    public boolean[] deviceHasKeys(int[] keyCodes) {
+-        return deviceHasKeys(-1, keyCodes);
+-    }
+-
+-    /**
+-     * Queries the framework about whether any physical keys exist on the specified input device
+-     * that are capable of producing the given array of key codes.
+-     *
+-     * @param id The id of the input device to query or -1 to consult all devices.
+-     * @param keyCodes The array of key codes to query.
+-     * @return A new array of the same size as the key codes array whose elements are set to true
+-     * if the given device could produce the corresponding key code at the same index in the key
+-     * codes array.
+-     *
+-     * @hide
+-     */
+-    public boolean[] deviceHasKeys(int id, int[] keyCodes) {
+-        return mGlobal.deviceHasKeys(id, keyCodes);
+-    }
+-
+-    /**
+-     * Gets the {@link android.view.KeyEvent key code} produced by the given location on a reference
+-     * QWERTY keyboard layout.
+-     * <p>
+-     * This API is useful for querying the physical location of keys that change the character
+-     * produced based on the current locale and keyboard layout.
+-     * <p>
+-     * @see InputDevice#getKeyCodeForKeyLocation(int) for examples.
+-     *
+-     * @param locationKeyCode The location of a key specified as a key code on the QWERTY layout.
+-     * This provides a consistent way of referring to the physical location of a key independently
+-     * of the current keyboard layout. Also see the
+-     * <a href="https://www.w3.org/TR/2017/CR-uievents-code-20170601/#key-alphanumeric-writing-system">
+-     * hypothetical keyboard</a> provided by the W3C, which may be helpful for identifying the
+-     * physical location of a key.
+-     * @return The key code produced by the key at the specified location, given the current
+-     * keyboard layout. Returns {@link KeyEvent#KEYCODE_UNKNOWN} if the device does not specify
+-     * {@link InputDevice#SOURCE_KEYBOARD} or the requested mapping cannot be determined.
+-     *
+-     * @hide
+-     */
+-    public int getKeyCodeForKeyLocation(int deviceId, int locationKeyCode) {
+-        return mGlobal.getKeyCodeForKeyLocation(deviceId, locationKeyCode);
+-    }
+-
+-    /**
+-     * Provides a Keyboard layout preview of a particular dimension.
+-     *
+-     * @param keyboardLayout Layout whose preview is requested. If null, will return preview of
+-     *                       the default Keyboard layout defined by {@code Generic.kl}.
+-     * @param width Expected width of the drawable
+-     * @param height Expected height of the drawable
+-     *
+-     * NOTE: Width and height will auto-adjust to the width and height of the ImageView that
+-     * shows the drawable but this allows the caller to provide an intrinsic width and height of
+-     * the drawable allowing the ImageView to properly wrap the drawable content.
+-     *
+-     * @hide
+-     */
+-    @Nullable
+-    public Drawable getKeyboardLayoutPreview(@Nullable KeyboardLayout keyboardLayout, int width,
+-            int height) {
+-        PhysicalKeyLayout keyLayout = new PhysicalKeyLayout(
+-                mGlobal.getKeyCharacterMap(keyboardLayout), keyboardLayout);
+-        return new KeyboardLayoutPreviewDrawable(mContext, keyLayout, width, height);
+-    }
+-
+-    /**
+-     * Provides associated glyph map for the keyboard device (if available)
+-     *
+-     * @hide
+-     */
+-    @Nullable
+-    public KeyGlyphMap getKeyGlyphMap(int deviceId) {
+-        if (!keyboardGlyphMap()) {
+-            return null;
+-        }
+-        try {
+-            return mIm.getKeyGlyphMap(deviceId);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Injects an input event into the event system, targeting windows owned by the provided uid.
+-     *
+-     * If a valid targetUid is provided, the system will only consider injecting the input event
+-     * into windows owned by the provided uid. If the input event is targeted at a window that is
+-     * not owned by the provided uid, input injection will fail and a RemoteException will be
+-     * thrown.
+-     *
+-     * The synchronization mode determines whether the method blocks while waiting for
+-     * input injection to proceed.
+-     * <p>
+-     * Requires the {@link android.Manifest.permission#INJECT_EVENTS} permission.
+-     * </p><p>
+-     * Make sure you correctly set the event time and input source of the event
+-     * before calling this method.
+-     * </p>
+-     *
+-     * @param event The event to inject.
+-     * @param mode The synchronization mode.  One of:
+-     * {@link android.os.InputEventInjectionSync#NONE},
+-     * {@link android.os.InputEventInjectionSync#WAIT_FOR_RESULT}, or
+-     * {@link android.os.InputEventInjectionSync#WAIT_FOR_FINISHED}.
+-     * @param targetUid The uid to target, or {@link android.os.Process#INVALID_UID} to target all
+-     *                 windows.
+-     * @return True if input event injection succeeded.
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.INJECT_EVENTS)
+-    public boolean injectInputEvent(InputEvent event, int mode, int targetUid) {
+-        return mGlobal.injectInputEvent(event, mode, targetUid);
+-    }
+-
+-    /**
+-     * Returns a {@link VirtualKeyboard} to the caller.
+-     * See {@link android.hardware.input.VirtualKeyboardConfig} for additional configurations
+-     * available, e.g. display association, layout, and language.
+-     *
+-     * @param config the keyboard configuration
+-     * @return VirtualKeyboard a virtual keyboard device
+-     *
+-     * @hide
+-     */
+-    @SystemApi
+-    @RequiresPermission(anyOf = {
+-            Manifest.permission.INJECT_KEY_EVENTS,
+-            Manifest.permission.INJECT_EVENTS
+-    })
+-    @FlaggedApi(com.android.hardware.input.Flags.FLAG_CREATE_VIRTUAL_KEYBOARD_API)
+-    @NonNull
+-    public VirtualKeyboard createVirtualKeyboard(@NonNull VirtualKeyboardConfig config) {
+-        return mGlobal.createVirtualKeyboard(config);
+-    }
+-
+-    /**
+-     * Returns a {@link VirtualGamepad} to the caller.
+-     * See {@link android.hardware.input.VirtualGamepadConfig} for additional configurations
+-     * available, e.g. display association, vendor id, product id, device name.
+-     *
+-     * @param config the gamepad configuration
+-     * @return VirtualGamepad a virtual gamepad device
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.INJECT_EVENTS)
+-    @NonNull
+-    public VirtualGamepad createVirtualGamepad(@NonNull VirtualGamepadConfig config) {
+-        return mGlobal.createVirtualGamepad(config);
+-    }
+-
+-    /**
+-     * Returns a {@link VirtualMouse} to the caller.
+-     * See {@link android.hardware.input.VirtualMouseConfig} for additional configurations
+-     * available, e.g. display association, vendor id, product id, device name.
+-     *
+-     * @param config the mouse configuration
+-     * @return VirtualMouse a virtual mouse device
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @SuppressLint("UnflaggedApi") // @TestApi without associated feature.
+-    @RequiresPermission(Manifest.permission.INJECT_EVENTS)
+-    @NonNull
+-    public VirtualMouse createVirtualMouse(@NonNull VirtualMouseConfig config) {
+-        return mGlobal.createVirtualMouse(config);
+-    }
+-
+-    /**
+-     * Injects an input event into the event system on behalf of an application.
+-     * The synchronization mode determines whether the method blocks while waiting for
+-     * input injection to proceed.
+-     * <p>
+-     * Requires the {@link android.Manifest.permission#INJECT_EVENTS} permission.
+-     * </p><p>
+-     * Make sure you correctly set the event time and input source of the event
+-     * before calling this method.
+-     * </p>
+-     *
+-     * @param event The event to inject.
+-     * @param mode The synchronization mode.  One of:
+-     * {@link android.os.InputEventInjectionSync#NONE},
+-     * {@link android.os.InputEventInjectionSync#WAIT_FOR_RESULT}, or
+-     * {@link android.os.InputEventInjectionSync#WAIT_FOR_FINISHED}.
+-     * @return True if input event injection succeeded.
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.INJECT_EVENTS)
+-    @UnsupportedAppUsage
+-    public boolean injectInputEvent(InputEvent event, int mode) {
+-        return mGlobal.injectInputEvent(event, mode);
+-    }
+-
+-    /**
+-     * Verify the details of an {@link android.view.InputEvent} that came from the system.
+-     * If the event did not come from the system, or its details could not be verified, then this
+-     * will return {@code null}. Receiving {@code null} does not mean that the event did not
+-     * originate from the system, just that we were unable to verify it. This can
+-     * happen for a number of reasons during normal operation.
+-     *
+-     * @param event The {@link android.view.InputEvent} to check.
+-     *
+-     * @return {@link android.view.VerifiedInputEvent}, which is a subset of the provided
+-     *     {@link android.view.InputEvent}, or {@code null} if the event could not be verified.
+-     */
+-    @Nullable
+-    public VerifiedInputEvent verifyInputEvent(@NonNull InputEvent event) {
+-        try {
+-            return mIm.verifyInputEvent(event);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * This method exists for backwards-compatibility, and is a no-op.
+-     *
+-     * @deprecated
+-     * @hide
+-     */
+-    @UnsupportedAppUsage
+-    public void setPointerIconType(int iconId) {
+-        Log.e(TAG, "setPointerIcon: Unsupported app usage!");
+-    }
+-
+-    /** @hide */
+-    public boolean setPointerIcon(PointerIcon icon, int displayId, int deviceId, int pointerId,
+-            IBinder inputToken) {
+-        return mGlobal.setPointerIcon(icon, displayId, deviceId, pointerId, inputToken);
+-    }
+-
+-    /**
+-     * Check if showing a {@link android.view.PointerIcon} for styluses is enabled.
+-     *
+-     * @return true if a pointer icon will be shown over the location of a
+-     * stylus pointer, false if there is no pointer icon shown for styluses.
+-     */
+-    public boolean isStylusPointerIconEnabled() {
+-        if (mIsStylusPointerIconEnabled == null) {
+-            mIsStylusPointerIconEnabled = InputSettings.isStylusPointerIconEnabled(mContext);
+-        }
+-        return mIsStylusPointerIconEnabled;
+-    }
+-
+-    /**
+-     * Request or release pointer capture.
+-     * <p>
+-     * When in capturing mode, the pointer icon disappears and all mouse and touchpad events are
+-     * dispatched to the window which has requested the capture.
+-     *
+-     * @param mode the capture mode to request.
+-     *
+-     * @see View#requestPointerCapture()
+-     *
+-     * @hide
+-     */
+-    public void requestPointerCapture(@NonNull IBinder windowToken, @PointerCaptureMode int mode) {
+-        mGlobal.requestPointerCapture(windowToken, mode);
+-    }
+-
+-    /**
+-     * Monitor input on the specified display for gestures.
+-     *
+-     * NOTE: New usages of Gesture Monitors are strongly discouraged. Gesture Monitors are
+-     * deprecated, in favor of spy windows (see {@link LayoutParams#INPUT_FEATURE_SPY}).
+-     * The spy window should be configured specifically to receive the desired events,
+-     * unlike the gesture monitor which receives all events on the display.
+-     *
+-     * @hide
+-     * @deprecated
+-     * @see LayoutParams#INPUT_FEATURE_SPY
+-     * @see android.os.InputConfig#SPY
+-     * @see #pilferPointers(IBinder)
+-     */
+-    @Deprecated
+-    public InputMonitor monitorGestureInput(String name, int displayId) {
+-        return mGlobal.monitorGestureInput(name, displayId);
+-    }
+-
+-    /**
+-     * Add a runtime association between the input port and the display port. This overrides any
+-     * static associations.
+-     * @param inputPort the port of the input device
+-     * @param displayPort the physical port of the associated display
+-     * <p>
+-     * Requires {@link android.Manifest.permission#ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    public void addPortAssociation(@NonNull String inputPort, int displayPort) {
+-        try {
+-            mIm.addPortAssociation(inputPort, displayPort);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Remove the runtime association between the input port and the display port. Any existing
+-     * static association for the cleared input port will be restored.
+-     * @param inputPort the port of the input device to be cleared
+-     * <p>
+-     * Requires {@link android.Manifest.permission#ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    public void removePortAssociation(@NonNull String inputPort) {
+-        try {
+-            mIm.removePortAssociation(inputPort);
+-        } catch (RemoteException ex) {
+-            throw ex.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Add a runtime association between the input port and display, by unique id. Input ports are
+-     * expected to be unique.
+-     * @param inputPort the port of the input device
+-     * @param displayUniqueId the unique id of the associated display
+-     * <p>
+-     * Requires {@link android.Manifest.permission#ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    @TestApi
+-    public void addUniqueIdAssociationByPort(@NonNull String inputPort,
+-            @NonNull String displayUniqueId) {
+-        mGlobal.addUniqueIdAssociationByPort(inputPort, displayUniqueId);
+-    }
+-
+-    /**
+-     * Removes a runtime association between the input device and display.
+-     * @param inputPort the port of the input device
+-     * <p>
+-     * Requires {@link android.Manifest.permission#ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    @TestApi
+-    public void removeUniqueIdAssociationByPort(@NonNull String inputPort) {
+-        mGlobal.removeUniqueIdAssociationByPort(inputPort);
+-    }
+-
+-    /**
+-     * Add a runtime association between the input device name and display, by descriptor. Input
+-     * device descriptors are expected to be unique per physical device, though one physical
+-     * device can have multiple virtual input devices that possess the same descriptor.
+-     * E.g. a keyboard with built in trackpad will be 2 different input devices with the same
+-     * descriptor.
+-     * @param inputDeviceDescriptor the descriptor of the input device
+-     * @param displayUniqueId the unique id of the associated display
+-     * <p>
+-     * Requires {@link android.Manifest.permissions.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @FlaggedApi(FLAG_DEVICE_ASSOCIATIONS)
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    @TestApi
+-    public void addUniqueIdAssociationByDescriptor(@NonNull String inputDeviceDescriptor,
+-                                                   @NonNull String displayUniqueId) {
+-        mGlobal.addUniqueIdAssociationByDescriptor(inputDeviceDescriptor, displayUniqueId);
+-    }
+-
+-    /**
+-     * Removes a runtime association between the input device and display.
+-    }
+-
+-    /**
+-     * Removes a runtime association between the input device and display.
+-     * @param inputDeviceDescriptor the descriptor of the input device
+-     * <p>
+-     * Requires {@link android.Manifest.permissions.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY}.
+-     * </p>
+-     * @hide
+-     */
+-    @FlaggedApi(FLAG_DEVICE_ASSOCIATIONS)
+-    @RequiresPermission(android.Manifest.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY)
+-    @TestApi
+-    public void removeUniqueIdAssociationByDescriptor(@NonNull String inputDeviceDescriptor) {
+-        mGlobal.removeUniqueIdAssociationByDescriptor(inputDeviceDescriptor);
+-    }
+-
+-    /**
+-     * Reports the version of the Universal Stylus Initiative (USI) protocol supported by the given
+-     * display, if any.
+-     *
+-     * @return the USI version supported by the display, or null if the device does not support USI
+-     * @see <a href="https://universalstylus.org">Universal Stylus Initiative</a>
+-     */
+-    @Nullable
+-    public HostUsiVersion getHostUsiVersion(@NonNull Display display) {
+-        return mGlobal.getHostUsiVersion(display);
+-    }
+-
+-    /**
+-     * Returns the Bluetooth address of this input device, if known.
+-     *
+-     * The returned string is always null if this input device is not connected
+-     * via Bluetooth, or if the Bluetooth address of the device cannot be
+-     * determined. The returned address will look like: "11:22:33:44:55:66".
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.BLUETOOTH)
+-    @Nullable
+-    public String getInputDeviceBluetoothAddress(int deviceId) {
+-        return mGlobal.getInputDeviceBluetoothAddress(deviceId);
+-    }
+-
+-    /**
+-     * Gets a vibrator service associated with an input device, always creates a new instance.
+-     * @return The vibrator, never null.
+-     * @hide
+-     */
+-    public Vibrator getInputDeviceVibrator(int deviceId, int vibratorId) {
+-        return new InputDeviceVibrator(deviceId, vibratorId);
+-    }
+-
+-    /**
+-     * Cancel all ongoing pointer gestures on all displays.
+-     * @hide
+-     */
+-    public void cancelCurrentTouch() {
+-        mGlobal.cancelCurrentTouch();
+-    }
+-
+-    /**
+-     * Pilfer pointers from an input channel.
+-     *
+-     * Takes all the current pointer event streams that are currently being sent to the given
+-     * input channel and generates appropriate cancellations for all other windows that are
+-     * receiving these pointers.
+-     *
+-     * This API is intended to be used in conjunction with spy windows. When a spy window pilfers
+-     * pointers, the foreground windows and all other spy windows that are receiving any of the
+-     * pointers that are currently being dispatched to the pilfering window will have those pointers
+-     * canceled. Only the pilfering window will continue to receive events for the affected pointers
+-     * until the pointer is lifted.
+-     *
+-     * Furthermore, if any new pointers go down within the touchable region of the pilfering window
+-     * and are part of the same gesture, those new pointers will be pilfered as well, and will not
+-     * be sent to any other windows.
+-     *
+-     * Pilfering is designed to be used only once per gesture. Once the gesture is complete
+-     * (i.e. on {@link MotionEvent#ACTION_UP}, {@link MotionEvent#ACTION_CANCEL},
+-     * or {@link MotionEvent#ACTION_HOVER_EXIT}), the system will resume dispatching pointers
+-     * to the appropriately touched windows.
+-     *
+-     * NOTE: This method should be used with caution as unexpected pilfering can break fundamental
+-     * user interactions.
+-     *
+-     * NOTE: Since this method pilfers pointers based on gesture stream that is
+-     * currently active for the window, the behavior will depend on the state of the system, and
+-     * is inherently racy. For example, a pilfer request on a quick tap may not be successful if
+-     * the tap is already complete by the time the pilfer request is received by the system.
+-     *
+-     * @see android.os.InputConfig#SPY
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MONITOR_INPUT)
+-    public void pilferPointers(IBinder inputChannelToken) {
+-        mGlobal.pilferPointers(inputChannelToken);
+-    }
+-
+-    /**
+-     * Adds a battery listener to be notified about {@link BatteryState} changes for an input
+-     * device. The same listener can be registered for multiple input devices.
+-     * The listener will be notified of the initial battery state of the device after it is
+-     * successfully registered.
+-     * @param deviceId the input device that should be monitored
+-     * @param executor an executor on which the callback will be called
+-     * @param listener the {@link InputDeviceBatteryListener}
+-     * @see #removeInputDeviceBatteryListener(int, InputDeviceBatteryListener)
+-     * @hide
+-     */
+-    public void addInputDeviceBatteryListener(int deviceId, @NonNull Executor executor,
+-            @NonNull InputDeviceBatteryListener listener) {
+-        mGlobal.addInputDeviceBatteryListener(deviceId, executor, listener);
+-    }
+-
+-    /**
+-     * Removes a previously registered battery listener for an input device.
+-     * @see #addInputDeviceBatteryListener(int, Executor, InputDeviceBatteryListener)
+-     * @hide
+-     */
+-    public void removeInputDeviceBatteryListener(int deviceId,
+-            @NonNull InputDeviceBatteryListener listener) {
+-        mGlobal.removeInputDeviceBatteryListener(deviceId, listener);
+-    }
+-
+-    /**
+-     * Whether there is a gesture-compatible touchpad connected to the device.
+-     * @hide
+-     */
+-    public boolean areTouchpadGesturesAvailable(@NonNull Context context) {
+-        // TODO: implement the right logic
+-        return true;
+-    }
+-
+-    /**
+-     * Registers a Keyboard backlight change listener to be notified about {@link
+-     * KeyboardBacklightState} changes for connected keyboard devices.
+-     *
+-     * @param executor an executor on which the callback will be called
+-     * @param listener the {@link KeyboardBacklightListener}
+-     * @hide
+-     * @see #unregisterKeyboardBacklightListener(KeyboardBacklightListener)
+-     * @throws IllegalArgumentException if {@code listener} has already been registered previously.
+-     * @throws NullPointerException if {@code listener} or {@code executor} is null.
+-     */
+-    @RequiresPermission(Manifest.permission.MONITOR_KEYBOARD_BACKLIGHT)
+-    public void registerKeyboardBacklightListener(@NonNull Executor executor,
+-            @NonNull KeyboardBacklightListener listener) throws IllegalArgumentException {
+-        mGlobal.registerKeyboardBacklightListener(executor, listener);
+-    }
+-
+-    /**
+-     * Unregisters a previously added Keyboard backlight change listener.
+-     *
+-     * @param listener the {@link KeyboardBacklightListener}
+-     * @see #registerKeyboardBacklightListener(Executor, KeyboardBacklightListener)
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MONITOR_KEYBOARD_BACKLIGHT)
+-    public void unregisterKeyboardBacklightListener(
+-            @NonNull KeyboardBacklightListener listener) {
+-        mGlobal.unregisterKeyboardBacklightListener(listener);
+-    }
+-
+-    /**
+-     * Registers a Sticky modifier state change listener to be notified about {@link
+-     * StickyModifierState} changes.
+-     *
+-     * @param executor an executor on which the callback will be called
+-     * @param listener the {@link StickyModifierStateListener}
+-     * @throws IllegalArgumentException if {@code listener} has already been registered previously.
+-     * @throws NullPointerException     if {@code listener} or {@code executor} is null.
+-     * @hide
+-     * @see #unregisterStickyModifierStateListener(StickyModifierStateListener)
+-     */
+-    @RequiresPermission(Manifest.permission.MONITOR_STICKY_MODIFIER_STATE)
+-    public void registerStickyModifierStateListener(@NonNull Executor executor,
+-            @NonNull StickyModifierStateListener listener) throws IllegalArgumentException {
+-        mGlobal.registerStickyModifierStateListener(executor, listener);
+-    }
+-
+-    /**
+-     * Unregisters a previously added Sticky modifier state change listener.
+-     *
+-     * @param listener the {@link StickyModifierStateListener}
+-     * @hide
+-     * @see #registerStickyModifierStateListener(Executor, StickyModifierStateListener)
+-     */
+-    @RequiresPermission(Manifest.permission.MONITOR_STICKY_MODIFIER_STATE)
+-    public void unregisterStickyModifierStateListener(
+-            @NonNull StickyModifierStateListener listener) {
+-        mGlobal.unregisterStickyModifierStateListener(listener);
+-    }
+-
+-    /**
+-     * Registers a key gesture event listener for {@link KeyGestureEvent} being triggered.
+-     *
+-     * @param executor an executor on which the callback will be called
+-     * @param listener the {@link KeyGestureEventListener}
+-     * @throws IllegalArgumentException if {@code listener} has already been registered previously.
+-     * @throws NullPointerException     if {@code listener} or {@code executor} is null.
+-     * @hide
+-     * @see #unregisterKeyGestureEventListener(KeyGestureEventListener)
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    public void registerKeyGestureEventListener(@NonNull Executor executor,
+-            @NonNull KeyGestureEventListener listener) throws IllegalArgumentException {
+-        mGlobal.registerKeyGestureEventListener(executor, listener);
+-    }
+-
+-    /**
+-     * Unregisters a previously added key gesture event listener.
+-     *
+-     * @param listener the {@link KeyGestureEventListener}
+-     * @hide
+-     * @see #registerKeyGestureEventListener(Executor, KeyGestureEventListener)
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    public void unregisterKeyGestureEventListener(@NonNull KeyGestureEventListener listener) {
+-        mGlobal.unregisterKeyGestureEventListener(listener);
+-    }
+-
+-    /**
+-     * Registers a key gesture event handler for {@link KeyGestureEvent} handling.
+-     *
+-     * @param keyGesturesToHandle list of KeyGestureTypes to listen to
+-     * @param handler the {@link KeyGestureEventHandler}
+-     * @throws IllegalArgumentException if {@code handler} has already been registered previously
+-     * or key gestures provided are already registered by some other gesture handler.
+-     * @throws NullPointerException     if {@code handler} or {@code executor} is null.
+-     * @hide
+-     * @see #unregisterKeyGestureEventHandler(KeyGestureEventHandler)
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    public void registerKeyGestureEventHandler(List<Integer> keyGesturesToHandle,
+-            @NonNull KeyGestureEventHandler handler) throws IllegalArgumentException {
+-        mGlobal.registerKeyGestureEventHandler(keyGesturesToHandle, handler);
+-    }
+-
+-    /**
+-     * Unregisters a previously added key gesture event handler.
+-     *
+-     * @param handler the {@link KeyGestureEventHandler}
+-     * @hide
+-     * @see #registerKeyGestureEventHandler(List, KeyGestureEventHandler)
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    public void unregisterKeyGestureEventHandler(@NonNull KeyGestureEventHandler handler) {
+-        mGlobal.unregisterKeyGestureEventHandler(handler);
+-    }
+-
+-    /**
+-     * Find an input gesture mapped to a particular trigger.
+-     *
+-     * @param trigger to find the input gesture for
+-     * @return input gesture mapped to the provided trigger, {@code null} if none found
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    @UserHandleAware
+-    @Nullable
+-    public InputGestureData getInputGesture(@NonNull InputGestureData.Trigger trigger) {
+-        try {
+-            AidlInputGestureData result = mIm.getInputGesture(mContext.getUserId(),
+-                    trigger.getAidlTrigger());
+-            if (result == null) {
+-                return null;
+-            }
+-            return new InputGestureData(result);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /** Adds a new custom input gesture
+-     *
+-     * @param inputGestureData gesture data to add as custom gesture
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    @CustomInputGestureResult
+-    @UserHandleAware
+-    public int addCustomInputGesture(@NonNull InputGestureData inputGestureData) {
+-        if (!enableCustomizableInputGestures()) {
+-            return CUSTOM_INPUT_GESTURE_RESULT_ERROR_OTHER;
+-        }
+-        try {
+-            return mIm.addCustomInputGesture(mContext.getUserId(), inputGestureData.getAidlData());
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /** Removes an existing custom gesture
+-     *
+-     * <p> NOTE: Should not be used to remove system gestures. This API is only to be used to
+-     * remove gestures added using {@link #addCustomInputGesture(InputGestureData)}
+-     *
+-     * @param inputGestureData gesture data for the existing custom gesture to remove
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    @CustomInputGestureResult
+-    @UserHandleAware
+-    public int removeCustomInputGesture(@NonNull InputGestureData inputGestureData) {
+-        if (!enableCustomizableInputGestures()) {
+-            return CUSTOM_INPUT_GESTURE_RESULT_ERROR_OTHER;
+-        }
+-        try {
+-            return mIm.removeCustomInputGesture(mContext.getUserId(),
+-                    inputGestureData.getAidlData());
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /** Removes all custom input gestures
+-     *
+-     * @param filter for removing all gestures of a category. If {@code null}, all custom input
+-     *               gestures will be removed
+-     *
+-     * @hide
+-     */
+-    @RequiresPermission(Manifest.permission.MANAGE_KEY_GESTURES)
+-    @UserHandleAware
+-    public void removeAllCustomInputGestures(@Nullable InputGestureData.Filter filter) {
+-        if (!enableCustomizableInputGestures()) {
+-            return;
+-        }
+-        try {
+-            mIm.removeAllCustomInputGestures(mContext.getUserId(),
+-                    filter == null ? -1 : filter.getTag());
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /** Get all custom input gestures
+-     *
+-     * @param filter for fetching all gestures of a category. If {@code null}, then will return
+-     *               all custom input gestures
+-     *
+-     * @hide
+-     */
+-    @UserHandleAware
+-    public List<InputGestureData> getCustomInputGestures(@Nullable InputGestureData.Filter filter) {
+-        List<InputGestureData> result = new ArrayList<>();
+-        if (!enableCustomizableInputGestures()) {
+-            return result;
+-        }
+-        try {
+-            for (AidlInputGestureData data : mIm.getCustomInputGestures(mContext.getUserId(),
+-                    filter == null ? -1 : filter.getTag())) {
+-                result.add(new InputGestureData(data));
+-            }
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-        return result;
+-    }
+-
+-    /**
+-     * Return the set of application launch bookmarks handled by the input framework.
+-     *
+-     * @return list of {@link InputGestureData} containing the application launch shortcuts parsed
+-     * at boot time from {@code bookmarks.xml}.
+-     *
+-     * @hide
+-     */
+-    public List<InputGestureData> getAppLaunchBookmarks() {
+-        try {
+-            List<InputGestureData> result = new ArrayList<>();
+-            for (AidlInputGestureData data : mIm.getAppLaunchBookmarks()) {
+-                result.add(new InputGestureData(data));
+-            }
+-            return result;
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Resets locked modifier state (i.e.. Caps Lock, Num Lock, Scroll Lock state)
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    @SuppressLint("UnflaggedApi") // @TestApi without associated feature.
+-    public void resetLockedModifierState() {
+-        try {
+-            mIm.resetLockedModifierState();
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Set whether all pointer scaling, including linear scaling based on the
+-     * user's pointer speed setting, should be enabled or disabled for mice.
+-     *
+-     * Note that this only affects pointer movements from mice (that is, pointing devices which send
+-     * relative motions, including trackballs and pointing sticks), not from other pointer devices
+-     * such as touchpads and styluses.
+-     *
+-     * Scaling is enabled by default on new displays until it is explicitly disabled.
+-     * @hide
+-     */
+-    @TestApi
+-    @SuppressLint("UnflaggedApi") // @TestApi without associated feature.
+-    @RequiresPermission(Manifest.permission.SET_POINTER_SPEED)
+-    public void setMouseScalingEnabled(boolean enabled, int displayId) {
+-        try {
+-            mIm.setMouseScalingEnabled(enabled, displayId);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Gets the current position of the mouse cursor on the specified display.
+-     *
+-     * <p>Returned values are in logical display coordinates in pixels.
+-     *
+-     * <p>Returns null if no cursor is available, or if existing cursor is not on the supplied
+-     * `displayId`.
+-     *
+-     * <p>This method is inherently racy, and should only be used for test purposes.
+-     * @hide
+-     */
+-    @TestApi
+-    @SuppressLint("UnflaggedApi") // @TestApi without associated feature.
+-    @RequiresPermission(Manifest.permission.INJECT_EVENTS)
+-    @Nullable
+-    public PointF getCursorPosition(int displayId) {
+-        try {
+-            return mIm.getCursorPositionInLogicalDisplay(displayId);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * A callback used to be notified about battery state changes for an input device. The
+-     * {@link #onBatteryStateChanged(int, long, BatteryState)} method will be called once after the
+-     * listener is successfully registered to provide the initial battery state of the device.
+-     * @see InputDevice#getBatteryState()
+-     * @see #addInputDeviceBatteryListener(int, Executor, InputDeviceBatteryListener)
+-     * @see #removeInputDeviceBatteryListener(int, InputDeviceBatteryListener)
+-     * @hide
+-     */
+-    public interface InputDeviceBatteryListener {
+-        /**
+-         * Called when the battery state of an input device changes.
+-         * @param deviceId the input device for which the battery changed.
+-         * @param eventTimeMillis the time (in ms) when the battery change took place.
+-         *        This timestamp is in the {@link SystemClock#uptimeMillis()} time base.
+-         * @param batteryState the new battery state, never null.
+-         */
+-        void onBatteryStateChanged(
+-                int deviceId, long eventTimeMillis, @NonNull BatteryState batteryState);
+-    }
+-
+-    /**
+-     * Listens for changes in input devices.
+-     */
+@@ -2051,6 +70,0 @@
+-        /**
+-         * Called whenever an input device has been added to the system.
+-         * Use {@link #getInputDevice(int)} to get more information about the device.
+-         *
+-         * @param deviceId The id of the input device that was added.
+-         */
+@@ -2058,6 +71,0 @@
+-
+-        /**
+-         * Called whenever an input device has been removed from the system.
+-         *
+-         * @param deviceId The id of the input device that was removed.
+-         */
+@@ -2065,8 +72,0 @@
+-
+-        /**
+-         * Called whenever the properties of an input device have changed since they
+-         * were last queried.  Use {@link InputManager#getInputDevice} to get
+-         * a fresh {@link InputDevice} object with the new properties.
+-         *
+-         * @param deviceId The id of the input device that changed.
+-         */
+@@ -2075,125 +74,0 @@
+-
+-    /** @hide */
+-    public interface OnTabletModeChangedListener {
+-        /**
+-         * Called whenever the device goes into or comes out of tablet mode.
+-         *
+-         * @param whenNanos The time at which the device transitioned into or
+-         * out of tablet mode. This is given in nanoseconds in the
+-         * {@link SystemClock#uptimeMillis} time base.
+-         */
+-        void onTabletModeChanged(long whenNanos, boolean inTabletMode);
+-    }
+-
+-    /**
+-     * A callback used to be notified about keyboard backlight state changes for keyboard device.
+-     * The {@link #onKeyboardBacklightChanged(int, KeyboardBacklightState, boolean)} method
+-     * will be called once after the listener is successfully registered to provide the initial
+-     * keyboard backlight state of the device.
+-     * @see #registerKeyboardBacklightListener(Executor, KeyboardBacklightListener)
+-     * @see #unregisterKeyboardBacklightListener(KeyboardBacklightListener)
+-     * @hide
+-     */
+-    public interface KeyboardBacklightListener {
+-        /**
+-         * Called when the keyboard backlight brightness level changes.
+-         * @param deviceId the keyboard for which the backlight brightness changed.
+-         * @param state the new keyboard backlight state, never null.
+-         * @param isTriggeredByKeyPress whether brightness change was triggered by the user
+-         *                              pressing up/down key on the keyboard.
+-         */
+-        void onKeyboardBacklightChanged(
+-                int deviceId, @NonNull KeyboardBacklightState state, boolean isTriggeredByKeyPress);
+-    }
+-
+-    /**
+-     * A callback used to be notified about sticky modifier state changes when A11y Sticky keys
+-     * feature is enabled.
+-     *
+-     * @see #registerStickyModifierStateListener(Executor, StickyModifierStateListener)
+-     * @see #unregisterStickyModifierStateListener(StickyModifierStateListener)
+-     * @hide
+-     */
+-    public interface StickyModifierStateListener {
+-        /**
+-         * Called when the sticky modifier state changes.
+-         * This method will be called once after the listener is successfully registered to provide
+-         * the initial modifier state.
+-         *
+-         * @param state the new sticky modifier state, never null.
+-         */
+-        void onStickyModifierStateChanged(@NonNull StickyModifierState state);
+-    }
+-
+-    /**
+-     * A callback used to notify about key gesture event on completion.
+-     *
+-     * @see #registerKeyGestureEventListener(Executor, KeyGestureEventListener)
+-     * @see #unregisterKeyGestureEventListener(KeyGestureEventListener)
+-     * @hide
+-     */
+-    public interface KeyGestureEventListener {
+-        /**
+-         * Called when a key gesture event occurs.
+-         *
+-         * @param event the gesture event that occurred.
+-         */
+-        void onKeyGestureEvent(@NonNull KeyGestureEvent event);
+-    }
+-
+-    /**
+-     * A callback used to notify about key gesture event start, complete and cancel. Unlike
+-     * {@see KeyGestureEventListener} which is to listen to successfully handled key gestures, this
+-     * interface allows system components to register handler for handling key gestures.
+-     *
+-     * @see #registerKeyGestureEventHandler(List, KeyGestureEventHandler)
+-     * @see #unregisterKeyGestureEventHandler(KeyGestureEventHandler)
+-     *
+-     * <p> NOTE: All callbacks will occur on system main and input threads, so the caller needs
+-     * to move time-consuming operations to appropriate handler threads.
+-     * @hide
+-     */
+-    public interface KeyGestureEventHandler {
+-        /**
+-         * Called when a key gesture event starts, is completed, or is cancelled.
+-         *
+-         * @param event the gesture event
+-         */
+-        void handleKeyGestureEvent(@NonNull KeyGestureEvent event, @Nullable IBinder focusedToken);
+-    }
+-
+-    /** @hide */
+-    public interface KeyEventActivityListener {
+-        /**
+-         * Reports a change for user activeness.
+-         *
+-         * This listener will be triggered any time a user presses a key.
+-         */
+-        void onKeyEventActivity();
+-    }
+-
+-
+-    /**
+-     * Registers a listener for updates to key event activeness
+-     *
+-     * @param listener to be registered
+-     * @return true if listener registered successfully
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.LISTEN_FOR_KEY_ACTIVITY)
+-    public boolean registerKeyEventActivityListener(@NonNull KeyEventActivityListener listener) {
+-        return mGlobal.registerKeyEventActivityListener(listener);
+-    }
+-
+-    /**
+-     * Unregisters a listener for updates to key event activeness
+-     *
+-     * @param listener to be unregistered
+-     * @return true if listener unregistered successfully, also returns true if
+-     * invoked but listener was not present
+-     * @hide
+-     */
+-    @RequiresPermission(android.Manifest.permission.LISTEN_FOR_KEY_ACTIVITY)
+-    public boolean unregisterKeyEventActivityListener(@NonNull KeyEventActivityListener listener) {
+-        return mGlobal.unregisterKeyEventActivityListener(listener);
+-    }
+--- a/frameworks/base/core/java/android/view/textservice/TextServicesManager.java
++++ b/frameworks/base/core/java/android/view/textservice/TextServicesManager.java
+@@ -19,9 +18,0 @@
+-import android.annotation.CallbackExecutor;
+-import android.annotation.NonNull;
+-import android.annotation.Nullable;
+-import android.annotation.SystemService;
+-import android.annotation.UserHandleAware;
+-import android.annotation.UserIdInt;
+-import android.compat.annotation.UnsupportedAppUsage;
+-import android.content.Context;
+-import android.os.Build;
+@@ -29,8 +19,0 @@
+-import android.os.Handler;
+-import android.os.HandlerExecutor;
+-import android.os.RemoteException;
+-import android.os.ServiceManager;
+-import android.os.ServiceManager.ServiceNotFoundException;
+-import android.os.UserHandle;
+-import android.util.Log;
+-import android.view.inputmethod.InputMethodManager;
+@@ -40,4 +22,0 @@
+-import com.android.internal.textservice.ISpellCheckerSessionListener;
+-import com.android.internal.textservice.ITextServicesManager;
+-
+-import java.util.Arrays;
+@@ -50,33 +29 @@
+-/**
+- * System API to the overall text services, which arbitrates interaction between applications
+- * and text services.
+- *
+- * The user can change the current text services in Settings. And also applications can specify
+- * the target text services.
+- *
+- * <h3>Architecture Overview</h3>
+- *
+- * <p>There are three primary parties involved in the text services
+- * framework (TSF) architecture:</p>
+- *
+- * <ul>
+- * <li> The <strong>text services manager</strong> as expressed by this class
+- * is the central point of the system that manages interaction between all
+- * other parts.  It is expressed as the client-side API here which exists
+- * in each application context and communicates with a global system service
+- * that manages the interaction across all processes.
+- * <li> A <strong>text service</strong> implements a particular
+- * interaction model allowing the client application to retrieve information of text.
+- * The system binds to the current text service that is in use, causing it to be created and run.
+- * <li> Multiple <strong>client applications</strong> arbitrate with the text service
+- * manager for connections to text services.
+- * </ul>
+- *
+- * <h3>Text services sessions</h3>
+- * <ul>
+- * <li>The <strong>spell checker session</strong> is one of the text services.
+- * {@link android.view.textservice.SpellCheckerSession}</li>
+- * </ul>
+- *
+- */
+-@SystemService(Context.TEXT_SERVICES_MANAGER_SERVICE)
++/** Spell-checker discovery for the embedded runtime. */
+@@ -84,2 +31 @@
+-    private static final String TAG = TextServicesManager.class.getSimpleName();
+-    private static final boolean DBG = false;
++    private static final TextServicesManager INSTANCE = new TextServicesManager();
+@@ -87,6 +33 @@
+-    /**
+-     * @deprecated Do not use. Just kept because of {@link UnsupportedAppUsage} in
+-     * {@link #getInstance()}.
+-     */
+-    @Deprecated
+-    private static TextServicesManager sInstance;
++    private TextServicesManager() {}
+@@ -94 +35,2 @@
+-    private final ITextServicesManager mService;
++    /** @hide */
++    public static TextServicesManager getInstance() { return INSTANCE; }
+@@ -96,2 +38,3 @@
+-    @UserIdInt
+-    private final int mUserId;
++    public boolean isSpellCheckerEnabled() { return false; }
++    public SpellCheckerInfo getCurrentSpellCheckerInfo() { return null; }
++    public List<SpellCheckerInfo> getEnabledSpellCheckerInfos() { return Collections.emptyList(); }
+@@ -99,2 +42,2 @@
+-    @Nullable
+-    private final InputMethodManager mInputMethodManager;
++    /** @hide */
++    public SpellCheckerInfo[] getEnabledSpellCheckers() { return new SpellCheckerInfo[0]; }
+@@ -102,6 +45,7 @@
+-    private TextServicesManager(@UserIdInt int userId,
+-            @Nullable InputMethodManager inputMethodManager) throws ServiceNotFoundException {
+-        mService = ITextServicesManager.Stub.asInterface(
+-                ServiceManager.getServiceOrThrow(Context.TEXT_SERVICES_MANAGER_SERVICE));
+-        mUserId = userId;
+-        mInputMethodManager = inputMethodManager;
++    public SpellCheckerSession newSpellCheckerSession(Bundle extras, Locale locale,
++            SpellCheckerSessionListener listener, boolean referToSettings) {
++        Objects.requireNonNull(listener);
++        if (locale == null && !referToSettings) {
++            throw new IllegalArgumentException("A locale is required when skipping spell checker settings");
++        }
++        return null;
+@@ -110,110 +54,3 @@
+-    /**
+-     * The factory method of {@link TextServicesManager}.
+-     *
+-     * @param context {@link Context} from which {@link TextServicesManager} should be instantiated.
+-     * @return {@link TextServicesManager} that is associated with {@link Context#getUserId()}.
+-     * @throws ServiceNotFoundException When {@link TextServicesManager} is not available.
+-     * @hide
+-     */
+-    @UserHandleAware
+-    @NonNull
+-    public static TextServicesManager createInstance(@NonNull Context context)
+-            throws ServiceNotFoundException {
+-        return new TextServicesManager(context.getUserId(), context.getSystemService(
+-                InputMethodManager.class));
+-    }
+-
+-    /**
+-     * @deprecated Do not use. Just kept because of {@link UnsupportedAppUsage} in
+-     * {@link #getInstance()}.
+-     * @hide
+-     */
+-    @UnsupportedAppUsage
+-    public static TextServicesManager getInstance() {
+-        synchronized (TextServicesManager.class) {
+-            if (sInstance == null) {
+-                try {
+-                    sInstance = new TextServicesManager(UserHandle.myUserId(), null);
+-                } catch (ServiceNotFoundException e) {
+-                    throw new IllegalStateException(e);
+-                }
+-            }
+-            return sInstance;
+-        }
+-    }
+-
+-    /** @hide */
+-    @Nullable
+-    public InputMethodManager getInputMethodManager() {
+-        return mInputMethodManager;
+-    }
+-
+-    /**
+-     * Returns the language component of a given locale string.
+-     */
+-    private static String parseLanguageFromLocaleString(String locale) {
+-        final int idx = locale.indexOf('_');
+-        if (idx < 0) {
+-            return locale;
+-        } else {
+-            return locale.substring(0, idx);
+-        }
+-    }
+-
+-    /**
+-     * Get a spell checker session from the spell checker.
+-     *
+-     * <p>{@link SuggestionsInfo#RESULT_ATTR_IN_THE_DICTIONARY},
+-     * {@link SuggestionsInfo#RESULT_ATTR_LOOKS_LIKE_TYPO}, and
+-     * {@link SuggestionsInfo#RESULT_ATTR_HAS_RECOMMENDED_SUGGESTIONS} will be passed to the spell
+-     * checker as supported attributes.
+-     *
+-     * @param locale the locale for the spell checker. If {@code locale} is null and
+-     * referToSpellCheckerLanguageSettings is true, the locale specified in Settings will be
+-     * returned. If {@code locale} is not null and referToSpellCheckerLanguageSettings is true,
+-     * the locale specified in Settings will be returned only when it is same as {@code locale}.
+-     * Exceptionally, when referToSpellCheckerLanguageSettings is true and {@code locale} is
+-     * only language (e.g. "en"), the specified locale in Settings (e.g. "en_US") will be
+-     * selected.
+-     * @param listener a spell checker session lister for getting results from the spell checker.
+-     * @param referToSpellCheckerLanguageSettings if true, the session for one of enabled
+-     * languages in settings will be returned.
+-     * @return a spell checker session of the spell checker
+-     */
+-    @UserHandleAware
+-    @Nullable
+-    public SpellCheckerSession newSpellCheckerSession(@Nullable Bundle bundle,
+-            @Nullable Locale locale,
+-            @NonNull SpellCheckerSessionListener listener,
+-            boolean referToSpellCheckerLanguageSettings) {
+-        // Attributes existed before {@link #newSpellCheckerSession(Locale, boolean, int, Bundle,
+-        // Executor, SpellCheckerSessionListener)} was introduced.
+-        int supportedAttributes = SuggestionsInfo.RESULT_ATTR_IN_THE_DICTIONARY
+-                | SuggestionsInfo.RESULT_ATTR_LOOKS_LIKE_TYPO
+-                | SuggestionsInfo.RESULT_ATTR_HAS_RECOMMENDED_SUGGESTIONS;
+-        SpellCheckerSessionParams.Builder paramsBuilder = new SpellCheckerSessionParams.Builder()
+-                .setLocale(locale)
+-                .setShouldReferToSpellCheckerLanguageSettings(referToSpellCheckerLanguageSettings)
+-                .setSupportedAttributes(supportedAttributes);
+-        if (bundle != null) {
+-            paramsBuilder.setExtras(bundle);
+-        }
+-        // Using the implicit looper to preserve the old behavior.
+-        Executor executor = new HandlerExecutor(new Handler());
+-        return newSpellCheckerSession(paramsBuilder.build(), executor, listener);
+-    }
+-
+-    /**
+-     * Get a spell checker session from the spell checker.
+-     *
+-     * @param params The parameters passed to the spell checker.
+-     * @param executor The executor on which {@code listener} will be called back.
+-     * @param listener a spell checker session lister for getting results from the spell checker.
+-     * @return The spell checker session of the spell checker.
+-     */
+-    @UserHandleAware
+-    @Nullable
+-    public SpellCheckerSession newSpellCheckerSession(
+-            @NonNull SpellCheckerSessionParams params,
+-            @NonNull @CallbackExecutor Executor executor,
+-            @NonNull SpellCheckerSessionListener listener) {
++    public SpellCheckerSession newSpellCheckerSession(SpellCheckerSessionParams params, Executor executor,
++            SpellCheckerSessionListener listener) {
++        Objects.requireNonNull(params);
+@@ -222,168 +59 @@
+-        Locale locale = params.getLocale();
+-        if (!params.shouldReferToSpellCheckerLanguageSettings() && locale == null) {
+-            throw new IllegalArgumentException("Locale should not be null if you don't refer"
+-                    + " settings.");
+-        }
+-
+-        if (params.shouldReferToSpellCheckerLanguageSettings() && !isSpellCheckerEnabled()) {
+-            return null;
+-        }
+-
+-        final SpellCheckerInfo sci;
+-        try {
+-            sci = mService.getCurrentSpellChecker(mUserId, null);
+-        } catch (RemoteException e) {
+-            return null;
+-        }
+-        if (sci == null) {
+-            return null;
+-        }
+-        SpellCheckerSubtype subtypeInUse = null;
+-        if (params.shouldReferToSpellCheckerLanguageSettings()) {
+-            subtypeInUse = getCurrentSpellCheckerSubtype(true);
+-            if (subtypeInUse == null) {
+-                return null;
+-            }
+-            if (locale != null) {
+-                final String subtypeLocale = subtypeInUse.getLocale();
+-                final String subtypeLanguage = parseLanguageFromLocaleString(subtypeLocale);
+-                if (subtypeLanguage.length() < 2 || !locale.getLanguage().equals(subtypeLanguage)) {
+-                    return null;
+-                }
+-            }
+-        } else {
+-            final String localeStr = locale.toString();
+-            for (int i = 0; i < sci.getSubtypeCount(); ++i) {
+-                final SpellCheckerSubtype subtype = sci.getSubtypeAt(i);
+-                final String tempSubtypeLocale = subtype.getLocale();
+-                final String tempSubtypeLanguage = parseLanguageFromLocaleString(tempSubtypeLocale);
+-                if (tempSubtypeLocale.equals(localeStr)) {
+-                    subtypeInUse = subtype;
+-                    break;
+-                } else if (tempSubtypeLanguage.length() >= 2 &&
+-                        locale.getLanguage().equals(tempSubtypeLanguage)) {
+-                    subtypeInUse = subtype;
+-                }
+-            }
+-        }
+-        if (subtypeInUse == null) {
+-            return null;
+-        }
+-        final SpellCheckerSession session = new SpellCheckerSession(sci, this, listener, executor);
+-        try {
+-            mService.getSpellCheckerService(mUserId, sci.getId(), subtypeInUse.getLocale(),
+-                    session.getTextServicesSessionListener(),
+-                    session.getSpellCheckerSessionListener(),
+-                    params.getExtras(), params.getSupportedAttributes());
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-        return session;
+-    }
+-
+-    /**
+-     * Deprecated. Use {@link #getEnabledSpellCheckerInfos()} instead.
+-     * @hide
+-     */
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553,
+-            publicAlternatives = "Use {@link #getEnabledSpellCheckerInfos()} instead.")
+-    @UserHandleAware
+-    public SpellCheckerInfo[] getEnabledSpellCheckers() {
+-        try {
+-            final SpellCheckerInfo[] retval = mService.getEnabledSpellCheckers(mUserId);
+-            if (DBG) {
+-                Log.d(TAG, "getEnabledSpellCheckers: " + (retval != null ? retval.length : "null"));
+-            }
+-            return retval;
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Retrieve the list of currently enabled spell checkers.
+-     *
+-     * <p> Note: The results are filtered by the rules of
+-     * <a href="/training/basics/intents/package-visibility">package visibility</a>, except for
+-     * the currently active spell checker.
+-     *
+-     * @return The list of currently enabled spell checkers.
+-     */
+-    @UserHandleAware
+-    @NonNull
+-    public List<SpellCheckerInfo> getEnabledSpellCheckerInfos() {
+-        final SpellCheckerInfo[] enabledSpellCheckers = getEnabledSpellCheckers();
+-        return enabledSpellCheckers != null
+-                ? Arrays.asList(enabledSpellCheckers) : Collections.emptyList();
+-    }
+-
+-    /**
+-     * Retrieve the currently active spell checker, or null if there is none.
+-     *
+-     * @return The current active spell checker info.
+-     */
+-    @UserHandleAware
+-    @Nullable
+-    public SpellCheckerInfo getCurrentSpellCheckerInfo() {
+-        try {
+-            // Passing null as a locale for ICS
+-            return mService.getCurrentSpellChecker(mUserId, null);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Deprecated. Use {@link #getCurrentSpellCheckerInfo()} instead.
+-     * @hide
+-     */
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R,
+-            publicAlternatives = "Use {@link #getCurrentSpellCheckerInfo()} instead.")
+-    @UserHandleAware
+-    @Nullable
+-    public SpellCheckerInfo getCurrentSpellChecker() {
+-        return getCurrentSpellCheckerInfo();
+-    }
+-
+-    /**
+-     * Retrieve the selected subtype of the selected spell checker, or null if there is none.
+-     *
+-     * @param allowImplicitlySelectedSubtype {@code true} to return the default language matching
+-     * system locale if there's no subtype selected explicitly, otherwise, returns null.
+-     * @return The meta information of the selected subtype of the selected spell checker.
+-     *
+-     * @hide
+-     */
+-    @UnsupportedAppUsage
+-    @UserHandleAware
+-    @Nullable
+-    public SpellCheckerSubtype getCurrentSpellCheckerSubtype(
+-            boolean allowImplicitlySelectedSubtype) {
+-        try {
+-            return mService.getCurrentSpellCheckerSubtype(mUserId, allowImplicitlySelectedSubtype);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    /**
+-     * Return whether the spell checker is enabled or not.
+-     *
+-     * @return {@code true} if spell checker is enabled, {@code false} otherwise.
+-     */
+-    @UserHandleAware
+-    public boolean isSpellCheckerEnabled() {
+-        try {
+-            return mService.isSpellCheckerEnabled(mUserId);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
+-    }
+-
+-    @UserHandleAware
+-    void finishSpellCheckerService(ISpellCheckerSessionListener listener) {
+-        try {
+-            mService.finishSpellCheckerService(mUserId, listener);
+-        } catch (RemoteException e) {
+-            throw e.rethrowFromSystemServer();
+-        }
++        return null;
+--- a/frameworks/base/core/java/android/view/textservice/SpellCheckerSession.java
++++ b/frameworks/base/core/java/android/view/textservice/SpellCheckerSession.java
+@@ -19 +18,0 @@
+-import android.annotation.BinderThread;
+@@ -23,3 +21,0 @@
+-import android.compat.annotation.UnsupportedAppUsage;
+-import android.os.Binder;
+-import android.os.Build;
+@@ -27,17 +23 @@
+-import android.os.Handler;
+-import android.os.HandlerThread;
+-import android.os.Message;
+-import android.os.Process;
+-import android.os.RemoteException;
+-import android.util.Log;
+-import android.view.inputmethod.InputMethodManager;
+-
+-import com.android.internal.annotations.GuardedBy;
+-import com.android.internal.textservice.ISpellCheckerSession;
+-import com.android.internal.textservice.ISpellCheckerSessionListener;
+-import com.android.internal.textservice.ITextServicesSessionListener;
+-
+-import dalvik.system.CloseGuard;
+-
+-import java.lang.ref.WeakReference;
+-import java.util.ArrayDeque;
++
+@@ -45,51 +25,2 @@
+-import java.util.Queue;
+-import java.util.concurrent.Executor;
+-
+-/**
+- * The SpellCheckerSession interface provides the per client functionality of SpellCheckerService.
+- *
+- *
+- * <a name="Applications"></a>
+- * <h3>Applications</h3>
+- *
+- * <p>In most cases, applications that are using the standard
+- * {@link android.widget.TextView} or its subclasses will have little they need
+- * to do to work well with spell checker services.  The main things you need to
+- * be aware of are:</p>
+- *
+- * <ul>
+- * <li> Properly set the {@link android.R.attr#inputType} in your editable
+- * text views, so that the spell checker will have enough context to help the
+- * user in editing text in them.
+- * </ul>
+- *
+- * <p>For the rare people amongst us writing client applications that use the spell checker service
+- * directly, you will need to use {@link #getSuggestions(TextInfo, int)} or
+- * {@link #getSuggestions(TextInfo[], int, boolean)} for obtaining results from the spell checker
+- * service by yourself.</p>
+- *
+- * <h3>Security</h3>
+- *
+- * <p>There are a lot of security issues associated with spell checkers,
+- * since they could monitor all the text being sent to them
+- * through, for instance, {@link android.widget.TextView}.
+- * The Android spell checker framework also allows
+- * arbitrary third party spell checkers, so care must be taken to restrict their
+- * selection and interactions.</p>
+- *
+- * <p>Here are some key points about the security architecture behind the
+- * spell checker framework:</p>
+- *
+- * <ul>
+- * <li>Only the system is allowed to directly access a spell checker framework's
+- * {@link android.service.textservice.SpellCheckerService} interface, via the
+- * {@link android.Manifest.permission#BIND_TEXT_SERVICE} permission.  This is
+- * enforced in the system by not binding to a spell checker service that does
+- * not require this permission.
+- *
+- * <li>The user must explicitly enable a new spell checker in settings before
+- * they can be enabled, to confirm with the system that they know about it
+- * and want to make it available for use.
+- * </ul>
+- *
+- */
++
++/** A spell-checking connection. The embedded manager reports unavailable sessions. */
+@@ -97,6 +27,0 @@
+-    private static final String TAG = SpellCheckerSession.class.getSimpleName();
+-    private static final boolean DBG = false;
+-    /**
+-     * Name under which a SpellChecker service component publishes information about itself.
+-     * This meta-data must reference an XML resource.
+-     **/
+@@ -105,424 +30,9 @@
+-    private final InternalListener mInternalListener;
+-    private final TextServicesManager mTextServicesManager;
+-    private final SpellCheckerInfo mSpellCheckerInfo;
+-    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
+-    private final SpellCheckerSessionListener mSpellCheckerSessionListener;
+-    private final SpellCheckerSessionListenerImpl mSpellCheckerSessionListenerImpl;
+-    private final Executor mExecutor;
+-
+-    private final CloseGuard mGuard = CloseGuard.get();
+-
+-    /**
+-     * Constructor
+-     * @hide
+-     */
+-    public SpellCheckerSession(
+-            SpellCheckerInfo info, TextServicesManager tsm, SpellCheckerSessionListener listener,
+-            Executor executor) {
+-        if (info == null || listener == null || tsm == null) {
+-            throw new NullPointerException();
+-        }
+-        mSpellCheckerInfo = info;
+-        mSpellCheckerSessionListenerImpl = new SpellCheckerSessionListenerImpl(this);
+-        mInternalListener = new InternalListener(mSpellCheckerSessionListenerImpl);
+-        mTextServicesManager = tsm;
+-        mSpellCheckerSessionListener = listener;
+-        mExecutor = executor;
+-
+-        mGuard.open("finishSession");
+-    }
+-
+-    /**
+-     * @return true if the connection to a text service of this session is disconnected and not
+-     * alive.
+-     */
+-    public boolean isSessionDisconnected() {
+-        return mSpellCheckerSessionListenerImpl.isDisconnected();
+-    }
+-
+-    /**
+-     * Get the spell checker service info this spell checker session has.
+-     * @return SpellCheckerInfo for the specified locale.
+-     */
+-    public SpellCheckerInfo getSpellChecker() {
+-        return mSpellCheckerInfo;
+-    }
+-
+-    /**
+-     * Cancel pending and running spell check tasks
+-     */
+-    public void cancel() {
+-        mSpellCheckerSessionListenerImpl.cancel();
+-    }
+-
+-    /**
+-     * Finish this session and allow TextServicesManagerService to disconnect the bound spell
+-     * checker.
+-     */
+-    public void close() {
+-        mGuard.close();
+-        mSpellCheckerSessionListenerImpl.close();
+-        mTextServicesManager.finishSpellCheckerService(mSpellCheckerSessionListenerImpl);
+-    }
+-
+-    /**
+-     * Get suggestions from the specified sentences
+-     * @param textInfos an array of text metadata for a spell checker
+-     * @param suggestionsLimit the maximum number of suggestions that will be returned
+-     */
+-    public void getSentenceSuggestions(TextInfo[] textInfos, int suggestionsLimit) {
+-        final InputMethodManager imm = mTextServicesManager.getInputMethodManager();
+-        if (imm != null && imm.isInputMethodSuppressingSpellChecker()) {
+-            handleOnGetSentenceSuggestionsMultiple(new SentenceSuggestionsInfo[0]);
+-            return;
+-        }
+-        mSpellCheckerSessionListenerImpl.getSentenceSuggestionsMultiple(
+-                textInfos, suggestionsLimit);
+-    }
+-
+-    /**
+-     * Get candidate strings for a substring of the specified text.
+-     * @param textInfo text metadata for a spell checker
+-     * @param suggestionsLimit the maximum number of suggestions that will be returned
+-     * @deprecated use {@link SpellCheckerSession#getSentenceSuggestions(TextInfo[], int)} instead
+-     */
+-    @Deprecated
+-    public void getSuggestions(TextInfo textInfo, int suggestionsLimit) {
+-        getSuggestions(new TextInfo[] {textInfo}, suggestionsLimit, false);
+-    }
+-
+-    /**
+-     * A batch process of getSuggestions
+-     * @param textInfos an array of text metadata for a spell checker
+-     * @param suggestionsLimit the maximum number of suggestions that will be returned
+-     * @param sequentialWords true if textInfos can be treated as sequential words.
+-     * @deprecated use {@link SpellCheckerSession#getSentenceSuggestions(TextInfo[], int)} instead
+-     */
+-    @Deprecated
+-    public void getSuggestions(
+-            TextInfo[] textInfos, int suggestionsLimit, boolean sequentialWords) {
+-        if (DBG) {
+-            Log.w(TAG, "getSuggestions from " + mSpellCheckerInfo.getId());
+-        }
+-        final InputMethodManager imm = mTextServicesManager.getInputMethodManager();
+-        if (imm != null && imm.isInputMethodSuppressingSpellChecker()) {
+-            handleOnGetSuggestionsMultiple(new SuggestionsInfo[0]);
+-            return;
+-        }
+-        mSpellCheckerSessionListenerImpl.getSuggestionsMultiple(
+-                textInfos, suggestionsLimit, sequentialWords);
+-    }
+-
+-    void handleOnGetSuggestionsMultiple(SuggestionsInfo[] suggestionsInfos) {
+-        mExecutor.execute(() -> mSpellCheckerSessionListener.onGetSuggestions(suggestionsInfos));
+-    }
+-
+-    void handleOnGetSentenceSuggestionsMultiple(SentenceSuggestionsInfo[] suggestionsInfos) {
+-        mExecutor.execute(() ->
+-                mSpellCheckerSessionListener.onGetSentenceSuggestions(suggestionsInfos));
+-    }
+-
+-    private static final class SpellCheckerSessionListenerImpl
+-            extends ISpellCheckerSessionListener.Stub {
+-        private static final int TASK_CANCEL = 1;
+-        private static final int TASK_GET_SUGGESTIONS_MULTIPLE = 2;
+-        private static final int TASK_CLOSE = 3;
+-        private static final int TASK_GET_SUGGESTIONS_MULTIPLE_FOR_SENTENCE = 4;
+-        private static String taskToString(int task) {
+-            switch (task) {
+-                case TASK_CANCEL:
+-                    return "TASK_CANCEL";
+-                case TASK_GET_SUGGESTIONS_MULTIPLE:
+-                    return "TASK_GET_SUGGESTIONS_MULTIPLE";
+-                case TASK_CLOSE:
+-                    return "TASK_CLOSE";
+-                case TASK_GET_SUGGESTIONS_MULTIPLE_FOR_SENTENCE:
+-                    return "TASK_GET_SUGGESTIONS_MULTIPLE_FOR_SENTENCE";
+-                default:
+-                    return "Unexpected task=" + task;
+-            }
+-        }
+-
+-        private final Queue<SpellCheckerParams> mPendingTasks = new ArrayDeque<>();
+-        @GuardedBy("SpellCheckerSessionListenerImpl.this")
+-        private final WeakReference<SpellCheckerSession> mSpellCheckerSession;
+-
+-        private static final int STATE_WAIT_CONNECTION = 0;
+-        private static final int STATE_CONNECTED = 1;
+-        private static final int STATE_CLOSED_AFTER_CONNECTION = 2;
+-        private static final int STATE_CLOSED_BEFORE_CONNECTION = 3;
+-        private static String stateToString(int state) {
+-            switch (state) {
+-                case STATE_WAIT_CONNECTION: return "STATE_WAIT_CONNECTION";
+-                case STATE_CONNECTED: return "STATE_CONNECTED";
+-                case STATE_CLOSED_AFTER_CONNECTION: return "STATE_CLOSED_AFTER_CONNECTION";
+-                case STATE_CLOSED_BEFORE_CONNECTION: return "STATE_CLOSED_BEFORE_CONNECTION";
+-                default: return "Unexpected state=" + state;
+-            }
+-        }
+-        private int mState = STATE_WAIT_CONNECTION;
+-
+-        private ISpellCheckerSession mISpellCheckerSession;
+-        private HandlerThread mThread;
+-        private Handler mAsyncHandler;
+-
+-        SpellCheckerSessionListenerImpl(SpellCheckerSession spellCheckerSession) {
+-            mSpellCheckerSession = new WeakReference<>(spellCheckerSession);
+-        }
+-
+-        private static class SpellCheckerParams {
+-            public final int mWhat;
+-            public final TextInfo[] mTextInfos;
+-            public final int mSuggestionsLimit;
+-            public final boolean mSequentialWords;
+-            public ISpellCheckerSession mSession;
+-            public SpellCheckerParams(int what, TextInfo[] textInfos, int suggestionsLimit,
+-                    boolean sequentialWords) {
+-                mWhat = what;
+-                mTextInfos = textInfos;
+-                mSuggestionsLimit = suggestionsLimit;
+-                mSequentialWords = sequentialWords;
+-            }
+-        }
+-
+-        private void processTask(ISpellCheckerSession session, SpellCheckerParams scp,
+-                boolean async) {
+-            if (DBG) {
+-                synchronized (this) {
+-                    Log.d(TAG, "entering processTask:"
+-                            + " session.hashCode()=#" + Integer.toHexString(session.hashCode())
+-                            + " scp.mWhat=" + taskToString(scp.mWhat) + " async=" + async
+-                            + " mAsyncHandler=" + mAsyncHandler
+-                            + " mState=" + stateToString(mState));
+-                }
+-            }
+-            if (async || mAsyncHandler == null) {
+-                switch (scp.mWhat) {
+-                    case TASK_CANCEL:
+-                        try {
+-                            session.onCancel();
+-                        } catch (RemoteException e) {
+-                            Log.e(TAG, "Failed to cancel " + e);
+-                        }
+-                        break;
+-                    case TASK_GET_SUGGESTIONS_MULTIPLE:
+-                        try {
+-                            session.onGetSuggestionsMultiple(scp.mTextInfos,
+-                                    scp.mSuggestionsLimit, scp.mSequentialWords);
+-                        } catch (RemoteException e) {
+-                            Log.e(TAG, "Failed to get suggestions " + e);
+-                        }
+-                        break;
+-                    case TASK_GET_SUGGESTIONS_MULTIPLE_FOR_SENTENCE:
+-                        try {
+-                            session.onGetSentenceSuggestionsMultiple(
+-                                    scp.mTextInfos, scp.mSuggestionsLimit);
+-                        } catch (RemoteException e) {
+-                            Log.e(TAG, "Failed to get suggestions " + e);
+-                        }
+-                        break;
+-                    case TASK_CLOSE:
+-                        try {
+-                            session.onClose();
+-                        } catch (RemoteException e) {
+-                            Log.e(TAG, "Failed to close " + e);
+-                        }
+-                        break;
+-                }
+-            } else {
+-                // The interface is to a local object, so need to execute it
+-                // asynchronously.
+-                scp.mSession = session;
+-                mAsyncHandler.sendMessage(Message.obtain(mAsyncHandler, 1, scp));
+-            }
+-
+-            if (scp.mWhat == TASK_CLOSE) {
+-                // If we are closing, we want to clean up our state now even
+-                // if it is pending as an async operation.
+-                synchronized (this) {
+-                    processCloseLocked();
+-                }
+-            }
+-        }
+-
+-        @GuardedBy("SpellCheckerSessionListenerImpl.this")
+-        private void processCloseLocked() {
+-            if (DBG) Log.d(TAG, "entering processCloseLocked:"
+-                    + " session" + (mISpellCheckerSession != null ? ".hashCode()=#"
+-                            + Integer.toHexString(mISpellCheckerSession.hashCode()) : "=null")
+-                    + " mState=" + stateToString(mState));
+-            mISpellCheckerSession = null;
+-            if (mThread != null) {
+-                mThread.quit();
+-            }
+-            mSpellCheckerSession.clear();
+-            mPendingTasks.clear();
+-            mThread = null;
+-            mAsyncHandler = null;
+-            switch (mState) {
+-                case STATE_WAIT_CONNECTION:
+-                    mState = STATE_CLOSED_BEFORE_CONNECTION;
+-                    break;
+-                case STATE_CONNECTED:
+-                    mState = STATE_CLOSED_AFTER_CONNECTION;
+-                    break;
+-                default:
+-                    Log.e(TAG, "processCloseLocked is called unexpectedly. mState=" +
+-                            stateToString(mState));
+-                    break;
+-            }
+-        }
+-
+-        public void onServiceConnected(ISpellCheckerSession session) {
+-            synchronized (this) {
+-                switch (mState) {
+-                    case STATE_WAIT_CONNECTION:
+-                        // OK, go ahead.
+-                        break;
+-                    case STATE_CLOSED_BEFORE_CONNECTION:
+-                        // This is possible, and not an error.  The client no longer is interested
+-                        // in this connection. OK to ignore.
+-                        if (DBG) Log.i(TAG, "ignoring onServiceConnected since the session is"
+-                                + " already closed.");
+-                        return;
+-                    default:
+-                        Log.e(TAG, "ignoring onServiceConnected due to unexpected mState="
+-                                + stateToString(mState));
+-                        return;
+-                }
+-                if (session == null) {
+-                    Log.e(TAG, "ignoring onServiceConnected due to session=null");
+-                    return;
+-                }
+-                mISpellCheckerSession = session;
+-                if (session.asBinder() instanceof Binder && mThread == null) {
+-                    if (DBG) Log.d(TAG, "starting HandlerThread in onServiceConnected.");
+-                    // If this is a local object, we need to do our own threading
+-                    // to make sure we handle it asynchronously.
+-                    mThread = new HandlerThread("SpellCheckerSession",
+-                            Process.THREAD_PRIORITY_BACKGROUND);
+-                    mThread.start();
+-                    mAsyncHandler = new Handler(mThread.getLooper()) {
+-                        @Override public void handleMessage(Message msg) {
+-                            SpellCheckerParams scp = (SpellCheckerParams)msg.obj;
+-                            processTask(scp.mSession, scp, true);
+-                        }
+-                    };
+-                }
+-                mState = STATE_CONNECTED;
+-                if (DBG) {
+-                    Log.d(TAG, "processed onServiceConnected: mISpellCheckerSession.hashCode()=#"
+-                            + Integer.toHexString(mISpellCheckerSession.hashCode())
+-                            + " mPendingTasks.size()=" + mPendingTasks.size());
+-                }
+-                while (!mPendingTasks.isEmpty()) {
+-                    processTask(session, mPendingTasks.poll(), false);
+-                }
+-            }
+-        }
+-
+-        public void cancel() {
+-            processOrEnqueueTask(new SpellCheckerParams(TASK_CANCEL, null, 0, false));
+-        }
+-
+-        public void getSuggestionsMultiple(
+-                TextInfo[] textInfos, int suggestionsLimit, boolean sequentialWords) {
+-            processOrEnqueueTask(
+-                    new SpellCheckerParams(TASK_GET_SUGGESTIONS_MULTIPLE, textInfos,
+-                            suggestionsLimit, sequentialWords));
+-        }
+-
+-        public void getSentenceSuggestionsMultiple(TextInfo[] textInfos, int suggestionsLimit) {
+-            processOrEnqueueTask(
+-                    new SpellCheckerParams(TASK_GET_SUGGESTIONS_MULTIPLE_FOR_SENTENCE,
+-                            textInfos, suggestionsLimit, false));
+-        }
+-
+-        public void close() {
+-            processOrEnqueueTask(new SpellCheckerParams(TASK_CLOSE, null, 0, false));
+-        }
+-
+-        public boolean isDisconnected() {
+-            synchronized (this) {
+-                return mState != STATE_CONNECTED;
+-            }
+-        }
+-
+-        private void processOrEnqueueTask(SpellCheckerParams scp) {
+-            ISpellCheckerSession session;
+-            synchronized (this) {
+-                if (scp.mWhat == TASK_CLOSE && (mState == STATE_CLOSED_AFTER_CONNECTION
+-                        || mState == STATE_CLOSED_BEFORE_CONNECTION)) {
+-                    // It is OK to call SpellCheckerSession#close() multiple times.
+-                    // Don't output confusing/misleading warning messages.
+-                    return;
+-                }
+-                if (mState != STATE_WAIT_CONNECTION && mState != STATE_CONNECTED) {
+-                    Log.e(TAG, "ignoring processOrEnqueueTask due to unexpected mState="
+-                            + stateToString(mState)
+-                            + " scp.mWhat=" + taskToString(scp.mWhat));
+-                    return;
+-                }
+-
+-                if (mState == STATE_WAIT_CONNECTION) {
+-                    // If we are still waiting for the connection. Need to pay special attention.
+-                    if (scp.mWhat == TASK_CLOSE) {
+-                        processCloseLocked();
+-                        return;
+-                    }
+-                    // Enqueue the task to task queue.
+-                    SpellCheckerParams closeTask = null;
+-                    if (scp.mWhat == TASK_CANCEL) {
+-                        if (DBG) Log.d(TAG, "canceling pending tasks in processOrEnqueueTask.");
+-                        while (!mPendingTasks.isEmpty()) {
+-                            final SpellCheckerParams tmp = mPendingTasks.poll();
+-                            if (tmp.mWhat == TASK_CLOSE) {
+-                                // Only one close task should be processed, while we need to remove
+-                                // all close tasks from the queue
+-                                closeTask = tmp;
+-                            }
+-                        }
+-                    }
+-                    mPendingTasks.offer(scp);
+-                    if (closeTask != null) {
+-                        mPendingTasks.offer(closeTask);
+-                    }
+-                    if (DBG) Log.d(TAG, "queueing tasks in processOrEnqueueTask since the"
+-                            + " connection is not established."
+-                            + " mPendingTasks.size()=" + mPendingTasks.size());
+-                    return;
+-                }
+-
+-                session = mISpellCheckerSession;
+-            }
+-            // session must never be null here.
+-            processTask(session, scp, false);
+-        }
+-
+-        @BinderThread
+-        @Override
+-        public void onGetSuggestions(SuggestionsInfo[] results) {
+-            SpellCheckerSession session = getSpellCheckerSession();
+-            if (session != null) {
+-                // Lock should not be held when calling callback, in order to avoid deadlock.
+-                session.handleOnGetSuggestionsMultiple(results);
+-            }
+-        }
+-
+-        @BinderThread
+-        @Override
+-        public void onGetSentenceSuggestions(SentenceSuggestionsInfo[] results) {
+-            SpellCheckerSession session = getSpellCheckerSession();
+-            if (session != null) {
+-                // Lock should not be held when calling callback, in order to avoid deadlock.
+-                session.handleOnGetSentenceSuggestionsMultiple(results);
+-            }
+-        }
+-
+-        @Nullable
+-        private SpellCheckerSession getSpellCheckerSession() {
+-            synchronized (SpellCheckerSessionListenerImpl.this) {
+-                return mSpellCheckerSession.get();
+-            }
+-        }
+-    }
++    private SpellCheckerSession() {}
++
++    public boolean isSessionDisconnected() { return true; }
++    public SpellCheckerInfo getSpellChecker() { return null; }
++    public void cancel() {}
++    public void close() {}
++    public void getSentenceSuggestions(TextInfo[] textInfos, int suggestionsLimit) {}
++    @Deprecated public void getSuggestions(TextInfo textInfo, int suggestionsLimit) {}
++    @Deprecated public void getSuggestions(TextInfo[] textInfos, int suggestionsLimit, boolean sequentialWords) {}
+@@ -707,39 +216,0 @@
+-    private static final class InternalListener extends ITextServicesSessionListener.Stub {
+-        private final SpellCheckerSessionListenerImpl mParentSpellCheckerSessionListenerImpl;
+-
+-        public InternalListener(SpellCheckerSessionListenerImpl spellCheckerSessionListenerImpl) {
+-            mParentSpellCheckerSessionListenerImpl = spellCheckerSessionListenerImpl;
+-        }
+-
+-        @Override
+-        public void onServiceConnected(ISpellCheckerSession session) {
+-            mParentSpellCheckerSessionListenerImpl.onServiceConnected(session);
+-        }
+-    }
+-
+-    @Override
+-    protected void finalize() throws Throwable {
+-        try {
+-            // Note that mGuard will be null if the constructor threw.
+-            if (mGuard != null) {
+-                mGuard.warnIfOpen();
+-                close();
+-            }
+-        } finally {
+-            super.finalize();
+-        }
+-    }
+-
+-    /**
+-     * @hide
+-     */
+-    public ITextServicesSessionListener getTextServicesSessionListener() {
+-        return mInternalListener;
+-    }
+-
+-    /**
+-     * @hide
+-     */
+-    public ISpellCheckerSessionListener getSpellCheckerSessionListener() {
+-        return mSpellCheckerSessionListenerImpl;
+-    }
+--- a/frameworks/base/core/java/android/view/textservice/SpellCheckerSubtype.java
++++ b/frameworks/base/core/java/android/view/textservice/SpellCheckerSubtype.java
+@@ -27,3 +27 @@
+-import android.util.Slog;
+-
+-import com.android.internal.inputmethod.SubtypeLocaleUtils;
++import android.util.Log;
+@@ -171 +169 @@
+-                        Slog.w(TAG, "ExtraValue has two or more '='s");
++                        Log.w(TAG, "ExtraValue has two or more '='s");
+@@ -233 +231,2 @@
+-        return SubtypeLocaleUtils.constructLocaleFromString(mSubtypeLocale);
++        if (mSubtypeLocale.isEmpty()) return null;
++        return Locale.forLanguageTag(mSubtypeLocale.replace('_', '-'));
+--- a/frameworks/base/core/java/android/view/textservice/SpellCheckerInfo.java
++++ b/frameworks/base/core/java/android/view/textservice/SpellCheckerInfo.java
+@@ -32 +32 @@
+-import android.util.Slog;
++import android.util.Log;
+@@ -132 +132 @@
+-            Slog.e(TAG, "Caught exception: " + e);
++            Log.e(TAG, "Caught exception: " + e);
+--- a/frameworks/base/core/java/android/view/textservice/SuggestionsInfo.java
++++ b/frameworks/base/core/java/android/view/textservice/SuggestionsInfo.java
+@@ -23,2 +22,0 @@
+-import com.android.internal.util.ArrayUtils;
+-
+@@ -32 +30 @@
+-    private static final String[] EMPTY = ArrayUtils.emptyArray(String.class);
++    private static final String[] EMPTY = new String[0];
+--- a/libcore/ojluni/src/main/java/java/text/SimpleDateFormat.java
++++ b/libcore/ojluni/src/main/java/java/text/SimpleDateFormat.java
+@@ -456,5 +456 @@
+-    private static final String[] MONTHS = {"January", "February", "March", "April", "May",
+-            "June", "July", "August", "September", "October", "November", "December"};
+-    private static final String[] DAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+-            "Friday", "Saturday"};
+-
++    private final Locale locale;
+@@ -461,0 +458,2 @@
++    private DateFormatSymbols symbols;
++    private long twoDigitYearStart;
+@@ -472 +470 @@
+-        Objects.requireNonNull(locale, "locale");
++        this.locale = Objects.requireNonNull(locale, "locale");
+@@ -473,0 +472,45 @@
++    }
++
++    public SimpleDateFormat(String pattern, DateFormatSymbols symbols) {
++        this(pattern);
++        setDateFormatSymbols(symbols);
++    }
++
++    private DateFormatSymbols symbols() {
++        if (symbols == null) symbols = DateFormatSymbols.getInstance(locale);
++        return symbols;
++    }
++
++    public DateFormatSymbols getDateFormatSymbols() {
++        return (DateFormatSymbols) symbols().clone();
++    }
++
++    public void setDateFormatSymbols(DateFormatSymbols symbols) {
++        this.symbols = (DateFormatSymbols) symbols.clone();
++    }
++
++    public Date get2DigitYearStart() { return new Date(twoDigitYearStart); }
++    public void set2DigitYearStart(Date date) { twoDigitYearStart = date.getTime(); }
++
++    public String toLocalizedPattern() {
++        return translatePattern(pattern, DateFormatSymbols.patternChars, symbols().getLocalPatternChars());
++    }
++
++    public void applyLocalizedPattern(String pattern) {
++        applyPattern(translatePattern(pattern, symbols().getLocalPatternChars(), DateFormatSymbols.patternChars));
++    }
++
++    private static String translatePattern(String pattern, String from, String to) {
++        StringBuilder result = new StringBuilder(pattern.length());
++        boolean quoted = false;
++        for (int i = 0; i < pattern.length(); ++i) {
++            char c = pattern.charAt(i);
++            if (c == '\'') quoted = !quoted;
++            else if (!quoted && isPatternLetter(c)) {
++                int field = from.indexOf(c);
++                if (field < 0 || field >= to.length()) throw new IllegalArgumentException("Illegal pattern character " + c);
++                c = to.charAt(field);
++            }
++            result.append(c);
++        }
++        return result.toString();
+@@ -548 +591 @@
+-                    if (count > 2) name(buffer, MONTHS[month - 1], count);
++                    if (count > 2) buffer.append(monthNames(count)[month - 1]);
+@@ -553 +596,4 @@
+-                case 'E' -> { name(buffer, DAYS[(int) floorMod(day + 4, 7)], count); yield DAY_OF_WEEK_FIELD; }
++                case 'E' -> {
++                    buffer.append(weekdayNames(count)[(int) floorMod(day + 4, 7) + 1]);
++                    yield DAY_OF_WEEK_FIELD;
++                }
+@@ -561 +607 @@
+-                case 'a' -> { buffer.append(hours < 12 ? "AM" : "PM"); yield AM_PM_FIELD; }
++                case 'a' -> { buffer.append(symbols().getAmPmStrings()[hours / 12]); yield AM_PM_FIELD; }
+@@ -581,2 +627,18 @@
+-    private static void name(StringBuffer out, String name, int count) {
+-        out.append(count >= 4 ? name : name.substring(0, 3));
++    private String[] monthNames(int count) {
++        return count >= 4 ? symbols().getMonths() : symbols().getShortMonths();
++    }
++
++    private String[] weekdayNames(int count) {
++        return count >= 4 ? symbols().getWeekdays() : symbols().getShortWeekdays();
++    }
++
++    private static int matchName(String text, int index, String[] names) {
++        int match = -1, longest = 0;
++        for (int i = 0; i < names.length; ++i) {
++            int length = names[i].length();
++            if (length > longest && text.regionMatches(true, index, names[i], 0, length)) {
++                match = i;
++                longest = length;
++            }
++        }
++        return match;
+@@ -590 +652 @@
+-        boolean twelveHour = false, quoted = false;
++        boolean twelveHour = false, twoDigitYear = false, quoted = false;
+@@ -608,10 +670,2 @@
+-                String[] names = c == 'E' ? DAYS : MONTHS;
+-                int match = -1;
+-                for (int j = 0; j < names.length; ++j) {
+-                    int length = count >= 4 ? names[j].length() : 3;
+-                    if (text.regionMatches(true, index, names[j], 0, length)) {
+-                        match = j;
+-                        index += length;
+-                        break;
+-                    }
+-                }
++                String[] names = c == 'E' ? weekdayNames(count) : monthNames(count);
++                int match = matchName(text, index, names);
+@@ -618,0 +673 @@
++                index += names[match].length();
+@@ -623,3 +678,5 @@
+-                if (text.regionMatches(true, index, "PM", 0, 2)) ampm = 12;
+-                else if (!text.regionMatches(true, index, "AM", 0, 2)) return invalid(pos, index);
+-                index += 2;
++                String[] names = symbols().getAmPmStrings();
++                int match = matchName(text, index, names);
++                if (match < 0) return invalid(pos, index);
++                ampm = match * 12;
++                index += names[match].length();
+@@ -642 +699,4 @@
+-                case 'y' -> year = count == 2 && index - start == 2 ? (value < 70 ? 2000 : 1900) + value : value;
++                case 'y' -> {
++                    twoDigitYear = count == 2 && index - start == 2;
++                    year = value;
++                }
+@@ -652,0 +713,6 @@
++        }
++        if (twoDigitYear) {
++            int startYear = twoDigitYearStart == 0 ? 1970 : java.time.LocalDate.ofEpochDay(
++                    floorDiv(twoDigitYearStart, DAY_MILLIS)).getYear();
++            year += startYear - (int) floorMod(startYear, 100);
++            if (year < startYear) year += 100;
+@@ -662,0 +729,5 @@
++        if (twoDigitYear && twoDigitYearStart != 0 && time < twoDigitYearStart) {
++            local = epochDay(year + 100, month, day) * DAY_MILLIS +
++                    ((hour * 60L + minute) * 60 + second) * 1000 + millis;
++            time = local - getTimeZone().getOffset(local - getTimeZone().getRawOffset());
++        }

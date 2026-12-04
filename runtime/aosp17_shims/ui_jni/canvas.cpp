@@ -492,6 +492,14 @@ void DrawGradient(JNIEnv* env, jclass, jfloat l, jfloat t, jfloat r, jfloat b, j
 #include "interpolator.inc"
 #include "region.inc"
 #include "recording_canvas.inc"
+
+void DrawMovieFrame(JNIEnv* env, jlong id, const BitmapData& bitmap, float x, float y, jlong paint) {
+    const auto canvas = Canvas(env, id);
+    const auto p = BitmapPaint(env, canvas, paint);
+    if (!canvas || !p || !std::isfinite(x) || !std::isfinite(y)) return;
+    const float width = bitmap.width, height = bitmap.height;
+    PaintBitmap(canvas, bitmap, 0, {0, 0, width, height}, {x, y, x + width, y + height}, *p);
+}
 #include "camera.inc"
 #include "vector_drawable.inc"
 

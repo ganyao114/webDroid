@@ -12,11 +12,12 @@ platform buffer queues report their API error or empty states when the platform
 service is unavailable. The audit includes the software RenderScript intrinsic.
 
 The SDK probes exercise the DEX loaders against a separately compiled payload and
-check parcelable data, file options, locale construction, and media API states.
+check parcelable data, file options, ICU formatting and text boundaries, and media API states.
 The graphics probes cover region pixels and metadata, camera projection,
-path iteration, lighting, path effects, alpha lookup tables, YUV JPEG encoding,
-and bitmap allocation blur. The Release smoke test checks 1,006
-JNI declarations with 64 documented unavailable methods, zero unexpected unbound
+path iteration, lighting, path effects, alpha lookup tables, emboss shading, GIF playback,
+YUV JPEG and JPEG/R base image encoding,
+and bitmap allocation blur. The Release smoke test checks 1,008
+JNI declarations with 52 documented unavailable methods, zero unexpected unbound
 methods, and zero duplicate DEX classes.
 
 The expanded graphics sources retain their AOSP native declarations for hardware
@@ -402,9 +403,41 @@ nativeNewTable([B)J
 
 NV21 and YUY2 crops use their declared row strides and plane offsets. The JPEG
 writer sends encoded bytes through the scratch array to the Java stream.
+The JPEG/R entry point also accepts planar YUV_420_888. It encodes the SDR base
+as JPEG with optional EXIF metadata. HDR gainmap encoding is unavailable.
 
 ```text
 nativeCompressToJpeg([BIII[I[IILjava/io/OutputStream;[B)Z
+nativeCompressToJpegR([BI[BIIIILjava/io/OutputStream;[B[B[I[I)Z
+```
+
+### `android.graphics.Movie`
+
+The GIF decoder composites subframes with local and global palettes,
+transparency, interlacing, and disposal rules. Frame delays determine seeking.
+Still PNG, JPEG, and WebP use the bitmap decoders. Display lists retain the
+pixels that were active at draw time.
+
+```text
+decodeByteArray([BII)Landroid/graphics/Movie;
+nativeDecodeStream(Ljava/io/InputStream;)Landroid/graphics/Movie;
+nativeDecodeAsset(J)Landroid/graphics/Movie;
+width()I
+height()I
+isOpaque()Z
+duration()I
+setTime(I)Z
+nDraw(JFFJ)V
+nativeDestructor(J)V
+```
+
+### `android.graphics.EmbossMaskFilter`
+
+The rasterizer derives surface normals from a blurred coverage mask and shades
+the covered pixels with normalized directional light, ambient light, and specular highlights.
+
+```text
+nativeConstructor([FFFF)J
 ```
 
 ### `android.renderscript.ScriptIntrinsicBlur`

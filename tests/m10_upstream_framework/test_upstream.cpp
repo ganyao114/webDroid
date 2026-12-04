@@ -352,7 +352,10 @@ void VerifyCanvasRaster(Vm& vm) {
     vm.CallStatic(probe, "pathEffects", "()V");
     vm.CallStatic(probe, "stampedPaths", "()V");
     vm.CallStatic(probe, "tableMask", "()V");
+    vm.CallStatic(probe, "embossMask", "()V");
+    vm.CallStatic(probe, "movieFrames", "()V");
     vm.CallStatic(probe, "yuvJpeg", "()V");
+    vm.CallStatic(probe, "yuvJpegR", "()V");
     vm.CallStatic(probe, "gaussianBlur", "()V");
     vm.CallStatic(probe, "bitmapRegions", "()V");
     vm.CallStatic(probe, "cameraProjection", "()V");
@@ -361,6 +364,38 @@ void VerifyCanvasRaster(Vm& vm) {
     vm.SetSystemProperty("java.vm.name", "Dalvik");
 #endif
     vm.CallStatic(probe, "pathIterator", "()V");
+
+    {
+        const auto movie = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
+            vm.CallStatic(probe, "recordMovie", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});
+        });
+        Require(movie && movie->layer_count == 1, "Missing the Movie display-list layer");
+        const auto* layer = wa_sf_frame_layers(movie.get());
+        const auto* records = wa_sf_frame_list(movie.get(), layer);
+        Require(records != nullptr, "Missing the recorded Movie frames");
+        auto* store = wa_sf_bitmaps(surface.get());
+        const auto release_bitmap = [store](const wa_bitmap_view_t* image) { wa_bitmap_release(store, image); };
+        size_t frames = 0;
+        for (size_t offset = 0; offset < layer->list_size;) {
+            const auto header = ReadRecord<wa_canvas_record_t>(records, layer->list_size, offset);
+            Require(header.byte_size >= sizeof(header) && header.byte_size <= layer->list_size - offset,
+                    "Invalid Movie display-list record");
+            if (header.opcode == WA_CANVAS_DRAW_BITMAP) {
+                const auto draw = ReadRecord<wa_canvas_bitmap_t>(records + offset, header.byte_size, sizeof(header));
+                const std::unique_ptr<const wa_bitmap_view_t, decltype(release_bitmap)> image(
+                    wa_bitmap_acquire(store, draw.bitmap_id), release_bitmap);
+                Require(frames < 2 && image && image->width == 3 && image->height == 2 &&
+                        draw.dst.l == (frames == 0 ? 1 : 7) && draw.dst.t == 1, "Movie frame geometry");
+                const std::array<uint8_t, 4> expected = frames == 0 ? std::array<uint8_t, 4>{255, 0, 0, 255}
+                                                                   : std::array<uint8_t, 4>{0, 0, 255, 255};
+                Require(std::memcmp(wa_bitmap_pixels(image.get()), expected.data(), expected.size()) == 0,
+                        "Display list must preserve the Movie frame active when drawn");
+                ++frames;
+            }
+            offset += header.byte_size;
+        }
+        Require(frames == 2, "Movie must record both frames");
+    }
 
     auto frame = RecordCanvas(vm, surface.get(), [&](auto canvas, ScopedHandleScope&) {
         vm.CallStatic(probe, "recordColorMatrix", "(Landroid/graphics/Canvas;)V", std::array{Value::Ref(canvas)});

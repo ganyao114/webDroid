@@ -192,9 +192,9 @@ jlong SetPaintPathEffect(JNIEnv* env, jclass, jlong id, jlong handle) {
 jlong SetPaintMaskFilter(JNIEnv* env, jclass, jlong id, jlong handle) {
     auto* paint = Paint(env, id);
     if (!paint) return 0;
-    const auto* table = handle < 0 ? Peer<std::shared_ptr<const MaskTable>, &State::mask_tables>(env, ~handle) : nullptr;
+    const auto* filter = handle < 0 ? Peer<MaskFilterPeer, &State::mask_filters>(env, ~handle) : nullptr;
     if (env->ExceptionCheck()) return 0;
-    paint->mask_table = table ? *table : nullptr;
+    paint->mask_transform = filter ? *filter : nullptr;
     return std::exchange(paint->mask_filter, handle);
 }
 template <jint Mask>

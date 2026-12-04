@@ -1,6 +1,7 @@
 # Upstream program sources are relative to the android-17.0.0_r1 checkout.
 # @package includes the Java files directly in a directory. @dir includes subpackages.
 # @exclude omits one file from these rules within the same section.
+# Runtime support sources are relative to tools/aosp/framework_build/java.
 [framework]
 # App-facing widgets, drawing, transitions, preferences and OpenGL.
 @package libcore/xml/src/main/java/org/xmlpull/v1
@@ -32,7 +33,6 @@
 @exclude frameworks/base/graphics/java/android/graphics/HardwareRenderer.java
 @package frameworks/base/libs/hwui/apex/java/android/graphics
 @package frameworks/base/opengl/java/android/opengl
-@exclude frameworks/base/opengl/java/android/opengl/EGLExt.java
 @dir frameworks/base/opengl/java/javax/microedition/khronos
 
 # In-process dependencies used by the app-facing packages.
@@ -765,6 +765,22 @@ frameworks/base/core/java/com/android/internal/widget/ButtonBarLayout.java
 frameworks/base/core/java/com/android/internal/widget/DialogTitle.java
 
 # App-facing platform contracts and local provider clients.
+frameworks/base/core/java/android/hardware/fingerprint/FingerprintManager.java
+frameworks/base/core/java/android/hardware/input/InputManager.java
+frameworks/base/core/java/android/hardware/SyncFence.java
+frameworks/base/core/java/android/os/ServiceManager.java
+frameworks/base/core/java/android/view/textservice/SentenceSuggestionsInfo.java
+frameworks/base/core/java/android/view/textservice/SpellCheckerInfo.java
+frameworks/base/core/java/android/view/textservice/SpellCheckerSession.java
+frameworks/base/core/java/android/view/textservice/SpellCheckerSubtype.java
+frameworks/base/core/java/android/view/textservice/SuggestionsInfo.java
+frameworks/base/core/java/android/view/textservice/TextInfo.java
+frameworks/base/core/java/android/view/textservice/TextServicesManager.java
+frameworks/base/core/java/android/webkit/WebViewFactory.java
+frameworks/base/core/java/android/webkit/WebViewFactoryProvider.java
+frameworks/base/media/java/android/media/MediaCasException.java
+frameworks/base/media/java/android/media/MediaDescrambler.java
+frameworks/base/media/java/android/media/browse/MediaBrowser.java
 frameworks/base/core/java/android/os/DeadObjectException.java
 frameworks/base/core/java/android/os/DropBoxManager.java
 frameworks/base/core/java/android/os/TransactionTooLargeException.java
@@ -851,6 +867,19 @@ frameworks/base/media/java/android/media/audiofx/AcousticEchoCanceler.java
 frameworks/base/media/java/android/media/audiofx/AudioEffect.java
 frameworks/base/media/java/android/media/audiofx/NoiseSuppressor.java
 
+[runtime-support]
+android/icu/text/BreakIterator.java
+android/icu/text/DateFormat.java
+android/icu/text/DateFormatSymbols.java
+android/icu/text/DecimalFormat.java
+android/icu/text/DecimalFormatSymbols.java
+android/icu/text/NumberFormat.java
+android/icu/text/SimpleDateFormat.java
+android/icu/util/Calendar.java
+android/icu/util/GregorianCalendar.java
+android/icu/util/TimeZone.java
+android/icu/util/ULocale.java
+
 [sdk-support]
 # The SDK supplies the color appearance model used by ColorStateList lStar.
 com/android/internal/graphics/ColorUtils.java
@@ -868,6 +897,7 @@ com/android/modules/utils/TypedXmlSerializer.java
 
 # Phase 2 W2 text dependencies
 android/icu/platform/AndroidDataFiles.java
+android/icu/text/DisplayContext.java
 com/android/i18n/phonenumbers/AsYouTypeFormatter.java
 com/android/i18n/phonenumbers/CountryCodeToRegionCodeMap.java
 com/android/i18n/phonenumbers/MetadataLoader.java
@@ -2043,3 +2073,10 @@ patches/1288-embedded-framework-values.patch
 patches/1289-embedded-service-discovery.patch
 patches/1290-embedded-sqlite-predicates.patch
 patches/1291-embedded-date-picker-calendars.patch
+patches/1292-yuv-jpeg-base-image.patch
+patches/1293-embedded-input-and-text-services.patch
+patches/1294-embedded-media-browser-and-descrambler.patch
+patches/1295-embedded-audio-listeners.patch
+patches/1296-embedded-webview-factory.patch
+patches/1297-embedded-service-and-fingerprint-contracts.patch
+patches/1298-embedded-egl-extensions.patch

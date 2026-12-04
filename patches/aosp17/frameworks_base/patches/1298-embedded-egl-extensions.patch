@@ -1,0 +1,429 @@
+--- a/frameworks/base/opengl/java/android/opengl/EGL14.java
++++ b/frameworks/base/opengl/java/android/opengl/EGL14.java
+@@ -202,0 +203,9 @@
++    static synchronized boolean embeddedPresentationTime(EGLDisplay display, EGLSurface surface) {
++        // The embedded backend exposes offscreen surfaces, which can accept a presentation hint.
++        return validDisplay(display) && (sSurfaces.containsKey(surface) || error(EGL_BAD_SURFACE));
++    }
++
++    static void embeddedBadParameter() {
++        error(EGL_BAD_PARAMETER);
++    }
++
+--- a/frameworks/base/opengl/java/android/opengl/EGLExt.java
++++ b/frameworks/base/opengl/java/android/opengl/EGLExt.java
+@@ -21,2 +20,0 @@
+-import android.annotation.FlaggedApi;
+-import android.annotation.NonNull;
+@@ -25,2 +22,0 @@
+-import android.os.ParcelFileDescriptor;
+-import android.util.Log;
+@@ -28 +23,0 @@
+-import com.android.graphics.egl.flags.Flags;
+@@ -48,3 +43,2 @@
+-    native private static void _nativeClassInit();
+-    static {
+-        _nativeClassInit();
++    public static boolean eglPresentationTimeANDROID(EGLDisplay display, EGLSurface surface, long time) {
++        return EGL14.embeddedPresentationTime(display, surface);
+@@ -53,26 +47,3 @@
+-    /**
+-     * Retrieves the SyncFence for an EGLSync created with EGL_SYNC_NATIVE_FENCE_ANDROID
+-     *
+-     * See <a href="https://www.khronos.org/registry/EGL/extensions/ANDROID/EGL_ANDROID_native_fence_sync.txt">
+-     *     EGL_ANDROID_native_fence_sync</a> extension for more details
+-     * @param display The EGLDisplay connection
+-     * @param sync The EGLSync to fetch the SyncFence from
+-     * @return A SyncFence representing the native fence.
+-     *       * If <sync> is not a valid sync object for <display>,
+-     *         an {@link SyncFence#isValid() invalid} SyncFence is returned and an EGL_BAD_PARAMETER
+-     *         error is generated.
+-     *       * If the EGL_SYNC_NATIVE_FENCE_FD_ANDROID attribute of <sync> is
+-     *         EGL_NO_NATIVE_FENCE_FD_ANDROID, an {@link SyncFence#isValid() invalid} SyncFence is
+-     *         returned and an EGL_BAD_PARAMETER error is generated.
+-     *       * If <display> does not match the display passed to eglCreateSync
+-     *         when <sync> was created, the behaviour is undefined.
+-     */
+-    public static @NonNull SyncFence eglDupNativeFenceFDANDROID(@NonNull EGLDisplay display,
+-            @NonNull EGLSync sync) {
+-        int fd = eglDupNativeFenceFDANDROIDImpl(display, sync);
+-        Log.d("EGL", "eglDupNativeFence returned " + fd);
+-        if (fd >= 0) {
+-            return SyncFence.create(ParcelFileDescriptor.adoptFd(fd));
+-        } else {
+-            return SyncFence.createEmpty();
+-        }
++    public static SyncFence eglDupNativeFenceFDANDROID(EGLDisplay display, EGLSync sync) {
++        EGL14.embeddedBadParameter();
++        return SyncFence.createEmpty();
+@@ -81,32 +52,4 @@
+-    private static native int eglDupNativeFenceFDANDROIDImpl(EGLDisplay display, EGLSync sync);
+-
+-    // C function EGLBoolean eglPresentationTimeANDROID ( EGLDisplay dpy, EGLSurface sur, EGLnsecsANDROID time )
+-
+-    public static native boolean eglPresentationTimeANDROID(
+-        EGLDisplay dpy,
+-        EGLSurface sur,
+-        long time
+-    );
+-
+-    /**
+-     * Obtains an {@code EGLClientBuffer} from a {@link HardwareBuffer}.
+-     *
+-     * <p>The returned {@code EGLClientBuffer} is only valid as long as the {@code buffer}
+-     * instance is alive. Closing the {@code buffer} will invalidate the
+-     * {@code EGLClientBuffer}.</p>
+-     *
+-     * <p>No additional cleanup of the {@code EGLClientBuffer} is required beyond
+-     * closing the {@link HardwareBuffer}.</p>
+-     *
+-     * @param buffer A {@link HardwareBuffer} for which to obtain an EGLClientBuffer.
+-     * @return A native pointer to the EGLClientBuffer, or {@code 0} if the operation fails.
+-     *         The EGL error {@code EGL_BAD_PARAMETER} is generated if {@code buffer}
+-     *         is invalid or has been closed. To determine the error state, use
+-     *         {@link android.opengl.EGL14#eglGetError()}.
+-     *
+-     * @see <a href="https://www.khronos.org/registry/EGL/extensions/ANDROID/EGL_ANDROID_get_native_client_buffer.txt">
+-     *     EGL_ANDROID_get_native_client_buffer</a>
+-     */
+-    @FlaggedApi(Flags.FLAG_EGL_GET_NATIVE_CLIENT_BUFFER)
+-    public static native long eglGetNativeClientBufferANDROID(@NonNull HardwareBuffer buffer);
+-
++    public static long eglGetNativeClientBufferANDROID(HardwareBuffer buffer) {
++        EGL14.embeddedBadParameter();
++        return 0;
++    }
+--- a/frameworks/base/core/java/android/hardware/SyncFence.java
++++ b/frameworks/base/core/java/android/hardware/SyncFence.java
+@@ -19,6 +19 @@
+-import android.annotation.FlaggedApi;
+-import android.annotation.NonNull;
+-import android.media.Image;
+-import android.media.ImageWriter;
+-import android.opengl.EGLDisplay;
+-import android.opengl.EGLSync;
++import android.os.BadParcelableException;
+@@ -26 +20,0 @@
+-import android.os.ParcelFileDescriptor;
+@@ -28 +21,0 @@
+-import android.os.SystemClock;
+@@ -30 +23,2 @@
+-import com.android.window.flags.Flags;
++import java.time.Duration;
++import java.util.Objects;
+@@ -32,34 +26 @@
+-import libcore.util.NativeAllocationRegistry;
+-
+-import java.io.FileDescriptor;
+-import java.io.IOException;
+-import java.time.Duration;
+-
+-/**
+- * A SyncFence represents a synchronization primitive which signals when hardware units have
+- * completed work on a particular resource. They initially start in an unsignaled state and make
+- * a one-time transition to either a signaled or error state. SyncFences are created by various
+- * device APIs in response to submitting tasks to the device. They cannot be created nor signaled
+- * by userspace. As a result, this means that a SyncFence will always make forward progress.
+- *
+- * <p>SyncFence's generally come in one of two varieties. "Presentation fences" refer to
+- *  a SyncFence when the writing to a buffer has finished. "Release fences" then refer
+- *  to when the reading from a buffer has finished.</p>
+- *
+- * <p>For example, a GPU rendering to a framebuffer may generate a synchronization fence,
+- * e.g., an EGLSync or VkFence, which signals when rendering has completed. Once the fence signals,
+- * then the backing storage for the framebuffer may be safely read from, such as for display or
+- * for media encoding. This would be referred to as a "presentation fence."</p>
+- *
+- * <p>Similarly when using an {@link android.media.ImageWriter} it is possible that an
+- * {@link android.media.Image} returned by {@link ImageWriter#dequeueInputImage()} may already
+- * have a {@link Image#getFence() fence} set on it. This would be what is referred to as either
+- * a "release fence" or an "acqurie fence" and indicates the fence that the writer must wait
+- * on before writing to the underlying buffer. In the case of ImageWriter this is done
+- * automatically when eg {@link Image#getPlanes()} is called, however when using
+- * {@link Image#getHardwareBuffer()} it is the caller's responsibility to ensure the
+- * release fence has signaled before writing to the buffer.</p>
+- *
+- * @see android.opengl.EGLExt#eglDupNativeFenceFDANDROID(EGLDisplay, EGLSync)
+- * @see android.media.Image#getFence()
+- */
++/** An empty synchronization fence for the embedded EGL backend. */
+@@ -67,6 +27,0 @@
+-
+-    /**
+-     * An invalid signal time. Represents either the signal time for a SyncFence that isn't valid
+-     * (that is, {@link #isValid()} is false), or if an error occurred while attempting to retrieve
+-     * the signal time.
+-     */
+@@ -74,5 +28,0 @@
+-
+-    /**
+-     * A pending signal time. This is equivalent to the max value of a long, representing an
+-     * infinitely far point in the future.
+-     */
+@@ -81,198 +31,2 @@
+-    private static final NativeAllocationRegistry sRegistry =
+-            NativeAllocationRegistry.createNonmalloced(SyncFence.class.getClassLoader(),
+-                    nGetDestructor(), 4);
+-
+-    private long mNativePtr;
+-
+-    // The destructor for this object
+-    // This is also used as our internal lock object. Although SyncFence doesn't claim to be
+-    // thread-safe, the cost of doing so to avoid issues around double-close or similar issues
+-    // is well worth making.
+-    private final Runnable mCloser;
+-
+-    private SyncFence(int fileDescriptor) {
+-        mNativePtr = nCreate(fileDescriptor);
+-        mCloser = sRegistry.registerNativeAllocation(this, mNativePtr);
+-    }
+-
+-    private SyncFence(@NonNull Parcel parcel) {
+-        boolean valid = parcel.readBoolean();
+-        FileDescriptor fileDescriptor = null;
+-        if (valid) {
+-            fileDescriptor = parcel.readRawFileDescriptor();
+-        }
+-        if (fileDescriptor != null) {
+-            mNativePtr = nCreate(fileDescriptor.getInt$());
+-            mCloser = sRegistry.registerNativeAllocation(this, mNativePtr);
+-        } else {
+-            mCloser = () -> {};
+-        }
+-    }
+-
+-    /**
+-     * Creates a SyncFence from a libui Fence*
+-     * DOES NOT TAKE AN ADDITIONAL REFERENCE, the caller must incref if it intends to retain
+-     * ownership (eg, when using sp<Fence>)
+-     * @hide
+-     */
+-    public SyncFence(long nativeFencePtr) {
+-        mNativePtr = nativeFencePtr;
+-        if (nativeFencePtr != 0) {
+-            mCloser = sRegistry.registerNativeAllocation(this, mNativePtr);
+-        } else {
+-            mCloser = () -> {};
+-        }
+-    }
+-
+-    /**
+-     * Creates a copy of the SyncFence from an existing one.
+-     * Both fences must be closed() independently.
+-     */
+-    @FlaggedApi(Flags.FLAG_SDK_DESIRED_PRESENT_TIME)
+-    public SyncFence(@NonNull SyncFence other) {
+-        this(other.mNativePtr);
+-
+-        if (mNativePtr != 0) {
+-            nIncRef(mNativePtr);
+-        }
+-    }
+-
+-    private SyncFence() {
+-        mCloser = () -> {};
+-    }
+-
+-    /***
+-     * Create an empty SyncFence
+-     *
+-     * @return a SyncFence with invalid fence
+-     * @hide
+-     */
+-    public static @NonNull SyncFence createEmpty() {
+-        return new SyncFence();
+-    }
+-
+-    /**
+-     * Create a new SyncFence wrapped around another {@link ParcelFileDescriptor}. By default, all
+-     * method calls are delegated to the wrapped descriptor. This takes ownership of the
+-     * {@link ParcelFileDescriptor}.
+-     *
+-     * @param wrapped The descriptor to be wrapped.
+-     * @hide
+-     */
+-    public static @NonNull SyncFence create(@NonNull ParcelFileDescriptor wrapped) {
+-        return new SyncFence(wrapped.detachFd());
+-    }
+-
+-    /**
+-     * Create a new SyncFence wrapped around another descriptor. The returned {@link SyncFence}
+-     * instance takes ownership of the file descriptor.
+-     *
+-     * @param fileDescriptor The descriptor to be wrapped.
+-     * @hide
+-     */
+-    public static @NonNull SyncFence adopt(int fileDescriptor) {
+-        return new SyncFence(fileDescriptor);
+-    }
+-
+-    /**
+-     * Return a dup'd ParcelFileDescriptor from the SyncFence ParcelFileDescriptor.
+-     * @hide
+-     */
+-    public @NonNull ParcelFileDescriptor getFdDup() throws IOException {
+-        synchronized (mCloser) {
+-            final int fd = mNativePtr != 0 ? nGetFd(mNativePtr) : -1;
+-            if (fd == -1) {
+-                throw new IllegalStateException("Cannot dup the FD of an invalid SyncFence");
+-            }
+-            return ParcelFileDescriptor.fromFd(fd);
+-        }
+-    }
+-
+-    /**
+-     * Checks if the SyncFile object is valid.
+-     *
+-     * @return {@code true} if the file descriptor represents a valid, open file;
+-     *         {@code false} otherwise.
+-     */
+-    public boolean isValid() {
+-        synchronized (mCloser) {
+-            return mNativePtr != 0 && nIsValid(mNativePtr);
+-        }
+-    }
+-
+-    /**
+-     * Waits for a SyncFence to signal for up to the timeout duration.
+-     *
+-     * An invalid SyncFence, that is if {@link #isValid()} is false, is treated equivalently
+-     * to a SyncFence that has already signaled. That is, wait() will immediately return true.
+-     *
+-     * @param timeout The timeout duration. If the duration is negative, then this waits forever.
+-     * @return true if the fence signaled or isn't valid, false otherwise.
+-     */
+-    public boolean await(@NonNull Duration timeout) {
+-        final long timeoutNanos;
+-        if (timeout.isNegative()) {
+-            timeoutNanos = -1;
+-        } else {
+-            timeoutNanos = timeout.toNanos();
+-        }
+-        return await(timeoutNanos);
+-    }
+-
+-    /**
+-     * Waits forever for a SyncFence to signal.
+-     *
+-     * An invalid SyncFence, that is if {@link #isValid()} is false, is treated equivalently
+-     * to a SyncFence that has already signaled. That is, wait() will immediately return true.
+-     *
+-     * @return true if the fence signaled or isn't valid, false otherwise.
+-     */
+-    public boolean awaitForever() {
+-        return await(-1);
+-    }
+-
+-    private boolean await(long timeoutNanos) {
+-        synchronized (mCloser) {
+-            return mNativePtr != 0 && nWait(mNativePtr, timeoutNanos);
+-        }
+-    }
+-
+-    /**
+-     * Returns the time in nanoseconds that the fence signaled in the CLOCK_MONOTONIC time domain.
+-     * This corresponds to {@link System#nanoTime()} but may also be compared to
+-     * {@link SystemClock#uptimeMillis()} after adjusting for milliseconds vs. nanoseconds.
+-     *
+-     * If the fence isn't valid, that is if {@link #isValid()} is false, then this returns
+-     * {@link #SIGNAL_TIME_INVALID}. Similarly, if an error occurs while trying to access the
+-     * signal time, then {@link #SIGNAL_TIME_INVALID} is also returned.
+-     *
+-     * If the fence hasn't yet signaled, then {@link #SIGNAL_TIME_PENDING} is returned.
+-     *
+-     * @return The time the fence signaled, {@link #SIGNAL_TIME_INVALID} if there's an error,
+-     *         or {@link #SIGNAL_TIME_PENDING} if the fence hasn't signaled yet.
+-     */
+-    public long getSignalTime() {
+-        synchronized (mCloser) {
+-            return mNativePtr != 0 ? nGetSignalTime(mNativePtr) : SIGNAL_TIME_INVALID;
+-        }
+-    }
+-
+-    /**
+-     * Close the SyncFence. This implementation closes the underlying OS resources allocated
+-     * this stream.
+-     */
+-    @Override
+-    public void close() {
+-        synchronized (mCloser) {
+-            if (mNativePtr == 0) {
+-                return;
+-            }
+-            mNativePtr = 0;
+-            mCloser.run();
+-        }
+-    }
+-
+-    @Override
+-    public int describeContents() {
+-        return CONTENTS_FILE_DESCRIPTOR;
+-    }
++    private SyncFence() {}
++    public SyncFence(SyncFence other) { Objects.requireNonNull(other); }
+@@ -281,3 +35 @@
+-    public Object getLock() {
+-        return mCloser;
+-    }
++    public static SyncFence createEmpty() { return new SyncFence(); }
+@@ -285,4 +37,7 @@
+-    /** @hide */
+-    public long getNativeFence() {
+-        return mNativePtr;
+-    }
++    public boolean isValid() { return false; }
++    public long getSignalTime() { return SIGNAL_TIME_INVALID; }
++    public boolean await(Duration timeout) { Objects.requireNonNull(timeout); return true; }
++    public boolean awaitForever() { return true; }
++    @Override public void close() {}
++    @Override public int describeContents() { return 0; }
++    @Override public void writeToParcel(Parcel dest, int flags) { dest.writeBoolean(false); }
+@@ -290,19 +45,4 @@
+-    /**
+-     * Flatten this object into a Parcel.
+-     *
+-     * @param out The Parcel in which the object should be written.
+-     * @param flags Additional flags about how the object should be written.
+-     *              May be {@code 0} or {@link #PARCELABLE_WRITE_RETURN_VALUE}
+-     */
+-    @Override
+-    public void writeToParcel(@NonNull Parcel out, int flags) {
+-        synchronized (mCloser) {
+-            final int fd = mNativePtr != 0 ? nGetFd(mNativePtr) : -1;
+-            if (fd == -1) {
+-                out.writeBoolean(false);
+-            } else {
+-                out.writeBoolean(true);
+-                FileDescriptor temp = new FileDescriptor();
+-                temp.setInt$(fd);
+-                out.writeFileDescriptor(temp);
+-            }
++    public static final Parcelable.Creator<SyncFence> CREATOR = new Parcelable.Creator<SyncFence>() {
++        @Override public SyncFence createFromParcel(Parcel source) {
++            if (source.readBoolean()) throw new BadParcelableException("Native synchronization fences are unavailable");
++            return createEmpty();
+@@ -310,22 +50,2 @@
+-    }
+-
+-    public static final @NonNull Parcelable.Creator<SyncFence> CREATOR =
+-            new Parcelable.Creator<SyncFence>() {
+-                @Override
+-                public SyncFence createFromParcel(Parcel in) {
+-                    return new SyncFence(in);
+-                }
+-
+-                @Override
+-                public SyncFence[] newArray(int size) {
+-                    return new SyncFence[size];
+-                }
+-            };
+-
+-    private static native long nGetDestructor();
+-    private static native long nCreate(int fd);
+-    private static native boolean nIsValid(long nPtr);
+-    private static native int nGetFd(long nPtr);
+-    private static native boolean nWait(long nPtr, long timeout);
+-    private static native long nGetSignalTime(long nPtr);
+-    private static native void nIncRef(long nPtr);
++        @Override public SyncFence[] newArray(int size) { return new SyncFence[size]; }
++    };

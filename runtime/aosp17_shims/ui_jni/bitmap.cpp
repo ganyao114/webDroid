@@ -420,13 +420,17 @@ jintArray DecodePng(JNIEnv* env, jclass, jbyteArray bytes, jint offset, jint len
 
 #include "bitmap_native.inc"
 #include "bitmap_region.inc"
+#include "movie.inc"
 #include "renderscript_blur.inc"
 #include "yuv_image.inc"
 
 void RegisterBitmaps(interp::Vm& vm) {
     RegisterBitmapRegions(vm);
+    RegisterMovies(vm);
     RegisterIfDeclared(vm, "android/graphics/YuvImage", Method<CompressYuvJpeg>(
         vm, "nativeCompressToJpeg", "([BIII[I[IILjava/io/OutputStream;[B)Z"));
+    RegisterIfDeclared(vm, "android/graphics/YuvImage", Method<CompressYuvJpegR>(
+        vm, "nativeCompressToJpegR", "([BI[BIIIILjava/io/OutputStream;[B[B[I[I)Z"));
     RegisterIfDeclared(vm, "android/renderscript/ScriptIntrinsicBlur", Method<BlurAllocation>(
         vm, "nBlur", "(Landroid/graphics/Bitmap;Landroid/graphics/Bitmap;FIIII)V"));
     if (RegisterIfDeclared(vm, "android/graphics/Bitmap",

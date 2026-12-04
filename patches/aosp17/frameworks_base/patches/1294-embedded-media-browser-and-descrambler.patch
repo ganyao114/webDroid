@@ -1,0 +1,1439 @@
+--- a/frameworks/base/media/java/android/media/browse/MediaBrowser.java
++++ b/frameworks/base/media/java/android/media/browse/MediaBrowser.java
+@@ -24,3 +23,0 @@
+-import android.content.Intent;
+-import android.content.ServiceConnection;
+-import android.content.pm.ParceledListSlice;
+@@ -29 +25,0 @@
+-import android.os.Binder;
+@@ -32 +27,0 @@
+-import android.os.IBinder;
+@@ -35,6 +29,0 @@
+-import android.os.RemoteException;
+-import android.os.ResultReceiver;
+-import android.service.media.IMediaBrowserService;
+-import android.service.media.IMediaBrowserServiceCallbacks;
+-import android.service.media.MediaBrowserService;
+-import android.service.media.MediaBrowserService.BrowserRoot;
+@@ -42,2 +30,0 @@
+-import android.util.ArrayMap;
+-import android.util.Log;
+@@ -47,2 +33,0 @@
+-import java.lang.ref.WeakReference;
+-import java.util.ArrayList;
+@@ -50,20 +35,2 @@
+-import java.util.Map.Entry;
+-
+-/**
+- * Browses media content offered by a link MediaBrowserService.
+- * <p>
+- * This object is not thread-safe. All calls should happen on the thread on which the browser
+- * was constructed.
+- * </p>
+- * <h3>Standard Extra Data</h3>
+- *
+- * <p>These are the current standard fields that can be used as extra data via
+- * {@link #subscribe(String, Bundle, SubscriptionCallback)},
+- * {@link #unsubscribe(String, SubscriptionCallback)}, and
+- * {@link SubscriptionCallback#onChildrenLoaded(String, List, Bundle)}.
+- *
+- * <ul>
+- *     <li> {@link #EXTRA_PAGE}
+- *     <li> {@link #EXTRA_PAGE_SIZE}
+- * </ul>
+- */
++
++/** Client-facing media browsing contract for a guest without a media browser service. */
+@@ -71,9 +37,0 @@
+-    private static final String TAG = "MediaBrowser";
+-    private static final boolean DBG = false;
+-
+-    /**
+-     * Used as an int extra field to denote the page number to subscribe.
+-     * The value of {@code EXTRA_PAGE} should be greater than or equal to 0.
+-     *
+-     * @see #EXTRA_PAGE_SIZE
+-     */
+@@ -81,7 +38,0 @@
+-
+-    /**
+-     * Used as an int extra field to denote the number of media items in a page.
+-     * The value of {@code EXTRA_PAGE_SIZE} should be greater than or equal to 1.
+-     *
+-     * @see #EXTRA_PAGE
+-     */
+@@ -90,333 +41,15 @@
+-    private static final int CONNECT_STATE_DISCONNECTING = 0;
+-    private static final int CONNECT_STATE_DISCONNECTED = 1;
+-    private static final int CONNECT_STATE_CONNECTING = 2;
+-    private static final int CONNECT_STATE_CONNECTED = 3;
+-    private static final int CONNECT_STATE_SUSPENDED = 4;
+-
+-    private final Context mContext;
+-    private final ComponentName mServiceComponent;
+-    private final ConnectionCallback mCallback;
+-    private final Bundle mRootHints;
+-    private final Handler mHandler = new Handler();
+-    private final ArrayMap<String, Subscription> mSubscriptions = new ArrayMap<>();
+-
+-    private volatile int mState = CONNECT_STATE_DISCONNECTED;
+-    private volatile String mRootId;
+-    private volatile MediaSession.Token mMediaSessionToken;
+-    private volatile Bundle mExtras;
+-
+-    private MediaServiceConnection mServiceConnection;
+-    private IMediaBrowserService mServiceBinder;
+-    private IMediaBrowserServiceCallbacks mServiceCallbacks;
+-
+-    /**
+-     * Creates a media browser for the specified media browser service.
+-     *
+-     * @param context The context.
+-     * @param serviceComponent The component name of the media browser service.
+-     * @param callback The connection callback.
+-     * @param rootHints An optional bundle of service-specific arguments to send to the media
+-     *     browser service when connecting and retrieving the root id for browsing, or null if none.
+-     *     The contents of this bundle may affect the information returned when browsing.
+-     * @see BrowserRoot#EXTRA_RECENT
+-     * @see BrowserRoot#EXTRA_OFFLINE
+-     * @see BrowserRoot#EXTRA_SUGGESTED
+-     */
+-    public MediaBrowser(
+-            Context context,
+-            ComponentName serviceComponent,
+-            ConnectionCallback callback,
+-            Bundle rootHints) {
+-        if (context == null) {
+-            throw new IllegalArgumentException("context must not be null");
+-        }
+-        if (serviceComponent == null) {
+-            throw new IllegalArgumentException("service component must not be null");
+-        }
+-        if (callback == null) {
+-            throw new IllegalArgumentException("connection callback must not be null");
+-        }
+-        mContext = context;
+-        mServiceComponent = serviceComponent;
+-        mCallback = callback;
+-        mRootHints = rootHints == null ? null : new Bundle(rootHints);
+-    }
+-
+-    /**
+-     * Connects to the media browser service.
+-     * <p>
+-     * The connection callback specified in the constructor will be invoked
+-     * when the connection completes or fails.
+-     * </p>
+-     */
+-    public void connect() {
+-        if (mState != CONNECT_STATE_DISCONNECTING && mState != CONNECT_STATE_DISCONNECTED) {
+-            throw new IllegalStateException("connect() called while neither disconnecting nor "
+-                    + "disconnected (state=" + getStateLabel(mState) + ")");
+-        }
+-
+-        mState = CONNECT_STATE_CONNECTING;
+-        mHandler.post(this::connectInternal);
+-    }
+-
+-    /**
+-     * Disconnects from the media browser service.
+-     * After this, no more callbacks will be received.
+-     */
+-    public void disconnect() {
+-        // It's ok to call this any state, because allowing this lets apps not have
+-        // to check isConnected() unnecessarily. They won't appreciate the extra
+-        // assertions for this. We do everything we can here to go back to a valid state.
+-        mState = CONNECT_STATE_DISCONNECTING;
+-        mHandler.post(new Runnable() {
+-            @Override
+-            public void run() {
+-                // connect() could be called before this. Then we will disconnect and reconnect.
+-                if (mServiceCallbacks != null) {
+-                    try {
+-                        mServiceBinder.disconnect(mServiceCallbacks);
+-                    } catch (RemoteException ex) {
+-                        // We are disconnecting anyway. Log, just for posterity but it's not
+-                        // a big problem.
+-                        Log.w(TAG, "RemoteException during connect for " + mServiceComponent);
+-                    }
+-                }
+-                int state = mState;
+-                forceCloseConnection();
+-                // If the state was not CONNECT_STATE_DISCONNECTING, keep the state so that
+-                // the operation came after disconnect() can be handled properly.
+-                if (state != CONNECT_STATE_DISCONNECTING) {
+-                    mState = state;
+-                }
+-                if (DBG) {
+-                    Log.d(TAG, "disconnect...");
+-                    dump();
+-                }
+-            }
+-        });
+-    }
+-
+-    /**
+-     * Null out the variables and unbind from the service. This doesn't include
+-     * calling disconnect on the service, because we only try to do that in the
+-     * clean shutdown cases.
+-     * <p>
+-     * Everywhere that calls this EXCEPT for disconnect() should follow it with
+-     * a call to mCallback.onConnectionFailed(). Disconnect doesn't do that callback
+-     * for a clean shutdown, but everywhere else is a dirty shutdown and should
+-     * notify the app.
+-     * <p>
+-     * Also, mState should be updated properly. Mostly it should be CONNECT_STATE_DIACONNECTED
+-     * except for disconnect().
+-     */
+-    private void forceCloseConnection() {
+-        if (mServiceConnection != null) {
+-            try {
+-                mContext.unbindService(mServiceConnection);
+-            } catch (IllegalArgumentException e) {
+-                if (DBG) {
+-                    Log.d(TAG, "unbindService failed", e);
+-                }
+-            }
+-        }
+-        mState = CONNECT_STATE_DISCONNECTED;
+-        mServiceConnection = null;
+-        mServiceBinder = null;
+-        mServiceCallbacks = null;
+-        mRootId = null;
+-        mMediaSessionToken = null;
+-    }
+-
+-    /**
+-     * Returns whether the browser is connected to the service.
+-     */
+-    public boolean isConnected() {
+-        return mState == CONNECT_STATE_CONNECTED;
+-    }
+-
+-    /**
+-     * Gets the service component that the media browser is connected to.
+-     */
+-    public @NonNull ComponentName getServiceComponent() {
+-        if (!isConnected()) {
+-            throw new IllegalStateException("getServiceComponent() called while not connected"
+-                    + " (state=" + mState + ")");
+-        }
+-        return mServiceComponent;
+-    }
+-
+-    /**
+-     * Gets the root id.
+-     * <p>
+-     * Note that the root id may become invalid or change when the
+-     * browser is disconnected.
+-     * </p>
+-     *
+-     * @throws IllegalStateException if not connected.
+-     */
+-    public @NonNull String getRoot() {
+-        if (!isConnected()) {
+-            throw new IllegalStateException("getRoot() called while not connected (state="
+-                    + getStateLabel(mState) + ")");
+-        }
+-        return mRootId;
+-    }
+-
+-    /**
+-     * Gets any extras for the media service.
+-     *
+-     * @throws IllegalStateException if not connected.
+-     */
+-    public @Nullable Bundle getExtras() {
+-        if (!isConnected()) {
+-            throw new IllegalStateException("getExtras() called while not connected (state="
+-                    + getStateLabel(mState) + ")");
+-        }
+-        return mExtras;
+-    }
+-
+-    /**
+-     * Gets the media session token associated with the media browser.
+-     * <p>
+-     * Note that the session token may become invalid or change when the
+-     * browser is disconnected.
+-     * </p>
+-     *
+-     * @return The session token for the browser, never null.
+-     *
+-     * @throws IllegalStateException if not connected.
+-     */
+-    public @NonNull MediaSession.Token getSessionToken() {
+-        if (!isConnected()) {
+-            throw new IllegalStateException("getSessionToken() called while not connected (state="
+-                    + mState + ")");
+-        }
+-        return mMediaSessionToken;
+-    }
+-
+-    /**
+-     * Queries for information about the media items that are contained within
+-     * the specified id and subscribes to receive updates when they change.
+-     * <p>
+-     * The list of subscriptions is maintained even when not connected and is
+-     * restored after the reconnection. It is ok to subscribe while not connected
+-     * but the results will not be returned until the connection completes.
+-     * </p>
+-     * <p>
+-     * If the id is already subscribed with a different callback then the new
+-     * callback will replace the previous one and the child data will be
+-     * reloaded.
+-     * </p>
+-     *
+-     * @param parentId The id of the parent media item whose list of children
+-     *            will be subscribed.
+-     * @param callback The callback to receive the list of children.
+-     */
+-    public void subscribe(@NonNull String parentId, @NonNull SubscriptionCallback callback) {
+-        subscribeInternal(parentId, null, callback);
+-    }
+-
+-    /**
+-     * Queries with service-specific arguments for information about the media items
+-     * that are contained within the specified id and subscribes to receive updates
+-     * when they change.
+-     * <p>
+-     * The list of subscriptions is maintained even when not connected and is
+-     * restored after the reconnection. It is ok to subscribe while not connected
+-     * but the results will not be returned until the connection completes.
+-     * </p>
+-     * <p>
+-     * If the id is already subscribed with a different callback then the new
+-     * callback will replace the previous one and the child data will be
+-     * reloaded.
+-     * </p>
+-     *
+-     * @param parentId The id of the parent media item whose list of children
+-     *            will be subscribed.
+-     * @param options The bundle of service-specific arguments to send to the media
+-     *            browser service. The contents of this bundle may affect the
+-     *            information returned when browsing.
+-     * @param callback The callback to receive the list of children.
+-     */
+-    public void subscribe(@NonNull String parentId, @NonNull Bundle options,
+-            @NonNull SubscriptionCallback callback) {
+-        if (options == null) {
+-            throw new IllegalArgumentException("options cannot be null");
+-        }
+-        subscribeInternal(parentId, new Bundle(options), callback);
+-    }
+-
+-    /**
+-     * Unsubscribes for changes to the children of the specified media id.
+-     * <p>
+-     * The query callback will no longer be invoked for results associated with
+-     * this id once this method returns.
+-     * </p>
+-     *
+-     * @param parentId The id of the parent media item whose list of children
+-     *            will be unsubscribed.
+-     */
+-    public void unsubscribe(@NonNull String parentId) {
+-        unsubscribeInternal(parentId, null);
+-    }
+-
+-    /**
+-     * Unsubscribes for changes to the children of the specified media id through a callback.
+-     * <p>
+-     * The query callback will no longer be invoked for results associated with
+-     * this id once this method returns.
+-     * </p>
+-     *
+-     * @param parentId The id of the parent media item whose list of children
+-     *            will be unsubscribed.
+-     * @param callback A callback sent to the media browser service to subscribe.
+-     */
+-    public void unsubscribe(@NonNull String parentId, @NonNull SubscriptionCallback callback) {
+-        if (callback == null) {
+-            throw new IllegalArgumentException("callback cannot be null");
+-        }
+-        unsubscribeInternal(parentId, callback);
+-    }
+-
+-    /**
+-     * Retrieves a specific {@link MediaItem} from the connected service. Not
+-     * all services may support this, so falling back to subscribing to the
+-     * parent's id should be used when unavailable.
+-     *
+-     * @param mediaId The id of the item to retrieve.
+-     * @param cb The callback to receive the result on.
+-     */
+-    public void getItem(final @NonNull String mediaId, @NonNull final ItemCallback cb) {
+-        if (TextUtils.isEmpty(mediaId)) {
+-            throw new IllegalArgumentException("mediaId cannot be empty.");
+-        }
+-        if (cb == null) {
+-            throw new IllegalArgumentException("cb cannot be null.");
+-        }
+-        if (mState != CONNECT_STATE_CONNECTED) {
+-            Log.i(TAG, "Not connected, unable to retrieve the MediaItem.");
+-            mHandler.post(new Runnable() {
+-                @Override
+-                public void run() {
+-                    cb.onError(mediaId);
+-                }
+-            });
+-            return;
+-        }
+-        ResultReceiver receiver = new ResultReceiver(mHandler) {
+-            @Override
+-            protected void onReceiveResult(int resultCode, Bundle resultData) {
+-                if (!isConnected()) {
+-                    return;
+-                }
+-                if (resultCode != 0 || resultData == null
+-                        || !resultData.containsKey(MediaBrowserService.KEY_MEDIA_ITEM)) {
+-                    cb.onError(mediaId);
+-                    return;
+-                }
+-                Parcelable item = resultData.getParcelable(MediaBrowserService.KEY_MEDIA_ITEM);
+-                if (item != null && !(item instanceof MediaItem)) {
+-                    cb.onError(mediaId);
+-                    return;
+-                }
+-                cb.onItemLoaded((MediaItem) item);
++    private final Handler handler;
++    private final ConnectionCallback callback;
++    private final Runnable failConnection;
++    private boolean connecting;
++
++    public MediaBrowser(Context context, ComponentName serviceComponent, ConnectionCallback callback, Bundle rootHints) {
++        if (context == null || serviceComponent == null || callback == null) {
++            throw new IllegalArgumentException("Context, service component and callback are required");
++        }
++        handler = new Handler(context.getMainLooper());
++        this.callback = callback;
++        failConnection = () -> {
++            if (connecting) {
++                connecting = false;
++                this.callback.onConnectionFailed();
+@@ -425,329 +58,48 @@
+-        try {
+-            mServiceBinder.getMediaItem(mediaId, receiver, mServiceCallbacks);
+-        } catch (RemoteException e) {
+-            Log.i(TAG, "Remote error getting media item.");
+-            mHandler.post(new Runnable() {
+-                @Override
+-                public void run() {
+-                    cb.onError(mediaId);
+-                }
+-            });
+-        }
+-    }
+-
+-    private void connectInternal() {
+-        if (mState == CONNECT_STATE_DISCONNECTING) {
+-            return;
+-        }
+-        mState = CONNECT_STATE_CONNECTING;
+-        // TODO: remove this extra check.
+-        if (DBG) {
+-            if (mServiceConnection != null) {
+-                throw new RuntimeException(
+-                        "mServiceConnection should be null. Instead it is " + mServiceConnection);
+-            }
+-        }
+-        if (mServiceBinder != null) {
+-            throw new RuntimeException(
+-                    "mServiceBinder should be null. Instead it is " + mServiceBinder);
+-        }
+-        if (mServiceCallbacks != null) {
+-            throw new RuntimeException(
+-                    "mServiceCallbacks should be null. Instead it is " + mServiceCallbacks);
+-        }
+-
+-        final Intent intent = new Intent(MediaBrowserService.SERVICE_INTERFACE);
+-        intent.setComponent(mServiceComponent);
+-
+-        mServiceConnection = new MediaServiceConnection();
+-
+-        boolean bound = false;
+-        try {
+-            int bindServiceFlags = Context.BIND_AUTO_CREATE;
+-            if (mRootHints == null
+-                    || (!mRootHints.containsKey(BrowserRoot.EXTRA_EXCLUDE_CAPABILITIES)
+-                            && !mRootHints.containsKey(BrowserRoot.EXTRA_RECENT))) {
+-                bindServiceFlags |= Context.BIND_INCLUDE_CAPABILITIES;
+-            }
+-            bound = mContext.bindService(intent, mServiceConnection, bindServiceFlags);
+-        } catch (Exception ex) {
+-            Log.e(TAG, "Failed binding to service " + mServiceComponent);
+-        }
+-
+-        if (!bound) {
+-            // Tell them that it didn't work.
+-            forceCloseConnection();
+-            mCallback.onConnectionFailed();
+-        }
+-
+-        if (DBG) {
+-            Log.d(TAG, "connect...");
+-            dump();
+-        }
+-    }
+-
+-    private void subscribeInternal(String parentId, Bundle options, SubscriptionCallback callback) {
+-        // Check arguments.
+-        if (TextUtils.isEmpty(parentId)) {
+-            throw new IllegalArgumentException("parentId cannot be empty.");
+-        }
+-        if (callback == null) {
+-            throw new IllegalArgumentException("callback cannot be null");
+-        }
+-        // Update or create the subscription.
+-        Subscription sub = mSubscriptions.get(parentId);
+-        if (sub == null) {
+-            sub = new Subscription();
+-            mSubscriptions.put(parentId, sub);
+-        }
+-        sub.putCallback(mContext, options, callback);
+-
+-        // If we are connected, tell the service that we are watching. If we aren't connected,
+-        // the service will be told when we connect.
+-        if (isConnected()) {
+-            try {
+-                if (options == null) {
+-                    mServiceBinder.addSubscriptionDeprecated(parentId, mServiceCallbacks);
+-                }
+-                mServiceBinder.addSubscription(parentId, callback.mToken, options,
+-                        mServiceCallbacks);
+-            } catch (RemoteException ex) {
+-                // Process is crashing. We will disconnect, and upon reconnect we will
+-                // automatically reregister. So nothing to do here.
+-                Log.d(TAG, "addSubscription failed with RemoteException parentId=" + parentId);
+-            }
+-        }
+-    }
+-
+-    private void unsubscribeInternal(String parentId, SubscriptionCallback callback) {
+-        // Check arguments.
+-        if (TextUtils.isEmpty(parentId)) {
+-            throw new IllegalArgumentException("parentId cannot be empty.");
+-        }
+-
+-        Subscription sub = mSubscriptions.get(parentId);
+-        if (sub == null) {
+-            return;
+-        }
+-        // Tell the service if necessary.
+-        try {
+-            if (callback == null) {
+-                if (isConnected()) {
+-                    mServiceBinder.removeSubscriptionDeprecated(parentId, mServiceCallbacks);
+-                    mServiceBinder.removeSubscription(parentId, null, mServiceCallbacks);
+-                }
+-            } else {
+-                final List<SubscriptionCallback> callbacks = sub.getCallbacks();
+-                final List<Bundle> optionsList = sub.getOptionsList();
+-                for (int i = callbacks.size() - 1; i >= 0; --i) {
+-                    if (callbacks.get(i) == callback) {
+-                        if (isConnected()) {
+-                            mServiceBinder.removeSubscription(
+-                                    parentId, callback.mToken, mServiceCallbacks);
+-                        }
+-                        callbacks.remove(i);
+-                        optionsList.remove(i);
+-                    }
+-                }
+-            }
+-        } catch (RemoteException ex) {
+-            // Process is crashing. We will disconnect, and upon reconnect we will
+-            // automatically reregister. So nothing to do here.
+-            Log.d(TAG, "removeSubscription failed with RemoteException parentId=" + parentId);
+-        }
+-
+-        if (sub.isEmpty() || callback == null) {
+-            mSubscriptions.remove(parentId);
+-        }
+-    }
+-
+-    /**
+-     * For debugging.
+-     */
+-    private static String getStateLabel(int state) {
+-        switch (state) {
+-            case CONNECT_STATE_DISCONNECTING:
+-                return "CONNECT_STATE_DISCONNECTING";
+-            case CONNECT_STATE_DISCONNECTED:
+-                return "CONNECT_STATE_DISCONNECTED";
+-            case CONNECT_STATE_CONNECTING:
+-                return "CONNECT_STATE_CONNECTING";
+-            case CONNECT_STATE_CONNECTED:
+-                return "CONNECT_STATE_CONNECTED";
+-            case CONNECT_STATE_SUSPENDED:
+-                return "CONNECT_STATE_SUSPENDED";
+-            default:
+-                return "UNKNOWN/" + state;
+-        }
+-    }
+-
+-    private void onServiceConnected(final IMediaBrowserServiceCallbacks callback,
+-            final String root, final MediaSession.Token session, final Bundle extra) {
+-        mHandler.post(new Runnable() {
+-            @Override
+-            public void run() {
+-                // Check to make sure there hasn't been a disconnect or a different
+-                // ServiceConnection.
+-                if (!isCurrent(callback, "onConnect")) {
+-                    return;
+-                }
+-                // Don't allow them to call us twice.
+-                if (mState != CONNECT_STATE_CONNECTING) {
+-                    Log.w(TAG, "onConnect from service while mState="
+-                            + getStateLabel(mState) + "... ignoring");
+-                    return;
+-                }
+-                mRootId = root;
+-                mMediaSessionToken = session;
+-                mExtras = extra;
+-                mState = CONNECT_STATE_CONNECTED;
+-
+-                if (DBG) {
+-                    Log.d(TAG, "ServiceCallbacks.onConnect...");
+-                    dump();
+-                }
+-                mCallback.onConnected();
+-
+-                // we may receive some subscriptions before we are connected, so re-subscribe
+-                // everything now
+-                for (Entry<String, Subscription> subscriptionEntry : mSubscriptions.entrySet()) {
+-                    String id = subscriptionEntry.getKey();
+-                    Subscription sub = subscriptionEntry.getValue();
+-                    List<SubscriptionCallback> callbackList = sub.getCallbacks();
+-                    List<Bundle> optionsList = sub.getOptionsList();
+-                    for (int i = 0; i < callbackList.size(); ++i) {
+-                        try {
+-                            mServiceBinder.addSubscription(id, callbackList.get(i).mToken,
+-                                    optionsList.get(i), mServiceCallbacks);
+-                        } catch (RemoteException ex) {
+-                            // Process is crashing. We will disconnect, and upon reconnect we will
+-                            // automatically reregister. So nothing to do here.
+-                            Log.d(TAG, "addSubscription failed with RemoteException parentId="
+-                                    + id);
+-                        }
+-                    }
+-                }
+-            }
+-        });
+-    }
+-
+-    private void onConnectionFailed(final IMediaBrowserServiceCallbacks callback) {
+-        mHandler.post(new Runnable() {
+-            @Override
+-            public void run() {
+-                Log.e(TAG, "onConnectFailed for " + mServiceComponent);
+-
+-                // Check to make sure there hasn't been a disconnect or a different
+-                // ServiceConnection.
+-                if (!isCurrent(callback, "onConnectFailed")) {
+-                    return;
+-                }
+-                // Don't allow them to call us twice.
+-                if (mState != CONNECT_STATE_CONNECTING) {
+-                    Log.w(TAG, "onConnect from service while mState="
+-                            + getStateLabel(mState) + "... ignoring");
+-                    return;
+-                }
+-
+-                // Clean up
+-                forceCloseConnection();
+-
+-                // Tell the app.
+-                mCallback.onConnectionFailed();
+-            }
+-        });
+-    }
+-
+-    private void onLoadChildren(final IMediaBrowserServiceCallbacks callback,
+-            final String parentId, final ParceledListSlice list, final Bundle options) {
+-        mHandler.post(new Runnable() {
+-            @Override
+-            public void run() {
+-                // Check that there hasn't been a disconnect or a different
+-                // ServiceConnection.
+-                if (!isCurrent(callback, "onLoadChildren")) {
+-                    return;
+-                }
+-
+-                if (DBG) {
+-                    Log.d(TAG, "onLoadChildren for " + mServiceComponent + " id=" + parentId);
+-                }
+-
+-                // Check that the subscription is still subscribed.
+-                final Subscription subscription = mSubscriptions.get(parentId);
+-                if (subscription != null) {
+-                    // Tell the app.
+-                    SubscriptionCallback subscriptionCallback =
+-                            subscription.getCallback(mContext, options);
+-                    if (subscriptionCallback != null) {
+-                        List<MediaItem> data = list == null ? null : list.getList();
+-                        if (options == null) {
+-                            if (data == null) {
+-                                subscriptionCallback.onError(parentId);
+-                            } else {
+-                                subscriptionCallback.onChildrenLoaded(parentId, data);
+-                            }
+-                        } else {
+-                            if (data == null) {
+-                                subscriptionCallback.onError(parentId, options);
+-                            } else {
+-                                subscriptionCallback.onChildrenLoaded(parentId, data, options);
+-                            }
+-                        }
+-                        return;
+-                    }
+-                }
+-                if (DBG) {
+-                    Log.d(TAG, "onLoadChildren for id that isn't subscribed id=" + parentId);
+-                }
+-            }
+-        });
+-    }
+-
+-    private void onDisconnectRequested(ServiceCallbacks callback) {
+-        mHandler.post(
+-                () -> {
+-                    Log.i(TAG, "onDisconnectRequest for " + mServiceComponent);
+-
+-                    if (!isCurrent(callback, "onDisconnectRequest")) {
+-                        return;
+-                    }
+-                    forceCloseConnection();
+-                    mCallback.onDisconnected();
+-                });
+-    }
+-
+-    /**
+-     * Return true if {@code callback} is the current ServiceCallbacks. Also logs if it's not.
+-     */
+-    private boolean isCurrent(IMediaBrowserServiceCallbacks callback, String funcName) {
+-        if (mServiceCallbacks != callback || mState == CONNECT_STATE_DISCONNECTING
+-                || mState == CONNECT_STATE_DISCONNECTED) {
+-            if (mState != CONNECT_STATE_DISCONNECTING && mState != CONNECT_STATE_DISCONNECTED) {
+-                Log.i(TAG, funcName + " for " + mServiceComponent + " with mServiceConnection="
+-                        + mServiceCallbacks + " this=" + this);
+-            }
+-            return false;
+-        }
+-        return true;
+-    }
+-
+-    private ServiceCallbacks getNewServiceCallbacks() {
+-        return new ServiceCallbacks(this);
+-    }
+-
+-    /**
+-     * Log internal state.
+-     * @hide
+-     */
+-    void dump() {
+-        Log.d(TAG, "MediaBrowser...");
+-        Log.d(TAG, "  mServiceComponent=" + mServiceComponent);
+-        Log.d(TAG, "  mCallback=" + mCallback);
+-        Log.d(TAG, "  mRootHints=" + mRootHints);
+-        Log.d(TAG, "  mState=" + getStateLabel(mState));
+-        Log.d(TAG, "  mServiceConnection=" + mServiceConnection);
+-        Log.d(TAG, "  mServiceBinder=" + mServiceBinder);
+-        Log.d(TAG, "  mServiceCallbacks=" + mServiceCallbacks);
+-        Log.d(TAG, "  mRootId=" + mRootId);
+-        Log.d(TAG, "  mMediaSessionToken=" + mMediaSessionToken);
++    }
++
++    public void connect() {
++        if (connecting) throw new IllegalStateException("Media browser connection is pending");
++        connecting = true;
++        if (!handler.post(failConnection)) connecting = false;
++    }
++
++    public void disconnect() {
++        connecting = false;
++        handler.removeCallbacks(failConnection);
++    }
++
++    public boolean isConnected() { return false; }
++    public ComponentName getServiceComponent() { throw disconnected(); }
++    public String getRoot() { throw disconnected(); }
++    public Bundle getExtras() { throw disconnected(); }
++    public MediaSession.Token getSessionToken() { throw disconnected(); }
++
++    private static IllegalStateException disconnected() {
++        return new IllegalStateException("Media browser is disconnected");
++    }
++
++    public void subscribe(String parentId, SubscriptionCallback callback) {
++        requireId(parentId);
++        if (callback == null) throw new IllegalArgumentException("Subscription callback is required");
++    }
++
++    public void subscribe(String parentId, Bundle options, SubscriptionCallback callback) {
++        if (options == null) throw new IllegalArgumentException("Subscription options are required");
++        subscribe(parentId, callback);
++    }
++
++    public void unsubscribe(String parentId) { requireId(parentId); }
++
++    public void unsubscribe(String parentId, SubscriptionCallback callback) {
++        requireId(parentId);
++        if (callback == null) throw new IllegalArgumentException("Subscription callback is required");
++    }
++
++    public void getItem(String mediaId, ItemCallback callback) {
++        requireId(mediaId);
++        if (callback == null) throw new IllegalArgumentException("Item callback is required");
++        handler.post(() -> callback.onError(mediaId));
++    }
++
++    private static void requireId(String id) {
++        if (TextUtils.isEmpty(id)) throw new IllegalArgumentException("Media ID is required");
+@@ -922,6 +273,0 @@
+-        Binder mToken;
+-
+-        public SubscriptionCallback() {
+-            mToken = new Binder();
+-        }
+-
+@@ -1001,204 +346,0 @@
+-    /**
+-     * ServiceConnection to the other app.
+-     */
+-    private class MediaServiceConnection implements ServiceConnection {
+-        @Override
+-        public void onServiceConnected(final ComponentName name, final IBinder binder) {
+-            postOrRun(new Runnable() {
+-                @Override
+-                public void run() {
+-                    if (DBG) {
+-                        Log.d(TAG, "MediaServiceConnection.onServiceConnected name=" + name
+-                                + " binder=" + binder);
+-                        dump();
+-                    }
+-
+-                    // Make sure we are still the current connection, and that they haven't called
+-                    // disconnect().
+-                    if (!isCurrent("onServiceConnected")) {
+-                        return;
+-                    }
+-
+-                    // Save their binder
+-                    mServiceBinder = IMediaBrowserService.Stub.asInterface(binder);
+-
+-                    // We make a new mServiceCallbacks each time we connect so that we can drop
+-                    // responses from previous connections.
+-                    mServiceCallbacks = getNewServiceCallbacks();
+-                    mState = CONNECT_STATE_CONNECTING;
+-
+-                    // Call connect, which is async. When we get a response from that we will
+-                    // say that we're connected.
+-                    try {
+-                        if (DBG) {
+-                            Log.d(TAG, "ServiceCallbacks.onConnect...");
+-                            dump();
+-                        }
+-                        mServiceBinder.connect(mContext.getPackageName(), mRootHints,
+-                                mServiceCallbacks);
+-                    } catch (RemoteException ex) {
+-                        // Connect failed, which isn't good. But the auto-reconnect on the service
+-                        // will take over and we will come back. We will also get the
+-                        // onServiceDisconnected, which has all the cleanup code. So let that do
+-                        // it.
+-                        Log.w(TAG, "RemoteException during connect for " + mServiceComponent);
+-                        if (DBG) {
+-                            Log.d(TAG, "ServiceCallbacks.onConnect...");
+-                            dump();
+-                        }
+-                    }
+-                }
+-            });
+-        }
+-
+-        @Override
+-        public void onServiceDisconnected(final ComponentName name) {
+-            postOrRun(new Runnable() {
+-                @Override
+-                public void run() {
+-                    if (DBG) {
+-                        Log.d(TAG, "MediaServiceConnection.onServiceDisconnected name=" + name
+-                                + " this=" + this + " mServiceConnection=" + mServiceConnection);
+-                        dump();
+-                    }
+-
+-                    // Make sure we are still the current connection, and that they haven't called
+-                    // disconnect().
+-                    if (!isCurrent("onServiceDisconnected")) {
+-                        return;
+-                    }
+-
+-                    // Clear out what we set in onServiceConnected
+-                    mServiceBinder = null;
+-                    mServiceCallbacks = null;
+-
+-                    // And tell the app that it's suspended.
+-                    mState = CONNECT_STATE_SUSPENDED;
+-                    mCallback.onConnectionSuspended();
+-                }
+-            });
+-        }
+-
+-        private void postOrRun(Runnable r) {
+-            if (Thread.currentThread() == mHandler.getLooper().getThread()) {
+-                r.run();
+-            } else {
+-                mHandler.post(r);
+-            }
+-        }
+-
+-        /**
+-         * Return true if this is the current ServiceConnection. Also logs if it's not.
+-         */
+-        private boolean isCurrent(String funcName) {
+-            if (mServiceConnection != this || mState == CONNECT_STATE_DISCONNECTING
+-                    || mState == CONNECT_STATE_DISCONNECTED) {
+-                if (mState != CONNECT_STATE_DISCONNECTING && mState != CONNECT_STATE_DISCONNECTED) {
+-                    // Check mState, because otherwise this log is noisy.
+-                    Log.i(TAG, funcName + " for " + mServiceComponent + " with mServiceConnection="
+-                            + mServiceConnection + " this=" + this);
+-                }
+-                return false;
+-            }
+-            return true;
+-        }
+-    }
+-
+-    /**
+-     * Callbacks from the service.
+-     */
+-    private static class ServiceCallbacks extends IMediaBrowserServiceCallbacks.Stub {
+-        private WeakReference<MediaBrowser> mMediaBrowser;
+-
+-        ServiceCallbacks(MediaBrowser mediaBrowser) {
+-            mMediaBrowser = new WeakReference<MediaBrowser>(mediaBrowser);
+-        }
+-
+-        /**
+-         * The other side has acknowledged our connection. The parameters to this function
+-         * are the initial data as requested.
+-         */
+-        @Override
+-        public void onConnect(String root, MediaSession.Token session,
+-                final Bundle extras) {
+-            MediaBrowser mediaBrowser = mMediaBrowser.get();
+-            if (mediaBrowser != null) {
+-                mediaBrowser.onServiceConnected(this, root, session, extras);
+-            }
+-        }
+-
+-        /**
+-         * The other side does not like us. Tell the app via onConnectionFailed.
+-         */
+-        @Override
+-        public void onConnectFailed() {
+-            MediaBrowser mediaBrowser = mMediaBrowser.get();
+-            if (mediaBrowser != null) {
+-                mediaBrowser.onConnectionFailed(this);
+-            }
+-        }
+-
+-        @Override
+-        public void onLoadChildren(String parentId, ParceledListSlice list, Bundle options) {
+-            MediaBrowser mediaBrowser = mMediaBrowser.get();
+-            if (mediaBrowser != null) {
+-                mediaBrowser.onLoadChildren(this, parentId, list, options);
+-            }
+-        }
+-
+-        @Override
+-        public void onDisconnect() {
+-            MediaBrowser mediaBrowser = mMediaBrowser.get();
+-            if (mediaBrowser != null) {
+-                mediaBrowser.onDisconnectRequested(this);
+-            }
+-        }
+-    }
+-
+-    private static class Subscription {
+-        private final List<SubscriptionCallback> mCallbacks;
+-        private final List<Bundle> mOptionsList;
+-
+-        Subscription() {
+-            mCallbacks = new ArrayList<>();
+-            mOptionsList = new ArrayList<>();
+-        }
+-
+-        public boolean isEmpty() {
+-            return mCallbacks.isEmpty();
+-        }
+-
+-        public List<Bundle> getOptionsList() {
+-            return mOptionsList;
+-        }
+-
+-        public List<SubscriptionCallback> getCallbacks() {
+-            return mCallbacks;
+-        }
+-
+-        public SubscriptionCallback getCallback(Context context, Bundle options) {
+-            if (options != null) {
+-                options.setClassLoader(context.getClassLoader());
+-            }
+-            for (int i = 0; i < mOptionsList.size(); ++i) {
+-                if (MediaBrowserUtils.areSameOptions(mOptionsList.get(i), options)) {
+-                    return mCallbacks.get(i);
+-                }
+-            }
+-            return null;
+-        }
+-
+-        public void putCallback(Context context, Bundle options, SubscriptionCallback callback) {
+-            if (options != null) {
+-                options.setClassLoader(context.getClassLoader());
+-            }
+-            for (int i = 0; i < mOptionsList.size(); ++i) {
+-                if (MediaBrowserUtils.areSameOptions(mOptionsList.get(i), options)) {
+-                    mCallbacks.set(i, callback);
+-                    return;
+-                }
+-            }
+-            mCallbacks.add(callback);
+-            mOptionsList.add(options);
+-        }
+-    }
+--- a/frameworks/base/media/java/android/media/MediaCasException.java
++++ b/frameworks/base/media/java/android/media/MediaCasException.java
+@@ -19,2 +18,0 @@
+-import android.hardware.cas.V1_2.Status;
+-
+@@ -27,16 +24,0 @@
+-    }
+-
+-    static void throwExceptionIfNeeded(int error) throws MediaCasException {
+-        if (error == Status.OK) {
+-            return;
+-        }
+-
+-        if (error == Status.ERROR_CAS_NOT_PROVISIONED) {
+-            throw new NotProvisionedException(null);
+-        } else if (error == Status.ERROR_CAS_RESOURCE_BUSY) {
+-            throw new ResourceBusyException(null);
+-        } else if (error == Status.ERROR_CAS_DEVICE_REVOKED) {
+-            throw new DeniedByServerException(null);
+-        } else {
+-            MediaCasStateException.throwExceptionIfNeeded(error);
+-        }
+--- a/frameworks/base/media/java/android/media/MediaDescrambler.java
++++ b/frameworks/base/media/java/android/media/MediaDescrambler.java
+@@ -19,10 +19 @@
+-import android.annotation.NonNull;
+-import android.annotation.TestApi;
+-import android.hardware.cas.IDescrambler;
+-import android.hardware.cas.ScramblingControl;
+-import android.hardware.cas.V1_0.IDescramblerBase;
+-import android.media.MediaCasException.UnsupportedCasException;
+-import android.os.IHwBinder;
+-import android.os.RemoteException;
+-import android.os.ServiceSpecificException;
+-import android.util.Log;
++import java.nio.ByteBuffer;
+@@ -30,2 +21,7 @@
+-import java.nio.ByteBuffer;
+-import java.util.ArrayList;
++/** Conditional access contract for the embedded runtime. */
++public final class MediaDescrambler implements AutoCloseable {
++    public static final byte SCRAMBLE_CONTROL_UNSCRAMBLED = 0;
++    public static final byte SCRAMBLE_CONTROL_RESERVED = 1;
++    public static final byte SCRAMBLE_CONTROL_EVEN_KEY = 2;
++    public static final byte SCRAMBLE_CONTROL_ODD_KEY = 3;
++    public static final byte SCRAMBLE_FLAG_PES_HEADER = 1;
+@@ -33,73 +29,2 @@
+-/**
+- * MediaDescrambler class can be used in conjunction with {@link android.media.MediaCodec}
+- * and {@link android.media.MediaExtractor} to decode media data scrambled by conditional
+- * access (CA) systems such as those in the ISO/IEC13818-1.
+- *
+- * A MediaDescrambler object is initialized from a session opened by a MediaCas object,
+- * and can be used to descramble media streams scrambled with that session's keys.
+- *
+- * Scrambling schemes are identified by 16-bit unsigned integer as in CA_system_id.
+- *
+- */
+-public final class MediaDescrambler implements AutoCloseable {
+-    private static final String TAG = "MediaDescrambler";
+-    private DescramblerWrapper mIDescrambler;
+-    private boolean mIsAidlHal;
+-
+-    private interface DescramblerWrapper {
+-
+-        IHwBinder asBinder();
+-
+-        int descramble(
+-                @NonNull ByteBuffer srcBuf,
+-                @NonNull ByteBuffer dstBuf,
+-                @NonNull MediaCodec.CryptoInfo cryptoInfo)
+-                throws RemoteException;
+-
+-        boolean requiresSecureDecoderComponent(@NonNull String mime) throws RemoteException;
+-
+-        void setMediaCasSession(byte[] sessionId) throws RemoteException;
+-
+-        void release() throws RemoteException;
+-    };
+-
+-    private class AidlDescrambler implements DescramblerWrapper {
+-
+-        IDescrambler mAidlDescrambler;
+-
+-        AidlDescrambler(IDescrambler aidlDescrambler) throws Exception {
+-            if (aidlDescrambler != null) {
+-                mAidlDescrambler = aidlDescrambler;
+-            } else {
+-                throw new Exception("Descrambler could not be created");
+-            }
+-        }
+-
+-        @Override
+-        public IHwBinder asBinder() {
+-            return null;
+-        }
+-
+-        @Override
+-        public int descramble(
+-                @NonNull ByteBuffer src,
+-                @NonNull ByteBuffer dst,
+-                @NonNull MediaCodec.CryptoInfo cryptoInfo)
+-                throws RemoteException {
+-            throw new RemoteException("Not supported");
+-        }
+-
+-        @Override
+-        public boolean requiresSecureDecoderComponent(@NonNull String mime) throws RemoteException {
+-            throw new RemoteException("Not supported");
+-        }
+-
+-        @Override
+-        public void setMediaCasSession(byte[] sessionId) throws RemoteException {
+-            throw new RemoteException("Not supported");
+-        }
+-
+-        @Override
+-        public void release() throws RemoteException {
+-            mAidlDescrambler.release();
+-        }
++    public MediaDescrambler(int systemId) throws MediaCasException.UnsupportedCasException {
++        throw new MediaCasException.UnsupportedCasException("No conditional access descrambler for system " + systemId);
+@@ -108 +33,7 @@
+-    private class HidlDescrambler implements DescramblerWrapper {
++    public boolean isAidlHal() { return false; }
++    public boolean requiresSecureDecoderComponent(String mime) { throw unavailable(); }
++    public void setMediaCasSession(MediaCas.Session session) { throw unavailable(); }
++    public int descramble(ByteBuffer source, ByteBuffer destination, MediaCodec.CryptoInfo cryptoInfo) {
++        throw unavailable();
++    }
++    @Override public void close() {}
+@@ -110,70 +41,2 @@
+-        IDescramblerBase mHidlDescrambler;
+-
+-        HidlDescrambler(IDescramblerBase hidlDescrambler) throws Exception {
+-            if (hidlDescrambler != null) {
+-                mHidlDescrambler = hidlDescrambler;
+-                native_setup(hidlDescrambler.asBinder());
+-            } else {
+-                throw new Exception("Descrambler could not be created");
+-            }
+-        }
+-
+-        @Override
+-        public IHwBinder asBinder() {
+-            return mHidlDescrambler.asBinder();
+-        }
+-
+-        @Override
+-        public int descramble(
+-                @NonNull ByteBuffer srcBuf,
+-                @NonNull ByteBuffer dstBuf,
+-                @NonNull MediaCodec.CryptoInfo cryptoInfo)
+-                throws RemoteException {
+-
+-            try {
+-                return native_descramble(
+-                        cryptoInfo.key[0],
+-                        cryptoInfo.key[1],
+-                        cryptoInfo.numSubSamples,
+-                        cryptoInfo.numBytesOfClearData,
+-                        cryptoInfo.numBytesOfEncryptedData,
+-                        srcBuf,
+-                        srcBuf.position(),
+-                        srcBuf.limit(),
+-                        dstBuf,
+-                        dstBuf.position(),
+-                        dstBuf.limit());
+-            } catch (ServiceSpecificException e) {
+-                MediaCasStateException.throwExceptionIfNeeded(e.errorCode, e.getMessage());
+-            } catch (RemoteException e) {
+-                cleanupAndRethrowIllegalState();
+-            }
+-            return -1;
+-        }
+-
+-        @Override
+-        public boolean requiresSecureDecoderComponent(@NonNull String mime) throws RemoteException {
+-            return mHidlDescrambler.requiresSecureDecoderComponent(mime);
+-        }
+-
+-        @Override
+-        public void setMediaCasSession(byte[] sessionId) throws RemoteException {
+-            ArrayList<Byte> byteArray = new ArrayList<>();
+-
+-            if (sessionId != null) {
+-                int length = sessionId.length;
+-                byteArray = new ArrayList<Byte>(length);
+-                for (int i = 0; i < length; i++) {
+-                    byteArray.add(Byte.valueOf(sessionId[i]));
+-                }
+-            }
+-
+-            MediaCasStateException.throwExceptionIfNeeded(
+-                    mHidlDescrambler.setMediaCasSession(byteArray));
+-        }
+-
+-        @Override
+-        public void release() throws RemoteException {
+-            mHidlDescrambler.release();
+-            native_release();
+-        }
++    private static IllegalStateException unavailable() {
++        return new IllegalStateException("Conditional access descrambling is unavailable");
+@@ -181,231 +43,0 @@
+-
+-    private final void validateInternalStates() {
+-        if (mIDescrambler == null) {
+-            throw new IllegalStateException();
+-        }
+-    }
+-
+-    private final void cleanupAndRethrowIllegalState() {
+-        mIDescrambler = null;
+-        throw new IllegalStateException();
+-    }
+-
+-    /**
+-     * Instantiate a MediaDescrambler.
+-     *
+-     * @param CA_system_id The system id of the scrambling scheme.
+-     *
+-     * @throws UnsupportedCasException if the scrambling scheme is not supported.
+-     */
+-    public MediaDescrambler(int CA_system_id) throws UnsupportedCasException {
+-        try {
+-            if (MediaCas.getService() != null) {
+-                mIDescrambler =
+-                        new AidlDescrambler(MediaCas.getService().createDescrambler(CA_system_id));
+-                mIsAidlHal = true;
+-            } else if (MediaCas.getServiceHidl() != null) {
+-                mIDescrambler =
+-                        new HidlDescrambler(
+-                                MediaCas.getServiceHidl().createDescrambler(CA_system_id));
+-                mIsAidlHal = false;
+-            } else {
+-                throw new Exception("No CAS service found!");
+-            }
+-        } catch(Exception e) {
+-            Log.e(TAG, "Failed to create descrambler: " + e);
+-            mIDescrambler = null;
+-        } finally {
+-            if (mIDescrambler == null) {
+-                throw new UnsupportedCasException("Unsupported CA_system_id " + CA_system_id);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * Check if the underlying HAL is AIDL. For CTS testing purpose.
+-     *
+-     * @hide
+-     */
+-    @TestApi
+-    public boolean isAidlHal() {
+-        return mIsAidlHal;
+-    }
+-
+-    IHwBinder getBinder() {
+-        validateInternalStates();
+-
+-        return mIDescrambler.asBinder();
+-    }
+-
+-    /**
+-     * Query if the scrambling scheme requires the use of a secure decoder
+-     * to decode data of the given mime type.
+-     *
+-     * @param mime The mime type of the media data
+-     *
+-     * @throws IllegalStateException if the descrambler instance is not valid.
+-     */
+-    public final boolean requiresSecureDecoderComponent(@NonNull String mime) {
+-        validateInternalStates();
+-
+-        try {
+-            return mIDescrambler.requiresSecureDecoderComponent(mime);
+-        } catch (RemoteException e) {
+-            cleanupAndRethrowIllegalState();
+-        }
+-        return true;
+-    }
+-
+-    /**
+-     * Associate a MediaCas session with this MediaDescrambler instance.
+-     * The MediaCas session is used to securely load decryption keys for
+-     * the descrambler. The crypto keys loaded through the MediaCas session
+-     * may be selected for use during the descrambling operation performed
+-     * by {@link android.media.MediaExtractor or @link
+-     * android.media.MediaCodec#queueSecureInputBuffer} by specifying even
+-     * or odd key in the {@link android.media.MediaCodec.CryptoInfo#key} field.
+-     *
+-     * @param session the MediaCas session to associate with this
+-     * MediaDescrambler instance.
+-     *
+-     * @throws IllegalStateException if the descrambler instance is not valid.
+-     * @throws MediaCasStateException for CAS-specific state exceptions.
+-     */
+-    public final void setMediaCasSession(@NonNull MediaCas.Session session) {
+-        validateInternalStates();
+-
+-        try {
+-            mIDescrambler.setMediaCasSession(session.mSessionId);
+-        } catch (RemoteException e) {
+-            cleanupAndRethrowIllegalState();
+-        }
+-    }
+-
+-    /**
+-     * Scramble control value indicating that the samples are not scrambled.
+-     *
+-     * @see #descramble(ByteBuffer, ByteBuffer, android.media.MediaCodec.CryptoInfo)
+-     */
+-    public static final byte SCRAMBLE_CONTROL_UNSCRAMBLED = (byte) ScramblingControl.UNSCRAMBLED;
+-
+-    /**
+-     * Scramble control value reserved and shouldn't be used currently.
+-     *
+-     * @see #descramble(ByteBuffer, ByteBuffer, android.media.MediaCodec.CryptoInfo)
+-     */
+-    public static final byte SCRAMBLE_CONTROL_RESERVED = (byte) ScramblingControl.RESERVED;
+-
+-    /**
+-     * Scramble control value indicating that the even key is used.
+-     *
+-     * @see #descramble(ByteBuffer, ByteBuffer, android.media.MediaCodec.CryptoInfo)
+-     */
+-    public static final byte SCRAMBLE_CONTROL_EVEN_KEY = (byte) ScramblingControl.EVENKEY;
+-
+-    /**
+-     * Scramble control value indicating that the odd key is used.
+-     *
+-     * @see #descramble(ByteBuffer, ByteBuffer, android.media.MediaCodec.CryptoInfo)
+-     */
+-    public static final byte SCRAMBLE_CONTROL_ODD_KEY = (byte) ScramblingControl.ODDKEY;
+-
+-    /**
+-     * Scramble flag for a hint indicating that the descrambling request is for
+-     * retrieving the PES header info only.
+-     *
+-     * @see #descramble(ByteBuffer, ByteBuffer, android.media.MediaCodec.CryptoInfo)
+-     */
+-    public static final byte SCRAMBLE_FLAG_PES_HEADER = (1 << 0);
+-
+-    /**
+-     * Descramble a ByteBuffer of data described by a
+-     * {@link android.media.MediaCodec.CryptoInfo} structure.
+-     *
+-     * @param srcBuf ByteBuffer containing the scrambled data, which starts at
+-     * srcBuf.position().
+-     * @param dstBuf ByteBuffer to hold the descrambled data, which starts at
+-     * dstBuf.position().
+-     * @param cryptoInfo a {@link android.media.MediaCodec.CryptoInfo} structure
+-     * describing the subsamples contained in srcBuf. The iv and mode fields in
+-     * CryptoInfo are not used. key[0] contains the MPEG2TS scrambling control bits
+-     * (as defined in ETSI TS 100 289 (2011): "Digital Video Broadcasting (DVB);
+-     * Support for use of the DVB Scrambling Algorithm version 3 within digital
+-     * broadcasting systems"), and the value must be one of {@link #SCRAMBLE_CONTROL_UNSCRAMBLED},
+-     * {@link #SCRAMBLE_CONTROL_RESERVED}, {@link #SCRAMBLE_CONTROL_EVEN_KEY} or
+-     * {@link #SCRAMBLE_CONTROL_ODD_KEY}. key[1] is a set of bit flags, with the
+-     * only possible bit being {@link #SCRAMBLE_FLAG_PES_HEADER} currently.
+-     * key[2~15] are not used.
+-     *
+-     * @return number of bytes that have been successfully descrambled, with negative
+-     * values indicating errors.
+-     *
+-     * @throws IllegalStateException if the descrambler instance is not valid.
+-     * @throws MediaCasStateException for CAS-specific state exceptions.
+-     */
+-    public final int descramble(
+-            @NonNull ByteBuffer srcBuf, @NonNull ByteBuffer dstBuf,
+-            @NonNull MediaCodec.CryptoInfo cryptoInfo) {
+-        validateInternalStates();
+-
+-        if (cryptoInfo.numSubSamples <= 0) {
+-            throw new IllegalArgumentException(
+-                    "Invalid CryptoInfo: invalid numSubSamples=" + cryptoInfo.numSubSamples);
+-        } else if (cryptoInfo.numBytesOfClearData == null
+-                && cryptoInfo.numBytesOfEncryptedData == null) {
+-            throw new IllegalArgumentException(
+-                    "Invalid CryptoInfo: clearData and encryptedData size arrays are both null!");
+-        } else if (cryptoInfo.numBytesOfClearData != null
+-                && cryptoInfo.numBytesOfClearData.length < cryptoInfo.numSubSamples) {
+-            throw new IllegalArgumentException(
+-                    "Invalid CryptoInfo: numBytesOfClearData is too small!");
+-        } else if (cryptoInfo.numBytesOfEncryptedData != null
+-                && cryptoInfo.numBytesOfEncryptedData.length < cryptoInfo.numSubSamples) {
+-            throw new IllegalArgumentException(
+-                    "Invalid CryptoInfo: numBytesOfEncryptedData is too small!");
+-        } else if (cryptoInfo.key == null || cryptoInfo.key.length != 16) {
+-            throw new IllegalArgumentException(
+-                    "Invalid CryptoInfo: key array is invalid!");
+-        }
+-
+-        try {
+-            return mIDescrambler.descramble(srcBuf, dstBuf, cryptoInfo);
+-        } catch (ServiceSpecificException e) {
+-            MediaCasStateException.throwExceptionIfNeeded(e.errorCode, e.getMessage());
+-        } catch (RemoteException e) {
+-            cleanupAndRethrowIllegalState();
+-        }
+-        return -1;
+-    }
+-
+-    @Override
+-    public void close() {
+-        if (mIDescrambler != null) {
+-            try {
+-                mIDescrambler.release();
+-            } catch (RemoteException e) {
+-            } finally {
+-                mIDescrambler = null;
+-            }
+-        }
+-    }
+-
+-    @Override
+-    protected void finalize() {
+-        close();
+-    }
+-
+-    private static native final void native_init();
+-    private native final void native_setup(@NonNull IHwBinder decramblerBinder);
+-    private native final void native_release();
+-    private native final int native_descramble(
+-            byte key, byte flags, int numSubSamples,
+-            int[] numBytesOfClearData, int[] numBytesOfEncryptedData,
+-            @NonNull ByteBuffer srcBuf, int srcOffset, int srcLimit,
+-            ByteBuffer dstBuf, int dstOffset, int dstLimit) throws RemoteException;
+-
+-    static {
+-        System.loadLibrary("media_jni");
+-        native_init();
+-    }
+-
+-    private long mNativeContext;

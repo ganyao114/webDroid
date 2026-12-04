@@ -191,16 +191,31 @@ jlong CreateBlurMask(JNIEnv*, jclass, jfloat radius, jint style) {
     return jlong(uint32_t(style + 1)) << 32 | std::bit_cast<uint32_t>(radius);
 }
 void ReleaseMask(JNIEnv* env, jclass, jlong handle) {
-    if (auto* state = GetState(env); handle < 0 && state && state->mask_tables)
-        state->mask_tables->Erase(~handle);
+    if (auto* state = GetState(env); handle < 0 && state && state->mask_filters)
+        state->mask_filters->Erase(~handle);
 }
 
-jlong StoreMaskTable(JNIEnv* env, MaskTable table) {
+jlong StoreMaskFilter(JNIEnv* env, MaskFilterData filter) {
     auto* state = GetState(env);
     if (!state) return 0;
     // Positive handles hold the packed radius and style of a BlurMaskFilter.
-    return ~Peers<std::shared_ptr<const MaskTable>, &State::mask_tables>(*state).Insert(
-        std::make_shared<const MaskTable>(table));
+    return ~Peers<MaskFilterPeer, &State::mask_filters>(*state).Insert(
+        std::make_shared<const MaskFilterData>(std::move(filter)));
+}
+
+jlong CreateEmbossMask(JNIEnv* env, jclass, jfloatArray direction, jfloat ambient, jfloat specular,
+                       jfloat radius) {
+    return CallSafely(env, [&]() -> jlong {
+        std::array<float, 3> light;
+        env->GetFloatArrayRegion(direction, 0, light.size(), light.data());
+        if (env->ExceptionCheck()) return 0;
+        const auto length = std::hypot(double(light[0]), double(light[1]), double(light[2]));
+        if (!(length > 0) || !std::isfinite(length) || !std::isfinite(ambient) ||
+            !std::isfinite(specular) || !std::isfinite(radius)) return 0;
+        for (auto& axis : light) axis /= length;
+        return StoreMaskFilter(env, {EmbossMaskData{light, std::clamp(ambient, 0.f, 1.f),
+            std::clamp(specular, 0.f, 128.f), std::clamp(radius, 0.f, 4096.f)}});
+    });
 }
 
 jlong CreateClipMaskTable(JNIEnv* env, jclass, jint low, jint high) {
@@ -212,7 +227,7 @@ jlong CreateClipMaskTable(JNIEnv* env, jclass, jint low, jint high) {
         for (int alpha = min + 1; alpha < max; ++alpha)
             table[alpha] = ((alpha - min) * scale + 32768) >> 16;
         std::fill(table.begin() + max, table.end(), 255);
-        return StoreMaskTable(env, table);
+        return StoreMaskFilter(env, {std::move(table)});
     });
 }
 
@@ -222,7 +237,7 @@ jlong CreateGammaMaskTable(JNIEnv* env, jclass, jfloat gamma) {
         MaskTable table;
         for (size_t alpha = 0; alpha < table.size(); ++alpha)
             table[alpha] = std::lround(std::min(1., std::pow(alpha / 255., gamma)) * 255);
-        return StoreMaskTable(env, table);
+        return StoreMaskFilter(env, {std::move(table)});
     });
 }
 
@@ -230,7 +245,7 @@ jlong CreateMaskTable(JNIEnv* env, jclass, jbyteArray values) {
     return CallSafely(env, [&]() -> jlong {
         MaskTable table;
         env->GetByteArrayRegion(values, 0, table.size(), reinterpret_cast<jbyte*>(table.data()));
-        return env->ExceptionCheck() ? 0 : StoreMaskTable(env, table);
+        return env->ExceptionCheck() ? 0 : StoreMaskFilter(env, {std::move(table)});
     });
 }
 jlong CreateBlendFilter(JNIEnv*, jclass, jint color, jint mode) {
@@ -519,6 +534,8 @@ void RegisterPaintEffects(interp::Vm& vm) {
     RegisterIfDeclared(vm, "android/graphics/BlurMaskFilter",
         Method<CreateBlurMask>(vm, "nativeConstructor", "(FI)J"));
     RegisterIfDeclared(vm, "android/graphics/MaskFilter", Method<ReleaseMask>(vm, "nativeDestructor", "(J)V"));
+    RegisterIfDeclared(vm, "android/graphics/EmbossMaskFilter",
+                       Method<CreateEmbossMask>(vm, "nativeConstructor", "([FFFF)J"));
     constexpr auto table_mask = "android/graphics/TableMaskFilter";
     RegisterIfDeclared(vm, table_mask, Method<CreateClipMaskTable>(vm, "nativeNewClip", "(II)J"));
     RegisterIfDeclared(vm, table_mask, Method<CreateGammaMaskTable>(vm, "nativeNewGamma", "(F)J"));

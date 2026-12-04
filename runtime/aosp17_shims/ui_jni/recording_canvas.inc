@@ -457,12 +457,12 @@ bool DrawFilterDisablesAA(const CanvasTarget& canvas, const PaintData& paint) {
 }
 
 bool NeedsPathRaster(const CanvasTarget& canvas, const PaintData& paint) {
-    return canvas.bitmap || paint.shader || paint.mask_table || !canvas.data->frame.masks.empty() ||
+    return canvas.bitmap || paint.shader || paint.mask_transform || !canvas.data->frame.masks.empty() ||
         DrawFilterDisablesAA(canvas, paint);
 }
 
 void EmitPlainPath(const CanvasTarget& canvas, const PathGeometry& path, const PaintData& paint) {
-    if (!HasArea(canvas.data->frame.clip) || (paint.mask_table && path.fill < 2 && path.Empty())) return;
+    if (!HasArea(canvas.data->frame.clip) || (paint.mask_transform && path.fill < 2 && path.Empty())) return;
     if (NeedsPathRaster(canvas, paint)) {
         RasterizePath(canvas, path, paint);
     } else if (canvas.display && !path.Empty()) {
@@ -573,7 +573,7 @@ void DrawCanvasPaint(JNIEnv* env, jclass cls, jlong id, jlong paint) {
         const auto canvas = Canvas(env, id);
         const CanvasPaint p(canvas, Paint(env, paint));
         if (!canvas || !p) return;
-        if (p->shader || !canvas.data->frame.masks.empty()) {
+        if (p->shader || p->Emboss() || !canvas.data->frame.masks.empty()) {
             PathGeometry coverage;
             coverage.fill = 2;
             auto fill = *p;
@@ -587,7 +587,7 @@ void DrawCanvasPaint(JNIEnv* env, jclass cls, jlong id, jlong paint) {
 
 bool DrawGradientShape(const CanvasTarget& canvas, wa_round_rect_t shape, const PaintData& paint) {
     const auto* gradient = PaintGradient(paint);
-    if (!gradient || gradient->type != 1 || paint.style == 1 || paint.effect || paint.color_transform ||
+    if (!gradient || gradient->type != 1 || paint.style == 1 || paint.effect || paint.color_transform || paint.Emboss() ||
         !canvas.data->frame.masks.empty() || DrawFilterDisablesAA(canvas, paint)) return false;
     const auto [x, y, end_x, end_y] = gradient->geometry;
     const float angle = std::atan2(end_y - y, end_x - x) * (180.f / std::numbers::pi_v<float>);
@@ -761,7 +761,7 @@ void EmitText(JNIEnv* env, const CanvasTarget& canvas, const PaintData& paint,
     const auto* p = &paint;
     if (text.empty() || !(p->text_size > 0) || env->ExceptionCheck()) return;
     const bool filter_raster = paint.color_transform && (paint.shader || !canvas.data->frame.masks.empty());
-    if (canvas.bitmap || paint.mask_table || filter_raster || DrawFilterDisablesAA(canvas, paint)) {
+    if (canvas.bitmap || paint.mask_transform || filter_raster || DrawFilterDisablesAA(canvas, paint)) {
         if (p->shadow_radius > 0 && p->shadow_color >> 24) {
             auto shadow = paint;
             shadow.color = p->shadow_color;
@@ -830,9 +830,10 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
                  wa_rect_t src, wa_rect_t dst, const PaintData& paint, jint mask = WA_MASK_RECT, float radius = 0) {
     if (!HasArea(src) || !HasArea(dst) || bitmap.recycled) return;
     const float alpha = canvas.data->frame.alpha * (paint.color >> 24) / 255.f;
-    if (canvas.bitmap) {
+    const bool emboss = paint.Emboss() != nullptr;
+    if (canvas.bitmap && !emboss) {
         RasterizeBitmap(canvas, bitmap, src, dst, paint, mask, radius);
-    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform && !paint.mask_table &&
+    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform && !paint.mask_transform &&
                !(canvas.data->clear_paint_flags & ~paint.flags & PaintData::kFilterBitmap)) {
         const auto handle = PublishBitmapPixels(*canvas.state, bitmap.pixels, bitmap.width, bitmap.height,
                                                 identity, bitmap.generation, bitmap.has_alpha,
@@ -842,7 +843,7 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
             canvas.state->recording_images.push_back(handle);
         const wa_canvas_bitmap_t draw{handle, static_cast<uint32_t>(mask), src, dst, radius, alpha};
         canvas.state->result = wa_canvas_draw_bitmap(canvas.display, &draw);
-    } else if (canvas.display) {
+    } else if (canvas.display || canvas.bitmap) {
         PathGeometry path;
         if (mask == WA_MASK_ROUNDED_RECT)
             path.RoundRect(dst, {radius, radius, radius, radius, radius, radius, radius, radius});
@@ -850,12 +851,12 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
         else path.Rect(dst);
         auto copy = paint;
         copy.style = 0;
-        if (bitmap.config == 1) copy.mask_table.reset();
+        if (bitmap.config == 1 && copy.CoverageTable()) copy.mask_transform.reset();
         RasterizePaintedPath(canvas, path, copy, [&](float x, float y) {
             const auto sx = std::lerp(src.l, src.r, (x - dst.l) / (dst.r - dst.l));
             const auto sy = std::lerp(src.t, src.b, (y - dst.t) / (dst.b - dst.t));
             return Opacity(FilterColor(paint, SamplePaintBitmap(bitmap, paint, sx, sy)), alpha);
-        });
+        }, {}, false, emboss);
     }
 }
 

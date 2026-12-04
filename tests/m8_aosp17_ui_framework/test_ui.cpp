@@ -81,7 +81,8 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
             const bool ui_bridge = name == "Landroid/content/pm/PackageManager;" ||
                 name == "Landroid/content/res/AssetManager;" ||
                 name == "Landroid/media/AudioTrack;" || name == "Landroid/app/Activity;" ||
-                name == "Ldalvik/system/DexFile;" || name == "Ljava/text/Bidi;";
+                name == "Ldalvik/system/DexFile;" || name == "Ljava/text/Bidi;" ||
+                name == "Landroid/icu/util/ULocale;";
             const bool local_apis = name.starts_with("Landroid/media/AudioRecord") ||
                 name.starts_with("Landroid/media/ImageReader") ||
                 name.starts_with("Landroid/media/MediaExtractor") ||
@@ -97,8 +98,16 @@ void AuditFrameworkNatives(Vm& vm, std::string_view upstream, std::string_view f
                 name == "Landroid/media/ThumbnailUtils;" || name == "Landroid/view/FrameMetrics;" ||
                 name == "Ljava/util/zip/Adler32;" || name == "Ljava/text/DecimalFormat;" ||
                 name.starts_with("Landroid/renderscript/");
+            const bool sdk_contracts = name.starts_with("Landroid/view/textservice/") ||
+                name.starts_with("Landroid/media/browse/MediaBrowser") ||
+                name.starts_with("Landroid/hardware/fingerprint/FingerprintManager") ||
+                name.starts_with("Landroid/hardware/input/InputManager") ||
+                name.starts_with("Landroid/webkit/WebViewFactory") ||
+                name == "Landroid/hardware/SyncFence;" || name == "Landroid/opengl/EGLExt;" ||
+                name == "Landroid/media/AudioManager;" || name == "Landroid/media/MediaDescrambler;" ||
+                name == "Landroid/os/ServiceManager;";
             const bool apache = name.starts_with("Lorg/apache/");
-            if (!art_boot && !ui_bridge && !local_apis && !apache && !name.starts_with("Landroid/graphics/") &&
+            if (!art_boot && !ui_bridge && !local_apis && !sdk_contracts && !apache && !name.starts_with("Landroid/graphics/") &&
                 !name.starts_with("Lcom/android/internal/util/") &&
                 name != "Landroid/text/AndroidCharacter;" && name != "Landroid/text/Hyphenator;" &&
                 name != "Landroid/view/MotionEvent;" && name != "Landroid/view/KeyEvent;")

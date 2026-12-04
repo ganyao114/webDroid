@@ -422,7 +422,7 @@ def profile_sources(aosp_root, inputs, manifest=PROFILE / "sources.txt"):
         if not line:
             continue
         if line in ("[framework]", "[java-base]", "[java-xml]", "[services]", "[annotations]", "[sdk-support]",
-                    "[aconfig]", "[aidl]", "[patches]"):
+                    "[runtime-support]", "[aconfig]", "[aidl]", "[patches]"):
             group = line[1:-1]
             continue
         parts = line.split(maxsplit=1)
@@ -1077,6 +1077,14 @@ def build(args, stage):
         inputs.add(path)
         staged["framework"].append(path)
         sdk_runtime_sources.append({"path": name, "sha256": digest(path.read_bytes())})
+    runtime_sources = []
+    for name in sorted(groups["runtime-support"]):
+        path = COMPATIBILITY / "java" / name
+        if path.suffix != ".java":
+            raise ValueError(f"{manifest}: expected a runtime support source: {name}")
+        inputs.add(path)
+        staged["framework"].append(path)
+        runtime_sources.append({"path": path.relative_to(REPO).as_posix(), "sha256": digest(path.read_bytes())})
     guest_api = compatibility_source_path(args, stage / "compatibility-api", inputs, java)
     # Omit debug tables from the eagerly loaded DEX. Interpreter errors still
     # record the method and DEX PC.
@@ -1108,7 +1116,6 @@ def build(args, stage):
             staged["java-base"].append(file)
             generated.append({"path": relative, "generator": "jdk_date_time_data", "sha256": digest(file.read_bytes())})
     provider_dir = COMPATIBILITY / "provider"
-    runtime_sources = []
     for path in sorted(provider_dir.rglob("*.java")):
         inputs.add(path)
         name = path.relative_to(provider_dir)

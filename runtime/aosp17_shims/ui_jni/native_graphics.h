@@ -138,6 +138,16 @@ struct ColorFilterData {
     std::variant<ColorMatrix, LightingColorData> data;
 };
 
+using MaskTable = std::array<uint8_t, 256>;
+struct EmbossMaskData {
+    std::array<float, 3> light;
+    float ambient, specular, radius;
+};
+struct MaskFilterData {
+    std::variant<MaskTable, EmbossMaskData> data;
+};
+using MaskFilterPeer = std::shared_ptr<const MaskFilterData>;
+
 inline uint32_t TypefaceFace(jlong typeface) {
     const auto custom = static_cast<uint32_t>(uint64_t(typeface) >> 17);
     return custom ? custom : static_cast<uint32_t>(typeface >> 12) & 3u;
@@ -158,7 +168,7 @@ struct PaintData {
     std::shared_ptr<const ShaderData> shader;
     PathEffectPeer effect;
     std::shared_ptr<const ColorFilterData> color_transform;
-    std::shared_ptr<const MaskTable> mask_table;
+    MaskFilterPeer mask_transform;
     std::string features;
     FontVariation variation;
 
@@ -170,6 +180,12 @@ struct PaintData {
     }
     bool Italic() const { return variation.italic.value_or(typeface & 1); }
     float BlurRadius() const { return mask_filter > 0 ? std::bit_cast<float>(uint32_t(mask_filter)) : 0.f; }
+    const MaskTable* CoverageTable() const {
+        return mask_transform ? std::get_if<MaskTable>(&mask_transform->data) : nullptr;
+    }
+    const EmbossMaskData* Emboss() const {
+        return mask_transform ? std::get_if<EmbossMaskData>(&mask_transform->data) : nullptr;
+    }
 };
 
 // The display list has polynomial curves. Keep rational quadratics in the
@@ -276,6 +292,8 @@ struct BitmapData {
     void Changed() { generation = generation == INT32_MAX ? 1 : generation + 1; }
     jint PutColor(uint32_t color) const;
 };
+
+void DrawMovieFrame(JNIEnv* env, jlong canvas, const BitmapData& bitmap, float x, float y, jlong paint);
 
 struct NinePatchData {
     std::vector<int32_t> x_divisions;

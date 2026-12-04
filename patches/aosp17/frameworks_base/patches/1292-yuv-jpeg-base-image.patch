@@ -1,0 +1,35 @@
+--- a/frameworks/base/graphics/java/android/graphics/YuvImage.java
++++ b/frameworks/base/graphics/java/android/graphics/YuvImage.java
+@@ -251 +251 @@
+-   * Compress the HDR image into JPEG/R format.
++   * Compress the SDR base image of a JPEG/R pair to JPEG.
+@@ -256 +256 @@
+-   * For the SDR image, only YUV_420_888 image format is supported, and the following
++   * The SDR image may use YUV_420_888, NV21, or YUY2. The following
+@@ -266 +266 @@
+-   * @param sdr       The SDR image, only ImageFormat.YUV_420_888 is supported.
++   * @param sdr       The SDR base image.
+@@ -281 +281 @@
+-     * Compress the HDR image into JPEG/R format.
++     * Compress the SDR base image of a JPEG/R pair to JPEG.
+@@ -286 +286 @@
+-     * For the SDR image, only YUV_420_888 image format is supported, and the following
++     * The SDR image may use YUV_420_888, NV21, or YUY2. The following
+@@ -296 +296 @@
+-     * @param sdr       The SDR image, only ImageFormat.YUV_420_888 is supported.
++     * @param sdr       The SDR base image.
+@@ -316,3 +316,5 @@
+-        if (mFormat != ImageFormat.YCBCR_P010 || sdr.getYuvFormat() != ImageFormat.YUV_420_888) {
+-            throw new IllegalArgumentException(
+-                "only support ImageFormat.YCBCR_P010 and ImageFormat.YUV_420_888");
++        int sdrFormat = sdr.getYuvFormat();
++        if (mFormat != ImageFormat.YCBCR_P010 || (sdrFormat != ImageFormat.YUV_420_888
++                && sdrFormat != ImageFormat.NV21 && sdrFormat != ImageFormat.YUY2)) {
++            throw new IllegalArgumentException(
++                "Expected a P010 HDR image and a YUV_420_888, NV21 or YUY2 SDR image");
+@@ -341 +343 @@
+-                                   sdr.getYuvData(), sdr.getColorSpace().getDataSpace(),
++                                   sdr.getYuvData(), sdrFormat,
+@@ -455 +457 @@
+-            byte[] sdr, int sdrColorSpaceId, int width, int height, int quality,
++            byte[] sdr, int sdrFormat, int width, int height, int quality,
