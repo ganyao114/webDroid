@@ -833,17 +833,45 @@ void PaintBitmap(const CanvasTarget& canvas, const BitmapData& bitmap, jlong ide
     const bool emboss = paint.Emboss() != nullptr;
     if (canvas.bitmap && !emboss) {
         RasterizeBitmap(canvas, bitmap, src, dst, paint, mask, radius);
-    } else if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform && !paint.mask_transform &&
-               !(canvas.data->clear_paint_flags & ~paint.flags & PaintData::kFilterBitmap)) {
-        const auto handle = PublishBitmapPixels(*canvas.state, bitmap.pixels, bitmap.width, bitmap.height,
-                                                identity, bitmap.generation, bitmap.has_alpha,
-                                                bitmap.config == 1 ? paint.color & 0xffffffu : 0);
-        if (!handle) return;
-        if (!std::ranges::contains(canvas.state->recording_images, handle))
-            canvas.state->recording_images.push_back(handle);
-        const wa_canvas_bitmap_t draw{handle, static_cast<uint32_t>(mask), src, dst, radius, alpha};
-        canvas.state->result = wa_canvas_draw_bitmap(canvas.display, &draw);
-    } else if (canvas.display || canvas.bitmap) {
+        return;
+    }
+    if (canvas.display && canvas.data->frame.masks.empty() && !paint.color_transform && !paint.mask_transform &&
+        !(canvas.data->clear_paint_flags & ~paint.flags & PaintData::kFilterBitmap)) {
+        const auto& frame = canvas.data->frame;
+        const auto& matrix = frame.matrix;
+        const bool affine = matrix[6] == 0 && matrix[7] == 0 && matrix[8] == 1;
+        const auto visiblePixels = [&] {
+            if (!affine) return static_cast<double>(bitmap.pixels.size());
+            const auto visible = Intersect(MapRect(matrix, dst), frame.clip);
+            if (!HasArea(visible)) return 0.0;
+            return (double(std::ceil(visible.r)) - std::floor(visible.l)) *
+                   (double(std::ceil(visible.b)) - std::floor(visible.t));
+        };
+        // Keep large, minified or clipped sources from occupying the texture
+        // budget for pixels outside the draw. Small icons usually benefit from
+        // being uploaded once and reused through transforms.
+        constexpr size_t large_bitmap_pixels = 256 * 256;
+        const auto visible = bitmap.pixels.size() >= large_bitmap_pixels
+            ? visiblePixels() : static_cast<double>(bitmap.pixels.size());
+        if (visible == 0) return;
+        if (2 * visible >= bitmap.pixels.size()) {
+            const auto handle = PublishBitmapPixels(*canvas.state, bitmap.pixels, bitmap.width, bitmap.height,
+                                                    identity, bitmap.generation, bitmap.has_alpha,
+                                                    bitmap.config == 1 ? paint.color & 0xffffffu : 0);
+            if (handle) {
+                if (!std::ranges::contains(canvas.state->recording_images, handle))
+                    canvas.state->recording_images.push_back(handle);
+                const wa_canvas_bitmap_t draw{handle, static_cast<uint32_t>(mask), src, dst, radius, alpha};
+                canvas.state->result = wa_canvas_draw_bitmap(canvas.display, &draw);
+                return;
+            }
+            if (canvas.state->result != WA_SF_FULL || visiblePixels() >= bitmap.pixels.size()) return;
+            // A rejected upload leaves the scene transaction open. Try the
+            // smaller device-space image and propagate its result.
+            canvas.state->result = WA_SF_OK;
+        }
+    }
+    if (canvas.display || canvas.bitmap) {
         PathGeometry path;
         if (mask == WA_MASK_ROUNDED_RECT)
             path.RoundRect(dst, {radius, radius, radius, radius, radius, radius, radius, radius});

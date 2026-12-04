@@ -41,9 +41,11 @@ import android.content.res.XmlResourceParser;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteCursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Outline;
+import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PathMeasure;
 import android.graphics.RenderNode;
@@ -2112,6 +2114,27 @@ public final class SmokeActivity extends Activity {
     public static int motionEvents() { return active.tile.motionEvents(); }
     public static int moveHistory() { return active.tile.moveHistory(); }
     public static void beginInputTrace() { active.tile.beginInputTrace(); }
+
+    public static void showMinifiedBitmaps() {
+        int[] colors = {0xffa02020, 0xff20a020, 0xff2020a0, 0xffa06020};
+        Bitmap[] images = new Bitmap[colors.length];
+        for (int i = 0; i < images.length; i++) {
+            images[i] = Bitmap.createBitmap(1536, 1536, Bitmap.Config.ARGB_8888);
+            images[i].eraseColor(colors[i]);
+        }
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        active.setContentView(new View(active) {
+            @Override protected void onDraw(Canvas canvas) {
+                for (int i = 0; i < images.length; i++) {
+                    int saved = canvas.save();
+                    canvas.translate(12 + 32 * i, 12);
+                    canvas.scale(1f / 64, 1f / 64);
+                    canvas.drawBitmap(images[i], 0f, 0f, paint);
+                    canvas.restoreToCount(saved);
+                }
+            }
+        });
+    }
     public static String inputTrace() { return active.tile.inputTrace(); }
     public static String composed() { return active.tile.composed(); }
     public static String committed() { return active.tile.committed(); }

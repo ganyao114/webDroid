@@ -259,6 +259,11 @@ class Packet {
 };
 
 struct DisplayList {
+    struct BitmapSample {
+        uint32_t width, height;
+        std::array<uint8_t, 4> rgba;
+    };
+
     std::array<uint32_t, WA_CANVAS_DRAW_TEXT + 1> counts{};
     std::array<uint32_t, WA_PATH_CLOSE + 1> verbs{};
     uint32_t bytes = 0;
@@ -275,6 +280,7 @@ struct DisplayList {
     bool resource_bitmap = false;
     unsigned shader_bitmaps = 0;
     std::vector<std::string> text;
+    std::vector<BitmapSample> bitmaps;
 
     bool HasText(std::string_view value) const {
         return std::ranges::find(text, value) != text.end();
@@ -394,6 +400,8 @@ DisplayList Inspect(wa_sf_t* sf, const Packet& packet, uint32_t layer_id = kLaye
             auto* view = wa_bitmap_acquire(store, draw.bitmap_id);
             Require(view != nullptr, "Published bitmap is available to frame consumers");
             const uint8_t* pixels = wa_bitmap_pixels(view);
+            const auto center = view->height / 2 * view->stride + view->width / 2 * 4;
+            stats.bitmaps.push_back({view->width, view->height, Read<std::array<uint8_t, 4>>(pixels + center)});
             if (view->width == 2 && view->height == 2) {
                 constexpr std::array<uint8_t, 8> expected{0x26, 0x71, 0xc4, 0xff,
                                                           0xe9, 0x49, 0x50, 0xff};
@@ -408,7 +416,6 @@ DisplayList Inspect(wa_sf_t* sf, const Packet& packet, uint32_t layer_id = kLaye
                             std::ranges::equal(right, std::span(row + 8, 4));
                 }
             } else if (view->width == view->height && view->width > 2) {
-                const auto center = view->height / 2 * view->stride + view->width / 2 * 4;
                 stats.adaptive_mask |= pixels[3] < 255 && pixels[center + 3] == 255;
             }
             if (view->width >= 16 && view->width <= 26 && view->height >= 16 && view->height <= 26) {
@@ -1094,6 +1101,22 @@ void Run(Vm& vm, const char* upstream, const char* framework, const char* apk, c
         Require(frame(1284, 160) == WA_SF_OK && Packet(sf.get())->layer_count == 1,
                 "Removing the previous activity removes its layer");
         vm.CallVirtual(background, "detach", "()V");
+    }
+    vm.CallStatic(kActivity, "showMinifiedBitmaps", "()V");
+    Require(frame(1300, 160) == WA_SF_OK, "Minified bitmaps render within the scene upload budget");
+    {
+        const auto list = Inspect(sf.get(), Packet(sf.get()));
+        constexpr std::array<std::array<uint8_t, 4>, 4> colors{{
+            {0xa0, 0x20, 0x20, 0xff}, {0x20, 0xa0, 0x20, 0xff},
+            {0x20, 0x20, 0xa0, 0xff}, {0xa0, 0x60, 0x20, 0xff},
+        }};
+        for (const auto& rgba : colors) {
+            Require(std::ranges::any_of(list.bitmaps, [&](const auto& image) {
+                constexpr uint32_t tile = 24, padded_tile = tile + 2;
+                return image.width >= tile && image.width <= padded_tile &&
+                       image.height >= tile && image.height <= padded_tile && image.rgba == rgba;
+            }), "Each minified bitmap keeps its visible dimensions and color");
+        }
     }
     bridge.DestroyActivity(vm);
     vm.RunShutdownHooks();
