@@ -3,6 +3,7 @@ import { CompositorClient, CompositorOutput } from '../surfaceflinger/compositor
 import { PcmAudioOutput } from '../surfaceflinger/mediacodec_bridge.mjs';
 import { AndroidInputWriter, attachAndroidInput } from '../surfaceflinger/input_ime.mjs';
 import { BrowserIframeWebViewProvider } from '../surfaceflinger/webview_iframe.mjs';
+import { hostWorkers } from '../workers/worker_host.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 import { apkStagingDirectory } from './assets.mjs';
 import { deriveApkKey } from './boot_cache.mjs';
@@ -123,6 +124,7 @@ export class ForegroundWorkerApk {
   #labels = [];
   #tap;
   #ready = false;
+  #closeWorkers;
   #shutdown;
 
   constructor(options) { this.options = options; }
@@ -164,11 +166,13 @@ export class ForegroundWorkerApk {
     const { frameworkDex, fallbackDex, resources } = assets;
     const catalog = [...(packages ?? [])].filter(([name]) => name !== launch.apkName);
     const { port1, port2 } = new MessageChannel();
+    const { port1: hostPort, port2: workerPort } = new MessageChannel();
+    this.#closeWorkers = hostWorkers(hostPort);
     const signals = new Int32Array(new SharedArrayBuffer(8));
     let opened;
     try {
       // GPU setup, Wasm compilation and OPFS staging can all run before guest boot.
-      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory })])
+      const foreground = Promise.all([this.#staging, worker.request('prepare', { initialMemory, workerPort }, [workerPort])])
         .then(async ([{ handle, apkKey }]) => {
           const size = await waitForForegroundViewport(surface, viewport, signal);
           if (signal.aborted) return;
@@ -181,6 +185,7 @@ export class ForegroundWorkerApk {
       if (signal.aborted) return;
       await compositor.open({ scene: opened.compositorScene, size: opened.display, signals });
     } finally {
+      workerPort.close();
       port1.close();
       port2.close();
     }
@@ -341,8 +346,7 @@ export class ForegroundWorkerApk {
       // Release shared-heap reads before destroying the scene.
       shutdownPhase = 'releasing the foreground compositor';
       await this.#compositor?.close().catch(error => this.options.onError(error));
-      // Once guest work and compositor reads have drained, wait for the
-      // worker's final durable cache commits before releasing it.
+      // Keep the foreground and its helpers alive through the final cache commits.
       clearTimeout(shutdownTimer);
       await worker.request('shutdown');
       return 'graceful';
@@ -360,6 +364,7 @@ export class ForegroundWorkerApk {
       clearTimeout(transportTimer);
       clearTimeout(shutdownTimer);
       closeTransport();
+      this.#closeWorkers?.();
       worker?.close();
       this.#compositor?.terminate();
       const staged = await this.#staging?.catch(() => null);

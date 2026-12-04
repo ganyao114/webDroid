@@ -83,7 +83,8 @@ export async function stageM9Browser(root, {
     ...launcherFiles.map(name => `web/launcher/${name}`),
     ...shellFiles.map(name => `web/shell/${name}`),
     ...sfFiles.map(name => `web/surfaceflinger/${name}.mjs`),
-    'web/workers/jit_table.mjs', 'web/workers/jit_registry.mjs', `${m1}/m1_cube_worker.mjs`, `${m1}/m1_cube_runtime.mjs`];
+    'web/workers/hosted_worker.mjs', 'web/workers/worker_host.mjs', 'web/workers/jit_table.mjs',
+    'web/workers/jit_registry.mjs', `${m1}/m1_cube_worker.mjs`, `${m1}/m1_cube_runtime.mjs`];
   const copies = [...files.map(file => [join(WORKTREE, file), file]),
     [launcher, `build/${launcherName}`], [systemUi, `build/${systemUiName}`],
     [provenancePath, `build/${provenanceName}`], [dex, `build/${frameworkDexName}`],

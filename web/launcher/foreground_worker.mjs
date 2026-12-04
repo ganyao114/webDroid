@@ -2,6 +2,7 @@ import { Memory } from '../surfaceflinger/abi.mjs';
 import { loadAospRoboto, shareSurfaceFonts } from '../surfaceflinger/atlas_cache.mjs';
 import { AndroidInputWriter } from '../surfaceflinger/input_ime.mjs';
 import { CodecProgress, shareSurfaceFlingerScene, signalCompositorProgress, Vsync } from '../surfaceflinger/shared_scene.mjs';
+import { connectWorkerHost } from '../workers/worker_host.mjs';
 import { serveWorker } from '../workers/worker_rpc.mjs';
 import { javaJitCacheAbi, measureApkReads } from './abi_helpers.mjs';
 import { apkStagingDirectory, loadAndroidSystem } from './assets.mjs';
@@ -243,8 +244,11 @@ function dispose() {
 }
 
 serveWorker({
-  prepare({ initialMemory }) {
+  prepare({ initialMemory, workerPort }) {
     try {
+      // Create helpers, including Emscripten pthreads, under the page.
+      // Blink can discard child exit notifications during nested worker teardown.
+      self.Worker = connectWorkerHost(workerPort);
       startWorkerChannels();
       const bridge = netBridge = createNetBridge();
       preparing = Promise.all([

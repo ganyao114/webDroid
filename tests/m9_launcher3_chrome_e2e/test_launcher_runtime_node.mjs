@@ -19,6 +19,7 @@ import { canvasFont, loadAospRoboto } from '../../web/surfaceflinger/atlas_cache
 import { DisplayListRenderer } from '../../web/surfaceflinger/display_list.mjs';
 import { AndroidInputWriter } from '../../web/surfaceflinger/input_ime.mjs';
 import { sharedSurfaceFlingerReader } from '../../web/surfaceflinger/shared_scene.mjs';
+import { connectWorkerHost, hostWorkers } from '../../web/workers/worker_host.mjs';
 import { createMilestones, runLauncher3E2E } from './launcher3_e2e.mjs';
 import { documentFrom, fire, installBrowser, pointer } from './mock_browser.mjs';
 import { launchers, mockLauncherWasm } from './mock_launcher_wasm.mjs';
@@ -41,6 +42,72 @@ function node(args, options = {}) {
   assert.equal(status, 0, stderr);
   return stdout;
 }
+
+test('the page releases completed foreground helpers and terminates the rest on close', { timeout: 5_000 }, async t => {
+  const workers = [];
+  class MockWorker extends EventTarget {
+    stopped = Promise.withResolvers();
+    constructor(url, options) {
+      super();
+      assert(url.pathname.endsWith('/hosted_worker.mjs'));
+      assert.equal(options.type, 'module');
+      this.name = options.name;
+      workers.push(this);
+    }
+    postMessage({ script, endpoint }, transfer) {
+      assert.equal(script, 'https://example.test/helper.mjs');
+      assert.deepEqual(transfer, [endpoint]);
+      this.endpoint = endpoint;
+      endpoint.onmessage = ({ data: { bytes, reply } }) => reply.postMessage(bytes, [bytes.buffer]);
+    }
+    terminate() {
+      assert(!this.terminated, `${this.name} was terminated twice`);
+      this.terminated = true;
+      this.endpoint.close();
+      this.stopped.resolve();
+    }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: MockWorker });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'Worker', original);
+    else delete globalThis.Worker;
+  });
+
+  const { port1, port2 } = new MessageChannel();
+  const closeWorkers = hostWorkers(port1);
+  const HostedWorker = connectWorkerHost(port2);
+  const url = new URL('https://example.test/helper.mjs');
+  const reader = new HostedWorker(url, { name: 'reader' });
+  const pthread = new HostedWorker(url, { name: 'em-pthread' });
+  const { port1: reply, port2: sendReply } = new MessageChannel();
+  t.after(() => {
+    closeWorkers();
+    reader.terminate();
+    pthread.terminate();
+    port2.close();
+    reply.close();
+  });
+
+  const message = new Promise(resolve => { reply.onmessage = ({ data }) => resolve(data); });
+  const bytes = Uint8Array.of(1, 2, 3);
+  pthread.postMessage({ bytes, reply: sendReply }, [bytes.buffer, sendReply]);
+  assert.equal(bytes.byteLength, 0);
+  assert.deepEqual(await message, Uint8Array.of(1, 2, 3));
+  assert.deepEqual(workers.map(({ name }) => name), ['reader', 'em-pthread']);
+
+  reader.terminate();
+  reader.terminate();
+  await workers[0].stopped.promise;
+  assert.equal(workers[1].terminated, undefined);
+
+  const late = new HostedWorker(url, { name: 'late' });
+  closeWorkers();
+  assert.equal(workers[1].terminated, true);
+  late.terminate();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workers.length, 2);
+});
 
 const stagingLocks = globalThis.navigator?.locks;
 
