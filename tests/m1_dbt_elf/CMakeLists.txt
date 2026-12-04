@@ -64,7 +64,8 @@ if(EMSCRIPTEN)
 
     add_executable(test_m1_dbt_elf_shared test_m1_dbt_elf.cpp
         ../../runtime/linker_ffi/native_worker_browser.cpp)
-    target_compile_definitions(test_m1_dbt_elf_shared PRIVATE WA_TEST_NATIVE_WORKERS=1)
+    target_compile_definitions(test_m1_dbt_elf_shared PRIVATE WA_TEST_NATIVE_WORKERS=1
+        $<$<TARGET_EXISTS:crypto>:WA_GUEST_BORINGSSL>)
     add_dependencies(test_m1_dbt_elf_shared wa_m1_dbt_elf_fixtures)
     set_target_properties(test_m1_dbt_elf_shared PROPERTIES SUFFIX ".mjs")
     target_link_libraries(test_m1_dbt_elf_shared PRIVATE wa_linker_ffi svm_wasm svm_arm64_numeric)

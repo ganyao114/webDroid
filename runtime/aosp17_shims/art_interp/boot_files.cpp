@@ -1,4 +1,5 @@
 #include "boot.h"
+#include "../../linker_ffi/mounted_host_file.h"
 #include "linux_errno.h"
 #include "posix_fd.h"
 #include "wasmandroid/abi.h"
@@ -855,14 +856,8 @@ void Vm::MountReadOnlyHostFile(const std::string& path) {
   if (!backing || fstat(fileno(backing.get()), &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0) {
     throw std::invalid_argument("Cannot open mounted guest file: " + path);
   }
-  MountReadOnlyFile(path, static_cast<uint64_t>(status.st_size),
-      [backing = std::move(backing)](void* data, size_t count, uint64_t offset) {
-        ssize_t result;
-        do {
-          result = pread(fileno(backing.get()), data, count, static_cast<off_t>(offset));
-        } while (result < 0 && errno == EINTR);
-        return result;
-      });
+  const auto size = static_cast<uint64_t>(status.st_size);
+  MountReadOnlyFile(path, size, dbt::MountedHostFile{std::move(backing), size});
 }
 
 std::optional<std::span<const uint8_t>> Vm::ReadGuestFile(std::string_view path) const {
@@ -888,6 +883,8 @@ std::optional<Runtime::MountedFile> Runtime::FindGuestFile(std::string_view name
       return count;
     }};
   }
+  if (const auto* host = file->reader.target<dbt::MountedHostFile>())
+    return MountedFile{.size = host->size, .read = *host};
   return MountedFile{.size = file->Size(), .read = [file](void* output, size_t size, uint64_t offset) {
     return file->ReadAt(output, size, offset);
   }};

@@ -83,6 +83,10 @@ struct ImportLibrary {
 // leaves its image list unchanged.
 using ImportScope = std::vector<ImportLibrary>;
 
+#if defined(__EMSCRIPTEN__) && defined(WA_GUEST_BORINGSSL)
+uint64_t AcceleratePbkdf2Import(wa_dbt& dbt, const ImportScope& imports, std::string_view symbol, uint64_t entry);
+#endif
+
 struct ExitHandler {
     uint64_t function;
     uint64_t argument;

@@ -718,6 +718,9 @@ template <typename Word> class Loader {
         const auto name = StringAt(symbol.name);
         if (!name) return WA_ERR_INVALID;
         if (ResolveImport(*dbt, imports, *name, address) || (symbol.info >> 4) == STB_WEAK) {
+#if defined(__EMSCRIPTEN__) && defined(WA_GUEST_BORINGSSL)
+            address = AcceleratePbkdf2Import(*dbt, imports, *name, address);
+#endif
             cached = address;
             return WA_OK;
         }

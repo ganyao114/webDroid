@@ -2,6 +2,7 @@
 #include "bionic_internal.h"
 #include "boot_profile.h"
 #include "elf_image.h"
+#include "mounted_host_file.h"
 #include "resumable_host_call.h"
 #include "runtime/arch/arm64/numeric.h"
 #include "softmmu_internal.h"
@@ -10,11 +11,13 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -1962,6 +1965,70 @@ void TestForegroundJitMemory() {
 #endif
 
 #ifdef WA_TEST_NATIVE_WORKERS
+void TestMountedFileReopen() {
+    auto* temporary = std::tmpfile();
+    CHECK(temporary != nullptr);
+    std::shared_ptr<std::FILE> backing(temporary, std::fclose);
+    const int source = fileno(temporary);
+    CHECK(write(source, "APK", 3) == 3);
+    const wa::dbt::GuestMountedFile file{
+        .size = 3, .read = wa::dbt::MountedHostFile{std::move(backing), 3},
+    };
+    CHECK(wa::dbt::OpenMountedFile(file, O_RDWR) == -1 && errno == EROFS);
+    const int first = wa::dbt::OpenMountedFile(file, O_RDONLY);
+    const int second = wa::dbt::OpenMountedFile(file, O_RDONLY);
+    CHECK(first >= 0 && second >= 0);
+    struct stat original{}, reopened{};
+    CHECK(fstat(source, &original) == 0 && fstat(first, &reopened) == 0);
+    CHECK(original.st_ino == reopened.st_ino && original.st_size == reopened.st_size);
+    char byte;
+    CHECK(read(first, &byte, 1) == 1 && byte == 'A');
+    CHECK(read(first, &byte, 1) == 1 && byte == 'P');
+    CHECK(read(second, &byte, 1) == 1 && byte == 'A');
+    CHECK(lseek(source, 0, SEEK_CUR) == 3);
+    CHECK(close(first) == 0 && close(second) == 0);
+}
+
+#ifdef WA_GUEST_BORINGSSL
+void TestGuestPbkdf2() {
+    Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt);
+    constexpr uint64_t code = 0x00200000, original = code, digest_type = code + 8;
+    constexpr uint64_t data = code + WA_PAGE_SIZE;
+    OK(wa_softmmu_map_anon(mmu.get(), code, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC));
+    OK(wa_softmmu_map_anon(mmu.get(), data, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE));
+    // Native fallback returns a sentinel. The EVP getter reads the digest's NID.
+    Write(mmu.get(), code, std::array{0x528000e0u, 0xd65f03c0u, 0xb9400000u, 0xd65f03c0u});
+    auto& provider = dbt->images.emplace_back();
+    provider.soname = "libttcrypto.so";
+    provider.exports.emplace("PKCS5_PBKDF2_HMAC", original);
+    provider.exports.emplace("EVP_MD_type", digest_type);
+    const wa::dbt::ImportScope imports{{provider.soname, {&provider}}};
+    const auto entry = wa::dbt::AcceleratePbkdf2Import(*dbt, imports, "PKCS5_PBKDF2_HMAC", original);
+    CHECK(entry != original);
+
+    constexpr uint64_t password = data, salt = data + 16, digest = data + 32, key = data + 64;
+    OK(wa_softmmu_write(mmu.get(), password, "password", 8));
+    OK(wa_softmmu_write(mmu.get(), salt, "salt", 4));
+    Write(mmu.get(), digest, uint32_t{64}); // SHA-1 on the BoringSSL ABI.
+    // RFC 6070, vector 1.
+    using Key = std::array<uint8_t, 20>;
+    constexpr Key expected{
+        0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9,
+        0xb5, 0x24, 0xaf, 0x60, 0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
+    };
+    const wa_guest_call_frame_t frame{.gpr = {password, 8, salt, 4, 1, digest, expected.size(), key}};
+    wa_guest_call_result_t result{};
+    OK(wa_dbt_call_abi(dbt.get(), entry, &frame, &result));
+    CHECK(result.gpr[0] == 1 && Read<Key>(mmu.get(), key) == expected);
+
+    Write(mmu.get(), digest, uint32_t{0});
+    OK(wa_dbt_call_abi(dbt.get(), entry, &frame, &result));
+    CHECK(result.gpr[0] == 7 && Read<Key>(mmu.get(), key) == expected);
+}
+#endif
+
 void TestNativeWorkerTimers(const char* fixture) {
     using namespace wa::dbt;
     using namespace std::chrono_literals;
@@ -2259,6 +2326,12 @@ int main(int argc, char** argv) {
     }
 #endif
     CHECK(argc == 5 || argc == 6);
+#ifdef WA_TEST_NATIVE_WORKERS
+    TestMountedFileReopen();
+#ifdef WA_GUEST_BORINGSSL
+    TestGuestPbkdf2();
+#endif
+#endif
 #ifdef __EMSCRIPTEN__
     TestDispatcherEntry(false);
     TestDispatcherEntry(true);

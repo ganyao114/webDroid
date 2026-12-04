@@ -1,6 +1,7 @@
 #include "bionic_internal.h"
 #include "native_workers.h"
 #include "elf_image.h"
+#include "mounted_host_file.h"
 #include "softmmu_internal.h"
 
 #include <cerrno>
@@ -21,6 +22,7 @@
 #include <utility>
 
 #ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
 #include <wasi/api.h>
 #endif
 
@@ -60,6 +62,22 @@ std::optional<GuestMountedFile> FindMountedFile(const wa_dbt& dbt, std::string_v
     return find && path.starts_with('/') ? find(path) : std::nullopt;
 }
 
+#ifdef __EMSCRIPTEN__
+// Encode a new descriptor as fd + 1. A zero result requests the snapshot
+// fallback for filesystems that do not expose an Emscripten file node.
+EM_JS_DEPS(wa_reopen_mounted_file, "$FS,$MEMFS");
+EM_JS(int, ReopenMountedFile, (int fd, int flags), {
+    const node = FS.getStream(fd)?.node;
+    if (node?.mount?.type !== MEMFS) return 0;
+    try {
+        return FS.open(node, flags).fd + 1;
+    } catch (error) {
+        if (!(error instanceof FS.ErrnoError)) throw error;
+        return -error.errno;
+    }
+});
+#endif
+
 int OpenMountedFile(const GuestMountedFile& file, int flags) {
     if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
         errno = EROFS;
@@ -73,6 +91,18 @@ int OpenMountedFile(const GuestMountedFile& file, int flags) {
         errno = EISDIR;
         return -1;
     }
+#ifdef __EMSCRIPTEN__
+    if (const auto* host = file.read.target<MountedHostFile>()) {
+        // Reopen the pinned inode with its own cursor and stream operations.
+        // A browser APK can serve reads directly from OPFS.
+        const auto result = ReopenMountedFile(fileno(host->backing.get()), flags);
+        if (result > 0) return result - 1;
+        if (result < 0) {
+            errno = -result;
+            return -1;
+        }
+    }
+#endif
     // Give Bionic's descriptor operations a private, seekable snapshot of data
     // from the VM filesystem. File-backed APK entries use the ELF reader.
     const auto* temp = std::getenv("TMPDIR");
