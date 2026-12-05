@@ -1490,6 +1490,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE int32_t wa_system_app_pump_workers_async() {
                       !s.finishing && !s.waiting_worker_frame_error; },
         [&s] {
             const auto time = *std::exchange(s.pending_browser_frame, std::nullopt);
+            // A suspended JNI call can keep the worker pump from reaching its
+            // next collection boundary while these frames continue allocating.
+            if (s.media.HasVideoStreams()) {
+                s.vm.SetGcLatencySensitive(true);
+                s.vm.CollectIfNeeded();
+            }
             const auto status = TickForeground(time, true);
             if (status != WA_OK && status != WA_ERR_BUSY)
                 s.waiting_worker_frame_error.emplace(status, std::move(last_error));

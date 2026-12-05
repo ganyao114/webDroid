@@ -459,7 +459,7 @@ void ReleaseThread(wa_dbt& dbt, GuestThread& thread);
 void ResetKernWait(wa_dbt& dbt, GuestThread& thread);
 void RefreshKernWait(wa_dbt& dbt, GuestThread& thread, bool notified, bool expire = false);
 void FutexSyscall(wa_host_call_ctx_t& ctx, bool time64);
-enum class WorkerSelection { Any, Expedited, Io, Deadline };
+enum class WorkerSelection { Any, Expedited, Io, Deadline, Reactor };
 bool RunReadyWorker(wa_dbt& dbt, WorkerSelection selection = WorkerSelection::Any,
                     bool allow_callbacks = true, Deadline deadline = kNoDeadline);
 Deadline NextWorkerWakeup(const wa_dbt& dbt, bool allow_callbacks = true);

@@ -375,7 +375,13 @@ class HybridNativeRuntime {
                 mode == interp::NativeWorkerMode::ForegroundDeadline);
             const auto managed_wakes = managed_ ? managed_->worker_wake_order : 0;
             bool ran_handoff = false;
-            bool run_callbacks = allow_callbacks;
+            // A verifier can be waiting while a Java dispatch still owns the
+            // foreground. At a managed checkpoint, give its reactor one turn
+            // with a resumable JNI callback budget.
+            if (checkpoint && allow_callbacks && !dbt::CurrentThread(*dbt_)->running &&
+                dbt::RunReadyWorker(*dbt_, dbt::WorkerSelection::Reactor, true, end) &&
+                managed_ && managed_->worker_wake_order != managed_wakes) return dbt::Clock::now();
+            bool run_callbacks = allow_callbacks && !checkpoint;
             while (dbt::Clock::now() < end &&
                    dbt::RunReadyWorker(*dbt_, selection, run_callbacks, end)) {
                 ran_handoff = true;
@@ -414,7 +420,7 @@ class HybridNativeRuntime {
 #ifdef __EMSCRIPTEN__
         if (mode == interp::NativeWorkerMode::Checkpoint) {
             PollCodecWaiters();
-            if (browser_network && dbt::PumpBrowserCriticalWorkers(*dbt_, allow_callbacks, start + budget))
+            if (browser_network && dbt::PumpBrowserCriticalWorkers(*dbt_, false, start + budget))
                 return dbt::Clock::now();
             return std::nullopt;
         }

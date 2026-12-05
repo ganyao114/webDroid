@@ -642,9 +642,6 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         const size_t before = ReadyCount();
         Refresh(now);
         SignalWork(ReadyCount() - before);
-        const auto eligible = [allow_callbacks](const GuestThread* entry) {
-            return allow_callbacks || !entry->defer_handoff;
-        };
         // A synchronous JNI call can block on a mutex. Entering another
         // callback while its owner can run on the pool can strand the caller
         // behind a stack of unrelated waits.
@@ -657,6 +654,8 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
             return false;
         }
         const bool reactor_pending = reactor_until_ > now;
+        const bool reactor_only = selection == WorkerSelection::Reactor;
+        if (reactor_only && !reactor_pending) return false;
         const auto socket_ready = [now](const GuestThread* entry) {
             return HasLocalEpollWake(*entry) || RecentlyServicedSocket(*entry, now);
         };
@@ -673,27 +672,30 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
                    (IsReactorThread(*entry) || (entry->notification_deadline != kNoDeadline &&
                                                entry->notification_deadline > now));
         };
+        const auto eligible = [&](const GuestThread* entry) {
+            return (allow_callbacks || !entry->defer_handoff) && (!reactor_only || reactor_ready(entry));
+        };
         const auto urgent = [&](const GuestThread* entry) {
             return playback_ready(entry) || reactor_ready(entry) || socket_ready(entry);
         };
         const bool run_owner = owner && owner->queue == GuestThread::Queue::Foreground && eligible(owner);
         auto next = run_owner ? owner->queue_position : std::ranges::find_if(foreground_, eligible);
         if (next == foreground_.end()) return false;
-        // Service timed network handoffs before playback. Keep regular turns
-        // for ordinary foreground relays when the caller admits them.
+        // A regular relay can enter managed code before the reactor gets
+        // another turn. Service an armed network deadline before rotating.
         constexpr unsigned kMaxUrgentSlices = 3;
-        const bool urgent_only = selection == WorkerSelection::Deadline || selection == WorkerSelection::Io;
+        const bool urgent_only = reactor_only || selection == WorkerSelection::Deadline ||
+                                 selection == WorkerSelection::Io;
         const bool rotate = !urgent_only && consecutive_urgent_slices_ >= kMaxUrgentSlices;
         if (!run_owner) {
-            const auto ordinary = rotate ? std::find_if(next, foreground_.end(), [&](const auto* entry) {
-                return eligible(entry) && !urgent(entry);
-            }) : foreground_.end();
-            if (ordinary != foreground_.end()) {
-                next = ordinary;
-            } else if (const auto reactor = std::find_if(next, foreground_.end(), [&](const auto* entry) {
+            if (const auto reactor = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && reactor_ready(entry);
             }); reactor != foreground_.end()) {
                 next = reactor;
+            } else if (const auto ordinary = rotate ? std::find_if(next, foreground_.end(), [&](const auto* entry) {
+                return eligible(entry) && !urgent(entry);
+            }) : foreground_.end(); ordinary != foreground_.end()) {
+                next = ordinary;
             } else if (const auto playback = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && playback_ready(entry);
             }); playback != foreground_.end()) {

@@ -2163,13 +2163,12 @@ void TestUrgentForegroundTurns(wa_dbt& dbt, const std::function<void()>& drive_p
     }
     CHECK(std::ranges::none_of(urgent, foreground));
     CHECK(foreground(ordinary));
-    CHECK(dbt.native_workers->RunForeground(WorkerSelection::Any, true, Clock::now() + 1s));
-    CHECK(!foreground(ordinary));
 
     const auto playback = Call(&dbt, spawn, {run, stub});
     const auto verifier = Call(&dbt, spawn, {run, stub});
+    const auto checkpoint_verifier = Call(&dbt, spawn, {run, stub});
     drive_pool();
-    CHECK(foreground(playback) && foreground(verifier));
+    CHECK(foreground(playback) && foreground(verifier) && foreground(checkpoint_verifier));
 
     // A playback handoff is already queued when a socket consumer starts
     // waiting for a certificate verification callback.
@@ -2186,20 +2185,33 @@ void TestUrgentForegroundTurns(wa_dbt& dbt, const std::function<void()>& drive_p
         auto& audio = dbt.bionic->threads.at(playback);
         audio.name = "AudioTrack";
         audio.notification_deadline = deadline;
-        auto& reactor = dbt.bionic->threads.at(verifier);
-        reactor.epoll_wait_set = poller;
-        reactor.last_epoll_activity = Clock::now() - 2s;
+        for (const auto id : {verifier, checkpoint_verifier}) {
+            auto& reactor = dbt.bionic->threads.at(id);
+            reactor.epoll_wait_set = poller;
+            reactor.last_epoll_activity = Clock::now() - 2s;
+        }
         GuestThread waiter;
         waiter.wait = {WaitKind::Cond, 0, deadline};
         waiter.socket_read_since_condition = true;
         pool.Arm(waiter);
-        CHECK(reactor.notification_deadline == deadline);
+        CHECK(dbt.bionic->threads.at(verifier).notification_deadline == deadline);
     }
-    CHECK(pool.RunForeground(WorkerSelection::Deadline, true, deadline));
-    CHECK(!foreground(verifier) && foreground(playback));
-    CHECK(!pool.RunForeground(WorkerSelection::Deadline, true, deadline));
-    CHECK(!pool.RunForeground(WorkerSelection::Io, true, deadline));
+    // The ordinary callback is due a turn after the I/O burst. An armed
+    // verifier must still run first.
     const bool was_playing = dbt.bionic->media_playing.exchange(true);
+    CHECK(pool.RunForeground(WorkerSelection::Any, true, deadline));
+    CHECK(!foreground(verifier) && foreground(checkpoint_verifier));
+    CHECK(foreground(ordinary) && foreground(playback));
+
+    // A managed checkpoint may enter the verifier, even with playback queued.
+    // Native-only turns still leave managed callbacks waiting.
+    CHECK(!pool.RunForeground(WorkerSelection::Reactor, false, deadline));
+    CHECK(foreground(checkpoint_verifier) && foreground(playback));
+    CHECK(pool.RunForeground(WorkerSelection::Reactor, true, deadline));
+    CHECK(!foreground(checkpoint_verifier) && foreground(playback));
+    CHECK(!pool.RunForeground(WorkerSelection::Reactor, true, deadline));
+    CHECK(pool.RunForeground(WorkerSelection::Any, true, deadline));
+    CHECK(!foreground(ordinary) && foreground(playback));
     CHECK(pool.RunForeground(WorkerSelection::Io, true, deadline));
     CHECK(!foreground(playback));
     dbt.bionic->media_playing = was_playing;

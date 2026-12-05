@@ -701,7 +701,7 @@ void Runtime::CheckpointNativeProgress(std::chrono::steady_clock::time_point now
     Clock::time_point& due;
     ~ResetCheckpoint() { due = Clock::now() + std::chrono::milliseconds(8); }
   } reset{next_native_checkpoint};
-  RunNativeWorkers(std::chrono::milliseconds(4), false, NativeWorkerMode::Checkpoint);
+  RunNativeWorkers(std::chrono::milliseconds(4), !attached_native_callbacks, NativeWorkerMode::Checkpoint);
 }
 #endif
 

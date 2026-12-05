@@ -100,6 +100,8 @@ class HybridJniBridge {
         int32_t format = 1; // WINDOW_FORMAT_RGBA_8888
         std::unique_ptr<interp::DirectBufferMemory> abi;
         std::unique_ptr<interp::DirectBufferMemory> pixels;
+        std::vector<uint8_t> scratch_rgba;
+        std::vector<uint8_t> scratch_planar;
     };
     struct NativeWindowHooks {
         uint64_t acquire, release, query, perform, unsupported;

@@ -2557,6 +2557,7 @@ bool wa::dbt::RunReadyWorker(wa_dbt& dbt, WorkerSelection selection, bool allow_
         if (dbt.bionic->browser_network) PumpBrowserSocketReadiness();
         return dbt.native_workers->RunForeground(selection, allow_callbacks && !dbt.defer_callbacks, deadline);
     }
+    if (selection == WorkerSelection::Reactor) return false;
 #endif
     struct RestoreCallbacks {
         bool& defer;
