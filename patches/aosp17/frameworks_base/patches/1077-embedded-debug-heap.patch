@@ -1,6 +1,6 @@
 --- a/frameworks/base/core/java/android/os/Debug.java
 +++ b/frameworks/base/core/java/android/os/Debug.java
-@@ -35,6 +35,24 @@
+@@ -35,6 +35,47 @@
  public final class Debug
  {
      private Debug() {}
@@ -22,6 +22,29 @@
 +     * @return The freed size in bytes.
 +     */
 +    public static native long getNativeHeapFreeSize();
++
++    /** Returns a runtime GC statistic, or null if the statistic name is unknown. */
++    public static native String getRuntimeStat(String statName);
++
++    /** Returns the map of supported runtime GC statistics. */
++    public static java.util.Map<String, String> getRuntimeStats() {
++        java.util.HashMap<String, String> stats = new java.util.HashMap<>();
++        String[] keys = {
++            "art.gc.gc-count",
++            "art.gc.gc-time",
++            "art.gc.bytes-allocated",
++            "art.gc.bytes-freed",
++            "art.gc.blocking-gc-count",
++            "art.gc.blocking-gc-time",
++            "art.gc.gc-count-rate-histogram",
++            "art.gc.blocking-gc-count-rate-histogram",
++        };
++        for (String key : keys) {
++            String value = getRuntimeStat(key);
++            if (value != null) stats.put(key, value);
++        }
++        return stats;
++    }
  
      /** Wait for the debugger when the runtime has an attached debug transport. */
      public static void waitForDebugger() {}

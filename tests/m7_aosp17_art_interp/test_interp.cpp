@@ -70,6 +70,28 @@ void CheckSandboxedCpuProfile() {
          "The CPU file agrees with the Java processor count");
 }
 
+void CheckAndroidUncaughtExceptionHandler() {
+  Vm vm({.system_properties = {{"org.wasmandroid.foreground", "true"}}});
+  constexpr auto kThread = "Ljava/lang/Thread;";
+  ScopedHandleScope roots(vm);
+  auto* thread = roots.Hold(vm.CallStatic(kThread, "currentThread", "()Ljava/lang/Thread;").ref());
+  auto* handler = roots.Hold(vm.CallStatic(kThread, "getDefaultUncaughtExceptionHandler",
+      "()Ljava/lang/Thread$UncaughtExceptionHandler;").ref());
+  Expect(handler, "An Android process installs a handler before app crash reporters start");
+  auto* error = roots.Hold(vm.NewObject("Ljava/lang/IllegalStateException;"));
+  try {
+    vm.CallVirtual(handler, "uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V",
+                   std::array{Value::Ref(thread), Value::Ref(error)});
+  } catch (const ManagedException&) {
+    auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+    Expect(runtime.exception == error, "A chained default handler must report the original exception, got " +
+                                       vm.ExceptionSummary());
+    vm.ClearException();
+    return;
+  }
+  throw std::runtime_error("The Android process handler swallowed an uncaught exception");
+}
+
 void CheckParkPermit(Vm& vm) {
   auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
   Object thread;
@@ -1206,6 +1228,7 @@ int main(int argc, char** argv) {
          .install_wasm = test::WasmExecutor()});
   try {
     test::CheckSandboxedCpuProfile();
+    test::CheckAndroidUncaughtExceptionHandler();
     test::Run(vm, argv);
   } catch (const ManagedException&) {
     std::fprintf(stderr, "Uncaught Java exception: %s\n", vm.ExceptionSummary().c_str());

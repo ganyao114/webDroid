@@ -1392,6 +1392,32 @@ void InstallSystem(Runtime& vm) {
         const auto stats = native_heap(vm);
         return Value::Long(stats.reserved - stats.allocated);
       });
+  cl.AddBootNative("Landroid/os/Debug;", "getRuntimeStat", "(Ljava/lang/String;)Ljava/lang/String;",
+      [](Runtime& vm, Object*, Values args) {
+        if (!args[0].ref()) return Value::Ref(nullptr);
+        const auto name = EncodeUtf8(args[0].ref()->text, false);
+        const auto stats = vm.heap.Stats();
+        const auto gc_ms = static_cast<uint64_t>(stats.pause_p95_ms * static_cast<double>(stats.collections));
+        if (name == "art.gc.gc-count" || name == "art.gc.blocking-gc-count") {
+          return StringValue(vm, std::to_string(stats.collections));
+        }
+        if (name == "art.gc.gc-time" || name == "art.gc.blocking-gc-time") {
+          return StringValue(vm, std::to_string(gc_ms));
+        }
+        if (name == "art.gc.bytes-allocated") {
+          return StringValue(vm, std::to_string((stats.live + stats.reclaimed) * sizeof(Object)));
+        }
+        if (name == "art.gc.bytes-freed") {
+          return StringValue(vm, std::to_string(stats.reclaimed * sizeof(Object)));
+        }
+        if (name == "art.gc.gc-count-rate-histogram" || name == "art.gc.blocking-gc-count-rate-histogram") {
+          return StringValue(vm, "");
+        }
+        if (name == "art.gc.total-time-waiting-for-gc" || name == "art.gc.pre-oome-gc-count") {
+          return StringValue(vm, "0");
+        }
+        return Value::Ref(nullptr);
+      });
   const Builtin check_shutdown_hook = [&shutting_down](Runtime& vm, Object* self, Values a) {
     vm.NonNull(a[0].ref());
     if (self->fields[shutting_down.slot].i()) vm.Fail("Ljava/lang/IllegalStateException;", "VM already shutting down");
@@ -1589,6 +1615,14 @@ const Field& InstallThread(Runtime& vm) {
   constexpr auto kString = "Ljava/lang/String;";
   auto& handler = cl.Define(kHandler, kObject, art::kAccInterface | art::kAccAbstract);
   cl.AddMethod(handler, "uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", art::kAccAbstract);
+  const auto report_uncaught = [](Runtime& vm, Object* error) -> Value {
+    vm.exception = &vm.NonNull(error);
+    throw ManagedException{};
+  };
+  auto& process_handler = cl.Define("Ljava/lang/Thread$EmbeddedUncaughtExceptionHandler;", kObject,
+                                    art::kAccFinal, {kHandler});
+  cl.AddMethod(process_handler, "uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", art::kAccPublic,
+      [report_uncaught](Runtime& vm, Object*, Values args) { return report_uncaught(vm, args[1].ref()); });
   auto& thread = cl.Define(kThread, kObject, 0);
   // Standalone DEX programs can use Thread without loading the framework DEX.
   static constexpr std::string_view thread_interfaces[]{"Ljava/lang/Runnable;"};
@@ -1618,7 +1652,8 @@ const Field& InstallThread(Runtime& vm) {
   auto& thread_locals = cl.AddField(thread, "threadLocals", "Ljava/lang/ThreadLocal$ThreadLocalMap;", false);
   auto& group = cl.AddField(thread, "group", kGroup, false);
   cl.AddMethod(thread, "<clinit>", "()V", art::kAccStatic,
-      [&thread, &main, &current, &name, &id, &native_peer, &priority, &started](Runtime& vm, Object*, Values) {
+      [&thread, &main, &current, &name, &id, &native_peer, &priority, &started, &default_handler,
+       &process_handler](Runtime& vm, Object*, Values) {
     auto* object = vm.heap.Allocate(vm, thread);
     current.value = main.value = Value::Ref(object);
     object->SetField(name.slot, StringValue(vm, "main"));
@@ -1626,6 +1661,12 @@ const Field& InstallThread(Runtime& vm) {
     object->fields[native_peer.slot] = object->fields[id.slot];
     object->fields[priority.slot] = Value::Int(5);
     object->fields[started.slot] = Value::Int(1);
+    const auto android = vm.system_properties.find("org.wasmandroid.foreground");
+    if (android != vm.system_properties.end() && android->second == "true") {
+      // Android installs a process handler before application startup. Crash
+      // reporters can retain it when installing their own default handler.
+      default_handler.value = Value::Ref(vm.heap.Allocate(vm, vm.linker.Resolve(process_handler.descriptor)));
+    }
     return Value{};
   });
   const auto ctor = [&name, &id, &target, &next_id, &priority, &daemon, &current, &group, &loader](
@@ -1969,10 +2010,7 @@ const Field& InstallThread(Runtime& vm) {
   };
   cl.AddMethod(thread, "getThreadGroup", "()Ljava/lang/ThreadGroup;", 0, get_group);
   cl.AddBootNative(kGroup, "reportEmbeddedUncaughtException", "(Ljava/lang/Throwable;)V",
-      [](Runtime& vm, Object*, Values args) -> Value {
-        vm.exception = &vm.NonNull(args[0].ref());
-        throw ManagedException{};
-      });
+      [report_uncaught](Runtime& vm, Object*, Values args) { return report_uncaught(vm, args[0].ref()); });
   cl.AddBootNative(kGroup, "dispatchEmbeddedUncaughtException",
       "(Ljava/lang/Thread$UncaughtExceptionHandler;Ljava/lang/Thread;Ljava/lang/Throwable;)V",
       [](Runtime& vm, Object*, Values args) {

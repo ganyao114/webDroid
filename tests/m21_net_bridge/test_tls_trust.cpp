@@ -512,6 +512,31 @@ void VerifyGuestCrypto() {
             "Native zlib checksums through guest imports");
 }
 
+void VerifyResponseCookies(Vm& vm) {
+    constexpr auto kCookieManager = "Landroid/webkit/CookieManager;";
+    ScopedHandleScope roots(vm);
+    auto* manager = roots.Hold(vm.CallStatic(kCookieManager, "getInstance", "()Landroid/webkit/CookieManager;").ref());
+    auto* url = roots.Hold(vm.NewString("https://example.test/path/response"));
+    const auto store = [&](std::string_view header) {
+        ScopedHandleScope call(vm);
+        vm.CallVirtual(manager, "setCookie", "(Ljava/lang/String;Ljava/lang/String;)V",
+                       std::array{Value::Ref(url), Value::Ref(call.Hold(vm.NewString(header)))});
+    };
+    store("session=ready~; Secure; Path=/path");
+    store("session=bad\x1f");
+    store("session=bad\x7f");
+    store("session=bad\xc3\xa9");
+    auto* cookies = vm.CallVirtual(manager, "getCookie", "(Ljava/lang/String;)Ljava/lang/String;",
+                                   std::array{Value::Ref(url)}).ref();
+    Require(cookies && vm.StringUtf8(cookies) == "session=ready~", "WebView stores printable response cookies only");
+    auto* gc_count = vm.CallStatic("Landroid/os/Debug;", "getRuntimeStat", "(Ljava/lang/String;)Ljava/lang/String;",
+                                   std::array{Value::Ref(roots.Hold(vm.NewString("art.gc.gc-count")))}).ref();
+    Require(gc_count && !vm.StringUtf8(gc_count).empty(), "Debug.getRuntimeStat returns GC counters");
+    auto* unknown = vm.CallStatic("Landroid/os/Debug;", "getRuntimeStat", "(Ljava/lang/String;)Ljava/lang/String;",
+                                  std::array{Value::Ref(roots.Hold(vm.NewString("art.gc.unknown")))}).ref();
+    Require(!unknown, "Debug.getRuntimeStat returns null for unknown keys");
+}
+
 void VerifyAesGcm(Vm& vm) {
     ScopedHandleScope roots(vm);
     auto& runtime = wa::interp::JniBridge::From(vm.JniEnv()).Vm();
@@ -744,6 +769,7 @@ int main(int argc, char** argv) {
 #endif
         VerifyGuestCrypto();
         std::cout << "Guest crypto vectors and zlib checksums matched\n";
+        VerifyResponseCookies(vm);
         VerifyAesGcm(vm);
         Verify(vm, peer_port);
         std::cout << "AndroidCAStore loaded 145 roots, rejected wrong-host and untrusted chains, and exchanged TLS 1.3 data\n";

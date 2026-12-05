@@ -320,6 +320,7 @@ async function run() {
     assert.equal(report.nativePlayback.tlsOpenFailures, 0, 'Live playback reported TLS open failures');
     assert.equal(report.warmNativePlayback.tlsOpenFailures, 0, 'Warm playback reported TLS open failures');
     assert.deepEqual(report.tlsDiagnostics, [], 'Cold or warm playback reported TLS negotiation errors');
+    assert.deepEqual(report.guestWorkerExceptions, {}, 'Cold or warm playback reported uncaught guest worker exceptions');
     assert.equal(report.warmNativePlayback.softwareDecoderCreations, 0, 'Warm boot created a ByteVC1 software decoder');
     for (const [index, trace] of [report.video1DecoderTrace, report.video2DecoderTrace].entries()) {
       assert(trace.videoToolbox > 0 && trace.ffmpeg === 0,

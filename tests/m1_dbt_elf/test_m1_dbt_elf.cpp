@@ -2146,6 +2146,32 @@ void TestUrgentForegroundTurns(wa_dbt& dbt, const std::function<void()>& drive_p
     CHECK(foreground(ordinary));
     CHECK(dbt.native_workers->RunForeground(WorkerSelection::Any, true, Clock::now() + 1s));
     CHECK(!foreground(ordinary));
+
+    const auto playback = Call(&dbt, spawn, {run, stub});
+    const auto verifier = Call(&dbt, spawn, {run, stub});
+    drive_pool();
+    CHECK(foreground(playback) && foreground(verifier));
+
+    // A playback handoff is already queued when a socket consumer starts
+    // waiting for a certificate verification callback.
+    auto& pool = *dbt.native_workers;
+    const auto deadline = Clock::now() + 1200ms;
+    const auto browser_network = dbt.bionic->browser_network;
+    dbt.bionic->browser_network = true;
+    {
+        std::lock_guard lock(dbt.scheduler_mutex);
+        GuestThread waiter;
+        waiter.wait = {WaitKind::Cond, 0, deadline};
+        waiter.socket_read_since_condition = true;
+        pool.Arm(waiter);
+        dbt.bionic->threads.at(playback).name = "AudioTrack";
+        dbt.bionic->threads.at(verifier).notification_deadline = deadline;
+    }
+    CHECK(pool.RunForeground(WorkerSelection::Deadline, true, deadline));
+    CHECK(!foreground(verifier) && foreground(playback));
+    CHECK(pool.RunForeground(WorkerSelection::Deadline, true, deadline));
+    CHECK(!foreground(playback));
+    dbt.bionic->browser_network = browser_network;
 }
 
 void TestNativeWorkerTimers(const char* fixture) {

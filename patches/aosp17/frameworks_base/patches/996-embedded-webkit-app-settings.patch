@@ -198,7 +198,7 @@
      }
  
      /**
-@@ -341,4 +341,271 @@
+@@ -341,4 +341,274 @@
      @SuppressWarnings("HiddenAbstractMethod")
      @SystemApi
      protected abstract void setAcceptFileSchemeCookiesImpl(boolean accept);
@@ -280,8 +280,11 @@
 +        }
 +
 +        private static Cookie parse(Origin origin, String header, long now) {
-+            if (origin == null || header == null || header.length() > MAX_COOKIE_BYTES
-+                    || header.chars().anyMatch(ch -> ch < 0x20 || ch >= 0x7f)) return null;
++            if (origin == null || header == null || header.length() > MAX_COOKIE_BYTES) return null;
++            for (int i = 0; i < header.length(); ++i) {
++                char ch = header.charAt(i);
++                if (ch < 0x20 || ch >= 0x7f) return null;
++            }
 +            String[] parts = header.split(";");
 +            if (parts.length == 0) return null;
 +            int equals = parts[0].indexOf('=');

@@ -663,8 +663,8 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         const bool run_owner = owner && owner->queue == GuestThread::Queue::Foreground && eligible(owner);
         auto next = run_owner ? owner->queue_position : std::ranges::find_if(foreground_, eligible);
         if (next == foreground_.end()) return false;
-        // Service playback and reactor deadlines, with regular turns for
-        // ordinary foreground relays when the caller admits them.
+        // Service timed network handoffs before playback. Keep regular turns
+        // for ordinary foreground relays when the caller admits them.
         constexpr unsigned kMaxUrgentSlices = 3;
         const bool urgent_only = selection == WorkerSelection::Deadline || selection == WorkerSelection::Io;
         const bool rotate = !urgent_only && consecutive_urgent_slices_ >= kMaxUrgentSlices;
@@ -674,14 +674,14 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
             }) : foreground_.end();
             if (ordinary != foreground_.end()) {
                 next = ordinary;
-            } else if (const auto playback = std::find_if(next, foreground_.end(), [&](const auto* entry) {
-                return eligible(entry) && playback_ready(entry);
-            }); playback != foreground_.end()) {
-                next = playback;
             } else if (const auto reactor = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && reactor_ready(entry);
             }); reactor != foreground_.end()) {
                 next = reactor;
+            } else if (const auto playback = std::find_if(next, foreground_.end(), [&](const auto* entry) {
+                return eligible(entry) && playback_ready(entry);
+            }); playback != foreground_.end()) {
+                next = playback;
             } else if (const auto ready = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && socket_ready(entry);
             }); ready != foreground_.end()) {
@@ -695,8 +695,9 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         consecutive_urgent_slices_ = urgent_slice ? std::min(consecutive_urgent_slices_ + 1, kMaxUrgentSlices) : 0;
         audio_relay = selection == WorkerSelection::Any && allow_callbacks && caller.wait.kind == WaitKind::None &&
                       audio::IsAudioPlaybackThread(thread->name);
-        const auto quantum = audio_relay ? 1500us : playback_ready(thread) ? 1ms :
-            urgent_slice ? 4ms : selection == WorkerSelection::Any ? 1ms : 2ms;
+        const bool playback_slice = playback_ready(thread) && !reactor_ready(thread);
+        const auto quantum = playback_slice ? (audio_relay ? 1500us : 1ms)
+            : urgent_slice ? 4ms : selection == WorkerSelection::Any ? 1ms : 2ms;
         slice_end = std::min(deadline, now + quantum);
         thread->foreground_running = true;
         Move(*thread, GuestThread::Queue::Running);
