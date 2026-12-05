@@ -1,4 +1,5 @@
 #include <arm_neon.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -8,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -586,6 +588,130 @@ static int RunFileWorkers(unsigned count, void* (*routine)(void*), void* argumen
         if (pthread_join(threads[i], &value) || value) status = 4;
     }
     return status;
+}
+
+static const char metadata_dir[] = "/tmp/wa-metadata";
+static const char metadata_first[] = "/tmp/wa-metadata/first";
+static const char metadata_second[] = "/tmp/wa-metadata/second";
+static const char metadata_link[] = "/tmp/wa-metadata/link";
+static const char metadata_child[] = "/tmp/wa-metadata/child";
+
+struct MetadataWork {
+    uint32_t step;
+    uint64_t (*on_pool)(void);
+};
+
+static unsigned MetadataEntry(const struct dirent* entry) {
+    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) return 0;
+    if (!strcmp(entry->d_name, "first") && entry->d_type == DT_REG) return 1;
+    if (!strcmp(entry->d_name, "second") && entry->d_type == DT_REG) return 2;
+    if (!strcmp(entry->d_name, "link") && entry->d_type == DT_LNK) return 4;
+    if (!strcmp(entry->d_name, "child") && entry->d_type == DT_DIR) return 8;
+    return 16;
+}
+
+static int CheckMetadata(uint32_t step, bool owner) {
+    const unsigned expected = step < 2 ? 13 : step == 2 ? 6 : 14;
+    const char* path = step < 2 ? metadata_first : metadata_second;
+    const off_t size = step == 0 ? 3 : step == 1 || step == 2 ? 6 : step == 3 ? 2 : 7;
+    struct stat info, link;
+    if (lstat(path, &info) || info.st_size != size || (info.st_mode & 0777) != (step == 0 ? 0600 : 0640) ||
+        (step == 1 && (info.st_mtim.tv_sec != 123 || info.st_mtim.tv_nsec != 456000000)) ||
+        (step == 3 && info.st_mtim.tv_sec != 222)) return 7;
+    DIR* dir = opendir(metadata_dir);
+    if (!dir) return 1;
+    if (owner) {
+        const int fd = dirfd(dir);
+        struct stat opened;
+        if (fd < 0 || fstat(fd, &opened) || !S_ISDIR(opened.st_mode)) return 2;
+    }
+    DIR* independent = opendir(metadata_dir);
+    if (!independent) return 3;
+    unsigned names = 0, count = 0;
+    ino_t inode = 0;
+    errno = 0;
+    while (true) {
+        const struct dirent* entry = readdir(dir);
+        const struct dirent* other = readdir(independent);
+        if (!entry || !other) {
+            if (entry || other || errno) return 4;
+            break;
+        }
+        if (entry->d_ino != other->d_ino || strcmp(entry->d_name, other->d_name)) return 5;
+        const unsigned bit = MetadataEntry(entry);
+        if (bit == (step < 2 ? 1 : 2)) inode = entry->d_ino;
+        names |= bit;
+        ++count;
+    }
+    if (names != expected || count != 2u + __builtin_popcount(expected) || closedir(independent) || closedir(dir)) return 6;
+    if (info.st_ino != inode || lstat(metadata_link, &link) || !S_ISLNK(link.st_mode) || link.st_ino == inode ||
+        stat(path, &info) || fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW) || info.st_size != size) return 8;
+    if (owner) {
+        const int status = stat(metadata_link, &info);
+        if (step < 2 ? status || info.st_ino != inode : status != -1 || errno != ENOENT) return 9;
+    }
+    struct dirent** entries;
+    const int listed = scandir(metadata_dir, &entries, NULL, NULL);
+    if (listed < 0 || (unsigned)listed != count) return 10;
+    names = 0;
+    for (int i = 0; i < listed; ++i) {
+        names |= MetadataEntry(entries[i]);
+        free(entries[i]);
+    }
+    free(entries);
+    return names == expected ? 0 : 11;
+}
+
+static void* WorkerMetadata(void* argument) {
+    const struct MetadataWork* work = argument;
+    if (!work->on_pool()) return (void*)12;
+    for (unsigned i = 0; i < 8; ++i) {
+        const int status = CheckMetadata(work->step, false);
+        if (status) return (void*)(uintptr_t)status;
+    }
+    return NULL;
+}
+
+static void* WorkerMetadataWrite(void* argument) {
+    const int fd = *(const int*)argument;
+    return pwrite(fd, "x", 1, 6) == 1 ? NULL : (void*)1;
+}
+
+int wa_memfs_metadata_mutate(uint32_t step) {
+    switch (step) {
+    case 0: {
+        if (mkdir(metadata_dir, 0700) || mkdir(metadata_child, 0700) || symlink("first", metadata_link)) return 1;
+        const int fd = open(metadata_first, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        return fd < 0 || write(fd, "abc", 3) != 3 || close(fd);
+    }
+    case 1: {
+        const int fd = open(metadata_first, O_WRONLY | O_TRUNC);
+        const struct timespec times[2] = {{123, 0}, {123, 456000000}};
+        return fd < 0 || write(fd, "abcdef", 6) != 6 || fchmod(fd, 0640) ||
+               futimens(fd, times) || close(fd);
+    }
+    case 2: {
+        DIR* dir = opendir(metadata_dir);
+        if (!dir || rename(metadata_first, metadata_second) || rmdir(metadata_child)) return 2;
+        rewinddir(dir);
+        unsigned names = 0;
+        const struct dirent* entry;
+        while ((entry = readdir(dir))) names |= MetadataEntry(entry);
+        return names != 6 || closedir(dir);
+    }
+    case 4: {
+        const int fd = open(metadata_second, O_RDWR);
+        if (fd < 0) return 3;
+        const int status = RunFileWorkers(1, WorkerMetadataWrite, (void*)&fd);
+        return status || close(fd);
+    }
+    default: return 4;
+    }
+}
+
+int wa_memfs_metadata_check(uint32_t step, uint32_t workers, uint64_t (*on_pool)(void)) {
+    struct MetadataWork work = {step, on_pool};
+    return workers ? RunFileWorkers(workers, WorkerMetadata, &work) : CheckMetadata(step, true);
 }
 
 enum { memfs_writers = 8, memfs_rounds = 32, memfs_bytes = memfs_writers * memfs_rounds * sizeof(uint64_t) };

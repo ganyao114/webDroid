@@ -30,6 +30,26 @@ int AdoptHost(wa_kern_fd_table_t* table, int host, bool owned, int replace, uint
 
 BionicState::BionicState() : fds(fd::create_posix_table()) {}
 
+#ifdef __EMSCRIPTEN__
+constinit std::array<std::atomic<uint32_t>, kMemfsInodeVersions> memfs_inode_versions{};
+static_assert(sizeof(memfs_inode_versions) == kMemfsInodeVersions * sizeof(uint32_t));
+
+std::optional<int64_t> TransferMemfs(const fd::DescriptorPtr& descriptor, void* data, size_t count,
+                                    bool write, int64_t offset) {
+    const auto* host = fd::posix_fd(descriptor);
+    if (!host || !host->memfs) return std::nullopt;
+    if (!write || !count) return fd::transfer_memfs(descriptor, data, count, write, offset);
+
+    // Size and timestamps change before a buffered write reaches the JS owner.
+    // The inode is immutable even if the directory entry is renamed or removed.
+    auto& version = memfs_inode_versions[host->memfs->info.st_ino % kMemfsInodeVersions];
+    version.fetch_add(1);
+    const auto result = fd::transfer_memfs(descriptor, data, count, write, offset);
+    version.fetch_add(1);
+    return result;
+}
+#endif
+
 int AdoptHostedFd(wa_kern_fd_table_t* table, int fd) {
     return AdoptHost(table, fd, true, -1, WA_O_CLOEXEC | WA_O_NONBLOCK);
 }

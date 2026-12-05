@@ -21,6 +21,14 @@ target_link_libraries(wa_linker_ffi PUBLIC wa_libkern wa_softmmu
 target_include_directories(wa_linker_ffi PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../softmmu_opfs")
 target_compile_definitions(wa_linker_ffi PRIVATE $<$<TARGET_EXISTS:crypto>:WA_GUEST_BORINGSSL>)
 target_link_libraries(wa_linker_ffi PRIVATE $<TARGET_NAME_IF_EXISTS:crypto>)
+# Reuse the Android guest stream adapter for linker-only guests. The Android
+# runtime can still register its instance on the same virtual library stubs.
+set(wa_guest_zlib_source "${CMAKE_CURRENT_LIST_DIR}/../android_system/guest_zlib.cpp")
+set_property(SOURCE "${wa_guest_zlib_source}" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}")
+target_sources(wa_linker_ffi PRIVATE $<$<TARGET_EXISTS:aosp17_zlib>:${wa_guest_zlib_source}>)
+target_compile_features(wa_linker_ffi PRIVATE $<$<TARGET_EXISTS:aosp17_zlib>:cxx_std_23>)
+target_compile_definitions(wa_linker_ffi PRIVATE $<$<TARGET_EXISTS:aosp17_zlib>:WA_GUEST_ZLIB>)
+target_link_libraries(wa_linker_ffi PRIVATE $<TARGET_NAME_IF_EXISTS:aosp17_zlib>)
 if(EMSCRIPTEN)
     target_compile_options(wa_linker_ffi PRIVATE
         -O3 -msimd128 -matomics -mbulk-memory -fwasm-exceptions)

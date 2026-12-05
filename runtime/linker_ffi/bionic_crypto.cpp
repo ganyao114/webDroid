@@ -183,6 +183,44 @@ bool Sha256Update(wa_host_call_ctx_t& ctx) {
     return true;
 }
 
+struct GuestSha512State {
+    std::array<uint64_t, 8> h;
+    uint64_t low_bits, high_bits;
+    std::array<uint8_t, SHA512_CBLOCK> buffer;
+    uint32_t used, digest_size;
+};
+
+static_assert(sizeof(GuestSha512State) == 216 && offsetof(GuestSha512State, low_bits) == 0x40 &&
+              offsetof(GuestSha512State, buffer) == 0x50 && offsetof(GuestSha512State, used) == 0xd0);
+
+bool Sha512Update(wa_host_call_ctx_t& ctx) {
+    const auto state = ctx.args[0], input = ctx.args[1], size = ctx.args[2];
+    if (size > kMaxCryptoBuffer || Overlaps(state, sizeof(GuestSha512State), input, size)) return false;
+    if (size) {
+        const GuestMemory memory(ctx);
+        auto guest = memory.Read<GuestSha512State>(state);
+        if (guest.used >= SHA512_CBLOCK) return false;
+        // The guest counts bits in two 64-bit words. BoringSSL's native
+        // context counts bytes and has a different field order and width.
+        SHA512_CTX native{};
+        std::ranges::copy(guest.h, native.h);
+        std::ranges::copy(guest.buffer, native.p);
+        native.num = guest.used;
+        const SecretBytes bytes(memory, input, size);
+        SHA512_Update(&native, bytes.bytes.data(), bytes.bytes.size());
+        std::ranges::copy(native.h, guest.h.begin());
+        std::ranges::copy(native.p, guest.buffer.begin());
+        guest.used = native.num;
+        const auto bits = size * 8;
+        guest.low_bits += bits;
+        guest.high_bits += guest.low_bits < bits;
+        OPENSSL_cleanse(&native, sizeof(native));
+        memory.Write(state, guest);
+    }
+    ctx.ret0 = 1;
+    return true;
+}
+
 bool X25519Shared(wa_host_call_ctx_t& ctx) {
     const GuestMemory memory(ctx);
     SecretArray<32> out, private_key;
@@ -280,7 +318,7 @@ int32_t Accelerate(wa_host_call_ctx_t* ctx, void* original) {
     return TailCallGuestCrypto(*ctx, original);
 }
 
-enum class CryptoAbi { Bytes, Digest, Sha256 };
+enum class CryptoAbi { Bytes, Digest, Sha256, Sha512 };
 
 struct CryptoBinding {
     std::string_view name;
@@ -294,6 +332,9 @@ constexpr CryptoBinding kCryptoBindings[] = {
     {"SHA1", Accelerate<Hash<SHA1, SHA_DIGEST_LENGTH>>},
     {"SHA256", Accelerate<Hash<SHA256, SHA256_DIGEST_LENGTH>>},
     {"SHA256_Update", Accelerate<Sha256Update>, CryptoAbi::Sha256},
+    {"SHA384", Accelerate<Hash<SHA384, SHA384_DIGEST_LENGTH>>},
+    {"SHA512", Accelerate<Hash<SHA512, SHA512_DIGEST_LENGTH>>},
+    {"SHA512_Update", Accelerate<Sha512Update>, CryptoAbi::Sha512},
     {"MD5", Accelerate<Hash<MD5, MD5_DIGEST_LENGTH>>},
     {"CRYPTO_chacha_20", Accelerate<ChaCha20>},
     {"HMAC", Accelerate<Mac>, CryptoAbi::Digest},
@@ -341,7 +382,7 @@ uint64_t AccelerateCryptoRelocation(wa_dbt& dbt, softmmu::CpuAccess& memory, con
     if (!defined && name == kPbkdf2) return AcceleratePbkdf2Import(dbt, imports, name, entry);
 
     const auto binding = std::ranges::find(kCryptoBindings, name, &CryptoBinding::name);
-    if (binding == std::end(kCryptoBindings) && caller.soname != "libttboringssl.so") return entry;
+    if (binding == std::end(kCryptoBindings) && !name.starts_with("EVP_AEAD_CTX_")) return entry;
     const auto* provider = defined ? (caller.soname == kGuestCryptoLibrary ? &caller : nullptr)
                                    : CryptoProvider(imports, name, entry);
     if (!provider) return entry;
@@ -353,6 +394,10 @@ uint64_t AccelerateCryptoRelocation(wa_dbt& dbt, softmmu::CpuAccess& memory, con
     if (binding->abi == CryptoAbi::Sha256 &&
         !HasInstructions(memory, entry + 20, std::array{0x9100a002u, 0x9101a003u, 0x91009004u, 0x91008005u}))
         return entry;
+    if (binding->abi == CryptoAbi::Sha512 &&
+        (!HasInstructions(memory, entry + 0x18, std::array{0xa9442809u, 0xb940d008u}) ||
+         !HasInstructions(memory, entry + 0x34, std::array{0x91014016u, 0x8b42f54au, 0xa9042809u}) ||
+         !HasInstructions(memory, entry + 0xbc, std::array{0xb900d293u}))) return entry;
     return CryptoStub(dbt, name, entry, binding->function, HostAffinity::WorkerSafe);
 }
 

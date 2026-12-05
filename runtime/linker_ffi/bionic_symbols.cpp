@@ -207,7 +207,7 @@ BionicState::~BionicState() {
         if (stream.owned)
             std::fclose(stream.host);
     for (const auto& [address, dir] : directories)
-        closedir(dir.host);
+        if (dir.host) closedir(dir.host);
 
 }
 

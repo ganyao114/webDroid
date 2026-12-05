@@ -23,6 +23,7 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/threading.h>
 #include <wasi/api.h>
 #endif
 
@@ -41,6 +42,20 @@
 #endif
 
 namespace wa::dbt {
+
+#ifdef __EMSCRIPTEN__
+struct MemfsDirectory {
+    struct Entry {
+        uint64_t inode;
+        int64_t offset;
+        uint8_t type;
+        std::string name;
+    };
+    std::vector<Entry> entries;
+    fd::DescriptorPtr backing;
+    uint32_t inode = 0, version = 0;
+};
+#endif
 
 #if !defined(__EMSCRIPTEN__)
 struct GuestFileTree {
@@ -146,6 +161,248 @@ namespace {
 constexpr int kAtCwd = -100;
 constexpr size_t kMaxTransfer = INT32_MAX & ~(WA_PAGE_SIZE - 1u);
 constexpr size_t kIovLimit = 1024;
+
+#ifdef __EMSCRIPTEN__
+// The JS filesystem stays on the owner. Workers read bounded snapshots and
+// validate them in shared memory before using them.
+constinit std::atomic<uint32_t> memfs_namespace_version{0};
+constinit std::array<std::atomic<uint32_t>, 1024> memfs_directory_versions{};
+constinit std::atomic<bool> memfs_metadata_enabled{false};
+static_assert(sizeof(memfs_directory_versions) == 1024 * sizeof(uint32_t));
+
+EM_JS_DEPS(wa_memfs_metadata, "$FS,$MEMFS,$SYSCALLS,$UTF8ToString");
+
+EM_JS(bool, ObserveMemfsMetadata, (void* topology, void* versions, unsigned mask,
+                                   void* directories, unsigned dir_mask), {
+    if (FS['waTrackMemfsStat']) return true;
+    if (!Module['waDbtNativeWorkerCount'] || FS.root?.mount?.type !== MEMFS || !MEMFS.ops_table) return false;
+    const permissions = Object.getOwnPropertyDescriptor(FS, 'ignorePermissions');
+    if (!permissions?.configurable || !permissions.set) return false;
+    const index = inode => (versions >>> 2) + (inode & mask);
+    const changeDirectory = node => Atomics.add(HEAPU32, (directories >>> 2) + (node.id & dir_mask), 1);
+    const bump = () => Atomics.add(HEAPU32, topology >>> 2, 1);
+    const observe = (object, name) => {
+        const original = object[name];
+        if (typeof original !== 'function') return;
+        object[name] = function(...args) {
+            bump();
+            try { return original.apply(this, args); }
+            finally { bump(); }
+        };
+    };
+    Object.defineProperty(FS, 'ignorePermissions', { ...permissions, set(value) {
+        if (value === permissions.get.call(this)) return;
+        bump();
+        try { permissions.set.call(this, value); }
+        finally { bump(); }
+    } });
+
+    // Watch node operations as well as the FS API. AppData can call mknod
+    // directly, and a change to one directory need not discard other walks.
+    const dir_ops = MEMFS.ops_table.dir.node;
+    for (const name of ['mknod', 'unlink', 'rmdir', 'symlink']) {
+        const original = dir_ops[name];
+        dir_ops[name] = function(parent, child, ...args) {
+            const old = Object.hasOwn(parent.contents, child) ? parent.contents[child] : undefined;
+            const invalidate = () => {
+                changeDirectory(parent);
+                if (old) {
+                    // A cached path may have reached an unrelated directory
+                    // through this link, whose inode version cannot help here.
+                    if (FS.isLink(old.mode)) bump();
+                    Atomics.add(HEAPU32, index(old.id), 1);
+                    if (FS.isDir(old.mode)) changeDirectory(old);
+                }
+            };
+            invalidate();
+            try { return original.call(this, parent, child, ...args); }
+            finally { invalidate(); }
+        };
+    }
+    observe(dir_ops, 'rename');
+    for (const name of ['mount', 'unmount', 'link', 'syncfs']) observe(FS, name);
+
+    const watched = new WeakSet();
+    const watch = node => {
+        if (watched.has(node)) return index(node.id);
+        // Observe fields at the node so open/truncate, writes and msync, and
+        // AppData's in-place restore all invalidate metadata in the same turn.
+        const fields = ['mode', 'atime', 'mtime', 'ctime'];
+        if (FS.isFile(node.mode)) fields.push('usedBytes');
+        if (FS.isLink(node.mode)) fields.push('link');
+        const descriptors = fields.map(key => Object.getOwnPropertyDescriptor(node, key));
+        if (descriptors.some(item => !item?.configurable || !item.writable)) return -1;
+        const slot = index(node.id);
+        const directory = FS.isDir(node.mode);
+        for (let i = 0; i < fields.length; ++i) {
+            const key = fields[i];
+            let { value, enumerable } = descriptors[i];
+            Object.defineProperty(node, key, {
+                enumerable, configurable: true,
+                get: () => value,
+                set(next) {
+                    if (next === value) return;
+                    const changesLookup = (key === 'mode' && directory) || key === 'link';
+                    if (changesLookup) bump();
+                    else Atomics.add(HEAPU32, slot, 1);
+                    value = next;
+                },
+            });
+        }
+        watched.add(node);
+        return slot;
+    };
+    FS['waTrackMemfsStat'] = node => {
+        const slot = watch(node);
+        while (node.parent && node.parent !== node) {
+            node = node.parent;
+            if (node.mount?.type !== MEMFS || watch(node) < 0) return -1;
+        }
+        return slot;
+    };
+    return true;
+});
+
+EM_JS(bool, ReadMemfsStat, (int directory, const char* name, int follow, struct stat* info, uint32_t* version), {
+    if (!FS['waTrackMemfsStat']) return false;
+    try {
+        const path = UTF8ToString(name);
+        let node;
+        if (directory < 0) node = FS.lookupPath(path, { follow: false }).node;
+        else {
+            const parent = FS.getStream(directory)?.node;
+            if (!parent || FS.nodePermissions(parent, 'x')) return false;
+            node = FS.lookupNode(parent, path);
+            if (node.mounted) return false;
+        }
+        if (node?.mount?.type !== MEMFS || !node.node_ops.getattr || (follow && FS.isLink(node.mode))) return false;
+        const slot = FS['waTrackMemfsStat'](node);
+        if (slot < 0) return false;
+        const stamp = Atomics.load(HEAPU32, slot);
+        SYSCALLS.writeStat(info, node.node_ops.getattr(node));
+        HEAPU32[version >>> 2] = stamp;
+        return true;
+    } catch (error) {
+        if (!(error instanceof FS.ErrnoError)) throw error;
+        return false;
+    }
+});
+
+EM_JS(int, MemfsDirectoryInode, (int raw), {
+    const node = FS.getStream(raw)?.node;
+    return FS['waTrackMemfsStat'] && node?.mount?.type === MEMFS && FS.isDir(node.mode) &&
+        FS['waTrackMemfsStat'](node) >= 0 ? node.id : -1;
+});
+
+EM_JS(int, CloneMemfsDirectory, (int raw, int bad_fd), {
+    try {
+        const stream = FS.getStream(raw);
+        if (!stream) return -bad_fd;
+        return FS.createStream({ ...stream, shared: { flags: stream.flags, position: 0 }, getdents: null }).fd;
+    } catch (error) {
+        if (!(error instanceof FS.ErrnoError)) throw error;
+        return -error.errno;
+    }
+});
+
+struct MemfsStat {
+    struct stat info{};
+    uint32_t version = 0;
+};
+
+class MemfsMetadataCache {
+public:
+    std::optional<struct stat> Stat(std::string_view path, bool follow) {
+        std::lock_guard lock(mutex_);
+        if (stats_.empty() || epoch_ != memfs_namespace_version.load()) return std::nullopt;
+        const auto found = stats_.find(path);
+        if (found == stats_.end()) return std::nullopt;
+        const auto& record = found->second;
+        if ((follow && S_ISLNK(record.info.st_mode)) || !Current(record)) return std::nullopt;
+        return record.info;
+    }
+
+    std::shared_ptr<const MemfsDirectory> Directory(std::string_view path) {
+        std::lock_guard lock(mutex_);
+        if (directories_.empty() || epoch_ != memfs_namespace_version.load()) return {};
+        const auto found = directories_.find(path);
+        return found != directories_.end() && Current(*found->second) ? found->second : nullptr;
+    }
+
+    void RememberStat(const std::string& path, uint32_t epoch, const MemfsStat& record) {
+        std::lock_guard lock(mutex_);
+        if (ResetIfCurrent(epoch) && Current(record)) StoreStat(path, record);
+    }
+
+    void RememberDirectory(const std::string& path, uint32_t epoch,
+                           const std::shared_ptr<const MemfsDirectory>& entries,
+                           const std::vector<std::pair<std::string, MemfsStat>>& children) {
+        std::lock_guard lock(mutex_);
+        if (!ResetIfCurrent(epoch) || !Current(*entries)) return;
+        if (const auto old = directories_.find(path); old != directories_.end()) {
+            directory_entries_ -= old->second->entries.size();
+            directories_.erase(old);
+        }
+        if (directories_.size() == 128 || directory_entries_ + entries->entries.size() > 3072) {
+            directories_.clear();
+            directory_entries_ = 0;
+        }
+        directories_.emplace(path, entries);
+        directory_entries_ += entries->entries.size();
+        for (const auto& [name, record] : children)
+            if (Current(record)) StoreStat(name, record);
+    }
+
+    void Clear() {
+        std::lock_guard lock(mutex_);
+        Reset({});
+    }
+
+private:
+    static bool Current(const MemfsStat& record) {
+        return record.version == memfs_inode_versions[record.info.st_ino % kMemfsInodeVersions].load();
+    }
+
+    static bool Current(const MemfsDirectory& directory) {
+        return directory.version == memfs_directory_versions[directory.inode % memfs_directory_versions.size()].load();
+    }
+
+    bool ResetIfCurrent(uint32_t epoch) {
+        if (epoch != memfs_namespace_version.load()) return false;
+        if (epoch != epoch_) Reset(epoch);
+        return true;
+    }
+
+    void Reset(uint32_t epoch) {
+        stats_.clear();
+        directories_.clear();
+        directory_entries_ = 0;
+        epoch_ = epoch;
+    }
+
+    void StoreStat(const std::string& path, const MemfsStat& record) {
+        if (stats_.size() == 2048 && !stats_.contains(path)) stats_.clear();
+        stats_.insert_or_assign(path, record);
+    }
+
+    wa::FutexMutex mutex_;
+    uint32_t epoch_ = 0;
+    StringMap<MemfsStat> stats_;
+    StringMap<std::shared_ptr<const MemfsDirectory>> directories_;
+    size_t directory_entries_ = 0;
+};
+
+MemfsMetadataCache& MemfsMetadata() {
+    static MemfsMetadataCache cache;
+    return cache;
+}
+
+bool CacheableMemfsPath(std::string_view path) {
+    return memfs_metadata_enabled.load(std::memory_order_relaxed) && path.starts_with('/') &&
+           !path.ends_with("/.") && !path.ends_with("/..") &&
+           path.find("/./") == path.npos && path.find("/../") == path.npos;
+}
+#endif
 
 HostFdRef AtFd(const wa_host_call_ctx_t& ctx, uint64_t fd) {
     return static_cast<int32_t>(fd) == kAtCwd ? HostFdRef{{}, AT_FDCWD} : HostFd(*ctx.dbt, fd);
@@ -347,7 +604,7 @@ int64_t TransferFd(wa_dbt& dbt, const fd::DescriptorPtr& descriptor, void* data,
     const auto host = fd::posix_fd(descriptor);
 #ifdef __EMSCRIPTEN__
     if (host && CurrentNativeWorker(dbt)) {
-        if (const auto cached = fd::transfer_memfs(descriptor, data, count, write, offset)) return *cached;
+        if (const auto cached = TransferMemfs(descriptor, data, count, write, offset)) return *cached;
         if (write && offset < 0 && host->console_device)
             if (const auto forwarded = fd::forward_console_write(descriptor, data, count)) return *forwarded;
         throw FileHandoff{host->publishes_readiness ? "network" : "platform-fd"};
@@ -523,28 +780,36 @@ void WriteStat(GuestMemory mem, uint64_t address, const struct stat& st) {
     const timespec times[] = {st.st_atim, st.st_mtim, st.st_ctim};
 #endif
     const bool wide = mem.width() == 8;
-    const std::array<uint8_t, 128> zeros{};
-    mem.Write(address, zeros.data(), wide ? 128 : 104);
-    mem.Write<uint64_t>(address, st.st_dev);
+    std::array<uint8_t, 128> bytes{};
+    const auto write = [&]<class Type>(size_t offset, Type value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    write(0, static_cast<uint64_t>(st.st_dev));
     if (wide)
-        mem.Write<uint64_t>(address + 8, st.st_ino);
+        write(8, static_cast<uint64_t>(st.st_ino));
     else {
-        mem.Write<uint32_t>(address + 12, st.st_ino);
-        mem.Write<uint64_t>(address + 96, st.st_ino);
+        write(12, static_cast<uint32_t>(st.st_ino));
+        write(96, static_cast<uint64_t>(st.st_ino));
     }
-    mem.Write<uint32_t>(address + 16, st.st_mode);
-    mem.Write<uint32_t>(address + 20, st.st_nlink);
-    mem.Write<uint32_t>(address + 24, st.st_uid);
-    mem.Write<uint32_t>(address + 28, st.st_gid);
-    mem.Write<uint64_t>(address + 32, st.st_rdev);
-    mem.Write<int64_t>(address + 48, st.st_size);
-    mem.Write<int32_t>(address + 56, st.st_blksize);
-    mem.Write<int64_t>(address + 64, st.st_blocks);
+    write(16, static_cast<uint32_t>(st.st_mode));
+    write(20, static_cast<uint32_t>(st.st_nlink));
+    write(24, static_cast<uint32_t>(st.st_uid));
+    write(28, static_cast<uint32_t>(st.st_gid));
+    write(32, static_cast<uint64_t>(st.st_rdev));
+    write(48, static_cast<int64_t>(st.st_size));
+    write(56, static_cast<int32_t>(st.st_blksize));
+    write(64, static_cast<int64_t>(st.st_blocks));
     for (size_t i = 0; i < 3; ++i) {
-        const auto slot = address + 72 + 2 * mem.width() * i;
-        mem.WriteWord(slot, times[i].tv_sec);
-        mem.WriteWord(slot + mem.width(), times[i].tv_nsec);
+        const auto slot = 72 + 2 * mem.width() * i;
+        if (wide) {
+            write(slot, static_cast<int64_t>(times[i].tv_sec));
+            write(slot + 8, static_cast<int64_t>(times[i].tv_nsec));
+        } else {
+            write(slot, static_cast<int32_t>(times[i].tv_sec));
+            write(slot + 4, static_cast<int32_t>(times[i].tv_nsec));
+        }
     }
+    mem.Write(address, bytes.data(), wide ? 128 : 104);
 }
 
 #if !defined(__EMSCRIPTEN__)
@@ -789,6 +1054,33 @@ bool StatVirtualPath(const wa_host_call_ctx_t& ctx, std::string_view path, struc
     return StatMountedFile(ctx, path, result);
 }
 
+int StatPath(const wa_host_call_ctx_t& ctx, int directory, const std::string& path, bool follow,
+             struct stat& result) {
+#ifdef __EMSCRIPTEN__
+    if (CacheableMemfsPath(path)) {
+        if (const auto cached = MemfsMetadata().Stat(path, follow)) {
+            result = *cached;
+            return 0;
+        }
+        RequireFileOwner(ctx);
+        if (fd::posix_access_path_alias(path.c_str())) {
+            const auto epoch = memfs_namespace_version.load();
+            MemfsStat record;
+            if (ReadMemfsStat(-1, path.c_str(), follow, &record.info, &record.version)) {
+                try {
+                    MemfsMetadata().RememberStat(path, epoch, record);
+                } catch (const std::bad_alloc&) {
+                }
+                result = record.info;
+                return 0;
+            }
+        }
+    }
+#endif
+    RequireFileOwner(ctx);
+    return fstatat(directory, path.c_str(), &result, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+}
+
 template <Stat op> void StatCall(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     struct stat result{};
@@ -809,16 +1101,17 @@ template <Stat op> void StatCall(wa_host_call_ctx_t& ctx) {
         } else if (StatVirtualPath(ctx, path, result)) {
             status = 0;
         } else {
-            RequireFileOwner(ctx);
-            status = fstatat(AtFd(ctx, ctx.args[0]), path.c_str(), &result, flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0);
+            // Absolute names ignore dirfd. For a relative path the descriptor
+            // still owns its namespace and stays on the filesystem owner.
+            const auto directory = path.starts_with('/') || is_cwd ? HostFdRef{{}, AT_FDCWD} : AtFd(ctx, ctx.args[0]);
+            status = StatPath(ctx, directory, path, !(flags & 0x100), result);
         }
     } else {
         const auto path = Path(ctx, ctx.args[0]);
         if (StatVirtualPath(ctx, path, result)) {
             status = 0;
         } else {
-            RequireFileOwner(ctx);
-            status = op == Stat::Link ? lstat(path.c_str(), &result) : stat(path.c_str(), &result);
+            status = StatPath(ctx, AT_FDCWD, path, op != Stat::Link, result);
         }
     }
     PosixResult(ctx, status);
@@ -1188,19 +1481,84 @@ enum class Directory { Open, FdOpen, Read, Reentrant, Close, Rewind, Descriptor 
 
 constexpr size_t kDirectoryNameOffset = 19;
 
-void WriteDirectoryEntry(const GuestMemory& mem, uint64_t address, const struct dirent& item) {
-    const auto length = std::strlen(item.d_name);
+void WriteDirectoryEntry(const GuestMemory& mem, uint64_t address, uint64_t inode, int64_t offset, uint8_t type,
+                         std::string_view name) {
+    const auto length = name.size();
     if (length > 255) throw GuestFault{WA_ERR_OVERFLOW};
-    mem.Write<uint64_t>(address, item.d_ino);
-#if defined(__APPLE__)
-    mem.Write<int64_t>(address + 8, item.d_seekoff);
-#else
-    mem.Write<int64_t>(address + 8, item.d_off);
-#endif
-    mem.Write<uint16_t>(address + 16, AlignUp(20 + length, 8));
-    mem.Write<uint8_t>(address + 18, item.d_type);
-    mem.Write(address + kDirectoryNameOffset, item.d_name, length + 1);
+    std::array<uint8_t, 280> bytes;
+    const auto record_length = static_cast<uint16_t>(AlignUp(20 + length, 8));
+    std::memcpy(bytes.data(), &inode, sizeof(inode));
+    std::memcpy(bytes.data() + 8, &offset, sizeof(offset));
+    std::memcpy(bytes.data() + 16, &record_length, sizeof(record_length));
+    bytes[18] = type;
+    std::memcpy(bytes.data() + kDirectoryNameOffset, name.data(), length);
+    bytes[kDirectoryNameOffset + length] = 0;
+    mem.Write(address, bytes.data(), kDirectoryNameOffset + length + 1);
 }
+
+int64_t DirectoryOffset(const struct dirent& item) {
+#if defined(__APPLE__)
+    return item.d_seekoff;
+#else
+    return item.d_off;
+#endif
+}
+
+void WriteDirectoryEntry(const GuestMemory& mem, uint64_t address, const struct dirent& item) {
+    WriteDirectoryEntry(mem, address, item.d_ino, DirectoryOffset(item), item.d_type, item.d_name);
+}
+
+#ifdef __EMSCRIPTEN__
+std::shared_ptr<const MemfsDirectory> SnapshotMemfsDirectory(wa_dbt& dbt, const std::string& path, DIR* dir,
+                                                              fd::DescriptorPtr backing = {}) try {
+    const auto raw = dirfd(dir);
+    if (!CacheableMemfsPath(path) || !fd::posix_access_path_alias(path.c_str())) return {};
+    const auto inode = MemfsDirectoryInode(raw);
+    if (inode < 0) return {};
+    const auto epoch = memfs_namespace_version.load();
+    auto snapshot = std::make_shared<MemfsDirectory>();
+    snapshot->inode = inode;
+    snapshot->version = memfs_directory_versions[inode % memfs_directory_versions.size()].load();
+    std::vector<std::pair<std::string, MemfsStat>> children;
+    const auto prefix = path.ends_with('/') ? path : path + '/';
+    struct Rewind {
+        DIR* dir;
+        ~Rewind() { rewinddir(dir); }
+    } rewind{dir};
+    for (;;) {
+        errno = 0;
+        const auto* item = readdir(dir);
+        if (!item) {
+            if (errno) return {};
+            break;
+        }
+        if (snapshot->entries.size() == 1024) return {};
+        const std::string_view name(item->d_name);
+        snapshot->entries.push_back({item->d_ino, DirectoryOffset(*item), item->d_type, std::string(name)});
+        if (name == "." || name == "..") continue;
+        MemfsStat record;
+        if (ReadMemfsStat(raw, item->d_name, 0, &record.info, &record.version))
+            children.emplace_back(prefix + item->d_name, record);
+    }
+    if (!backing) {
+        const auto copy = AdoptFd(dbt, dup(raw), true, -1, WA_O_CLOEXEC);
+        if (copy < 0) return {};
+        backing = fd::get(dbt.bionic->fds.get(), copy);
+        CloseFd(dbt, copy);
+    }
+    snapshot->backing = std::move(backing);
+    MemfsMetadata().RememberDirectory(path, epoch, snapshot, children);
+    return snapshot;
+} catch (const std::bad_alloc&) {
+    return {};
+}
+
+int CloneMemfsDirectory(const MemfsDirectory& snapshot) {
+    const auto raw = CloneMemfsDirectory(fd::posix_fd(snapshot.backing)->fd, EBADF);
+    if (raw < 0) errno = -raw;
+    return raw < 0 ? -1 : raw;
+}
+#endif
 
 void AlphaSort(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
@@ -1213,11 +1571,28 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
     auto& dirs = dbt.bionic->directories;
+    const auto publish = [&](GuestDirectory directory) {
+        GuestBuffer storage(dbt, 280);
+        directory.entry = storage.address;
+        std::lock_guard lock(dbt.bionic->directories_mutex);
+        dirs.emplace(storage.address, std::move(directory));
+        ctx.ret0 = std::exchange(storage.address, 0);
+    };
     if constexpr (op == Directory::Open || op == Directory::FdOpen) {
         DIR* dir;
-        if constexpr (op == Directory::Open)
-            dir = opendir(Path(ctx, ctx.args[0]).c_str());
-        else {
+        std::string path;
+        if constexpr (op == Directory::Open) {
+            path = Path(ctx, ctx.args[0]);
+#ifdef __EMSCRIPTEN__
+            if (auto snapshot = MemfsMetadata().Directory(path)) {
+                publish(GuestDirectory{nullptr, -1, 0, std::move(snapshot)});
+                return;
+            }
+#endif
+            RequireFileOwner(ctx);
+            dir = opendir(path.c_str());
+        } else {
+            RequireFileOwner(ctx);
             const auto host = HostFd(dbt, ctx.args[0]);
             const int copy = host >= 0 ? dup(host) : -1;
             dir = copy >= 0 ? fdopendir(copy) : nullptr;
@@ -1244,9 +1619,16 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
             } else {
                 descriptor = ctx.args[0];
             }
-            GuestBuffer storage(dbt, 280);
-            dirs.emplace(storage.address, GuestDirectory{dir, descriptor, storage.address});
-            ctx.ret0 = std::exchange(storage.address, 0);
+#ifdef __EMSCRIPTEN__
+            if constexpr (op == Directory::Open) {
+                if (auto snapshot = SnapshotMemfsDirectory(dbt, path, dir, fd::get(dbt.bionic->fds.get(), descriptor))) {
+                    publish(GuestDirectory{nullptr, descriptor, 0, std::move(snapshot)});
+                    closedir(dir);
+                    return;
+                }
+            }
+#endif
+            publish(GuestDirectory{dir, descriptor});
         } catch (...) {
             closedir(dir);
             if constexpr (op == Directory::Open) {
@@ -1255,6 +1637,7 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
             throw;
         }
     } else {
+        std::unique_lock lock(dbt.bionic->directories_mutex);
         auto it = dirs.find(ctx.args[0]);
         if (it == dirs.end()) {
             if constexpr (op == Directory::Read)
@@ -1265,32 +1648,72 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
                 Fail(ctx, EBADF);
             return;
         }
-        auto& [dir, descriptor, entry] = it->second;
+        auto& directory = it->second;
         if constexpr (op == Directory::Close) {
-            PosixResult(ctx, closedir(dir));
-            if (CloseFd(dbt, descriptor) < 0 && !ctx.ret0) PosixResult(ctx, -1);
-            FreeGuest(dbt, entry);
+            if (directory.host) RequireFileOwner(ctx);
+            const auto closing = std::move(directory);
             dirs.erase(it);
+            lock.unlock();
+            if (closing.host) PosixResult(ctx, closedir(closing.host));
+            if (closing.descriptor >= 0 && CloseFd(dbt, closing.descriptor) < 0 && !ctx.ret0) PosixResult(ctx, -1);
+            FreeGuest(dbt, closing.entry);
         } else if constexpr (op == Directory::Rewind) {
-            rewinddir(dir);
+            RequireFileOwner(ctx);
+#ifdef __EMSCRIPTEN__
+            if (directory.snapshot) {
+                if (directory.descriptor < 0) {
+                    directory.descriptor = AdoptFd(dbt, CloneMemfsDirectory(*directory.snapshot), true, -1, WA_O_CLOEXEC);
+                    if (directory.descriptor < 0) return Fail(ctx, errno);
+                }
+                const auto raw = CloneMemfsDirectory(*directory.snapshot);
+                if (raw < 0) return Fail(ctx, errno);
+                directory.host = fdopendir(raw);
+                if (!directory.host) {
+                    const auto error = errno;
+                    close(raw);
+                    return Fail(ctx, error);
+                }
+                directory.snapshot.reset();
+            }
+#endif
+            rewinddir(directory.host);
         } else if constexpr (op == Directory::Descriptor) {
-            ctx.ret0 = descriptor;
+#ifdef __EMSCRIPTEN__
+            if (directory.snapshot && directory.descriptor < 0) {
+                RequireFileOwner(ctx);
+                directory.descriptor = AdoptFd(dbt, CloneMemfsDirectory(*directory.snapshot), true, -1, WA_O_CLOEXEC);
+                if (directory.descriptor < 0) return Fail(ctx, errno);
+            }
+#endif
+            ctx.ret0 = directory.descriptor;
         } else {
-            errno = 0;
-            const auto* item = readdir(dir);
-            const auto output = op == Directory::Reentrant ? ctx.args[1] : entry;
-            if (item) {
-                WriteDirectoryEntry(mem, output, *item);
-            } else if (errno && op == Directory::Read) {
-                SetErrno(dbt, GuestErrno(errno));
+            const auto output = op == Directory::Reentrant ? ctx.args[1] : directory.entry;
+            int error = 0;
+            bool have_entry;
+#ifdef __EMSCRIPTEN__
+            if (directory.snapshot) {
+                const auto& entries = directory.snapshot->entries;
+                have_entry = directory.position < entries.size();
+                if (have_entry) {
+                    const auto& item = entries[directory.position++];
+                    WriteDirectoryEntry(mem, output, item.inode, item.offset, item.type, item.name);
+                }
+            } else
+#endif
+            {
+                RequireFileOwner(ctx);
+                errno = 0;
+                const auto* item = readdir(directory.host);
+                error = errno;
+                have_entry = item;
+                if (item) WriteDirectoryEntry(mem, output, *item);
             }
             if constexpr (op == Directory::Reentrant) {
-                const auto error = GuestErrno(errno);
-                mem.WriteWord(ctx.args[2], item ? output : 0);
-                if (!item)
-                    ctx.ret0 = error;
+                mem.WriteWord(ctx.args[2], have_entry ? output : 0);
+                if (!have_entry) ctx.ret0 = GuestErrno(error);
             } else {
-                ctx.ret0 = item ? output : 0;
+                if (error && !have_entry) SetErrno(dbt, GuestErrno(error));
+                ctx.ret0 = have_entry ? output : 0;
             }
         }
     }
@@ -1299,35 +1722,54 @@ template <Directory op> void DirectoryCall(wa_host_call_ctx_t& ctx) {
 template <bool At> void ScanDirectory(wa_host_call_ctx_t& ctx) {
     auto& dbt = *ctx.dbt;
     const GuestMemory mem(ctx);
-    const auto fd = At ? AtFd(ctx, ctx.args[0]) : AT_FDCWD;
+    const auto fd = At ? AtFd(ctx, ctx.args[0]) : HostFdRef{{}, AT_FDCWD};
     const auto path = Path(ctx, ctx.args[At], fd);
-    const auto opened = openat(fd, path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (opened < 0) return PosixResult(ctx, -1);
-    const std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(opened), closedir);
-    if (!dir) {
-        const auto error = errno;
-        close(opened);
-        return Fail(ctx, error);
-    }
     const auto output = ctx.args[1 + At];
     const auto filter = ctx.args[2 + At];
     const auto compare = ctx.args[3 + At];
     std::vector<std::unique_ptr<GuestBuffer>> entries;
-    for (;;) {
-        errno = 0;
-        const auto* item = readdir(dir.get());
-        if (!item) {
-            if (errno) return PosixResult(ctx, -1);
-            break;
-        }
+    const auto append = [&](const auto& write) {
         auto entry = std::make_unique<GuestBuffer>(dbt, 280);
-        WriteDirectoryEntry(mem, entry->address, *item);
+        write(entry->address);
         if (filter) {
             uint64_t selected;
             CheckGuest(wa_dbt_call(&dbt, filter, &entry->address, 1, &selected));
-            if (!static_cast<int32_t>(selected)) continue;
+            if (!static_cast<int32_t>(selected)) return;
         }
         entries.push_back(std::move(entry));
+    };
+#ifdef __EMSCRIPTEN__
+    if (filter || compare) RequireFileOwner(ctx);
+    if (const auto snapshot = MemfsMetadata().Directory(path)) {
+        for (const auto& item : snapshot->entries)
+            append([&](uint64_t address) { WriteDirectoryEntry(mem, address, item.inode, item.offset, item.type, item.name); });
+    } else
+#endif
+    {
+        RequireFileOwner(ctx);
+        const auto opened = openat(fd, path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (opened < 0) return PosixResult(ctx, -1);
+        const std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(opened), closedir);
+        if (!dir) {
+            const auto error = errno;
+            close(opened);
+            return Fail(ctx, error);
+        }
+#ifdef __EMSCRIPTEN__
+        if (const auto snapshot = SnapshotMemfsDirectory(dbt, path, dir.get())) {
+            for (const auto& item : snapshot->entries)
+                append([&](uint64_t address) { WriteDirectoryEntry(mem, address, item.inode, item.offset, item.type, item.name); });
+        } else
+#endif
+        for (;;) {
+            errno = 0;
+            const auto* item = readdir(dir.get());
+            if (!item) {
+                if (errno) return PosixResult(ctx, -1);
+                break;
+            }
+            append([&](uint64_t address) { WriteDirectoryEntry(mem, address, *item); });
+        }
     }
     if (compare) {
         GuestBuffer slots(dbt, 2 * mem.width());
@@ -2164,7 +2606,17 @@ std::string GuestPath(const wa_host_call_ctx_t& ctx, uint64_t address) {
     return Path(ctx, address);
 }
 
+#ifdef __EMSCRIPTEN__
+void ClearMemfsMetadata() { MemfsMetadata().Clear(); }
+#endif
+
 void RegisterFiles(wa_dbt& dbt) {
+#ifdef __EMSCRIPTEN__
+    if (emscripten_is_main_runtime_thread() && fd::posix_access_path_alias("/")) {
+        memfs_metadata_enabled.store(ObserveMemfsMetadata(&memfs_namespace_version, memfs_inode_versions.data(),
+            kMemfsInodeVersions - 1, memfs_directory_versions.data(), memfs_directory_versions.size() - 1));
+    }
+#endif
 #define PATH(name, op) {#name, Dispatch<PathCall<FilePath::op>>}
 #define DIR(name, op) {#name, Dispatch<DirectoryCall<Directory::op>>}
 #define FD(name)                                                                                   \

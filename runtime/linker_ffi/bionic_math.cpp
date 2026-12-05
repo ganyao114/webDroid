@@ -1,11 +1,44 @@
 #include "bionic_math.h"
 #include "bionic_internal.h"
+#ifdef WA_GUEST_ZLIB
+#include "../android_system/guest_zlib.h"
+#endif
 
 #include <cerrno>
 #include <tuple>
 
 namespace wa::dbt {
 namespace {
+
+#ifdef WA_GUEST_ZLIB
+template<bool Compress> void ZlibBuffer(wa_host_call_ctx_t& ctx) {
+    const GuestMemory mem(ctx);
+    const auto out = ctx.args[0], out_length = ctx.args[1], in = ctx.args[2];
+    const auto capacity = mem.ReadWord(out_length);
+    const auto input_size = Compress ? ctx.args[3] : mem.ReadWord(ctx.args[3]);
+    constexpr uint64_t kMaxBuffer = 64 * 1024 * 1024;
+    if (input_size > kMaxBuffer || capacity > kMaxBuffer) {
+        ctx.ret0 = Z_MEM_ERROR;
+        return;
+    }
+    try {
+        // The guest length slots are uLongs for the guest ABI. The host
+        // library sees only host-owned storage and host-sized length slots.
+        std::vector<uint8_t> input(input_size), output(std::max<uint64_t>(capacity, 1));
+        mem.Read(in, input.data(), input.size());
+        uLong input_length = input_size, produced = capacity;
+        if constexpr (Compress)
+            ctx.ret0 = compress2(output.data(), &produced, input.data(), input_length, static_cast<int32_t>(ctx.args[4]));
+        else
+            ctx.ret0 = uncompress2(output.data(), &produced, input.data(), &input_length);
+        if (produced) mem.Write(out, output.data(), produced);
+        mem.WriteWord(out_length, produced);
+        if constexpr (!Compress) mem.WriteWord(ctx.args[3], input_length);
+    } catch (const std::bad_alloc&) {
+        ctx.ret0 = Z_MEM_ERROR;
+    }
+}
+#endif
 
 template <class T> T ReadArgument(CallReader& reader) {
     if constexpr (std::is_floating_point_v<T>)
@@ -335,8 +368,17 @@ void RegisterMath(wa_dbt& dbt) {
     const Builtin c[] = {{"div", Dispatch<Divide<false>>}, {"lldiv", Dispatch<Divide<true>>}};
     Register(dbt, "libc.so", c);
     const Builtin z[] = {{"crc32", Dispatch<Checksum<true>>},
-                         {"adler32", Dispatch<Checksum<false>>}};
+                         {"adler32", Dispatch<Checksum<false>>},
+#ifdef WA_GUEST_ZLIB
+                         {"compress2", Dispatch<ZlibBuffer<true>>},
+                         {"uncompress2", Dispatch<ZlibBuffer<false>>},
+#endif
+    };
     Register(dbt, "libz.so", z);
+#ifdef WA_GUEST_ZLIB
+    dbt.bionic->zlib = std::make_shared<wa::system::GuestZlib>();
+    dbt.bionic->zlib->Register(&dbt);
+#endif
 }
 
 } // namespace wa::dbt

@@ -130,6 +130,7 @@ wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
 wa_dbt::~wa_dbt() {
 #ifdef __EMSCRIPTEN__
     wa::dbt::StopNativeWorkers(*this);
+    wa::dbt::ClearMemfsMetadata();
     wa::fd::posix_access_cache().invalidate();
 #endif
     while (wa_kern_sync_destroy_namespace(wa::dbt::kSyncDomainMask, wa::dbt::SyncKey(*this, 0)) == WA_ERR_AGAIN) {}
@@ -897,12 +898,12 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
     if (!builtin) return "callback";
 
     constexpr std::string_view paths[] = {
-        "statfs", "statvfs", "opendir", "fdopendir", "closedir", "readdir", "readdir64",
+        "statfs", "statvfs", "fdopendir",
         "rewinddir", "seekdir", "telldir", "getdents64", "mkdir", "mkdirat", "rmdir", "link",
         "linkat", "unlink", "unlinkat", "remove", "rename", "renameat", "renameat2", "readlink",
         "readlinkat", "__readlink_chk", "realpath", "truncate", "truncate64", "chmod", "fchmodat",
         "symlink", "symlinkat", "utime", "utimes", "utimensat", "chdir", "getcwd", "mkstemp",
-        "mkstemp64", "mkstemps", "mkdtemp", "nftw", "scandir", "scandir64", "scandirat", "scandirat64",
+        "mkstemp64", "mkstemps", "mkdtemp", "nftw",
         "fts_open", "fts_read", "fts_set", "fts_close", "tempnam", "tmpnam", "ttyname_r",
         "fopen", "fopen64", "freopen", "freopen64", "fdopen", "fclose", "tmpfile", "tmpfile64",
         "setmntent", "getmntent_r", "endmntent", "futimens", "fchmod",
@@ -916,6 +917,7 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
         constexpr std::string_view file_paths[] = {
             "open", "open64", "creat", "creat64", "__open_2", "openat", "openat64", "__openat_2",
             "access", "faccessat", "faccessat2", "stat", "stat64", "lstat", "lstat64", "fstatat", "fstatat64",
+            "opendir", "closedir", "readdir", "readdir64", "readdir_r", "scandir", "scandir64", "scandirat", "scandirat64",
         };
         if (std::ranges::find(file_paths, name) != std::end(file_paths)) return "filesystem";
         constexpr std::string_view files[] = {
@@ -1622,6 +1624,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
                 state.reservation_valid = 0;
                 return result.status;
             }
+            if (!result.entries && !jit->Ready(state.pc)) continue;
             if (result.entries) {
                 const auto exit = result.exit;
                 const bool service = exit == rt::ExitValue(rt::NativeExit::StateService) &&

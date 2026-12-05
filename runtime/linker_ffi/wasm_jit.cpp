@@ -173,6 +173,10 @@ using rt::NativeExit;
 using Block128 = rt::x86::crypto::Block128;
 
 constexpr uint8_t kRejected = 255;
+constexpr uint8_t kProbeCache = 0;
+// Guest PCs and ARM32 location keys leave the high bit free. Remember a cold
+// cache miss in the existing heat entry without growing the per-worker table.
+constexpr uint64_t kProbedCache = uint64_t{1} << 63;
 static_assert(WA_JIT_HOT_THRESHOLD > 0 && WA_JIT_HOT_THRESHOLD < kRejected);
 constexpr uint8_t kHot = WA_JIT_HOT_THRESHOLD;
 constexpr uint8_t kDeadlineHot = std::min<unsigned>(4 * kHot, kRejected - 1);
@@ -292,6 +296,46 @@ EM_JS(int, JitCacheCapabilities, (const wa_dbt* owner), {
     } catch {
         return 0;
     }
+});
+
+EM_JS(bool, HasEarlyJitUnit, (const wa_dbt* owner, uint64_t pc), {
+    try {
+        const bus = Module['waDbtNativeBuses']?.get(owner);
+        if (bus?.units.has(pc)) return true;
+        const hook = Module['waJitCache'];
+        // The launcher exposes the number of preloaded units. Generic embedders
+        // can supply a synchronous cache without the launcher's statistics.
+        if (typeof hook?.get === 'function') return (hook.stats?.jitCacheLoaded ?? 1) > 0;
+        const snapshot = bus?.units.get(-1n);
+        if (!snapshot?.tableBuffer) return false;
+        // Reuse the immutable worker index and keep a bounded address filter.
+        // A miss here avoids pinning and hashing guest pages for unknown PCs.
+        const bits = 1 << 19;
+        const low = (a, b) => Math.imul((a >>> 1) ^ b, 0x9e3779b1) >>> 0;
+        const high = (a, b) => (Math.imul((a >>> 9) ^ a ^ b, 0x85ebca6b) >>> 0) ^ (a >>> 17);
+        if (!snapshot.earlyFilter) {
+            const filter = new Uint32Array(bits >>> 5);
+            const table = snapshot.ranges ||= new Uint32Array(snapshot.tableBuffer);
+            for (let i = 0; i < table.length; i += 6) {
+                if (!table[i + 5]) continue;
+                const first = low(table[i], table[i + 1]) & (bits - 1);
+                const second = high(table[i], table[i + 1]) & (bits - 1);
+                filter[first >>> 5] |= 1 << (first & 31);
+                filter[second >>> 5] |= 1 << (second & 31);
+            }
+            snapshot.earlyFilter = filter;
+        }
+        const a = Number(BigInt.asUintN(32, pc)), b = Number(pc >> 32n);
+        const first = low(a, b) & (bits - 1), second = high(a, b) & (bits - 1);
+        const filter = snapshot.earlyFilter;
+        return !!((filter[first >>> 5] & (1 << (first & 31))) && (filter[second >>> 5] & (1 << (second & 31))));
+    } catch {
+        return false;
+    }
+});
+
+EM_JS(bool, HasSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc), {
+    return Module['waDbtNativeBuses']?.get(owner)?.units.get(pc)?.generation === generation;
 });
 
 EM_JS(int, LookupCachedJitUnit, (const wa_dbt* owner, uint64_t pc, uint64_t code_hash,
@@ -741,22 +785,24 @@ std::span<WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) noexcept {
 bool WasmJit::Observe(uint64_t pc, bool deadline_worker, bool reactor_worker) noexcept {
     if (disabled_) return false;
     const auto address = dbt_.arch == WA_ARCH_ARM32 ? uint64_t(uint32_t(pc)) : pc;
-    if (address < kMinJitCodeAddress || address >= WA_HOST_STUB_BASE) return false;
+    if (address < kMinJitCodeAddress || address >= WA_HOST_STUB_BASE || (pc & kProbedCache)) return false;
     if (Ready(pc)) return true;
     // A burst can heat many short-lived entries. Spend synchronous compilation
     // time on tight loops, especially when a TLS reactor needs to make progress.
     const auto threshold = reactor_worker ? kReactorHot : deadline_worker ? kDeadlineHot : kHot;
     Heat* coolest = nullptr;
     for (auto& entry : Bucket(pc)) {
-        if (entry.pc == pc) {
+        if ((entry.pc & ~kProbedCache) == pc) {
             if (entry.hits == kRejected) return false;
+            if (entry.hits == kProbeCache) return true;
             if (entry.hits < threshold) ++entry.hits;
             return entry.hits >= threshold;
         }
         if (!coolest || (entry.hits != kRejected && entry.hits < coolest->hits)) coolest = &entry;
     }
-    *coolest = {pc, 1};
-    return false;
+    const bool probe = HasEarlyJitUnit(&dbt_, pc);
+    *coolest = {pc, probe ? kProbeCache : uint8_t{1}};
+    return probe || threshold == 1;
 }
 
 bool WasmJit::Ready(uint64_t pc) const noexcept {
@@ -770,19 +816,48 @@ void WasmJit::WarmAtomicPage(softmmu::CpuAccess& memory, uint64_t address, size_
 bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
     if (Ready(pc)) return true;
     auto bucket = Bucket(pc);
-    auto entry = std::ranges::find(bucket, pc, &Heat::pc);
+    auto entry = std::ranges::find_if(bucket, [pc](const Heat& heat) { return (heat.pc & ~kProbedCache) == pc; });
     if (entry == bucket.end()) return false;
-    if (entry->hits < kHot || entry->hits == kRejected || preparing_) return false;
+    const bool probe_only = entry->hits == kProbeCache;
+    if ((!probe_only && entry->hits < kHot) || entry->hits == kRejected || preparing_) return false;
     struct Preparing {
         bool& active;
         ~Preparing() { active = false; }
     } guard{preparing_};
     preparing_ = true;
+    const auto generation = softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
+    if (code_generation_ != generation) {
+        if (cache_ && cache_->initialized) {
+            ClearJitUnits(&dbt_, cache_->next);
+            cache_->Clear();
+        }
+        code_generation_ = generation;
+        const auto heat = entry->hits;
+        heat_.fill({});
+        *entry = {pc, heat};
+    }
+    if (probe_only) entry->hits = 1;
     const auto start = Clock::now();
     Clock::duration emit_time{};
     auto* profile = BootProfile::active;
     bool installed = false;
     std::span<const uint8_t> bytes;
+    const auto record = [&] {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        const auto elapsed = Clock::now() - start;
+        const auto update = [&](auto& stats) {
+            stats.jit_compile_ms += Milliseconds(elapsed).count();
+            stats.jit_compile_failures += !installed;
+            stats.wasm_units_compiled += installed && !bytes.empty();
+            if (installed) stats.wasm_bytes_emitted += bytes.size();
+        };
+        update(Counters(dbt_).stats);
+        if (profile) {
+            update(profile->dbt_stats);
+            profile->dbt_stats.jit_emit_ms += Milliseconds(emit_time).count();
+            profile->dbt_stats.jit_install_ms += Milliseconds(elapsed - emit_time).count();
+        }
+    };
     try {
         unsigned slot = 0;
         const auto select_slot = [&]() {
@@ -803,23 +878,48 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
             return true;
         };
         auto* pool = dbt_.native_workers.get();
-        if (shared_only && !pool) return false;
-        if (pool) {
-            if (select_slot() && InstallSharedJitUnit(&dbt_, slot, code_generation_, pc)) {
-                FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
-                ++cache_->next;
-                ++Counters(dbt_).jit_units_installed;
-                *entry = {};
+        const auto install_entry = [&] {
+            FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
+            ++cache_->next;
+            ++Counters(dbt_).jit_units_installed;
+            *entry = {};
+        };
+        if (pool && HasSharedJitUnit(&dbt_, generation, pc) && select_slot() &&
+            InstallSharedJitUnit(&dbt_, slot, generation, pc)) {
+            install_entry();
+            return true;
+        }
+        if (shared_only) {
+            if (!probe_only) entry->hits = 1;
+            return false;
+        }
+        const auto capabilities = JitCacheCapabilities(&dbt_);
+        if (probe_only && kHot != 1 && !(capabilities & LookupCache)) return false;
+        const bool can_store = capabilities & (StoreLocalCache | StoreOwnerCache);
+        WasmCodeRegion code;
+        const auto abi = NativeJitCacheAbi(shared_memory_);
+        std::optional<bool> pinned;
+        uint64_t hash = 0;
+        const auto pin = [&] {
+            if (!pinned) {
+                pinned = PinForegroundWasmCode(dbt_, pc, code) == WA_OK;
+                if (*pinned && capabilities) hash = JitCodeHash(dbt_, abi, pc, code);
+            }
+            return *pinned;
+        };
+        if ((capabilities & LookupCache) && !(entry->pc & kProbedCache) && pin() && select_slot()) {
+            if (LookupCachedJitUnit(&dbt_, pc, hash, abi, slot)) {
+                installed = true;
+                install_entry();
+                if (pool && pool->ClaimJit(pc, generation)) PublishSharedJitUnit(&dbt_, generation, pc, hash, abi, nullptr, 0);
+                record();
                 return true;
             }
-            if (shared_only) {
-                // A foreground burst can reuse a pool worker's translation.
-                // If it has not arrived, let this entry warm up before retrying.
-                entry->hits = 0;
-                return false;
-            }
-            if (!pool->ClaimJit(pc, code_generation_)) return false;
+            entry->pc |= kProbedCache;
         }
+        // A cache miss leaves the entry at its normal compilation threshold.
+        if (probe_only && kHot != 1) return false;
+        if (pool && !pool->ClaimJit(pc, generation)) return false;
         struct Compilation {
             NativeWorkers* pool;
             uint64_t pc, generation;
@@ -827,30 +927,16 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
             ~Compilation() {
                 if (pool) pool->FinishJit(pc, generation, installed);
             }
-        } claim{pool, pc, code_generation_, installed};
-        const auto capabilities = JitCacheCapabilities(&dbt_);
-        const bool can_store = capabilities & (StoreLocalCache | StoreOwnerCache);
-        const auto generation = can_store ? softmmu::CpuAccess(dbt_.mmu).CodeGeneration() : 0;
-        WasmCodeRegion code;
-        if (PinForegroundWasmCode(dbt_, pc, code) == WA_OK) {
-            const auto abi = NativeJitCacheAbi(shared_memory_);
-            const auto hash = capabilities ? JitCodeHash(dbt_, abi, pc, code) : 0;
-            if ((capabilities & LookupCache) && select_slot())
-                installed = LookupCachedJitUnit(&dbt_, pc, hash, abi, slot);
-            if (!installed) {
-                const auto emit_start = profile ? Clock::now() : Clock::time_point{};
-                bytes = CompileForegroundWasm(dbt_, pc, code, shared_memory_, scratch_);
-                if (profile) emit_time = Clock::now() - emit_start;
-                if (!bytes.empty() && select_slot())
-                    installed = InstallJitUnit(&dbt_, slot, bytes.data(), bytes.size(), can_store);
-            }
+        } claim{pool, pc, generation, installed};
+        if (pin()) {
+            const auto emit_start = profile ? Clock::now() : Clock::time_point{};
+            bytes = CompileForegroundWasm(dbt_, pc, code, shared_memory_, scratch_);
+            if (profile) emit_time = Clock::now() - emit_start;
+            if (!bytes.empty() && select_slot())
+                installed = InstallJitUnit(&dbt_, slot, bytes.data(), bytes.size(), can_store);
             if (installed) {
-                FindJitDispatchEntry(cache_->entries.data(), pc) = {pc, slot};
-                ++cache_->next;
-                ++Counters(dbt_).jit_units_installed;
-                *entry = {};
-                const bool persist = can_store && !bytes.empty() && generation == code_generation_ &&
-                                     generation == softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
+                install_entry();
+                const bool persist = can_store && generation == softmmu::CpuAccess(dbt_.mmu).CodeGeneration();
                 if (pool) {
                     const auto published = persist && (capabilities & StoreOwnerCache) ? bytes : std::span<const uint8_t>{};
                     PublishSharedJitUnit(&dbt_, code_generation_, pc, hash, abi, published.data(), published.size());
@@ -861,22 +947,10 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
         }
     } catch (const std::bad_alloc&) {
         if (!tlb_ || !cache_) disabled_ = true;
+        if (probe_only && !installed) return false;
     }
     if (!installed) *entry = {pc, kRejected};
-    const auto elapsed = Clock::now() - start;
-    using Milliseconds = std::chrono::duration<double, std::milli>;
-    const auto record = [&](auto& stats) {
-        stats.jit_compile_ms += Milliseconds(elapsed).count();
-        stats.jit_compile_failures += !installed;
-        stats.wasm_units_compiled += installed && !bytes.empty();
-        if (installed) stats.wasm_bytes_emitted += bytes.size();
-    };
-    record(Counters(dbt_).stats);
-    if (profile) {
-        record(profile->dbt_stats);
-        profile->dbt_stats.jit_emit_ms += Milliseconds(emit_time).count();
-        profile->dbt_stats.jit_install_ms += Milliseconds(elapsed - emit_time).count();
-    }
+    record();
     return installed;
 }
 

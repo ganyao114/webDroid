@@ -16,6 +16,10 @@
 struct addrinfo;
 struct sockaddr;
 
+namespace wa::system {
+class GuestZlib;
+}
+
 namespace wa::softmmu {
 class CpuAccess;
 struct Iotlb;
@@ -207,10 +211,17 @@ struct GuestFile {
     uint64_t owner = 0;
     unsigned lock_count = 0;
 };
+#ifdef __EMSCRIPTEN__
+struct MemfsDirectory;
+#endif
 struct GuestDirectory {
     DIR* host;
     int descriptor;
     uint64_t entry = 0;
+#ifdef __EMSCRIPTEN__
+    std::shared_ptr<const MemfsDirectory> snapshot;
+    size_t position = 0;
+#endif
 };
 struct GuestMountedFile {
     uint64_t size = 0;
@@ -268,6 +279,7 @@ struct BionicState {
     Deadline next_poll_probe{};
 #endif
     std::shared_ptr<wa_kern_fd_table_t> fds;
+    std::shared_ptr<wa::system::GuestZlib> zlib;
     GuestThread main;
     std::map<uint64_t, GuestThread> threads;
     uint64_t next_thread = 2, last_scheduled = 1;
@@ -283,6 +295,7 @@ struct BionicState {
     std::map<uint64_t, uint64_t> map_allocations;
     std::map<uint64_t, GuestMappingPage> map_pages;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::weak_ptr<SharedFilePage>> map_file_pages;
+    wa::FutexMutex directories_mutex;
     std::map<uint64_t, GuestDirectory> directories;
     std::map<uint64_t, std::shared_ptr<GuestFileTree>> file_trees;
     std::map<uint64_t, std::shared_ptr<NativeLooper>> loopers;
@@ -422,6 +435,13 @@ void FinishFdWait(GuestThread& thread);
 bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags = 0,
                    std::optional<uint32_t> observed = {});
 std::optional<GuestMountedFile> FindMountedFile(const wa_dbt& dbt, std::string_view path);
+#ifdef __EMSCRIPTEN__
+inline constexpr size_t kMemfsInodeVersions = 4096;
+extern std::array<std::atomic<uint32_t>, kMemfsInodeVersions> memfs_inode_versions;
+std::optional<int64_t> TransferMemfs(const fd::DescriptorPtr& descriptor, void* data, size_t count,
+                                    bool write, int64_t offset);
+void ClearMemfsMetadata();
+#endif
 int OpenMountedFile(const GuestMountedFile& file, int flags);
 int AdoptFd(wa_dbt& dbt, int host, bool owned = true, int replace = -1, uint32_t open_flags = 0);
 int CloseFd(wa_dbt& dbt, int descriptor);

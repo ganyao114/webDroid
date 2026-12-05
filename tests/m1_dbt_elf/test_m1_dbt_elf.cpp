@@ -1004,6 +1004,7 @@ EM_JS(void, SetMockJitCache, (int mode), {
     const cache = { mode, entries: new Map(), hits: 0, misses: 0, puts: 0, valid: true };
     Module['testJitCache'] = cache;
     Module['waJitCache'] = {
+        stats: { get jitCacheLoaded() { return cache.entries.size; } },
         get(pc, hash) {
             cache.valid &&= typeof pc === 'bigint' && typeof hash === 'bigint' &&
                             BigInt.asUintN(64, hash) === hash;
@@ -1524,13 +1525,16 @@ void TestPersistentJitCache() {
         CHECK(dbt != nullptr);
         wa::BootProfile profile;
         const wa::BootProfile::Capture capture(profile);
-        for (unsigned i = 0; i < 256; ++i)
+        for (unsigned i = 0; i < (emits ? 256u : 1u); ++i)
             CHECK(Call(dbt.get(), pc) == std::bit_cast<uint64_t>(1.0) + expected);
         const auto stats = DbtStats(dbt.get());
         CHECK(stats.jit_entries > 0 && !stats.jit_compile_failures);
         CHECK(stats.wasm_units_compiled == unsigned(emits));
         CHECK((stats.wasm_bytes_emitted > 0) == emits);
-        if (!emits) CHECK(profile.dbt_stats.jit_emit_ms == 0);
+        if (!emits) {
+            CHECK(profile.dbt_stats.jit_emit_ms == 0);
+            CHECK(wa::dbt::Counters(*dbt).tier0_dispatches == 0);
+        }
     };
     run(7, true);
     CHECK(CheckMockJitCache(0, 1, 1));
@@ -2415,6 +2419,29 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         std::cout << "bursts [" << turns[0] << ',' << turns[1] << ',' << turns[2] << ',' << turns[3] << "]\n";
         const auto [min, max] = std::ranges::minmax(turns);
         CHECK(turns[0] + turns[1] + turns[2] + turns[3] == 72 && min * 4 >= max * 3);
+
+        const auto metadata = Find(dbt.get(), "wa_memfs_metadata_check");
+        const auto change_metadata = Find(dbt.get(), "wa_memfs_metadata_mutate");
+        for (uint64_t step = 0; step < 5; ++step) {
+            if (step == 3) {
+                // Exercise the same owner-side node updates used by AppData restore.
+                EM_ASM({
+                    const { node } = FS.lookupPath('/tmp/wa-metadata/second');
+                    node.usedBytes = 2;
+                    node.mtime = 222000;
+                    const parent = FS.lookupPath('/tmp/wa-metadata').node;
+                    parent.node_ops.mknod(parent, 'child', 0o40700, 0);
+                });
+            } else {
+                CHECK(Call(dbt.get(), change_metadata, {step}) == 0);
+            }
+            const auto status = Call(dbt.get(), metadata, {step, 0});
+            if (status) std::cerr << "MEMFS metadata step " << step << " returned " << status << '\n';
+            CHECK(status == 0);
+            std::cout << "metadata-fill " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+            CHECK(Call(dbt.get(), metadata, {step, 8, probe}) == 0);
+            std::cout << "metadata-warm " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        }
 
         uint64_t jni_stub = 0;
         OK(wa::dbt::RegisterHost(*dbt, "JNIEnv", "CallIntMethodV", Callback::Invoke, &callback, false, &jni_stub));

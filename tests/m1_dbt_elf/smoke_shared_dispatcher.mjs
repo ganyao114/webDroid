@@ -139,6 +139,8 @@ if (!flags.length) {
       .map(line => JSON.parse(line.slice(prefix.length)));
     const accessFills = accessStats('access-fill ');
     const accessWarms = accessStats('access-warm ');
+    const metadataFills = accessStats('metadata-fill ');
+    const metadataWarms = accessStats('metadata-warm ');
     const consoleIo = accessStats('console-io ')[0];
     const burstLog = report.logs.find(line => line.startsWith('bursts '));
     const burstTurns = burstLog && JSON.parse(burstLog.slice('bursts '.length));
@@ -195,6 +197,12 @@ if (!flags.length) {
           previous = handoffs;
         }
         assert.deepEqual(consoleIo?.handoffs, previous, 'Writes to the console should make zero foreground handoffs');
+        assert.equal(metadataFills.length, 5);
+        assert.equal(metadataWarms.length, metadataFills.length);
+        for (const [i, { handoffs }] of metadataWarms.entries()) {
+          assert.deepEqual(handoffs, metadataFills[i].handoffs,
+            `Cached directory and stat calls on eight guest threads handed off at step ${i}`);
+        }
         for (const line of ['Native worker stderr', 'Native worker stdout']) {
           assert.equal(report.logs.filter(log => log === line).length, 8);
         }
@@ -210,6 +218,7 @@ if (!flags.length) {
       exceptions, pools, workerBalance, speedup, relay, nested, callbackAffinity, fileIo, platformIo, bufferedIo, observers,
       bufferedForegroundHandoffs,
       accessFills: accessFills.map(sample => sample.handoffs), accessWarms: accessWarms.map(sample => sample.handoffs),
+      metadataFills: metadataFills.map(sample => sample.handoffs), metadataWarms: metadataWarms.map(sample => sample.handoffs),
       consoleIo: consoleIo?.handoffs, burstTurns }, null, 2));
     if (failure) throw failure;
   } finally {
