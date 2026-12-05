@@ -303,11 +303,14 @@ struct Address {
 // and both ring cursors on the client side are shared by the Wasm pthreads.
 enum class NetOp : uint8_t {
     Resolve = 1, Connect, Send, Close, Shutdown, Credit, Option,
+    UdpBind, UdpConnect, UdpSend, UdpClose, UdpCredit,
     Connected = 0x81, Data, Eof, Error, DnsResult, Written,
+    UdpBound, UdpData, UdpError,
 };
 
 constexpr uint32_t kGuestId = 0x80000000;
 constexpr size_t kNetworkWindow = 512 * 1024, kNetworkFrameCost = 256, kNetworkPayload = 64 * 1024;
+constexpr size_t kUdpPayload = 65527, kUdpTarget = 64, kUdpBody = 1 + kUdpTarget + kUdpPayload;
 constexpr uint32_t kNetworkRingSize = 1024 * 1024;
 constexpr uint32_t kNetworkOpen = 1, kNetworkClosed = 2;
 constexpr uint32_t kSocketIn = WA_EPOLLIN | 0x40, kSocketOut = WA_EPOLLOUT | 0x100;
@@ -371,9 +374,11 @@ struct NetworkRing {
         uint32_t size, id;
         std::memcpy(&size, header.data(), sizeof(size));
         std::memcpy(&id, header.data() + 5, sizeof(id));
-        if (size < 5 || size > kNetworkPayload + 5 || size + 4 > limit - position || id < kGuestId)
+        const auto op = static_cast<NetOp>(header[4]);
+        const auto max_body = op == NetOp::UdpData ? kUdpBody : kNetworkPayload;
+        if (size < 5 || size > max_body + 5 || size + 4 > limit - position || id < kGuestId)
             throw GuestFault{WA_ERR_INTERNAL};
-        NetworkFrame frame{static_cast<NetOp>(header[4]), id, std::vector<uint8_t>(size - 5)};
+        NetworkFrame frame{op, id, std::vector<uint8_t>(size - 5)};
         CopyOut(position + kHeader, frame.body);
         wa::atomic(read).store(position + size + 4, std::memory_order_release);
         return frame;
@@ -404,6 +409,11 @@ struct InternetEndpoint {
     std::string host;
     uint16_t port = 0;
 };
+
+bool ReadInternetAddress(const Address& address, InternetEndpoint& endpoint);
+int WriteInternetAddress(Address& address, int family, const InternetEndpoint& endpoint);
+
+uint8_t WireFamily(int family) { return family == AF_INET6 ? 6 : 4; }
 
 std::vector<uint8_t> TargetBytes(std::string_view host, uint16_t port, uint8_t family = 0) {
     std::vector<uint8_t> bytes{static_cast<uint8_t>(port), static_cast<uint8_t>(port >> 8), family};
@@ -445,13 +455,18 @@ struct GuestSocket {
     enum class State { New, Connecting, Connected, Failed, Listening };
 
     const int family;
+    const int type;
     uint32_t id = 0;
     InternetEndpoint local, peer;
     State state = State::New;
     std::weak_ptr<fd::Descriptor> descriptor;
     std::weak_ptr<GuestSocket> pair;
     std::deque<std::shared_ptr<GuestSocket>> pending;
-    std::deque<std::vector<uint8_t>> received;
+    struct Packet {
+        std::vector<uint8_t> bytes;
+        InternetEndpoint source;
+    };
+    std::deque<Packet> received;
     uint16_t bound_port = 0;
     unsigned backlog = 0;
     size_t head = 0, readable = 0, receive_cost = 0, send_credit = kNetworkWindow;
@@ -463,14 +478,16 @@ struct GuestSocket {
     std::array<int32_t, 2> linger{};
     std::array<std::array<double, 2>, 2> timeout{};
 
-    explicit GuestSocket(int family)
-        : family(family), local{family == AF_INET6 ? "::" : family == AF_INET ? "0.0.0.0" : ""} {}
+    explicit GuestSocket(int family, int type = SOCK_STREAM)
+        : family(family), type(type), local{family == AF_INET6 ? "::" : family == AF_INET ? "0.0.0.0" : ""} {}
+
+    bool Datagram() const { return type == SOCK_DGRAM; }
 
     bool Ended() const { return eof || read_closed || state == State::Failed; }
 
-    void Queue(std::vector<uint8_t> data) {
+    void Queue(std::vector<uint8_t> data, InternetEndpoint source = {}) {
         const auto size = data.size();
-        received.push_back(std::move(data));
+        received.push_back({std::move(data), std::move(source)});
         readable += size;
         receive_cost += size + kNetworkFrameCost;
     }
@@ -510,6 +527,7 @@ class GuestNetwork {
     uint32_t next_id_ = kGuestId;
     uint16_t ephemeral_ = 49152;
     bool writable_ = true;
+    bool udp_writable_ = true;
     bool stopped_ = false;
 
     uint32_t NextId() {
@@ -541,11 +559,22 @@ class GuestNetwork {
                          size_t(socket.send_buffer), socket.paired ? kNetworkPayload : SendSpace()});
     }
 
+    bool CanSendDatagram(const GuestSocket& socket, size_t charge) {
+        const auto outstanding = kNetworkWindow - socket.send_credit;
+        return charge <= socket.send_credit && (!outstanding || outstanding + charge <= size_t(socket.send_buffer)) &&
+               SendSpace() >= kUdpBody;
+    }
+
     uint32_t Readiness(const GuestSocket& socket) {
         using State = GuestSocket::State;
         if (socket.state == State::Listening) return socket.pending.empty() ? 0 : kSocketIn;
         if (socket.state == State::Failed)
             return kSocketIn | kSocketOut | WA_EPOLLHUP | WA_EPOLLRDHUP | (socket.error ? WA_EPOLLERR : 0);
+        if (socket.Datagram()) {
+            return (CanSendDatagram(socket, kNetworkFrameCost) || socket.write_closed ? kSocketOut : 0) |
+                   (!socket.received.empty() || socket.read_closed ? kSocketIn : 0) |
+                   (socket.error ? WA_EPOLLERR : 0);
+        }
         if (socket.state != State::Connected) return 0;
         const auto peer = socket.pair.lock();
         const bool writable = socket.write_closed || (socket.paired && (!peer || peer->read_closed)) || WriteSize(socket);
@@ -574,10 +603,14 @@ class GuestNetwork {
     }
 
     void PublishSpace(Turn& turn) {
-        const bool space = SendSpace() != 0;
-        if (space == std::exchange(writable_, space)) return;
-        for (const auto& [id, weak] : remote_)
-            if (const auto socket = weak.lock()) Publish(turn, *socket);
+        const auto space = SendSpace();
+        const bool tcp_changed = std::exchange(writable_, space != 0) != (space != 0);
+        const bool udp_changed = std::exchange(udp_writable_, space >= kUdpBody) != (space >= kUdpBody);
+        if (!tcp_changed && !udp_changed) return;
+        for (const auto& [id, weak] : remote_) {
+            if (const auto socket = weak.lock(); socket && (socket->Datagram() ? udp_changed : tcp_changed))
+                Publish(turn, *socket);
+        }
     }
 
     bool Command(Turn& turn, NetOp op, uint32_t id, std::span<const uint8_t> body = {}) {
@@ -595,7 +628,61 @@ class GuestNetwork {
         Publish(turn, socket);
     }
 
+    void DatagramCredit(Turn& turn, GuestSocket& socket, uint32_t credit) {
+        Command(turn, NetOp::UdpCredit, socket.id,
+                {reinterpret_cast<const uint8_t*>(&credit), sizeof(credit)});
+    }
+
+    void DatagramEvent(Turn& turn, GuestSocket& socket, NetworkFrame frame) {
+        using State = GuestSocket::State;
+        const std::span<const uint8_t> body(frame.body);
+        uint32_t pulses = 0;
+        if (frame.op == NetOp::UdpBound && socket.state == State::Connecting) {
+            const auto local = ReadTarget(body);
+            if (!local || !local->port || body.size() > kUdpTarget || body[2] != WireFamily(socket.family))
+                return Fail(turn, socket, GuestErrno(EIO));
+            socket.local = std::move(*local);
+            socket.state = State::Connected;
+            pulses = kSocketOut;
+        } else if (frame.op == NetOp::UdpData && socket.state == State::Connected) {
+            const auto prefix = body.empty() ? 0u : 1u + body.front();
+            if (prefix <= 1 || prefix > body.size() || body[0] > kUdpTarget)
+                return Fail(turn, socket, GuestErrno(EIO));
+            auto source = ReadTarget(body.subspan(1, prefix - 1));
+            const auto size = body.size() - prefix;
+            const auto charge = size + kNetworkFrameCost;
+            if (!source || !source->port || size > kUdpPayload || socket.receive_cost + charge > kNetworkWindow)
+                return Fail(turn, socket, GuestErrno(EIO));
+            if (socket.read_closed || (!socket.received.empty() &&
+                                       socket.receive_cost + charge > size_t(socket.receive_buffer))) {
+                DatagramCredit(turn, socket, charge);
+                return;
+            }
+            frame.body.erase(frame.body.begin(), frame.body.begin() + prefix);
+            socket.Queue(std::move(frame.body), MapEndpoint(socket.family, source->host, source->port));
+            pulses = kSocketIn;
+        } else if (frame.op == NetOp::Written && body.size() == 4) {
+            uint32_t credit;
+            std::memcpy(&credit, body.data(), sizeof(credit));
+            socket.send_credit += std::min<size_t>(credit, kNetworkWindow - socket.send_credit);
+            pulses = kSocketOut;
+        } else if (frame.op == NetOp::UdpError && body.size() == 4) {
+            uint32_t error;
+            std::memcpy(&error, body.data(), sizeof(error));
+            socket.error = error ? error : GuestErrno(EIO);
+            if (socket.state == State::Connecting) {
+                remote_.erase(socket.id);
+                socket.remote = false;
+                socket.state = State::New;
+                socket.peer = {};
+                socket.send_credit = kNetworkWindow;
+            }
+        }
+        Publish(turn, socket, pulses);
+    }
+
     void Event(Turn& turn, GuestSocket& socket, NetworkFrame frame) {
+        if (socket.Datagram()) return DatagramEvent(turn, socket, std::move(frame));
         using State = GuestSocket::State;
         uint32_t pulses = 0;
         if (frame.op == NetOp::Connected && socket.state == State::Connecting) {
@@ -696,6 +783,89 @@ class GuestNetwork {
         return 0;
     }
 
+    int BindDatagram(Turn& turn, const std::shared_ptr<GuestSocket>& handle, std::string_view host, uint16_t port) {
+        auto& socket = *handle;
+        if (Closed()) return NetError(ENETDOWN);
+        if (Loopback(host).empty()) return NetError(EADDRNOTAVAIL);
+        auto body = TargetBytes(host, port, WireFamily(socket.family));
+        body.insert(body.begin(), uint8_t(bool(socket.reuse_addr) | (bool(socket.ipv6_only) << 1)));
+        socket.id = NextId();
+        remote_.emplace(socket.id, handle);
+        socket.remote = true;
+        socket.state = GuestSocket::State::Connecting;
+        if (Command(turn, NetOp::UdpBind, socket.id, body)) return 0;
+        Fail(turn, socket, GuestErrno(ENETDOWN));
+        return NetError(ENETDOWN);
+    }
+
+    int DatagramTarget(const GuestSocket& socket, const Address& address, InternetEndpoint& target) {
+        const auto family = address.data()->sa_family;
+        if (family != socket.family && (socket.family != AF_INET6 || family != AF_INET))
+            return NetError(EAFNOSUPPORT);
+        if (!ReadInternetAddress(address, target)) return NetError(errno);
+        target = MapEndpoint(socket.family, target.host, target.port);
+        if (socket.ipv6_only && target.host.starts_with("::ffff:")) return NetError(ENETUNREACH);
+        if (!target.port) return NetError(EINVAL);
+        if (target.host == "0.0.0.0") target.host = "127.0.0.1";
+        if (target.host == "::") target.host = "::1";
+        return 0;
+    }
+
+    int SendDatagram(Turn& turn, const std::shared_ptr<GuestSocket>& handle, std::span<const uint8_t> bytes,
+                     const Address* to) {
+        auto& socket = *handle;
+        if (socket.error || socket.state == GuestSocket::State::Failed)
+            return -TakeError(turn, socket, socket.failure);
+        if (Closed()) return NetError(ENETDOWN);
+        if (socket.write_closed) return NetError(EPIPE);
+        InternetEndpoint target;
+        if (to) {
+            if (const auto status = DatagramTarget(socket, *to, target); status < 0) return status;
+        } else if (socket.peer.host.empty()) return NetError(EDESTADDRREQ);
+        const auto& host = to ? target.host : socket.peer.host;
+        if (bytes.size() > (socket.family == AF_INET || host.starts_with("::ffff:") ? 65507 : kUdpPayload))
+            return NetError(EMSGSIZE);
+        const auto charge = bytes.size() + kNetworkFrameCost;
+        if (!socket.remote) {
+            if (const auto status = BindDatagram(turn, handle, socket.local.host, 0); status < 0) return status;
+        }
+        if (!CanSendDatagram(socket, charge)) return WA_ERR_AGAIN;
+        auto body = to ? TargetBytes(target.host, target.port, WireFamily(socket.family)) : std::vector<uint8_t>{};
+        body.insert(body.begin(), uint8_t(body.size()));
+        body.insert(body.end(), bytes.begin(), bytes.end());
+        if (!control_.empty() || !wire_->commands.Push(NetOp::UdpSend, socket.id, body)) return WA_ERR_AGAIN;
+        socket.send_credit -= charge;
+        NotifyNetwork(wire_->work);
+        PublishSpace(turn);
+        Publish(turn, socket);
+        return bytes.size();
+    }
+
+    int ReceiveDatagram(Turn& turn, GuestSocket& socket, std::span<uint8_t> bytes, unsigned flags,
+                        Address* from, bool* truncated) {
+        if (socket.received.empty()) {
+            if (socket.error || socket.state == GuestSocket::State::Failed)
+                return -TakeError(turn, socket, socket.failure);
+            if (Closed()) return NetError(ENETDOWN);
+            return socket.read_closed ? 0 : WA_ERR_AGAIN;
+        }
+        const auto& packet = socket.received.front();
+        if (from && WriteInternetAddress(*from, socket.family, packet.source) < 0) return NetError(errno);
+        const auto size = packet.bytes.size();
+        const auto copied = std::min(bytes.size(), size);
+        if (copied) std::memcpy(bytes.data(), packet.bytes.data(), copied);
+        if (truncated) *truncated = copied < size;
+        if (!(flags & 2)) {
+            const auto charge = size + kNetworkFrameCost;
+            socket.receive_cost -= charge;
+            socket.readable -= size;
+            socket.received.pop_front();
+            DatagramCredit(turn, socket, charge);
+            Publish(turn, socket);
+        }
+        return (flags & 0x20) ? size : copied;
+    }
+
     int ConnectLocal(Turn& turn, GuestSocket& client, GuestSocket& listener, std::string_view host, uint16_t port,
                      const std::shared_ptr<GuestSocket>& client_pin) {
         const bool ipv6 = host.find(':') != std::string_view::npos;
@@ -738,7 +908,7 @@ class GuestNetwork {
         }
         if (socket.remote) {
             remote_.erase(socket.id);
-            Command(turn, NetOp::Close, socket.id);
+            Command(turn, socket.Datagram() ? NetOp::UdpClose : NetOp::Close, socket.id);
         }
     }
 
@@ -795,15 +965,25 @@ class GuestNetwork {
         Publish(turn, *b, kSocketOut, true);
     }
 
-    int Bind(GuestSocket& socket, int family, const char* host, uint16_t port) {
+    int Bind(const std::shared_ptr<GuestSocket>& handle, int family, const char* host, uint16_t port) {
+        auto& socket = *handle;
         if (socket.family != family) return NetError(EAFNOSUPPORT);
+        if (socket.Datagram()) Pump();
         Turn turn(mutex_);
+        if (socket.Datagram()) {
+            if (socket.state == GuestSocket::State::Failed) return -socket.failure;
+            if (socket.state != GuestSocket::State::New) return NetError(EINVAL);
+            socket.error = 0;
+            const auto status = BindDatagram(turn, handle, host, port);
+            return status < 0 ? status : NetError(EINPROGRESS);
+        }
         return BindLocked(socket, host, port);
     }
 
     int Listen(GuestSocket& socket, int backlog) {
         Turn turn(mutex_);
         using State = GuestSocket::State;
+        if (socket.Datagram()) return NetError(EOPNOTSUPP);
         if (socket.family == AF_UNIX || (socket.state != State::New && socket.state != State::Listening))
             return NetError(EINVAL);
         if (!socket.local.port) {
@@ -824,6 +1004,30 @@ class GuestNetwork {
         socket.pending.pop_front();
         Publish(turn, socket);
         return 0;
+    }
+
+    int ConnectDatagram(const std::shared_ptr<GuestSocket>& handle, const Address& address) {
+        auto& socket = *handle;
+        Pump();
+        Turn turn(mutex_);
+        if (Closed()) return NetError(ENETDOWN);
+        InternetEndpoint endpoint;
+        const bool disconnect = address.data()->sa_family == AF_UNSPEC;
+        if (!disconnect) {
+            if (const auto status = DatagramTarget(socket, address, endpoint); status < 0) return status;
+        }
+        if (!socket.remote) {
+            if (disconnect) return 0;
+            socket.error = 0;
+            if (const auto status = BindDatagram(turn, handle, socket.local.host, 0); status < 0) return status;
+        }
+        const auto target = disconnect ? std::vector<uint8_t>{} :
+                                        TargetBytes(endpoint.host, endpoint.port, WireFamily(socket.family));
+        if (!control_.empty() || !wire_->commands.Push(NetOp::UdpConnect, socket.id, target)) return WA_ERR_AGAIN;
+        NotifyNetwork(wire_->work);
+        socket.peer = std::move(endpoint);
+        PublishSpace(turn);
+        return socket.state == GuestSocket::State::Connecting ? NetError(EINPROGRESS) : 0;
     }
 
     int Connect(const std::shared_ptr<GuestSocket>& handle, int family, const char* name, uint16_t port) {
@@ -868,11 +1072,14 @@ class GuestNetwork {
         return -TakeError(turn, socket, socket.failure ? socket.failure : GuestErrno(ENOTCONN));
     }
 
-    int Send(GuestSocket& socket, std::span<const uint8_t> bytes, unsigned flags) {
+    int Send(const std::shared_ptr<GuestSocket>& handle, std::span<const uint8_t> bytes, unsigned flags,
+             const Address* to = nullptr) {
         if (flags & 1) return NetError(EOPNOTSUPP);
-        if (bytes.empty()) return 0;
+        auto& socket = *handle;
+        if (bytes.empty() && !socket.Datagram()) return 0;
         Pump();
         Turn turn(mutex_);
+        if (socket.Datagram()) return SendDatagram(turn, handle, bytes, to);
         using State = GuestSocket::State;
         if (socket.state == State::Connecting) return WA_ERR_AGAIN;
         if (socket.state == State::Failed) return -TakeError(turn, socket, GuestErrno(EPIPE));
@@ -894,11 +1101,13 @@ class GuestNetwork {
         return count;
     }
 
-    int Receive(GuestSocket& socket, std::span<uint8_t> bytes, unsigned flags, bool nonblocking) {
+    int Receive(GuestSocket& socket, std::span<uint8_t> bytes, unsigned flags, bool nonblocking,
+                Address* from = nullptr, bool* truncated = nullptr) {
         if (flags & 1) return NetError(EOPNOTSUPP);
-        if (bytes.empty()) return 0;
+        if (bytes.empty() && !socket.Datagram()) return 0;
         Pump();
         Turn turn(mutex_);
+        if (socket.Datagram()) return ReceiveDatagram(turn, socket, bytes, flags, from, truncated);
         using State = GuestSocket::State;
         if (socket.state == State::New || socket.state == State::Listening) return NetError(ENOTCONN);
         const bool peek = flags & 2, immediate = nonblocking || (flags & 0x40);
@@ -913,7 +1122,8 @@ class GuestNetwork {
 
         uint32_t credit = 0;
         size_t copied = 0, chunks = 0, head = socket.head;
-        for (const auto& chunk : socket.received) {
+        for (const auto& packet : socket.received) {
+            const auto& chunk = packet.bytes;
             const auto count = std::min(bytes.size() - copied, chunk.size() - head);
             std::memcpy(bytes.data() + copied, chunk.data() + head, count);
             copied += count;
@@ -947,8 +1157,12 @@ class GuestNetwork {
         std::lock_guard lock(mutex_);
         if (peer && !socket.paired && socket.peer.host.empty()) return NetError(ENOTCONN);
         const auto& endpoint = peer ? socket.peer : socket.local;
-        if (capacity <= endpoint.host.size()) return NetError(EINVAL);
-        std::memcpy(host, endpoint.host.c_str(), endpoint.host.size() + 1);
+        std::string_view ip = endpoint.host;
+        if (socket.Datagram() && !peer && !socket.peer.host.empty() && (ip == "::" || ip == "0.0.0.0") &&
+            !Loopback(socket.peer.host).empty()) ip = socket.peer.host;
+        if (capacity <= ip.size()) return NetError(EINVAL);
+        std::memcpy(host, ip.data(), ip.size());
+        host[ip.size()] = '\0';
         *family = GuestFamily(socket.family);
         return endpoint.port;
     }
@@ -957,12 +1171,15 @@ class GuestNetwork {
         if (how < 0 || how > 2) return NetError(EINVAL);
         Pump();
         Turn turn(mutex_);
-        if (socket.state != GuestSocket::State::Connected) return NetError(ENOTCONN);
+        if (socket.state != GuestSocket::State::Connected || (socket.Datagram() && socket.peer.host.empty()))
+            return NetError(ENOTCONN);
         const uint8_t value = how;
-        if (socket.remote && !Command(turn, NetOp::Shutdown, socket.id, {&value, 1})) return NetError(ENETDOWN);
+        if (socket.remote && !socket.Datagram() && !Command(turn, NetOp::Shutdown, socket.id, {&value, 1}))
+            return NetError(ENETDOWN);
         if (how != SHUT_WR) {
             socket.read_closed = true;
             socket.received.clear();
+            if (socket.Datagram() && socket.receive_cost) DatagramCredit(turn, socket, socket.receive_cost);
             socket.head = socket.readable = socket.receive_cost = 0;
         }
         if (how != SHUT_RD) socket.write_closed = true;
@@ -995,11 +1212,11 @@ class GuestNetwork {
                 return 0;
             case 3: case 4: case 19: case 30:
                 if (set) return NetError(ENOPROTOOPT);
-                *values = option == 4 ? TakeError(turn, socket, 0) :
+                *values = option == 4 ? TakeError(turn, socket, 0) : option == 3 ? GuestType(socket.type) :
                           option == 30 ? socket.state == GuestSocket::State::Listening : 1;
                 return 0;
             }
-        } else if (level == 6) {
+        } else if (level == 6 && !socket.Datagram()) {
             if (option == 1) { field = &socket.no_delay; remote = 1; }
             else if (option == 2) field = &socket.max_segment;
         } else if (level == 41 && option == 26 && socket.family == AF_INET6) field = &socket.ipv6_only;
@@ -1010,7 +1227,8 @@ class GuestNetwork {
         }
         if (*values < 0) return NetError(EINVAL);
         const std::array body{remote, uint8_t(*values != 0)};
-        if (remote && socket.remote && !Command(turn, NetOp::Option, socket.id, body)) return NetError(ENETDOWN);
+        if (remote && socket.remote && !socket.Datagram() && !Command(turn, NetOp::Option, socket.id, body))
+            return NetError(ENETDOWN);
         *field = bounded ? std::clamp(*values, 1, int(kNetworkWindow - 4 * kNetworkFrameCost)) : *values;
         Publish(turn, socket);
         return 0;
@@ -1028,7 +1246,14 @@ class GuestNetwork {
     int Available(const GuestSocket& socket) {
         Pump();
         std::lock_guard lock(mutex_);
+        if (socket.Datagram()) return socket.received.empty() ? 0 : socket.received.front().bytes.size();
         return socket.readable;
+    }
+
+    bool DatagramBinding(const GuestSocket& socket) {
+        Pump();
+        std::lock_guard lock(mutex_);
+        return socket.Datagram() && socket.state == GuestSocket::State::Connecting;
     }
 
     void Close(GuestSocket& socket) noexcept {
@@ -1097,7 +1322,7 @@ const wa_kern_fd_backend_t kGuestSocketBackend{
             return Network().Receive(socket, {static_cast<uint8_t*>(data), size}, 0, nonblocking);
         },
         .write = [](void* context, const void* data, size_t size) -> int64_t {
-            return Network().Send(**static_cast<SocketHandle*>(context), {static_cast<const uint8_t*>(data), size}, 0);
+            return Network().Send(*static_cast<SocketHandle*>(context), {static_cast<const uint8_t*>(data), size}, 0);
         },
         .ioctl = [](void* context, uint64_t request, uint64_t argument) -> int64_t {
             if (request != 0x541b) return NetError(ENOTTY);
@@ -1161,15 +1386,17 @@ int BrowserShutdown(const HostFdRef& fd, int how) {
 }
 
 template <bool Send> int64_t TransferBrowser(wa_dbt& dbt, const HostFdRef& fd, std::span<uint8_t> bytes,
-                                            unsigned flags) {
+                                            unsigned flags, const Address* to = nullptr, Address* from = nullptr,
+                                            bool* truncated = nullptr) {
     const auto socket = GuestSocketOf(fd.descriptor);
     int result;
     do {
         const auto observed = fd.descriptor->epoch.load();
         if (socket) {
-            if constexpr (Send) result = Network().Send(**socket, bytes, flags);
+            if constexpr (Send) result = Network().Send(*socket, bytes, flags, to);
             else result = Network().Receive(**socket, bytes, flags,
-                                            (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK) != 0);
+                                            (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK) != 0,
+                                            from, truncated);
         } else if constexpr (Send) result = BrowserSend(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK);
         else result = BrowserReceive(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK);
         result = BrowserResult(result);
@@ -1199,6 +1426,28 @@ int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, st
     return result;
 }
 
+int WriteInternetAddress(Address& address, int family, const InternetEndpoint& endpoint) {
+    address.data()->sa_family = family;
+    if (family == AF_UNIX) {
+        address.size = offsetof(sockaddr_un, sun_path);
+        return 0;
+    } else if (family == AF_INET) {
+        auto* in = reinterpret_cast<sockaddr_in*>(&address.value);
+        in->sin_port = htons(endpoint.port);
+        address.size = sizeof(*in);
+        if (inet_pton(AF_INET, endpoint.host.c_str(), &in->sin_addr) == 1) return 0;
+    } else if (family == AF_INET6) {
+        auto* in = reinterpret_cast<sockaddr_in6*>(&address.value);
+        in->sin6_port = htons(endpoint.port);
+        address.size = sizeof(*in);
+        const auto zone = endpoint.host.find('%');
+        if (zone != std::string::npos) in->sin6_scope_id = if_nametoindex(endpoint.host.c_str() + zone + 1);
+        if (inet_pton(AF_INET6, endpoint.host.substr(0, zone).c_str(), &in->sin6_addr) == 1) return 0;
+    }
+    errno = EAFNOSUPPORT;
+    return -1;
+}
+
 int ReadBrowserEndpoint(const HostFdRef& fd, bool peer, Address& address) {
     std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
     int family;
@@ -1206,34 +1455,14 @@ int ReadBrowserEndpoint(const HostFdRef& fd, bool peer, Address& address) {
     const auto port = BrowserResult(socket ? Network().Endpoint(**socket, peer, host.data(), host.size(), &family)
                                            : BrowserEndpoint(fd, peer, host.data(), host.size(), &family));
     if (port < 0) return -1;
-    address.data()->sa_family = HostFamily(family);
-    if (family == 1) {
-        address.size = offsetof(sockaddr_un, sun_path);
-        return 0;
-    } else if (family == 2) {
-        auto* in = reinterpret_cast<sockaddr_in*>(&address.value);
-        in->sin_port = htons(port);
-        address.size = sizeof(*in);
-        if (inet_pton(AF_INET, host.data(), &in->sin_addr) == 1) return 0;
-    } else if (family == 10) {
-        auto* in = reinterpret_cast<sockaddr_in6*>(&address.value);
-        in->sin6_port = htons(port);
-        address.size = sizeof(*in);
-        if (auto* zone = std::strchr(host.data(), '%')) {
-            *zone = '\0';
-            in->sin6_scope_id = if_nametoindex(zone + 1);
-        }
-        if (inet_pton(AF_INET6, host.data(), &in->sin6_addr) == 1) return 0;
-    }
-    errno = EAFNOSUPPORT;
-    return -1;
+    return WriteInternetAddress(address, HostFamily(family), {host.data(), static_cast<uint16_t>(port)});
 }
 
-int SetBrowserAddress(const HostFdRef& fd, const Address& address, bool bind = false) {
+bool ReadInternetAddress(const Address& address, InternetEndpoint& endpoint) {
     std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
     const int family = address.data()->sa_family;
     const void* ip;
-    int port;
+    uint16_t port;
     if (family == AF_INET && address.size >= sizeof(sockaddr_in)) {
         const auto* in = reinterpret_cast<const sockaddr_in*>(&address.value);
         ip = &in->sin_addr;
@@ -1244,23 +1473,32 @@ int SetBrowserAddress(const HostFdRef& fd, const Address& address, bool bind = f
         port = ntohs(in->sin6_port);
     } else {
         errno = family == AF_INET || family == AF_INET6 ? EINVAL : EAFNOSUPPORT;
-        return -1;
+        return false;
     }
-    if (!inet_ntop(family, ip, host.data(), host.size())) return -1;
+    if (!inet_ntop(family, ip, host.data(), host.size())) return false;
     if (family == AF_INET6) {
         const auto* in = reinterpret_cast<const sockaddr_in6*>(&address.value);
         if (in->sin6_scope_id) {
             const size_t end = std::strlen(host.data());
             host[end] = '%';
-            if (!if_indextoname(in->sin6_scope_id, host.data() + end + 1)) return -1;
+            if (!if_indextoname(in->sin6_scope_id, host.data() + end + 1)) return false;
         }
     }
-    if (const auto socket = GuestSocketOf(fd.descriptor))
-        return BrowserResult(bind ? Network().Bind(**socket, family, host.data(), port)
-                                  : Network().Connect(*socket, family, host.data(), port));
-    return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), host.data(), port, bind));
+    endpoint = {host.data(), port};
+    return true;
 }
 
+int SetBrowserAddress(const HostFdRef& fd, const Address& address, bool bind = false) {
+    const auto* socket = GuestSocketOf(fd.descriptor);
+    if (socket && (*socket)->Datagram() && !bind) return BrowserResult(Network().ConnectDatagram(*socket, address));
+    InternetEndpoint endpoint;
+    if (!ReadInternetAddress(address, endpoint)) return -1;
+    const auto family = address.data()->sa_family;
+    if (socket)
+        return BrowserResult(bind ? Network().Bind(*socket, family, endpoint.host.c_str(), endpoint.port)
+                                  : Network().Connect(*socket, family, endpoint.host.c_str(), endpoint.port));
+    return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), endpoint.host.c_str(), endpoint.port, bind));
+}
 
 #endif
 
@@ -1323,27 +1561,10 @@ HostFdRef SocketFd(wa_dbt& dbt, uint64_t number) {
     return NetworkFd(dbt, number);
 }
 
-int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
+int WaitForConnect(wa_dbt& dbt, const HostFdRef& fd, bool browser, bool datagram) {
     using namespace std::chrono;
     auto& thread = *CurrentThread(dbt);
-#ifdef __EMSCRIPTEN__
-    const bool browser = IsBrowserSocket(fd);
-#else
-    constexpr bool browser = false;
-#endif
-    const bool resuming = thread.wait.kind == WaitKind::Connect;
-    bool timeout_as_pending = true;
-    if (!resuming) {
-        int result;
-#ifdef __EMSCRIPTEN__
-        if (browser) result = SetBrowserAddress(fd, address);
-        else
-#endif
-        result = connect(fd, address.data(), address.size);
-        if (result == 0 || errno != EINPROGRESS ||
-            (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK)) return result;
-        thread.io_deadline = SocketDeadline(fd, true);
-    }
+    bool timeout_as_pending = !datagram;
     if (browser && thread.io_deadline == kNoDeadline) {
         timeout_as_pending = false;
         thread.io_deadline = Clock::now() + seconds(35);
@@ -1374,6 +1595,30 @@ int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
             return -1;
         }
     }
+}
+
+int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address, bool bind_datagram = false) {
+    auto& thread = *CurrentThread(dbt);
+#ifdef __EMSCRIPTEN__
+    const auto socket = GuestSocketOf(fd.descriptor);
+    const bool datagram = socket && (*socket)->Datagram();
+    const bool browser = IsBrowserSocket(fd);
+#else
+    constexpr bool browser = false, datagram = false;
+    (void)bind_datagram;
+#endif
+    if (thread.wait.kind != WaitKind::Connect) {
+        int result;
+#ifdef __EMSCRIPTEN__
+        if (browser) result = SetBrowserAddress(fd, address, bind_datagram);
+        else
+#endif
+        result = connect(fd, address.data(), address.size);
+        if (result == 0 || errno != EINPROGRESS ||
+            (!datagram && (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK))) return result;
+        thread.io_deadline = SocketDeadline(fd, true);
+    }
+    return WaitForConnect(dbt, fd, browser, datagram);
 }
 
 void GetInterfaces(wa_host_call_ctx_t& ctx) {
@@ -1483,9 +1728,11 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
 #ifdef __EMSCRIPTEN__
         if (ctx.dbt->bionic->browser_network) {
             if (family != AF_INET && family != AF_INET6) return Fail(ctx, EAFNOSUPPORT);
-            if (type != SOCK_STREAM || (protocol && protocol != IPPROTO_TCP))
+            if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
+                (protocol && protocol != (type == SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP)))
                 return Fail(ctx, EPROTONOSUPPORT);
-            return PosixResult(ctx, AdoptGuestSocket(*ctx.dbt, std::make_shared<GuestSocket>(family), ctx.args[1] & ~0xfu));
+            return PosixResult(ctx, AdoptGuestSocket(*ctx.dbt, std::make_shared<GuestSocket>(family, type),
+                                                  ctx.args[1] & ~0xfu));
         }
         if (CurrentNativeWorker(*ctx.dbt)) throw FileHandoff{"platform-fd"};
 #endif
@@ -1505,6 +1752,8 @@ template <bool Bind> void SetAddress(wa_host_call_ctx_t& ctx) {
         PosixResult(ctx, ConnectSocket(*ctx.dbt, fd, address));
     } else {
 #ifdef __EMSCRIPTEN__
+        if (const auto socket = GuestSocketOf(fd.descriptor); socket && (*socket)->Datagram())
+            return PosixResult(ctx, ConnectSocket(*ctx.dbt, fd, address, true));
         if (IsBrowserSocket(fd)) return PosixResult(ctx, SetBrowserAddress(fd, address, true));
 #endif
         PosixResult(ctx, bind(fd, address.data(), address.size));
@@ -1566,6 +1815,15 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
                 result = AdoptFd(dbt, result, true, -1, flags);
             }
         } else {
+            if constexpr (op == Addr::Local) {
+                auto& dbt = *ctx.dbt;
+                auto& thread = *CurrentThread(dbt);
+                if (const auto socket = GuestSocketOf(fd.descriptor); socket && (*socket)->Datagram() &&
+                    (thread.wait.kind == WaitKind::Connect || Network().DatagramBinding(**socket))) {
+                    if (thread.wait.kind != WaitKind::Connect) thread.io_deadline = SocketDeadline(fd, true);
+                    if (WaitForConnect(dbt, fd, true, true) < 0) return PosixResult(ctx, -1);
+                }
+            }
             result = ReadBrowserEndpoint(fd, op == Addr::Peer, address);
             if (result == 0) address.Write(mem, ctx.args[1], ctx.args[2]);
         }
@@ -1607,11 +1865,19 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
     const auto buffer = args.Next(), size = args.Next(), flags = args.Next();
     if (size > kPacketLimit)
         return Fail(ctx, EMSGSIZE);
-    std::vector<uint8_t> bytes(size);
-    ssize_t result;
 #ifdef __EMSCRIPTEN__
     const bool browser = IsBrowserSocket(fd);
+    const auto socket = GuestSocketOf(fd.descriptor);
+    const bool datagram = socket && (*socket)->Datagram();
+    if constexpr (op == Packet::Send || op == Packet::SendTo) {
+        if (datagram && size > kUdpPayload) return Fail(ctx, EMSGSIZE);
+    }
+    const auto capacity = datagram ? std::min<uint64_t>(size, kUdpPayload) : size;
+#else
+    const auto capacity = size;
 #endif
+    std::vector<uint8_t> bytes(capacity);
+    ssize_t result;
     if constexpr (op == Packet::Send || op == Packet::SendTo) {
         mem.Read(buffer, bytes.data(), bytes.size());
         Address to;
@@ -1622,7 +1888,7 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
         }
 #ifdef __EMSCRIPTEN__
         if (browser) {
-            result = TransferBrowser<true>(*ctx.dbt, fd, bytes, flags);
+            result = TransferBrowser<true>(*ctx.dbt, fd, bytes, flags, to.size ? &to : nullptr);
         }
         else
 #endif
@@ -1640,8 +1906,9 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
         from.size = sizeof(from.value);
 #ifdef __EMSCRIPTEN__
         if (browser) {
-            result = TransferBrowser<false>(*ctx.dbt, fd, bytes, flags);
-            if (result >= 0 && address && ReadBrowserEndpoint(fd, true, from) < 0) from.size = 0;
+            if (datagram) from.size = 0;
+            result = TransferBrowser<false>(*ctx.dbt, fd, bytes, flags, nullptr, address ? &from : nullptr);
+            if (!datagram && result >= 0 && address && ReadBrowserEndpoint(fd, true, from) < 0) from.size = 0;
         } else
 #endif
         do {
@@ -2258,7 +2525,7 @@ struct GuestMessage {
 
     GuestMessage(wa_host_call_ctx_t& ctx, uint64_t header) : ctx(ctx), mem(ctx), header(header) {}
 
-    bool Load(bool write) {
+    bool Load(bool write, size_t packet_limit = kPacketLimit) {
         const auto width = mem.width();
         size = width == 8 ? 56 : 28;
         name = mem.ReadWord(header);
@@ -2280,16 +2547,19 @@ struct GuestMessage {
         buffers.resize(count);
         locations.resize(count);
         size_t remaining = kPacketLimit;
+        size_t capacity = packet_limit;
         for (size_t i = 0; i < count; ++i) {
             const auto entry = iov + i * 2 * width;
             const auto length = mem.ReadWord(entry + width);
-            if (length > remaining) {
+            if (length > remaining || (write && length > capacity)) {
                 errno = EMSGSIZE;
                 return false;
             }
             remaining -= length;
             locations[i] = mem.ReadWord(entry);
-            buffers[i].resize(length);
+            const auto copied = std::min<uint64_t>(capacity, length);
+            capacity -= copied;
+            buffers[i].resize(copied);
             vectors[i] = {buffers[i].data(), buffers[i].size()};
             if (write)
                 mem.Read(locations[i], vectors[i].iov_base, length);
@@ -2334,11 +2604,16 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
         return Fail(ctx, EINVAL);
 #ifdef __EMSCRIPTEN__
     const bool browser = IsBrowserSocket(fd);
+    const auto socket = GuestSocketOf(fd.descriptor);
+    const bool datagram = socket && (*socket)->Datagram();
+    const auto packet_limit = datagram ? kUdpPayload : kPacketLimit;
+#else
+    constexpr auto packet_limit = kPacketLimit;
 #endif
     for (uint64_t i = 0; i < count; ++i) {
         const auto header = ctx.args[1] + i * stride;
         GuestMessage message(ctx, header);
-        if (!message.Load(Send)) {
+        if (!message.Load(Send, packet_limit)) {
             if (!i)
                 PosixResult(ctx, -1);
             return;
@@ -2353,20 +2628,26 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
             if constexpr (Send) {
                 auto target = data.begin();
                 for (const auto& buffer : message.buffers) target = std::ranges::copy(buffer, target).out;
-                received = TransferBrowser<true>(*ctx.dbt, fd, data, guest_flags);
+                received = TransferBrowser<true>(*ctx.dbt, fd, data, guest_flags,
+                                                message.name ? &message.address : nullptr);
             } else {
-                received = TransferBrowser<false>(*ctx.dbt, fd, data, guest_flags);
+                bool truncated = false;
+                received = TransferBrowser<false>(*ctx.dbt, fd, data, guest_flags, nullptr,
+                                                 datagram && message.name ? &message.address : nullptr, &truncated);
                 if (received >= 0) {
                     const auto* source = data.data();
-                    size_t remaining = received;
+                    size_t remaining = std::min<size_t>(received, data.size());
                     for (auto& buffer : message.buffers) {
                         if (!remaining) break;
                         const auto copied = std::min(remaining, buffer.size());
-                        std::memcpy(buffer.data(), source, copied);
+                        if (copied) std::memcpy(buffer.data(), source, copied);
                         source += copied;
                         remaining -= copied;
                     }
-                    if (message.name && ReadBrowserEndpoint(fd, true, message.address) == 0)
+                    if (datagram) {
+                        message.host.msg_namelen = message.address.size;
+                        if (truncated) message.host.msg_flags |= MSG_TRUNC;
+                    } else if (message.name && ReadBrowserEndpoint(fd, true, message.address) == 0)
                         message.host.msg_namelen = message.address.size;
                     else message.host.msg_namelen = 0;
                 }
@@ -2504,11 +2785,14 @@ bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sendin
                    std::optional<uint32_t> observed) {
     auto& thread = *CurrentThread(dbt);
     const auto host = fd::posix_fd(fd.descriptor);
-    const bool browser = (host && host->detach)
 #ifdef __EMSCRIPTEN__
-                         || GuestSocketOf(fd.descriptor)
+    const auto socket = GuestSocketOf(fd.descriptor);
+    const bool browser = (host && host->detach) || socket;
+    const bool atomic_write = sending && socket && (*socket)->Datagram();
+#else
+    const bool browser = host && host->detach;
+    constexpr bool atomic_write = false;
 #endif
-                         ;
 #ifdef __EMSCRIPTEN__
     if (result > 0 && browser) {
         if (sending) RefreshEpollNotifications(dbt);
@@ -2528,7 +2812,7 @@ bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sendin
         if (Clock::now() < thread.io_deadline) {
             const auto epoch = observed.value_or(fd.descriptor->epoch.load());
             const auto interest = sending ? WA_EPOLLOUT : WA_EPOLLIN;
-            if (browser && !(flags & 0x100)) {
+            if (browser && !atomic_write && !(flags & 0x100)) {
                 std::lock_guard lock(fd.descriptor->ready_mutex);
                 if (fd.descriptor->mask & (interest | fd::kAlways)) return true;
             }

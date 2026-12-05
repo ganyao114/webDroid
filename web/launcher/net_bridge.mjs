@@ -1,6 +1,7 @@
-import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, guestIdBit, maxDataBytes,
-  netFrame, readEndpoints, readFrame, readTarget, readUint, signalCount, targetBody, uintBody, wake,
-  windowBytes } from './net_bridge_protocol.mjs';
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, guestIdBit,
+  maxDataBytes, maxDatagramBytes, maxUdpTargetBytes, netFrame, readEndpoints, readFrame, readTarget,
+  readUdpPacket, readUdpTarget, readUint, signalCount, targetBody, udpBindBody, udpPacketBody, uintBody,
+  wake, windowBytes } from './net_bridge_protocol.mjs';
 
 const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, LISTENING: 4 });
 const pollIn = 0x041, pollOut = 0x104, pollError = 0x008, pollHangup = 0x010, pollReadHangup = 0x2000;
@@ -364,6 +365,276 @@ class StreamSocket {
   }
 }
 
+class DatagramSocket {
+  #pending = [];
+  #receiveCost = 0;
+  #sendCredit = windowBytes;
+  #binding = false;
+  #error = 0;
+  #failure = 0;
+  #readClosed = false;
+  #writeClosed = false;
+  #options = new Map([['1:7', windowBytes], ['1:8', windowBytes]]);
+  #timeouts = [[0, 0], [0, 0]];
+  #notifiers = new Map();
+  #mask = 0;
+
+  constructor(bridge, id, family) {
+    this.bridge = bridge;
+    this.id = id;
+    this.family = family;
+    this.wireFamily = family === 10 ? 6 : 4;
+    this.local = { host: family === 10 ? '::' : '0.0.0.0', port: 0 };
+    this.references = 1;
+  }
+
+  get remote() { return this.#binding || this.local.port !== 0; }
+
+  #startBind(host, port) {
+    if (!loopbackAddress(host)) return -Errno.EADDRNOTAVAIL;
+    const flags = Number(Boolean(this.#options.get('1:2'))) | (this.#options.get('41:26') ? 2 : 0);
+    const body = udpBindBody(host, port, this.wireFamily, flags);
+    if (!readUdpTarget(body.subarray(1))) return -Errno.EINVAL;
+    if (!this.bridge.command(Net.UDP_BIND, this.id, body)) return -Errno.ENETDOWN;
+    this.#binding = true;
+    this.bridge.trackSocketWrites(this);
+    return 0;
+  }
+
+  #bound(cooperative) {
+    const timeout = cooperative ? 0 : dnsTimeout;
+    return this.bridge.wait(() => this.#binding ? undefined : this.local.port ? 0 : -this.#takeError(Errno.EIO),
+      timeout, cooperative ? -Errno.EINPROGRESS : -Errno.ETIMEDOUT);
+  }
+
+  bind(family, host, port, cooperative = false) {
+    this.bridge.pump();
+    if (this.remote) return -Errno.EINVAL;
+    if (this.family !== family) return -Errno.EAFNOSUPPORT;
+    if (!Number.isInteger(port) || port < 0 || port > 65535) return -Errno.EINVAL;
+    this.#error = 0;
+    return this.#startBind(host, port) || this.#bound(cooperative);
+  }
+
+  #target(family, host, port) {
+    if (family !== this.family) {
+      if (this.family !== 10 || family !== 2) return -Errno.EAFNOSUPPORT;
+      host = `::ffff:${host}`;
+    }
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return -Errno.EINVAL;
+    if (this.#options.get('41:26') && host.startsWith('::ffff:')) return -Errno.ENETUNREACH;
+    if (host === '0.0.0.0' || host === '::') host = loopbackAddress(host);
+    const target = readUdpTarget(targetBody(host, port, this.wireFamily));
+    return target ?? -Errno.EINVAL;
+  }
+
+  connect(family, host, port, cooperative = false) {
+    this.bridge.pump();
+    const target = family ? this.#target(family, host, port) : undefined;
+    if (typeof target === 'number') return target;
+    if (!this.remote) {
+      if (!target) return 0;
+      const status = this.#startBind(this.local.host, 0);
+      if (status < 0) return status;
+    }
+    if (!this.bridge.command(Net.UDP_CONNECT, this.id, target && targetBody(target.host, target.port, target.family)))
+      return -Errno.ENETDOWN;
+    this.peer = target;
+    return this.#bound(cooperative);
+  }
+
+  #canSend(charge) {
+    const outstanding = windowBytes - this.#sendCredit;
+    return charge <= this.#sendCredit && (!outstanding || outstanding + charge <= this.#options.get('1:7')) &&
+      this.bridge.sendSpace() >= 1 + maxUdpTargetBytes + maxDatagramBytes;
+  }
+
+  #wait(check, flags, index, nonblocking, cooperative) {
+    const [seconds, micros] = this.#timeouts[index];
+    const timeout = nonblocking || cooperative || (flags & 0x40) ? 0 : (seconds * 1000 + micros / 1000) || Infinity;
+    return this.bridge.wait(check, timeout);
+  }
+
+  send(source, flags, nonblocking, cooperative = false) {
+    return this.sendTo(source, undefined, flags, nonblocking, cooperative);
+  }
+
+  sendTo(source, destination, flags = 0, nonblocking = false, cooperative = false) {
+    if (flags & 1) return -Errno.EOPNOTSUPP;
+    const target = destination && this.#target(destination.family, destination.host, destination.port);
+    if (typeof target === 'number') return target;
+    return this.#wait(() => {
+      if (this.#error || this.#failure) return -this.#takeError(this.#failure);
+      const peer = target ?? this.peer;
+      if (!peer) return -Errno.EDESTADDRREQ;
+      if (this.#writeClosed) return -Errno.EPIPE;
+      if (source.length > (peer.family === 4 || peer.host.startsWith('::ffff:') ? 65507 : maxDatagramBytes))
+        return -Errno.EMSGSIZE;
+      const charge = source.length + frameOverhead;
+      if (!this.remote) {
+        const status = this.#startBind(this.local.host, 0);
+        if (status < 0) return status;
+      }
+      if (!this.#canSend(charge)) return undefined;
+      const body = udpPacketBody(source, target);
+      if (!this.bridge.writeData(this.id, body, Net.UDP_SEND)) return undefined;
+      this.#sendCredit -= charge;
+      this.publishReadiness();
+      return source.length;
+    }, flags, 1, nonblocking, cooperative);
+  }
+
+  receive(target, flags, nonblocking, cooperative = false) {
+    const result = this.receiveFrom(target, flags, nonblocking, cooperative);
+    return typeof result === 'number' ? result : result.length;
+  }
+
+  receiveFrom(target, flags = 0, nonblocking = false, cooperative = false) {
+    if (flags & 1) return -Errno.EOPNOTSUPP;
+    return this.#wait(() => {
+      const packet = this.#pending[0];
+      if (!packet) {
+        if (this.#error || this.#failure) return -this.#takeError(this.#failure);
+        return this.#readClosed ? 0 : undefined;
+      }
+      const copied = Math.min(target.length, packet.data.length);
+      target.set(packet.data.subarray(0, copied));
+      if (!(flags & 2)) {
+        const charge = packet.data.length + frameOverhead;
+        this.#pending.shift();
+        this.#receiveCost -= charge;
+        this.bridge.command(Net.UDP_CREDIT, this.id, uintBody(charge));
+        this.publishReadiness();
+      }
+      return { length: flags & 0x20 ? packet.data.length : copied,
+        source: packet.endpoint, truncated: copied < packet.data.length };
+    }, flags, 0, nonblocking, cooperative);
+  }
+
+  event(type, body) {
+    if (type === Net.UDP_BOUND && this.#binding) {
+      const address = readUdpTarget(body);
+      if (!address?.port || address.family !== this.wireFamily) return this.fail(Errno.EIO);
+      this.local = address;
+      this.#binding = false;
+    } else if (type === Net.UDP_DATA && this.local.port) {
+      const packet = readUdpPacket(body);
+      if (!packet?.endpoint?.port) return this.fail(Errno.EIO);
+      const charge = packet.data.length + frameOverhead;
+      if (this.#receiveCost + charge > windowBytes) return this.fail(Errno.EIO);
+      if (this.#readClosed || (this.#pending.length && this.#receiveCost + charge > this.#options.get('1:8'))) {
+        this.bridge.command(Net.UDP_CREDIT, this.id, uintBody(charge));
+        return;
+      }
+      this.#pending.push(packet);
+      this.#receiveCost += charge;
+      return this.publishReadiness(pollIn);
+    } else if (type === Net.UDP_ERROR && body.length === 4) {
+      this.#error = readUint(body) || Errno.EIO;
+      if (this.#binding) {
+        this.#binding = false;
+        this.peer = undefined;
+        this.#sendCredit = windowBytes;
+      }
+    } else if (type === Net.WRITTEN && body.length === 4) {
+      this.#sendCredit = Math.min(windowBytes, this.#sendCredit + readUint(body));
+      return this.publishReadiness(pollOut);
+    }
+    this.publishReadiness();
+  }
+
+  fail(error) {
+    if (this.#failure) return;
+    this.#binding = false;
+    this.#error = this.#failure = error;
+    this.publishReadiness();
+  }
+
+  #takeError(fallback) {
+    const error = this.#error;
+    this.#error = 0;
+    this.publishReadiness();
+    return error || fallback;
+  }
+
+  #readiness() {
+    return (this.#pending.length || this.#readClosed || this.#failure ? pollIn : 0) |
+      (this.#canSend(frameOverhead) || this.#writeClosed || this.#failure ? pollOut : 0) |
+      (this.#error ? pollError : 0) | (this.#failure ? pollHangup : 0);
+  }
+
+  setKernelNotifier(key, notify) {
+    if (!notify) return this.#notifiers.delete(key);
+    this.#notifiers.set(key, notify);
+    this.bridge.trackSocketWrites(this);
+    this.#mask = this.#readiness();
+    notify(this.#mask, 0, false);
+  }
+
+  publishReadiness(pulses = 0) {
+    const mask = this.#readiness();
+    if (mask === this.#mask && !(pulses & mask)) return;
+    this.#mask = mask;
+    for (const notify of this.#notifiers.values()) notify(mask, pulses & mask, false);
+  }
+
+  poll() {
+    this.bridge.pump();
+    return this.#readiness();
+  }
+
+  bytesAvailable() {
+    this.bridge.pump();
+    return this.#pending[0]?.data.length ?? 0;
+  }
+
+  shutdown(how) {
+    if (how < 0 || how > 2) return -Errno.EINVAL;
+    if (!this.peer) return -Errno.ENOTCONN;
+    if (how !== 1) {
+      this.#readClosed = true;
+      if (this.#receiveCost) this.bridge.command(Net.UDP_CREDIT, this.id, uintBody(this.#receiveCost));
+      this.#pending.length = this.#receiveCost = 0;
+    }
+    if (how !== 0) this.#writeClosed = true;
+    this.publishReadiness();
+    return 0;
+  }
+
+  option(level, option, values) {
+    this.bridge.pump();
+    if (level === 1 && [3, 4, 19, 30].includes(option)) {
+      if (values) return -Errno.ENOPROTOOPT;
+      return [option === 4 ? this.#takeError(0) : option === 3 ? 2 : Number(option === 19)];
+    }
+    if (!(level === 1 && [2, 7, 8].includes(option)) && !(level === 41 && option === 26 && this.family === 10))
+      return -Errno.ENOPROTOOPT;
+    const key = `${level}:${option}`;
+    if (!values) return [this.#options.get(key) ?? 0];
+    if (values[0] < 0) return -Errno.EINVAL;
+    this.#options.set(key, level === 1 && option !== 2 ? Math.max(1, Math.min(values[0], windowBytes)) : values[0]);
+    this.publishReadiness();
+    return 0;
+  }
+
+  timeout(index, values) {
+    if (!values) return this.#timeouts[index];
+    if (values[0] < 0 || values[1] < 0 || values[1] >= 1_000_000) return -Errno.EINVAL;
+    this.#timeouts[index] = values;
+    return 0;
+  }
+
+  listen() { return -Errno.EOPNOTSUPP; }
+  accept() { return -Errno.EOPNOTSUPP; }
+
+  close() {
+    if (--this.references) return;
+    if (this.remote) this.bridge.command(Net.UDP_CLOSE, this.id);
+    this.#pending.length = 0;
+    this.bridge.release(this);
+  }
+}
+
 class NetBridge {
   sockets = new Map();
   #dns = new Map();
@@ -378,13 +649,16 @@ class NetBridge {
   #ephemeral = 49152;
   #writers = new Set();
   #writeSpace = true;
+  #udpWriteSpace = true;
 
   trackSocketWrites(socket) { this.#writers.add(socket); }
 
   #publishWriteSpace() {
-    const writable = this.sendSpace() > 0;
-    if (this.#writeSpace === writable) return;
+    const space = this.sendSpace();
+    const writable = space > 0, udpWritable = space >= 1 + maxUdpTargetBytes + maxDatagramBytes;
+    if (this.#writeSpace === writable && this.#udpWriteSpace === udpWritable) return;
     this.#writeSpace = writable;
+    this.#udpWriteSpace = udpWritable;
     for (const socket of this.#writers) socket.publishReadiness();
   }
 
@@ -574,8 +848,8 @@ class NetBridge {
     return this.#controls.length ? 0 : this.outgoing.available() - 5;
   }
 
-  writeData(id, bytes) {
-    if (this.closed || this.#controls.length || !this.outgoing.write(netFrame(Net.TCP_SEND, id, bytes))) return false;
+  writeData(id, bytes, type = Net.TCP_SEND) {
+    if (this.closed || this.#controls.length || !this.outgoing.write(netFrame(type, id, bytes))) return false;
     wake(this.signals, Signal.WORKER);
     this.#publishWriteSpace();
     return true;
@@ -637,13 +911,14 @@ class NetBridge {
     }
   }
 
-  attach(stream, family, abi, listener) {
+  attach(stream, family, abi, listener, type = 1) {
     let socket;
     if (listener) {
       socket = listener.accept();
       if (typeof socket === 'number') return socket;
     } else {
-      socket = new StreamSocket(this, this.#id(), family);
+      if (type === 2 && family !== 2 && family !== 10) return -Errno.EAFNOSUPPORT;
+      socket = type === 2 ? new DatagramSocket(this, this.#id(), family) : new StreamSocket(this, this.#id(), family);
       this.sockets.set(socket.id, socket);
     }
     stream.waNetSocket = socket;

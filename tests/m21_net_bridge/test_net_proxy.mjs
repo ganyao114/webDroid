@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, request } from 'node:http';
@@ -7,12 +8,13 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { createNetBridge } from '../../web/launcher/net_bridge.mjs';
 import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, endpointBody, frameOverhead, guestIdBit,
-  maxFrameBytes, netFrame, readEndpoints, readFrame, readUint, signalCount, targetBody, uintBody, wake,
-  wireText } from '../../web/launcher/net_bridge_protocol.mjs';
+  maxDataBytes, maxFrameBytes, netFrame, readEndpoints, readFrame, readUdpTarget, readUint, signalCount, targetBody,
+  udpBindBody, uintBody, wake, windowBytes, wireText } from '../../web/launcher/net_bridge_protocol.mjs';
 import { runNetworkWorker } from '../../web/launcher/net_bridge_worker.mjs';
 
 test('the staged shell is the default page when the root has no index', async () => {
@@ -42,7 +44,7 @@ test('shared frames wrap over the end of the ring and survive index overflow', (
   const ring = new FrameRing(FrameRing.allocate(128 * 1024));
   Atomics.store(ring.indices, 0, -3);
   Atomics.store(ring.indices, 1, -3);
-  const first = netFrame(Net.DATA, 1, new Uint8Array(maxFrameBytes - 5).fill(0x3a));
+  const first = netFrame(Net.UDP_DATA, 1, new Uint8Array(maxFrameBytes - 5).fill(0x3a));
   const second = netFrame(Net.DNS_RESULT, 2, new Uint8Array(67).fill(0x82));
   assert(ring.write(first));
   assert(!ring.write(first));
@@ -208,7 +210,7 @@ test('guest rings in Wasm memory deliver events directly while the pool is activ
 });
 
 test('WebSocket close publishes queued data after the event ring drains', { timeout: 5000 }, async t => {
-  const payload = new Uint8Array(maxFrameBytes - 5).fill(0xa5);
+  const payload = new Uint8Array(maxDataBytes).fill(0xa5);
   const data = netFrame(Net.DATA, 1, payload);
   const frame = Buffer.alloc(10 + data.length);
   frame[0] = 0x82;
@@ -348,5 +350,158 @@ test('binary proxy resolves DNS, forwards half-close and reclaims TCP sockets', 
     await proxy.close();
     for (const socket of peers) socket.destroy();
     await new Promise(done => tcp.close(done));
+  }
+});
+
+async function bindUdp(socket, host, port = 0) {
+  socket.bind(port, host);
+  await once(socket, 'listening');
+  return socket.address().port;
+}
+
+async function waitForUdp(check) {
+  const deadline = performance.now() + 3000;
+  do {
+    const result = check();
+    if (result !== undefined && result !== -Errno.EAGAIN) return result;
+    await delay(2);
+  } while (performance.now() < deadline);
+  assert.fail('UDP operation timed out');
+}
+
+for (const [address, family, wireFamily] of [['127.0.0.1', 2, 4], ['::1', 10, 6]]) {
+  test(`hosted IPv${wireFamily} UDP stays packet-oriented across the WebSocket worker`, { timeout: 8000 }, async () => {
+    const proxy = await startServer();
+    const echo = createSocket({ type: `udp${wireFamily}`, sendBufferSize: maxDataBytes });
+    const alternate = createSocket(`udp${wireFamily}`);
+    const port = await bindUdp(echo, address), otherPort = await bindUdp(alternate, address);
+    const echoBack = (socket, data, remote) => socket.send(data, remote.port, remote.address);
+    echo.on('message', (data, remote) => echoBack(echo, data, remote));
+    alternate.on('message', (data, remote) => echoBack(alternate, data, remote));
+    let running;
+    const bridge = createNetBridge({ url: `${proxy.origin}/ws-net`, worker: {
+      postMessage(options) { running = runNetworkWorker(options, null); }, terminate() {},
+    } });
+    try {
+      assert(await bridge.ready(2000));
+      const stream = {}, other = {};
+      assert.equal(bridge.attach(stream, family, {}, undefined, 2), 0);
+      assert.equal(bridge.attach(other, family, {}, undefined, 2), 0);
+      const socket = stream.waNetSocket, collision = other.waNetSocket;
+      assert.deepEqual(socket.option(1, 3), [2]);
+      assert.equal(socket.option(1, 7, [8192]), 0);
+      assert.deepEqual(socket.option(1, 7), [8192]);
+      assert.equal(socket.option(1, 2, [1]), 0);
+      assert.deepEqual(socket.option(1, 2), [1]);
+      assert.equal(socket.bind(family, address, 0, true), -Errno.EINPROGRESS);
+      const bound = await waitForUdp(() => { bridge.pump(); return socket.local.port || undefined; });
+      assert.equal(socket.local.host, address);
+      assert(socket.poll() & 4);
+      assert.equal(collision.bind(family, address, port, true), -Errno.EINPROGRESS);
+      await waitForUdp(() => collision.poll() & 8 || undefined);
+      assert.deepEqual(collision.option(1, 4), [Errno.EADDRINUSE]);
+      assert.deepEqual(collision.option(1, 4), [0]);
+
+      const destination = { family, host: address, port };
+      const out = new Uint8Array(8);
+      assert.equal(socket.send(Uint8Array.of(9), 0, true), -Errno.EDESTADDRREQ);
+      assert.equal(socket.receive(out, 0x40, false), -Errno.EAGAIN);
+      const peer = { family: wireFamily, host: address, port };
+      assert.equal(socket.sendTo(Uint8Array.of(1, 2, 3), destination, 0, true), 3);
+      await waitForUdp(() => socket.poll() & 1 || undefined);
+      assert.deepEqual(socket.receiveFrom(out.subarray(0, 1), 0x62), { length: 3, source: peer, truncated: true });
+      assert.equal(socket.bytesAvailable(), 3);
+      assert.deepEqual(socket.receiveFrom(out, 0x40), { length: 3, source: peer, truncated: false });
+      assert.deepEqual(out.subarray(0, 3), Uint8Array.of(1, 2, 3));
+      assert.equal(socket.sendTo(new Uint8Array(0), destination, 0, true), 0);
+      assert.deepEqual(await waitForUdp(() => socket.receiveFrom(out, 0x40)),
+        { length: 0, source: peer, truncated: false });
+
+      assert.equal(socket.connect(family, address, port, true), 0);
+      assert.deepEqual(socket.peer, peer);
+      const seenByAlternate = once(alternate, 'message');
+      assert.equal(socket.sendTo(Uint8Array.of(42), { ...destination, port: otherPort }, 0, true), 1);
+      assert.equal((await seenByAlternate)[1].port, bound);
+      assert.equal(socket.send(Uint8Array.of(77), 0, true), 1);
+      assert.deepEqual(await waitForUdp(() => socket.receiveFrom(out, 0x40)),
+        { length: 1, source: peer, truncated: false });
+      assert.equal(out[0], 77);
+      assert.equal(socket.connect(0, '', 0, true), 0);
+      assert.equal(socket.send(Uint8Array.of(9), 0, true), -Errno.EDESTADDRREQ);
+      assert.equal(socket.receive(out, 0x40, false), -Errno.EAGAIN);
+
+      const bytes = Uint8Array.from({ length: wireFamily === 4 ? 65507 : 65527 }, (_, i) => i % 251);
+      assert.equal(socket.sendTo(bytes, destination, 0, true), bytes.length);
+      const recv = new Uint8Array(bytes.length);
+      const count = await waitForUdp(() => socket.receive(recv, 0x40, false));
+      assert.equal(count, bytes.length);
+      assert.deepEqual(recv, bytes);
+      socket.close();
+      collision.close();
+    } finally {
+      bridge.close();
+      await running;
+      echo.close();
+      alternate.close();
+      await proxy.close();
+    }
+  });
+}
+
+test('UDP ingress stops at datagram credit and disconnect releases the port', { timeout: 8000 }, async () => {
+  const proxy = await startServer();
+  const origin = proxy.origin.replace('http:', 'ws:');
+  const ws = new WebSocket(`${origin}/ws-net`);
+  const sender = createSocket({ type: 'udp4', sendBufferSize: maxDataBytes });
+  const received = [];
+  let wake;
+  ws.binaryType = 'arraybuffer';
+  ws.addEventListener('message', ({ data }) => {
+    received.push(readFrame(new Uint8Array(data)));
+    wake?.();
+  });
+  try {
+    await once(ws, 'open');
+    await bindUdp(sender, '127.0.0.1');
+    const id = 1;
+    ws.send(netFrame(Net.UDP_BIND, 2, udpBindBody('192.0.2.2', 0, 4)));
+    while (!received.length) await new Promise(resolve => { wake = resolve; });
+    assert.equal(received[0].type, Net.UDP_ERROR);
+    assert.equal(readUint(received.shift().body), Errno.EADDRNOTAVAIL);
+    ws.send(netFrame(Net.UDP_BIND, id, udpBindBody('0.0.0.0', 0, 4)));
+    while (!received.length) await new Promise(resolve => { wake = resolve; });
+    assert.equal(received[0].type, Net.UDP_BOUND);
+    const { port } = readUdpTarget(received.shift().body);
+    const data = Buffer.alloc(16 * 1024, 7);
+    const charge = data.length + frameOverhead, capacity = Math.floor(windowBytes / charge);
+    const sendOne = () => new Promise((resolve, reject) => sender.send(data, port, '127.0.0.1',
+      error => error ? reject(error) : resolve()));
+    for (let i = 0; i < capacity; ++i) {
+      await sendOne();
+      await waitForUdp(() => received.length > i || undefined);
+    }
+    await sendOne();
+    await delay(40);
+    assert.equal(received.length, capacity);
+    ws.send(netFrame(Net.UDP_CREDIT, id, uintBody(charge)));
+    await delay(20);
+    await sendOne();
+    await waitForUdp(() => received.length > capacity || undefined);
+
+    ws.send(netFrame(Net.UDP_CLOSE, id));
+    ws.send(netFrame(Net.UDP_BIND, 3, udpBindBody('0.0.0.0', port, 4)));
+    const rebound = await waitForUdp(() => received.find(frame => frame.id === 3));
+    assert.equal(rebound.type, Net.UDP_BOUND);
+    assert.equal(readUdpTarget(rebound.body).port, port);
+    const disconnected = once(ws, 'close');
+    ws.close();
+    await disconnected;
+    const probe = createSocket('udp4');
+    assert.equal(await bindUdp(probe, '0.0.0.0', port), port);
+    probe.close();
+  } finally {
+    ws.close();
+    sender.close();
+    await proxy.close();
   }
 });

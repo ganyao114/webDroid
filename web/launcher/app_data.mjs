@@ -1,10 +1,26 @@
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 
 const archiveDirectory = 'wa-app-data-v1';
-const maxFileBytes = 4 * 1024 * 1024;
+const maxFileBytes = 64 * 1024 * 1024;
+const largeFileBytes = 4 * 1024 * 1024;
+const maxSharedArchiveBytes = 16 * 1024 * 1024;
+const archiveChunkBytes = 1024 * 1024;
+const oversized = Symbol('oversized app data file');
 const cacheDirectories = new Set(['cache', 'code_cache', 'code cache', 'gpucache']);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const persistenceRequested = new WeakSet();
+
+function requestPersistence(storage) {
+  if (!storage || persistenceRequested.has(storage)) return;
+  persistenceRequested.add(storage);
+  void Promise.resolve().then(() => storage.persist?.()).catch(() => {});
+}
+
+// StorageManager.persist() is exposed on Window. The launcher can save from a worker.
+if (typeof window !== 'undefined') {
+  void Promise.resolve().then(() => requestPersistence(navigator.storage)).catch(() => {});
+}
 
 function parent(path) {
   const slash = path.lastIndexOf('/');
@@ -37,13 +53,18 @@ async function readArchiveIndex(file) {
 
 export async function readAppDataArchive(file, loadBytes = false, include) {
   const entries = await readArchiveIndex(file);
-  const bytes = loadBytes ? new Uint8Array(await file.arrayBuffer()) : undefined;
+  const bytes = loadBytes && !include && file.size <= maxSharedArchiveBytes
+    ? new Uint8Array(await file.arrayBuffer()) : undefined;
   for (const [name, entry] of entries) {
     if (include && !include(name)) {
       entries.delete(name);
     } else if (entry.data) {
       const { offset, size } = entry.data;
-      entry.data = bytes ? bytes.subarray(offset, offset + size) : file.slice(offset, offset + size);
+      if (bytes) entry.data = bytes.subarray(offset, offset + size);
+      else {
+        const slice = file.slice(offset, offset + size);
+        entry.data = loadBytes ? new Uint8Array(await slice.arrayBuffer()) : slice;
+      }
     }
   }
   return entries;
@@ -113,24 +134,38 @@ function trackChanges(FS, mark) {
   return () => { for (const undo of hooks) undo(); };
 }
 
-function readEntry(FS, path) {
+function readEntry(FS, path, snapshot = false) {
   const node = FS.analyzePath(path, true).object;
   if (!node) return;
   const { mode, size, mtime } = FS.lstat(path);
   const directory = FS.isDir(mode) && !cacheDirectories.has(path.split('/').at(-1).toLowerCase());
-  if (directory || FS.isFile(mode) && size <= maxFileBytes) {
-    return { mode: mode & 0o777, modified: mtime.getTime(), data: directory ? null : FS.readFile(path) };
-  }
+  if (directory) return { mode: mode & 0o777, modified: mtime.getTime(), data: null };
+  if (!FS.isFile(mode)) return;
+  if (size > maxFileBytes) return oversized;
+  let data;
+  if (snapshot && size > largeFileBytes) {
+    // Take one immutable copy. Blob storage is shared when the writer worker receives it.
+    const contents = node.contents;
+    const bytes = contents instanceof Uint8Array && contents.buffer instanceof ArrayBuffer && size <= contents.length
+      ? contents.subarray(0, size) : FS.readFile(path);
+    data = new Blob([bytes]);
+  } else data = FS.readFile(path);
+  return { mode: mode & 0o777, modified: mtime.getTime(), data };
 }
 
 function captureChanges(FS, root, dirty, local) {
   const entries = new Map();
   const removed = new Set();
+  const skipped = new Set();
   const visited = new Set();
   const read = path => {
     if (visited.has(path)) return entries.get(path);
     visited.add(path);
-    const entry = readEntry(FS, `${root}/${path}`);
+    const entry = readEntry(FS, `${root}/${path}`, true);
+    if (entry === oversized) {
+      skipped.add(path);
+      return;
+    }
     if (entry) entries.set(path, entry);
     else if (local.has(path)) removed.add(path);
     return entry;
@@ -150,12 +185,14 @@ function captureChanges(FS, root, dirty, local) {
         }
       }
       if (entry?.data === null || !entry)
-        for (const name of local.keys()) if (name.startsWith(prefix) && !entries.has(name)) removed.add(name);
+        for (const name of local.keys()) {
+          if (name.startsWith(prefix) && !entries.has(name) && !skipped.has(name)) removed.add(name);
+        }
     }
     if (entry) for (let dir = parent(path); dir; dir = parent(dir)) read(dir);
   }
   const changed = [...entries].filter(([path, entry]) => !unchanged(entry, local.get(path)));
-  return { entries, removed, changed };
+  return { entries, removed, changed, skipped };
 }
 
 function isPreference(path) {
@@ -166,7 +203,8 @@ function isPreference(path) {
 function unchanged(a, b) {
   if (!b || a.mode !== b.mode) return false;
   if (a.data === null) return b.data === null;
-  if (a.modified !== b.modified || a.data.byteLength !== b.data?.byteLength) return false;
+  if (a.modified !== b.modified || a.data.byteLength === undefined || a.data.byteLength !== b.data?.byteLength)
+    return false;
   const length = a.data.byteLength;
   const words = length - length % 4;
   if (words) {
@@ -178,6 +216,11 @@ function unchanged(a, b) {
   }
   for (let i = words; i < length; ++i) if (a.data[i] !== b.data[i]) return false;
   return true;
+}
+
+function largeFileMetadata(entry) {
+  const size = entry.data?.size ?? entry.data?.byteLength;
+  return size > largeFileBytes ? { ...entry, data: { size } } : entry;
 }
 
 function removeTree(entries, path) {
@@ -234,7 +277,12 @@ export function saveAppDataArchive({ root, name, entries, removed, changed }, lo
     const output = await handle.createWritable();
     let committed = false;
     try {
-      await output.write(makeArchive(saved, file));
+      const archive = makeArchive(saved, file);
+      if (archive.size <= largeFileBytes) await output.write(archive);
+      else for (let offset = 0; offset < archive.size; offset += archiveChunkBytes) {
+        if (closed()) return;
+        await output.write(archive.slice(offset, offset + archiveChunkBytes));
+      }
       if (closed()) return;
       await output.close();
       committed = true;
@@ -351,6 +399,7 @@ export class AppDataCache {
     this.#name = `${packageName}.bin`;
     this.locks = locks;
     this.stats = stats;
+    requestPersistence(storage);
     this.storage = Promise.resolve().then(() => storage.getDirectory()).catch(() => null);
     this.#load = withArchiveLock(locks, this.#name, async () => {
       const root = await this.storage;
@@ -372,6 +421,7 @@ export class AppDataCache {
       const files = new Map([...this.#local].filter(([path]) => watch.includes(path)));
       if (!watch.onChange(files, true)) this.#watch = { ...watch, files, dirty: new Set(), syncing: false };
     }
+    for (const [name, entry] of this.#local) this.#local.set(name, largeFileMetadata(entry));
     const untrack = trackChanges(FS, (path, recursive) => {
       const relative = path.startsWith(`${this.#root}/`) ? path.slice(this.#root.length + 1) : '';
       if (!relative && !(recursive && (path === this.#root || this.#root.startsWith(`${path}/`)))) return;
@@ -452,7 +502,8 @@ export class AppDataCache {
     }
     if (!dirty.size) return;
     try {
-      const { entries, removed, changed } = captureChanges(module.FS, this.#root, dirty, this.#local);
+      const { entries, removed, changed, skipped } = captureChanges(module.FS, this.#root, dirty, this.#local);
+      if (skipped.size) this.stats.appDataErrors += skipped.size;
       if (!removed.size && !changed.length) return;
       if (!this.#writer && typeof Worker === 'function') {
         try { this.#writer = new WorkerClient(new URL('./app_data_worker.mjs', import.meta.url), 'app-data'); }
@@ -472,7 +523,7 @@ export class AppDataCache {
       saved ??= await saveAppDataArchive(changes, this.locks, () => this.#closed);
       if (!saved || this.#closed) return;
       for (const path of removed) removeTree(this.#local, path);
-      for (const [path, entry] of changed) this.#local.set(path, entry);
+      for (const [path, entry] of changed) this.#local.set(path, largeFileMetadata(entry));
       ++this.stats.appDataFlushes;
       if (saved.corrupt) ++this.stats.appDataErrors;
       this.stats.appDataSavedFiles = saved.files;

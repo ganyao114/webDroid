@@ -1,16 +1,34 @@
 import { createHash } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
-import { createConnection } from 'node:net';
+import { createConnection, isIP } from 'node:net';
 
 import { Errno, Net, endpointBody, frameOverhead, maxDataBytes, maxDnsAddresses,
-  maxFrameBytes, netFrame, readFrame, readTarget, readUint, uintBody, windowBytes,
-  wireBytes } from '../../web/launcher/net_bridge_protocol.mjs';
+  maxFrameBytes, netFrame, readFrame, readTarget, readUdpPacket, readUdpTarget, readUint,
+  targetBody, udpPacketBody, uintBody, windowBytes, wireBytes } from '../../web/launcher/net_bridge_protocol.mjs';
 
 const websocketGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const connectTimeoutMs = 30_000;
 const maxWebSocketQueue = 512 * 1024;
 const maxClients = 32;
 const maxDnsRequests = 64;
+const maxDatagramSockets = 128;
+const maxDatagramPeers = 64;
+
+function ipKey(address) {
+  if (isIP(address) === 4) return address;
+  const [host, zone] = address.split('%');
+  const ip = new URL(`http://[${host}]/`).hostname.slice(1, -1);
+  const mapped = /^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/.exec(ip);
+  if (mapped) {
+    const hi = parseInt(mapped[1], 16), lo = parseInt(mapped[2], 16);
+    return [hi >>> 8, hi & 255, lo >>> 8, lo & 255].join('.');
+  }
+  return zone ? `${ip}%${zone}` : ip;
+}
+
+const loopback = ip => ip === '::1' || ip.startsWith('127.');
+const endpointKey = (ip, port) => `${ip}/${port}`;
 
 function webSocketFrame(opcode, data = new Uint8Array(0)) {
   const length = data.byteLength;
@@ -80,6 +98,7 @@ function webSocketReader(onMessage, onControl, fail) {
 
 function proxyClient(ws, head, done) {
   const sockets = new Map();
+  const datagrams = new Map();
   const dns = new Set();
   const lookups = new Map();
   let closing = false;
@@ -92,6 +111,7 @@ function proxyClient(ws, head, done) {
       socket.destroy();
     }
     sockets.clear();
+    for (const peer of datagrams.values()) closeDatagram(peer);
     dns.clear();
     lookups.clear();
     if (payload) {
@@ -151,6 +171,126 @@ function proxyClient(ws, head, done) {
     });
   }
 
+  const udpError = (id, code) => send(Net.UDP_ERROR, id, uintBody(code));
+  const udpErrno = cause => Errno[cause.code] ?? Errno.EIO;
+
+  function closeDatagram(peer) {
+    if (peer.closed) return;
+    peer.closed = true;
+    peer.queued.length = 0;
+    datagrams.delete(peer.id);
+    try { peer.socket.close(); }
+    catch (cause) { if (cause.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw cause; }
+  }
+
+  function writeDatagram(peer, data, target, charge) {
+    const key = endpointKey(ipKey(target.host), target.port);
+    peer.destinations.delete(key);
+    peer.destinations.add(key);
+    if (peer.destinations.size > maxDatagramPeers) peer.destinations.delete(peer.destinations.values().next().value);
+    const done = cause => {
+      peer.writeCredit += charge;
+      if (peer.closed) return;
+      if (cause) udpError(peer.id, udpErrno(cause));
+      send(Net.WRITTEN, peer.id, uintBody(charge));
+    };
+    try { peer.socket.send(data, target.port, target.host, done); }
+    catch (cause) { done(cause); }
+  }
+
+  function openDatagram(id, target, flags) {
+    const ip = ipKey(target.host);
+    // Wildcard binds can receive outbound replies on any interface. Keep
+    // unsolicited input on loopback and prevent binds to host interface addresses.
+    if (!loopback(ip) && ip !== '0.0.0.0' && ip !== '::') return udpError(id, Errno.EADDRNOTAVAIL);
+    if (datagrams.size >= maxDatagramSockets) return udpError(id, Errno.EMFILE);
+    let socket;
+    try {
+      socket = createSocket({ type: target.family === 4 ? 'udp4' : 'udp6',
+        sendBufferSize: maxDataBytes, recvBufferSize: windowBytes,
+        reuseAddr: Boolean(flags & 1), ipv6Only: Boolean(flags & 2) });
+    } catch (cause) { return udpError(id, udpErrno(cause)); }
+    const peer = { id, socket, family: target.family, ipv6Only: Boolean(flags & 2),
+      destinations: new Set(), queued: [], receiveCredit: windowBytes, writeCredit: windowBytes };
+    datagrams.set(id, peer);
+    const failed = cause => {
+      if (peer.closed) return;
+      udpError(id, udpErrno(cause));
+      if (!peer.bound) closeDatagram(peer);
+    };
+    socket.on('error', failed);
+    socket.on('message', (data, { address, port, family }) => {
+      if (peer.closed) return;
+      const ip = ipKey(address);
+      const source = endpointKey(ip, port);
+      if (peer.connected ? source !== peer.connected : !loopback(ip) && !peer.destinations.has(source)) return;
+      const charge = data.length + frameOverhead;
+      if (charge > peer.receiveCredit || ws.writableLength >= maxWebSocketQueue) return;
+      peer.receiveCredit -= charge;
+      send(Net.UDP_DATA, id, udpPacketBody(data, { host: address, port, family: family === 'IPv4' ? 4 : 6 }));
+    });
+    try {
+      socket.bind(target.port, target.host, () => {
+        if (peer.closed) return;
+        peer.bound = true;
+        const { address, port } = socket.address();
+        send(Net.UDP_BOUND, id, targetBody(address, port, peer.family));
+        for (const [data, destination, charge] of peer.queued) writeDatagram(peer, data, destination, charge);
+        peer.queued.length = 0;
+      });
+    } catch (cause) { failed(cause); }
+  }
+
+  function datagramCommand(type, id, body) {
+    const peer = datagrams.get(id);
+    if (type === Net.UDP_BIND) {
+      const flags = body[0], target = readUdpTarget(body.subarray(1));
+      if (!target || flags > 3 || isIP(target.host) !== target.family ||
+          peer || sockets.has(id) || dns.has(id)) return false;
+      openDatagram(id, target, flags);
+    } else if (type === Net.UDP_CLOSE && !body.length) {
+      if (peer) closeDatagram(peer);
+    } else if (type === Net.UDP_CREDIT && body.length === 4) {
+      if (!peer) return true;
+      const credit = readUint(body);
+      if (!credit || credit > windowBytes - peer.receiveCredit) return false;
+      peer.receiveCredit += credit;
+    } else if (type === Net.UDP_CONNECT) {
+      const target = body.length ? readUdpTarget(body) : undefined;
+      if (target === null || target && (!target.port || isIP(target.host) !== target.family)) return false;
+      if (peer) {
+        if (target && target.family !== peer.family) return false;
+        peer.target = target;
+        peer.connected = target && endpointKey(ipKey(target.host), target.port);
+      }
+    } else if (type === Net.UDP_SEND) {
+      const packet = readUdpPacket(body);
+      if (!packet) return false;
+      if (!peer) return true; // A bind can fail while sends are in flight.
+      const { data, endpoint } = packet;
+      const target = endpoint ?? peer.target;
+      if (!target) {
+        udpError(id, Errno.EDESTADDRREQ);
+        send(Net.WRITTEN, id, uintBody(data.length + frameOverhead));
+        return true;
+      }
+      if (!target.port || target.family !== peer.family || isIP(target.host) !== target.family) return false;
+      const charge = data.length + frameOverhead;
+      if (charge > peer.writeCredit) return false;
+      peer.writeCredit -= charge;
+      const ipv4 = isIP(ipKey(target.host)) === 4;
+      const error = peer.ipv6Only && ipv4 ? Errno.ENETUNREACH :
+        data.length > (ipv4 ? 65507 : 65527) ? Errno.EMSGSIZE : 0;
+      if (error) {
+        peer.writeCredit += charge;
+        udpError(id, error);
+        send(Net.WRITTEN, id, uintBody(charge));
+      } else if (peer.bound) writeDatagram(peer, data, target, charge);
+      else peer.queued.push([data, target, charge]);
+    } else return false;
+    return true;
+  }
+
   function resolve(id, target) {
     if (dns.size >= maxDnsRequests) return error(id, Errno.EAGAIN);
     dns.add(id);
@@ -172,9 +312,10 @@ function proxyClient(ws, head, done) {
     const frame = readFrame(packet);
     if (!frame || closing) return false;
     const { type, id, body } = frame;
+    if (type >= Net.UDP_BIND && type <= Net.UDP_CREDIT) return datagramCommand(type, id, body);
     if (type === Net.DNS_RESOLVE || type === Net.TCP_CONNECT) {
       const target = readTarget(body);
-      if (!target || sockets.has(id) || dns.has(id)) return false;
+      if (!target || sockets.has(id) || datagrams.has(id) || dns.has(id)) return false;
       if (type === Net.DNS_RESOLVE) resolve(id, target);
       else if (target.port) open(id, target);
       else error(id, Errno.EINVAL);

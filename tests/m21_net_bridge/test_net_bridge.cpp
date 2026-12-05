@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <netinet/in.h>
 #include <emscripten.h>
 
 namespace {
@@ -32,6 +33,129 @@ int Call(const char* symbol, std::initializer_list<uint64_t> args) {
     if (status == WA_OK) return static_cast<int32_t>(value);
     std::fprintf(stderr, "%s failed in DBT (%d)\n", symbol, status);
     return -10000 + status;
+}
+
+int SocketCall(std::string_view symbol, std::initializer_list<uint64_t> args) {
+    using namespace wa::dbt;
+    const std::array needed{std::string_view("libc.so")};
+    uint64_t entry = 0, result = 0;
+    if (ResolveImport(*dbt, MakeImportScope(*dbt, needed), symbol, entry) &&
+        wa_dbt_call(dbt.get(), entry, args.begin(), args.size(), &result) == WA_OK)
+        return static_cast<int32_t>(result);
+    std::fprintf(stderr, "UDP test could not call %.*s\n", int(symbol.size()), symbol.data());
+    return -10000;
+}
+
+template <class T> bool Store(uint64_t address, const T& value) {
+    return wa_softmmu_write(mmu.get(), address, &value, sizeof(value)) == WA_OK;
+}
+
+template <class T> T Load(uint64_t address) {
+    T value{};
+    wa_softmmu_read(mmu.get(), address, &value, sizeof(value));
+    return value;
+}
+
+int TestDatagrams() {
+#define UDP_CHECK(expression) do { if (!(expression)) return __LINE__; } while (false)
+    constexpr auto local = kGuestScratch + 0x100, source = local + 0x40, address_size = local + 0x80;
+    constexpr auto bytes = kGuestScratch + 0x200, received = bytes + 0x10, option = bytes + 0x20;
+    constexpr auto pollfd = kGuestScratch + 0x400, iov = pollfd + 0x80, messages = iov + 0x80;
+    constexpr auto readset = kGuestScratch + 0x800;
+    struct PollFd { int32_t fd; int16_t events, returned; };
+    struct IoVec { uint64_t base, size; };
+    struct Message {
+        uint64_t name;
+        uint32_t name_size, pad;
+        uint64_t iov, iov_count, control, control_size;
+        int32_t flags;
+        uint32_t padding, received, stride_padding;
+    };
+    static_assert(sizeof(Message) == 64);
+    for (const int family : {2, 10}) {
+        const int a = SocketCall("socket", {uint64_t(family), 2, 0});
+        const int b = SocketCall("socket", {uint64_t(family), 2, 17});
+        UDP_CHECK(a >= 0 && b >= 0);
+        const uint64_t receiver = a, sender = b;
+        UDP_CHECK(Store(option, int32_t{1}) && SocketCall("setsockopt", {receiver, 1, 2, option, 4}) == 0);
+        UDP_CHECK(Store(address_size, uint32_t{4}) && SocketCall("getsockopt", {receiver, 1, 3, option, address_size}) == 0);
+        UDP_CHECK(Load<int32_t>(option) == 2);
+        UDP_CHECK(Store(option, int32_t{8192}) && SocketCall("setsockopt", {receiver, 1, 8, option, 4}) == 0);
+        UDP_CHECK(SocketCall("getsockopt", {receiver, 1, 8, option, address_size}) == 0 && Load<int32_t>(option) == 8192);
+        UDP_CHECK(Store(option, int32_t{8192}) && SocketCall("setsockopt", {sender, 1, 7, option, 4}) == 0);
+
+        sockaddr_in6 loop6{.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+        sockaddr_in loop4{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
+        const uint32_t length = family == 2 ? sizeof(loop4) : sizeof(loop6);
+        UDP_CHECK((family == 2 ? Store(local, loop4) : Store(local, loop6)) && Store(address_size, length));
+        UDP_CHECK(SocketCall("bind", {receiver, local, length}) == 0);
+        UDP_CHECK(SocketCall("getsockname", {receiver, local, address_size}) == 0);
+        UDP_CHECK(Load<uint32_t>(address_size) == length && Load<uint16_t>(local + 2) != 0);
+        UDP_CHECK(SocketCall("getpeername", {sender, source, address_size}) == -1);
+
+        const std::array<uint8_t, 5> payload{0, 1, 255, 3, 4};
+        UDP_CHECK(Store(bytes, payload) && Store(pollfd, PollFd{int32_t(sender), 4, 0}));
+        UDP_CHECK(SocketCall("poll", {pollfd, 1, 0}) == 1 && (Load<PollFd>(pollfd).returned & 4));
+        UDP_CHECK(SocketCall("sendto", {sender, bytes, 5, 0x40, local, length}) == 5);
+        UDP_CHECK(SocketCall("sendto", {sender, bytes, 0, 0, local, length}) == 0);
+        UDP_CHECK(Store(address_size, length) && SocketCall("getsockname", {sender, source, address_size}) == 0);
+        const auto source_port = Load<uint16_t>(source + 2);
+        UDP_CHECK(source_port != 0 && Store(pollfd, PollFd{int32_t(receiver), 1, 0}));
+        UDP_CHECK(SocketCall("poll", {pollfd, 1, 3000}) == 1 && (Load<PollFd>(pollfd).returned & 1));
+        std::array<uint64_t, 16> readers{};
+        UDP_CHECK(receiver < readers.size() * 64);
+        readers[receiver / 64] = uint64_t{1} << (receiver % 64);
+        UDP_CHECK(Store(readset, readers) && Store(option, std::array<int64_t, 2>{2, 0}));
+        UDP_CHECK(SocketCall("select", {receiver + 1, readset, 0, 0, option}) == 1);
+        UDP_CHECK(Load<decltype(readers)>(readset) == readers);
+        UDP_CHECK(SocketCall("recvfrom", {receiver, received, 1, 0x62, source, address_size}) == 5);
+        UDP_CHECK(Load<uint16_t>(source + 2) == source_port && Load<uint32_t>(address_size) == length);
+        if (family == 2) UDP_CHECK(Load<sockaddr_in>(source).sin_addr.s_addr == loop4.sin_addr.s_addr);
+        else {
+            const auto actual = Load<sockaddr_in6>(source);
+            UDP_CHECK(!std::memcmp(&actual.sin6_addr, &loop6.sin6_addr, sizeof(loop6.sin6_addr)));
+        }
+        UDP_CHECK(SocketCall("recv", {receiver, received, 2, 0}) == 2 && Load<uint16_t>(received) == 0x100);
+        UDP_CHECK(SocketCall("poll", {pollfd, 1, 3000}) == 1);
+        UDP_CHECK(SocketCall("recvfrom", {receiver, received, 0, 0, source, address_size}) == 0);
+        UDP_CHECK(Load<uint16_t>(source + 2) == source_port);
+        UDP_CHECK(SocketCall("recv", {receiver, received, 1, 0x40}) == -1);
+
+        UDP_CHECK(SocketCall("connect", {sender, local, length}) == 0);
+        UDP_CHECK(SocketCall("getpeername", {sender, source, address_size}) == 0);
+        UDP_CHECK(Load<uint16_t>(source + 2) == Load<uint16_t>(local + 2));
+        UDP_CHECK(SocketCall("send", {sender, bytes, 1, 0}) == 1);
+        UDP_CHECK(SocketCall("recv", {receiver, received, 5, 0}) == 1);
+
+        UDP_CHECK(Store(iov, std::array{IoVec{bytes, 2}, IoVec{bytes + 2, 3}}));
+        const Message message{.name = local, .name_size = length, .iov = iov, .iov_count = 2};
+        UDP_CHECK(Store(messages, std::array{message, message}));
+        UDP_CHECK(SocketCall("sendmmsg", {sender, messages, 2, 0}) == 2);
+        UDP_CHECK(Load<Message>(messages).received == 5 && Load<Message>(messages + sizeof(Message)).received == 5);
+        UDP_CHECK(Store(iov, std::array{IoVec{received, 1}, IoVec{received + 1, 2}}));
+        const Message incoming{.name = source, .name_size = length, .iov = iov, .iov_count = 2};
+        UDP_CHECK(Store(messages, std::array{incoming, incoming}));
+        const int batch = SocketCall("recvmmsg", {receiver, messages, 2, 0x20, 0});
+        UDP_CHECK(batch >= 1 && batch <= 2);
+        if (batch == 1) UDP_CHECK(SocketCall("recvmmsg", {receiver, messages + sizeof(Message), 1, 0x20, 0}) == 1);
+        UDP_CHECK(Load<Message>(messages).received == 5 && (Load<Message>(messages).flags & 0x20));
+        UDP_CHECK(Load<Message>(messages + sizeof(Message)).received == 5 && Load<uint16_t>(source + 2) == source_port);
+        UDP_CHECK(Load<uint8_t>(received + 2) == 255);
+
+        UDP_CHECK(Store(iov, std::array{IoVec{bytes, 2}, IoVec{bytes + 2, 3}}) && Store(messages, message));
+        UDP_CHECK(SocketCall("sendmsg", {sender, messages, 0}) == 5);
+        UDP_CHECK(Store(iov, std::array{IoVec{received, 1}, IoVec{received + 1, 2}}) && Store(messages, incoming));
+        UDP_CHECK(SocketCall("recvmsg", {receiver, messages, 0}) == 3 && (Load<Message>(messages).flags & 0x20));
+
+        UDP_CHECK(Store(option, std::array<int64_t, 2>{0, 25'000}));
+        UDP_CHECK(SocketCall("setsockopt", {receiver, 1, 20, option, 16}) == 0);
+        const auto start = wa::dbt::Clock::now();
+        UDP_CHECK(SocketCall("recv", {receiver, received, 1, 0}) == -1);
+        UDP_CHECK(wa::dbt::Clock::now() - start >= std::chrono::milliseconds(15));
+        UDP_CHECK(SocketCall("close", {sender}) == 0 && SocketCall("close", {receiver}) == 0);
+    }
+    return 0;
+#undef UDP_CHECK
 }
 
 bool TestFirstReactorWait() {
@@ -113,9 +237,14 @@ EMSCRIPTEN_KEEPALIVE int wa_m21_net_load(const uint8_t* elf, size_t size) {
 
 EMSCRIPTEN_KEEPALIVE int wa_m21_net_http(uint32_t port, uint32_t unused_port) {
     const int status = Call("wa_guest_http", {port, unused_port});
-    if (status || TestFirstReactorWait()) return status;
-    std::fprintf(stderr, "The first reactor wait did not prioritize its notified workers\n");
-    return WA_ERR_INTERNAL;
+    if (status) return status;
+    if (!TestFirstReactorWait()) {
+        std::fprintf(stderr, "The first reactor wait did not prioritize its notified workers\n");
+        return WA_ERR_INTERNAL;
+    }
+    const int udp = TestDatagrams();
+    if (udp) std::fprintf(stderr, "Guest UDP check failed at line %d\n", udp);
+    return udp;
 }
 
 EMSCRIPTEN_KEEPALIVE int wa_m21_net_open(uint32_t port) { return Call("wa_guest_open", {port}); }

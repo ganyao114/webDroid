@@ -1,12 +1,15 @@
 export const Net = Object.freeze({
   DNS_RESOLVE: 1, TCP_CONNECT: 2, TCP_SEND: 3, TCP_CLOSE: 4, TCP_SHUTDOWN: 5,
   TCP_CREDIT: 6, TCP_OPTION: 7,
+  UDP_BIND: 8, UDP_CONNECT: 9, UDP_SEND: 10, UDP_CLOSE: 11, UDP_CREDIT: 12,
   CONNECTED: 0x81, DATA: 0x82, EOF: 0x83, ERROR: 0x84, DNS_RESULT: 0x85, WRITTEN: 0x86,
+  UDP_BOUND: 0x87, UDP_DATA: 0x88, UDP_ERROR: 0x89,
 });
 
 // Error values on the wire are Linux/Bionic errno, independent of the proxy host.
 export const Errno = Object.freeze({
   ENOENT: 2, EIO: 5, EAGAIN: 11, EACCES: 13, EMFILE: 24, EPIPE: 32, EINVAL: 22,
+  EDESTADDRREQ: 89, EMSGSIZE: 90,
   ENOPROTOOPT: 92, EOPNOTSUPP: 95, EAFNOSUPPORT: 97, EADDRINUSE: 98, EADDRNOTAVAIL: 99,
   ENETDOWN: 100, ENETUNREACH: 101, ECONNABORTED: 103, ECONNRESET: 104, ENOBUFS: 105,
   EISCONN: 106, ENOTCONN: 107, ETIMEDOUT: 110, ECONNREFUSED: 111, EHOSTUNREACH: 113,
@@ -14,7 +17,9 @@ export const Errno = Object.freeze({
 });
 
 export const maxDataBytes = 64 * 1024;
-export const maxFrameBytes = maxDataBytes + 5;
+export const maxDatagramBytes = 65527;
+export const maxUdpTargetBytes = 64;
+export const maxFrameBytes = 5 + 1 + maxUdpTargetBytes + maxDatagramBytes;
 // Keep several TLS records in flight across browser worker turns.
 export const windowBytes = 512 * 1024;
 export const frameOverhead = 256;
@@ -40,8 +45,10 @@ export function netFrame(type, id, body = new Uint8Array(0)) {
 
 export function readFrame(bytes) {
   if (bytes.byteLength < 5 || bytes.byteLength > maxFrameBytes) return null;
+  const type = bytes[0];
+  if (bytes.byteLength > maxDataBytes + 5 && type !== Net.UDP_DATA && type !== Net.UDP_SEND) return null;
   const id = view(bytes).getUint32(1, true);
-  return id ? { type: bytes[0], id, body: bytes.subarray(5) } : null;
+  return id ? { type, id, body: bytes.subarray(5) } : null;
 }
 
 export function uintBody(number) {
@@ -85,6 +92,50 @@ export function readEndpoints(bytes) {
   const local = readTarget(bytes.subarray(1, end));
   const peer = readTarget(bytes.subarray(end));
   return local && peer ? { local, peer } : null;
+}
+
+export function readUdpTarget(bytes) {
+  if (bytes.length > maxUdpTargetBytes) return null;
+  const endpoint = readTarget(bytes);
+  if (endpoint?.family === 4) {
+    const parts = endpoint.host.split('.');
+    return parts.length === 4 && parts.every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)
+      ? endpoint : null;
+  }
+  if (endpoint?.family !== 6) return null;
+  const [host, zone, extra] = endpoint.host.split('%');
+  if (extra !== undefined || zone !== undefined && !/^[a-z0-9_.-]+$/i.test(zone)) return null;
+  try { new URL(`http://[${host}]/`); }
+  catch { return null; }
+  return endpoint;
+}
+
+// A bind starts with flags (reuse address, IPv6 only), then a numeric target.
+export function udpBindBody(host, port, family, flags = 0) {
+  const target = targetBody(host, port, family);
+  const body = new Uint8Array(1 + target.length);
+  body[0] = flags;
+  body.set(target, 1);
+  return body;
+}
+
+// One datagram per frame. A zero-length target selects the connected peer on send.
+export function udpPacketBody(data, endpoint) {
+  const target = endpoint ? targetBody(endpoint.host, endpoint.port, endpoint.family) : new Uint8Array(0);
+  const body = new Uint8Array(1 + target.length + data.length);
+  body[0] = target.length;
+  body.set(target, 1);
+  body.set(data, 1 + target.length);
+  return body;
+}
+
+export function readUdpPacket(body) {
+  if (!body.length || body[0] >= body.length) return null;
+  const end = 1 + body[0];
+  const endpoint = end === 1 ? undefined : readUdpTarget(body.subarray(1, end));
+  const data = body.subarray(end);
+  if (endpoint === null || data.length > maxDatagramBytes) return null;
+  return { endpoint, data };
 }
 
 export const BridgeState = Object.freeze({ STARTING: 0, OPEN: 1, CLOSED: 2 });

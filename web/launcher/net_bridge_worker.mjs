@@ -2,6 +2,7 @@ import { BridgeState, FrameRing, Net, Signal, closeNetworkTransport, guestIdBit,
   wakeClient } from './net_bridge_protocol.mjs';
 
 const webSocketHighWater = 512 * 1024;
+// Datagram completions, including UDP_ERROR, wake the guest ring directly.
 const advancesDns = frame => frame[0] === Net.DNS_RESULT || frame[0] === Net.ERROR;
 
 export async function runNetworkWorker({ url, control, commands, events }, port = globalThis.self) {

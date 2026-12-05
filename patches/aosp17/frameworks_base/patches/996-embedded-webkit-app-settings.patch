@@ -198,38 +198,274 @@
      }
  
      /**
-@@ -341,4 +341,35 @@
+@@ -341,4 +341,271 @@
      @SuppressWarnings("HiddenAbstractMethod")
      @SystemApi
      protected abstract void setAcceptFileSchemeCookiesImpl(boolean accept);
 +
 +    private static final class EmbeddedCookieManager extends CookieManager {
 +        static final CookieManager INSTANCE = new EmbeddedCookieManager();
++        private static final int FORMAT = 1, MAX_COOKIES = 1024, MAX_COOKIE_BYTES = 4096;
++        private static final String[] DATE_PATTERNS = {
++            "EEE, dd MMM yyyy HH:mm:ss z", "EEE, dd-MMM-yyyy HH:mm:ss z",
++            "EEEE, dd-MMM-yy HH:mm:ss z", "EEE MMM d HH:mm:ss yyyy",
++        };
++        private final java.util.ArrayList<Cookie> cookies = new java.util.ArrayList<>();
++        private final java.util.WeakHashMap<WebView, Boolean> thirdParty = new java.util.WeakHashMap<>();
 +        private boolean acceptsCookies = true;
++        private android.util.AtomicFile store;
 +
-+        @Override public void setAcceptCookie(boolean accept) { acceptsCookies = accept; }
-+        @Override public boolean acceptCookie() { return acceptsCookies; }
-+        // The browser's isolated cookie store is inaccessible to Android callers.
-+        @Override public void setAcceptThirdPartyCookies(WebView view, boolean accept) {}
-+        @Override public boolean acceptThirdPartyCookies(WebView view) { return false; }
-+        @Override public void setCookie(String url, String value) {}
++        private record Cookie(String name, String value, String domain, String path,
++                boolean hostOnly, boolean secure, long expiration) {
++            boolean expired(long now) { return expiration != -1 && expiration <= now; }
++        }
++
++        private record Origin(String host, String path, boolean secure) {
++            static Origin parse(String url) {
++                if (url == null) return null;
++                try {
++                    var uri = java.net.URI.create(url);
++                    boolean secure = "https".equalsIgnoreCase(uri.getScheme());
++                    String host = uri.getHost();
++                    if (host == null || (!secure && !"http".equalsIgnoreCase(uri.getScheme()))) return null;
++                    host = host.toLowerCase(java.util.Locale.ROOT);
++                    if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
++                    String path = uri.getRawPath();
++                    return new Origin(host, path == null || path.isEmpty() ? "/" : path, secure);
++                } catch (IllegalArgumentException invalidUrl) {
++                    return null;
++                }
++            }
++        }
++
++        @Override public synchronized void setAcceptCookie(boolean accept) { acceptsCookies = accept; }
++        @Override public synchronized boolean acceptCookie() { return acceptsCookies; }
++        @Override public synchronized void setAcceptThirdPartyCookies(WebView view, boolean accept) {
++            thirdParty.put(view, accept);
++        }
++        @Override public synchronized boolean acceptThirdPartyCookies(WebView view) {
++            return Boolean.TRUE.equals(thirdParty.get(view));
++        }
++
++        private static boolean domainMatches(String host, String domain) {
++            return host.equals(domain) || host.endsWith("." + domain);
++        }
++
++        private static boolean pathMatches(String path, String prefix) {
++            return path.equals(prefix) || path.startsWith(prefix) &&
++                    (prefix.endsWith("/") || path.charAt(prefix.length()) == '/');
++        }
++
++        private static boolean domainPermitted(String host, String domain) {
++            if (!domainMatches(host, domain) || domain.endsWith(".") || host.indexOf(':') >= 0
++                    || host.matches("[0-9.]+")) return false;
++            int dot = domain.indexOf('.');
++            if (dot <= 0) return false;
++            // Reject registry-wide attributes for common second-level country registries.
++            return domain.length() - dot != 3 ||
++                    !java.util.Set.of("ac", "co", "com", "edu", "gov", "net", "org").contains(domain.substring(0, dot));
++        }
++
++        private static long expires(String date) {
++            for (String pattern : DATE_PATTERNS) {
++                var format = new java.text.SimpleDateFormat(pattern, java.util.Locale.US);
++                format.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
++                format.set2DigitYearStart(new java.util.Date(0));
++                format.setLenient(false);
++                var position = new java.text.ParsePosition(0);
++                var parsed = format.parse(date, position);
++                if (parsed != null && position.getIndex() == date.length()) return parsed.getTime();
++            }
++            return -1;
++        }
++
++        private static Cookie parse(Origin origin, String header, long now) {
++            if (origin == null || header == null || header.length() > MAX_COOKIE_BYTES
++                    || header.chars().anyMatch(ch -> ch < 0x20 || ch >= 0x7f)) return null;
++            String[] parts = header.split(";");
++            if (parts.length == 0) return null;
++            int equals = parts[0].indexOf('=');
++            if (equals <= 0) return null;
++            String name = parts[0].substring(0, equals).trim();
++            String value = parts[0].substring(equals + 1).trim();
++            if (!name.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+")) return null;
++            String domain = origin.host;
++            int slash = origin.path.lastIndexOf('/');
++            String path = slash <= 0 ? "/" : origin.path.substring(0, slash);
++            boolean hostOnly = true, secure = false, explicitPath = false;
++            long expiration = -1, maxAge = -1;
++            for (int i = 1; i < parts.length; ++i) {
++                String attribute = parts[i].trim();
++                int index = attribute.indexOf('=');
++                String key = (index < 0 ? attribute : attribute.substring(0, index)).trim();
++                String argument = index < 0 ? "" : attribute.substring(index + 1).trim();
++                switch (key.toLowerCase(java.util.Locale.ROOT)) {
++                    case "domain" -> {
++                        domain = argument.toLowerCase(java.util.Locale.ROOT);
++                        if (domain.startsWith(".")) domain = domain.substring(1);
++                        if (!domainPermitted(origin.host, domain)) return null;
++                        hostOnly = false;
++                    }
++                    case "path" -> { if (argument.startsWith("/")) { path = argument; explicitPath = true; } }
++                    case "secure" -> secure = true;
++                    case "expires" -> expiration = expires(argument);
++                    case "max-age" -> {
++                        if (argument.matches("-?[0-9]+")) {
++                            try {
++                                long seconds = Long.parseLong(argument);
++                                maxAge = seconds <= 0 ? 0 : now + 1000 * Math.min(seconds, (Long.MAX_VALUE - now) / 1000);
++                            } catch (NumberFormatException overflow) {
++                                maxAge = argument.startsWith("-") ? 0 : Long.MAX_VALUE;
++                            }
++                        }
++                    }
++                }
++            }
++            if (secure && !origin.secure || name.startsWith("__Secure-") && !secure ||
++                    name.startsWith("__Host-") && (!secure || !hostOnly || !explicitPath || !"/".equals(path))) return null;
++            return new Cookie(name, value, domain, path, hostOnly, secure, maxAge == -1 ? expiration : maxAge);
++        }
++
++        private int indexOf(Cookie cookie) {
++            for (int i = 0; i < cookies.size(); ++i) {
++                Cookie old = cookies.get(i);
++                if (old.name.equals(cookie.name) && old.domain.equals(cookie.domain) && old.path.equals(cookie.path)) return i;
++            }
++            return -1;
++        }
++
++        private synchronized boolean put(String url, String value) {
++            if (!acceptsCookies) return false;
++            long now = System.currentTimeMillis();
++            Origin origin = Origin.parse(url);
++            Cookie cookie = parse(origin, value, now);
++            if (cookie == null) return false;
++            load();
++            cookies.removeIf(old -> old.expired(now));
++            if (!origin.secure && cookies.stream().anyMatch(old -> old.secure && old.name.equals(cookie.name)
++                    && (domainMatches(old.domain, cookie.domain) || domainMatches(cookie.domain, old.domain))
++                    && pathMatches(cookie.path, old.path))) return false;
++            int index = indexOf(cookie);
++            if (cookie.expired(now)) {
++                if (index >= 0) cookies.remove(index);
++            } else if (index >= 0) cookies.set(index, cookie);
++            else {
++                if (cookies.size() == MAX_COOKIES) cookies.remove(0);
++                cookies.add(cookie);
++            }
++            return true;
++        }
++
++        private static void complete(ValueCallback<Boolean> callback, boolean value) {
++            if (callback == null) return;
++            var looper = android.os.Looper.myLooper();
++            if (looper == null || !new android.os.Handler(looper).post(() -> callback.onReceiveValue(value))) {
++                callback.onReceiveValue(value);
++            }
++        }
++
++        @Override public void setCookie(String url, String value) { put(url, value); }
 +        @Override public void setCookie(String url, String value, ValueCallback<Boolean> callback) {
-+            if (callback != null) callback.onReceiveValue(false);
++            complete(callback, put(url, value));
 +        }
-+        @Override public String getCookie(String url) { return null; }
-+        @Override public String getCookie(String url, boolean privateBrowsing) { return null; }
-+        @Override public void removeSessionCookie() {}
++        @Override public synchronized String getCookie(String url) {
++            Origin origin = Origin.parse(url);
++            if (origin == null || !acceptsCookies) return null;
++            removeExpiredCookie();
++            var matches = new java.util.ArrayList<Cookie>();
++            for (Cookie cookie : cookies) {
++                if ((!cookie.secure || origin.secure) && pathMatches(origin.path, cookie.path) &&
++                        (cookie.hostOnly ? origin.host.equals(cookie.domain) : domainMatches(origin.host, cookie.domain))) {
++                    matches.add(cookie);
++                }
++            }
++            matches.sort((a, b) -> Integer.compare(b.path.length(), a.path.length()));
++            var result = new java.util.StringJoiner("; ");
++            for (Cookie cookie : matches) result.add(cookie.name + "=" + cookie.value);
++            return matches.isEmpty() ? null : result.toString();
++        }
++        @Override public String getCookie(String url, boolean privateBrowsing) {
++            return privateBrowsing ? null : getCookie(url);
++        }
++        @Override public void removeSessionCookie() { removeSessionCookies(null); }
 +        @Override public void removeSessionCookies(ValueCallback<Boolean> callback) {
-+            if (callback != null) callback.onReceiveValue(false);
++            boolean removed;
++            synchronized (this) {
++                removeExpiredCookie();
++                removed = cookies.removeIf(cookie -> cookie.expiration == -1);
++            }
++            complete(callback, removed);
 +        }
-+        @Override public void removeAllCookie() {}
++        @Override public void removeAllCookie() { removeAllCookies(null); }
 +        @Override public void removeAllCookies(ValueCallback<Boolean> callback) {
-+            if (callback != null) callback.onReceiveValue(false);
++            boolean removed;
++            synchronized (this) {
++                removeExpiredCookie();
++                removed = !cookies.isEmpty();
++                cookies.clear();
++                if (store != null) store.delete();
++            }
++            complete(callback, removed);
 +        }
-+        @Override public boolean hasCookies() { return false; }
-+        @Override public boolean hasCookies(boolean privateBrowsing) { return false; }
-+        @Override public void removeExpiredCookie() {}
-+        @Override public void flush() {}
++        @Override public synchronized boolean hasCookies() {
++            removeExpiredCookie();
++            return !cookies.isEmpty();
++        }
++        @Override public boolean hasCookies(boolean privateBrowsing) { return !privateBrowsing && hasCookies(); }
++        @Override public synchronized void removeExpiredCookie() {
++            load();
++            long now = System.currentTimeMillis();
++            cookies.removeIf(cookie -> cookie.expired(now));
++        }
++
++        private void load() {
++            if (store != null) return;
++            var application = android.app.ActivityThread.currentApplication();
++            if (application == null) return;
++            store = new android.util.AtomicFile(new java.io.File(application.getFilesDir(), "webview-cookies.bin"));
++            try (var data = new java.io.DataInputStream(new java.io.BufferedInputStream(store.openRead()))) {
++                if (data.readInt() != FORMAT) return;
++                int count = data.readInt();
++                if (count < 0 || count > MAX_COOKIES) return;
++                var restored = new java.util.ArrayList<Cookie>(count);
++                long now = System.currentTimeMillis();
++                for (int i = 0; i < count; ++i) {
++                    var cookie = new Cookie(data.readUTF(), data.readUTF(), data.readUTF(), data.readUTF(),
++                            data.readBoolean(), data.readBoolean(), data.readLong());
++                    if (cookie.expiration != -1 && !cookie.expired(now) && indexOf(cookie) == -1) restored.add(cookie);
++                }
++                cookies.addAll(0, restored.subList(0, Math.min(restored.size(), MAX_COOKIES - cookies.size())));
++            } catch (java.io.IOException unavailable) {
++                // A missing or incomplete snapshot leaves the in-memory jar intact.
++            }
++        }
++
++        @Override public synchronized void flush() {
++            removeExpiredCookie();
++            if (store == null) return;
++            java.io.FileOutputStream file = null;
++            try {
++                file = store.startWrite();
++                var data = new java.io.DataOutputStream(new java.io.BufferedOutputStream(file));
++                data.writeInt(FORMAT);
++                data.writeInt((int) cookies.stream().filter(cookie -> cookie.expiration != -1).count());
++                for (Cookie cookie : cookies) {
++                    if (cookie.expiration == -1) continue;
++                    data.writeUTF(cookie.name);
++                    data.writeUTF(cookie.value);
++                    data.writeUTF(cookie.domain);
++                    data.writeUTF(cookie.path);
++                    data.writeBoolean(cookie.hostOnly);
++                    data.writeBoolean(cookie.secure);
++                    data.writeLong(cookie.expiration);
++                }
++                data.flush();
++                store.finishWrite(file);
++            } catch (java.io.IOException unavailable) {
++                if (file != null) store.failWrite(file);
++                android.util.Log.w("CookieManager", "Could not persist WebView cookies", unavailable);
++            }
++        }
 +        @Override protected boolean allowFileSchemeCookiesImpl() { return false; }
 +        @Override protected void setAcceptFileSchemeCookiesImpl(boolean accept) {}
 +    }

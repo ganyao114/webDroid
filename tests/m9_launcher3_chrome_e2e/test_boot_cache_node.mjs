@@ -218,7 +218,7 @@ test('IndexedDB Java JIT records execute in a fresh Wasm Runtime with less compi
 function opfs() {
   const directories = new Map();
   const state = { files: new Map(), directories, evicted: [], aborted: 0, writeFailures: 0,
-    syncReads: [], syncHandles: 0, syncWriteFailures: 0 };
+    syncReads: [], syncHandles: 0, syncWriteFailures: 0, writeSizes: [] };
   let clock = 0;
   let locks = Promise.resolve();
   const directory = files => ({
@@ -283,6 +283,7 @@ function opfs() {
           const chunks = [];
           return {
             async write(data) {
+              state.writeSizes.push(data.size ?? data.byteLength);
               chunks.push(data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data.slice());
             },
             async close() {
@@ -1086,7 +1087,6 @@ test('OPFS app data restores private files and permissions across APK updates', 
   FS.utime(preference, 1_700_000_000_000, 1_700_000_000_000);
   FS.writeFile(`${path}/cache/frame`, 'temp');
   FS.writeFile(`${path}/code_cache/run`, 'temp');
-  FS.writeFile(`${path}/files/large.bin`, new Uint8Array(4 * 1024 * 1024 + 1));
   FS.symlink(preference, `${path}/files/alias`);
   module._wa_system_app_sync_data = () => FS.writeFile(`${path}/files/keva/config`, 'native bytes');
 
@@ -1124,6 +1124,153 @@ test('OPFS app data restores private files and permissions across APK updates', 
   assert.equal(other.stats.appDataRestoredFiles, 0);
   warm.close();
   other.close();
+});
+
+test('AppDataCache stores a 6 MiB SQLite file in chunks and restores every byte', async t => {
+  const disk = opfs();
+  const permission = Promise.withResolvers();
+  const { storage, locks } = disk.navigator;
+  storage.persist = t.mock.fn(() => permission.promise);
+  const stats = { appDataRestoredFiles: 0, appDataRestoredBytes: 0, appDataErrors: 0, appDataFlushes: 0 };
+  const cold = new AppDataCache(storage, locks, packageName, stats);
+  const module = appModule(t);
+  await cold.hydrate(module);
+  const directory = `/data/user/0/${packageName}/databases`;
+  const path = `${directory}/messages.db`;
+  const bytes = new Uint8Array(6 * 1024 * 1024 + 31);
+  for (let i = 0; i < bytes.length; ++i) bytes[i] = (i ^ (i >>> 11)) & 0xff;
+  module.FS.mkdirTree(directory);
+  module.FS.writeFile(path, bytes);
+  await cold.flush(module, { required: true });
+  assert(disk.writeSizes.length > 6);
+  assert(disk.writeSizes.every(size => size <= 1024 * 1024));
+  cold.close();
+
+  // The browser can deny persistence after the first checkpoint.
+  permission.reject(new DOMException('Persistence denied', 'NotAllowedError'));
+  const warm = new AppDataCache(storage, locks, packageName, stats);
+  const next = appModule(t);
+  await warm.hydrate(next);
+  assert.deepEqual(next.FS.readFile(path), bytes);
+  assert.equal(stats.appDataRestoredBytes, bytes.length);
+  assert.equal(stats.appDataErrors, 0);
+  assert.equal(storage.persist.mock.callCount(), 1);
+
+  next.FS.writeFile(path, Uint8Array.of(1));
+  const lstat = next.FS.lstat;
+  next.FS.lstat = function (name) {
+    const stat = lstat.call(this, name);
+    return name === path ? { ...stat, size: 64 * 1024 * 1024 + 1 } : stat;
+  };
+  await warm.flush(next, { required: true });
+  assert.equal(stats.appDataErrors, 1);
+  const stored = disk.directories.get('wa-app-data-v1').get(`${packageName}.bin`);
+  const entries = await readAppDataArchive(await stored.getFile(), true);
+  assert.deepEqual(entries.get('databases/messages.db').data, bytes);
+  warm.close();
+});
+
+const frameworkClasses = fileURLToPath(new URL('../../build-host/runtime/android_system/upstream-framework/' +
+  'aosp17_upstream_framework_classes.jar', import.meta.url));
+
+test('EmbeddedCookieManager scopes, expires, removes, and persists cookies', {
+  skip: !fs.existsSync(frameworkClasses) && 'Build the host framework classes to run the Java cookie test',
+  timeout: 20_000,
+}, async t => {
+  const temp = fs.mkdtempSync(join(tmpdir(), 'wa-cookie-jar-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const sources = {
+    ActivityThread: `package android.app;
+      public class ActivityThread {
+        public static Application currentApplication() { return new Application(); }
+      }`,
+    Application: `package android.app;
+      public class Application {
+        public java.io.File getFilesDir() { return new java.io.File(System.getProperty("cookie.dir")); }
+      }`,
+    Handler: `package android.os;
+      public class Handler {
+        public Handler(Looper looper) {}
+        public boolean post(Runnable task) { Looper.callbacks.add(task); return true; }
+      }`,
+    Looper: `package android.os;
+      public class Looper {
+        public static final java.util.List<Runnable> callbacks = new java.util.ArrayList<>();
+        public static Looper myLooper() { return new Looper(); }
+      }`,
+    AtomicFile: `package android.util;
+      import java.io.*;
+      public class AtomicFile {
+        private final File file;
+        public AtomicFile(File file) { this.file = file; }
+        public FileInputStream openRead() throws IOException { return new FileInputStream(file); }
+        public FileOutputStream startWrite() throws IOException { return new FileOutputStream(file); }
+        public void finishWrite(FileOutputStream stream) { try { stream.close(); } catch (IOException e) { throw new Error(e); } }
+        public void failWrite(FileOutputStream stream) { finishWrite(stream); }
+        public void delete() { file.delete(); }
+      }`,
+    CheckCookies: `import android.webkit.CookieManager;
+      import android.os.Looper;
+      public class CheckCookies {
+        static void eq(Object actual, Object expected) {
+          if (!java.util.Objects.equals(actual, expected)) throw new AssertionError(actual + " != " + expected);
+        }
+        static void callback(java.util.List<Boolean> values, boolean expected) {
+          eq(values.size(), 0);
+          eq(Looper.callbacks.size(), 1);
+          Looper.callbacks.remove(0).run();
+          eq(values.remove(0), expected);
+        }
+        public static void main(String[] args) {
+          var jar = CookieManager.getInstance();
+          String root = "https://api.example.com/", settings = root + "app/settings";
+          var values = new java.util.ArrayList<Boolean>();
+          if (args[0].equals("restore")) {
+            eq(jar.getCookie(settings), "saved=yes");
+            jar.removeAllCookies(values::add);
+            callback(values, true);
+            jar.flush();
+            return;
+          }
+          eq(jar.hasCookies(), false);
+          if (args[0].equals("empty")) return;
+          jar.setCookie(settings, "session=one", values::add);
+          callback(values, true);
+          jar.setCookie(settings, "saved=yes; Domain=.example.com; Path=/; Secure; Max-Age=3600");
+          eq(jar.getCookie(settings), "session=one; saved=yes");
+          eq(jar.getCookie("https://cdn.example.com/app/settings"), "saved=yes");
+          eq(jar.getCookie(root + "application"), "saved=yes");
+          eq(jar.getCookie("http://api.example.com/app/settings"), "session=one");
+          jar.setCookie("http://api.example.com/app/settings", "saved=no; Domain=example.com; Path=/", values::add);
+          callback(values, false);
+          eq(jar.getCookie("https://otherexample.com/app/settings"), null);
+          jar.setCookie(settings, "malicious=yes; Domain=otherexample.com", values::add);
+          callback(values, false);
+          jar.setCookie(settings, "malicious=yes; Domain=com", values::add);
+          callback(values, false);
+          jar.setCookie(root, "old=yes; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+          jar.setCookie(root, "gone=yes; Max-Age=0; Expires=Tue, 01 Jan 2036 00:00:00 GMT");
+          eq(jar.getCookie(root), "saved=yes");
+          jar.removeSessionCookies(values::add);
+          callback(values, true);
+          jar.removeSessionCookies(values::add);
+          callback(values, false);
+          eq(jar.getCookie(settings), "saved=yes");
+          jar.setCookie(root, "temporary=yes");
+          jar.flush();
+        }
+      }`,
+  };
+  const files = Object.entries(sources).map(([name, source]) => {
+    const file = join(temp, `${name}.java`);
+    fs.writeFileSync(file, source);
+    return file;
+  });
+  const run = promisify(execFile);
+  await run('javac', ['-cp', frameworkClasses, '-d', temp, ...files]);
+  for (const mode of ['save', 'restore', 'empty']) {
+    await run('java', [`-Dcookie.dir=${temp}`, '-cp', `${temp}:${frameworkClasses}`, 'CheckCookies', mode]);
+  }
 });
 
 async function seedAppData(storage, entries) {
