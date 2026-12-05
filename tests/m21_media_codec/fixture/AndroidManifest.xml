@@ -6,6 +6,7 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <activity android:name=".MediaActivity$NativeAudioProbe" android:exported="true"/>
         <activity android:name=".MediaActivity$JavaHevc" android:exported="true"/>
         <activity android:name=".MediaActivity$AsyncAvc" android:exported="true"/>
         <activity android:name=".MediaActivity$AsyncHevc" android:exported="true"/>

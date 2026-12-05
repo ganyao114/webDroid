@@ -25,6 +25,10 @@
 #include "dex/modifiers.h"
 #include "ziparchive/zip_archive.h"
 
+#ifdef __EMSCRIPTEN__
+namespace wa::system { class AudioWorkerJni; }
+#endif
+
 namespace wa::interp {
 
 struct Class;
@@ -573,11 +577,10 @@ class GcHeap {
   void ReclaimPending();
   void SweepMinor(Runtime& runtime, size_t promotion_limit);
   void SweepMajor(Runtime& runtime);
-  void UpdateRememberedSet(size_t previous_old_end);
+  void RememberPromotedObjects(size_t previous_old_end);
   bool IsMarked(size_t index) const;
   static constexpr size_t kSlabSize = 256;
   static constexpr size_t kMaxMinorHeadroom = 64 * 1024;
-  static constexpr size_t kPlaybackMinorHeadroom = 96 * 1024;
   std::vector<std::unique_ptr<Object[]>> slabs_;
   // Old objects, two batches of survivors (oldest first), then new allocations.
   std::vector<Object*> allocated_;
@@ -868,6 +871,9 @@ struct Runtime {
   GuestNativeFactory guest_native_factory = nullptr;
   std::shared_ptr<const void> guest_native_source;
   std::unique_ptr<GuestNativeLibraries> guest_native;
+#ifdef __EMSCRIPTEN__
+  std::shared_ptr<system::AudioWorkerJni> audio_worker_jni;
+#endif
   std::function<void(std::string_view)> guest_library_observer;
   std::unique_ptr<DirectArrays> direct_arrays;
   DirectArrays& GetDirectArrays() {

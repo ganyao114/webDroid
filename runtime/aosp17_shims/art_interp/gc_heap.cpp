@@ -18,7 +18,10 @@ EM_JS(void, RecordGcPause, (double milliseconds, bool major, bool immediate), {
 namespace wa::interp {
 
 namespace {
+constexpr double kTargetPlaybackPauseMs = 4.0;
 constexpr double kTargetMinorPauseMs = 5.5;
+constexpr size_t kMinPlaybackHeadroom = 8 * 1024;
+constexpr size_t kMaxPlaybackHeadroom = 96 * 1024;
 constexpr size_t kMinorHeadroomStep = 4 * 1024;
 constexpr size_t kMinTwoIntervalNursery = 4 * 1024;
 
@@ -314,23 +317,14 @@ void GcHeap::VerifyRememberedSet() const {
   }
 }
 
-void GcHeap::UpdateRememberedSet(size_t previous_old_end) {
+void GcHeap::RememberPromotedObjects(size_t previous_old_end) {
+  if (previous_old_end == old_end_ || old_end_ == allocated_.size()) return;
   const auto young = std::span(allocated_).subspan(old_end_);
-  if (young.empty()) {
-    for (auto* object : remembered_) object->dirty_old = 0;
-    remembered_.clear();
-    return;
-  }
   const bool check_blocks = old_end_ > young.size();
   const NurseryBlocks blocks(check_blocks ? young : std::span<Object*>{});
   const auto is_young = [&](const Object* target) {
     return target && (!check_blocks || blocks.MayContain(target)) && target->heap_index >= old_end_;
   };
-  std::erase_if(remembered_, [&](Object* object) {
-    if (AnyReference(*object, is_young)) return false;
-    object->dirty_old = 0;
-    return true;
-  });
   // Any newly promoted holder may still point into the surviving nursery.
   for (auto* object : std::span(allocated_).subspan(previous_old_end, old_end_ - previous_old_end)) {
     if (AnyReference(*object, is_young)) WriteBarrier(object, nullptr);
@@ -414,46 +408,57 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
   const bool check_blocks = trace_begin > traced;
   const NurseryBlocks nursery_blocks(check_blocks ? std::span(allocated_).subspan(trace_begin) : std::span<Object*>{});
 
-  const auto mark = [&](Object* object) {
-    if (!object) return;
+  const auto mark = [&](Object* object) -> bool {
+    if (!object) return false;
     if (check_blocks && !nursery_blocks.MayContain(object)) {
       assert(object->type && object->heap_index < trace_begin);
-      return;
+      return false;
     }
     if (!object->type) [[unlikely]] throw std::logic_error("Dangling managed reference during GC");
     const auto index = object->heap_index;
-    if (index < trace_begin) return;
+    if (index < trace_begin) return false;
+    const bool stays_young = index >= promotion_limit;
     assert(index < live_before && allocated_[index] == object);
     const auto offset = index - trace_begin;
     auto& word = marks_[offset / 64];
     const auto bit = uint64_t{1} << (offset % 64);
-    if (word & bit) return;
+    if (word & bit) return stays_young;
     word |= bit;
     if (object->weak_referent) weak_references_.push_back(object);
-    if (object->gc_shape == Object::GcShape::PrimitiveArray) return;
+    if (object->gc_shape == Object::GcShape::PrimitiveArray) return stays_young;
     if (object->gc_shape == Object::GcShape::ReferenceArray) {
-      if (object->ArrayLength() == 0) return;
+      if (object->ArrayLength() == 0) return stays_young;
     } else if (object->gc_shape == Object::GcShape::NoReferenceFields && object->native_values.empty() &&
                !object->payload.ref() && !object->weak_queue && !object->table) {
-      return;
+      return stays_young;
     }
     worklist_.push_back(object);
+    return stays_young;
   };
   const auto scan = [&](const Object& object) {
+    bool stays_remembered = false;
     AnyStrongReference(object, [&](Object* target) {
-      mark(target);
+      stays_remembered |= mark(target);
       return false;
     });
+    return stays_remembered;
   };
 
   if (!major) {
-    last_minor_old_objects_traced_ = 0;
+    last_minor_old_objects_traced_ = remembered_.size();
+    auto keep = remembered_.begin();
     for (auto* object : remembered_) {
-      ++last_minor_old_objects_traced_;
-      if (object->weak_referent && object->weak_referent->heap_index >= trace_begin)
+      const auto* referent = object->weak_referent;
+      if (referent && referent->heap_index >= trace_begin)
         weak_references_.push_back(object);
-      scan(*object);
+      // Keep strong edges to the surviving nursery during this same scan.
+      if (scan(*object)) {
+        *keep++ = object;
+      } else {
+        object->dirty_old = 0;
+      }
     }
+    remembered_.erase(keep, remembered_.end());
   }
 
   for (const RootScope* scope = runtime.roots; scope; scope = scope->previous) {
@@ -527,6 +532,8 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     if (!IsLiveForCollection(object->weak_referent)) {
       runtime.EnqueueReference(*object);
       object->weak_referent = nullptr;
+    } else if (!major && object->heap_index < trace_begin && object->weak_referent->heap_index >= promotion_limit) {
+      WriteBarrier(object, object->weak_referent);
     }
   }
   weak_references_.clear();
@@ -540,7 +547,7 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     SweepMinor(runtime, promotion_limit);
     old_literal_end_ = retain_second_batch ? promotion_literal_end_ : survivor_literal_end_;
     promotion_literal_end_ = survivor_literal_end_;
-    UpdateRememberedSet(trace_begin);
+    RememberPromotedObjects(trace_begin);
   }
   runtime.linker.PruneYoungRoots();
   if (reclaim_immediately) ReclaimPending();
@@ -557,9 +564,17 @@ void GcHeap::Collect(Runtime& runtime, bool major, bool reclaim_immediately) {
     if (trace_begin / 4 >= headroom && runtime.options.gc_interval < headroom) {
       // Adapt when the limit controls collection frequency and leave enough
       // headroom for short-lived objects to expire between minor collections.
-      const size_t cap = latency_sensitive_ ? kPlaybackMinorHeadroom : kMaxMinorHeadroom;
-      if (pause > kTargetMinorPauseMs) headroom = std::max(cap / 2, headroom - kMinorHeadroomStep);
-      else if (pause < kTargetMinorPauseMs - 1.0) headroom = std::min(cap, headroom + kMinorHeadroomStep);
+      if (latency_sensitive_) {
+        if (pause > kTargetPlaybackPauseMs) {
+          headroom = std::max(kMinPlaybackHeadroom, headroom * 3 / 4);
+        } else if (pause < kTargetPlaybackPauseMs - 1.5) {
+          headroom = std::min(kMaxPlaybackHeadroom, headroom + 1024);
+        }
+      } else if (pause > kTargetMinorPauseMs) {
+        headroom = std::max(kMaxMinorHeadroom / 2, headroom - kMinorHeadroomStep);
+      } else if (pause < kTargetMinorPauseMs - 1.0) {
+        headroom = std::min(kMaxMinorHeadroom, headroom + kMinorHeadroomStep);
+      }
     }
   }
   stats_.pause_max_ms = std::max(stats_.pause_max_ms, pause);

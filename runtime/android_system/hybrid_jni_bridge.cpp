@@ -5,6 +5,7 @@
 #include "bitmap_access.h"
 #include "dbt_internal.h"
 #include "elf_image.h"
+#include "guest_audio.h"
 #include "guest_media.h"
 #include "native_workers.h"
 
@@ -14,6 +15,12 @@
 #include <limits>
 #include <tuple>
 #include <type_traits>
+
+#ifdef __EMSCRIPTEN__
+namespace wa::ui_jni::detail {
+std::shared_ptr<audio::TrackPlayback> AudioTrackPlayback(JNIEnv* env, jobject owner);
+}
+#endif
 
 namespace wa::system {
 
@@ -140,6 +147,218 @@ class GuestBufferMemory final : public DirectBufferMemory {
 
 } // namespace
 
+#ifdef __EMSCRIPTEN__
+namespace {
+
+// Managed array accesses and worker JNI copies share native storage behind
+// this lock. Guest code writes into separate SoftMMU copies until release.
+class AudioArrayStorage {
+  public:
+    explicit AudioArrayStorage(std::span<const uint8_t> bytes) : size(bytes.size()), bytes_(bytes.begin(), bytes.end()) {}
+
+    bool Read(size_t offset, std::span<uint8_t> bytes) {
+        if (offset > size || bytes.size() > size - offset) return false;
+        if (bytes.empty()) return true;
+        std::lock_guard lock(mutex_);
+        std::memcpy(bytes.data(), bytes_.data() + offset, bytes.size());
+        return true;
+    }
+    bool Write(size_t offset, std::span<const uint8_t> bytes) {
+        if (offset > size || bytes.size() > size - offset) return false;
+        if (bytes.empty()) return true;
+        std::lock_guard lock(mutex_);
+        std::memcpy(bytes_.data() + offset, bytes.data(), bytes.size());
+        return true;
+    }
+    std::shared_ptr<GuestBufferMemory> Copy(wa_dbt& dbt) {
+        std::lock_guard lock(mutex_);
+        auto copy = std::move(reuse_);
+        if (!copy) copy = std::make_shared<GuestBufferMemory>(dbt, size, 0);
+        if (!copy->Write(0, bytes_)) throw GuestFault{WA_ERR_FAULT};
+        return copy;
+    }
+    void Commit(const GuestBufferMemory& copy) {
+        std::lock_guard lock(mutex_);
+        if (!copy.Read(0, bytes_)) throw GuestFault{WA_ERR_FAULT};
+    }
+    void Recycle(const std::shared_ptr<GuestBufferMemory>& copy) {
+        std::lock_guard lock(mutex_);
+        if (!reuse_) reuse_ = copy;
+    }
+
+    const size_t size;
+
+  private:
+    wa::FutexMutex mutex_;
+    std::vector<uint8_t> bytes_;
+    std::shared_ptr<GuestBufferMemory> reuse_;
+};
+
+// The worker handle and copy tables own native storage independently of ART.
+class AudioArrayMemory final : public DirectBufferMemory {
+  public:
+    explicit AudioArrayMemory(std::span<const uint8_t> bytes)
+        : DirectBufferMemory(bytes.size()), storage(std::make_shared<AudioArrayStorage>(bytes)) {}
+    bool Read(size_t offset, std::span<uint8_t> bytes) const override { return storage->Read(offset, bytes); }
+    bool Write(size_t offset, std::span<const uint8_t> bytes) override { return storage->Write(offset, bytes); }
+
+    const std::shared_ptr<AudioArrayStorage> storage;
+};
+
+} // namespace
+
+class AudioWorkerJni {
+  public:
+    enum class Call { GetBytes, ReleaseBytes, CallInt, CallIntV, CallIntA, Count };
+    enum class Method { Head, Write, WriteWithMode };
+
+    explicit AudioWorkerJni(uint64_t env) : env_(env) {}
+
+    uint64_t Register(wa_dbt& dbt, std::string_view name, Call call, uint64_t fallback) {
+        auto& thunk = thunks_[static_cast<size_t>(call)];
+        thunk = {this, call, fallback};
+        uint64_t stub;
+        CheckGuest(dbt::RegisterHost(dbt, "Worker Audio JNI", name, Dispatch, &thunk, false, &stub,
+                                    false, dbt::HostAffinity::WorkerSafe));
+        return stub;
+    }
+
+    void PublishArray(uint64_t id, const std::shared_ptr<AudioArrayStorage>& storage) {
+        std::lock_guard lock(mutex_);
+        arrays_.insert_or_assign(id, storage);
+    }
+
+    void PublishTrack(uint64_t id, const std::shared_ptr<audio::TrackPlayback>& track,
+                      uint64_t method_id, Method method) {
+        std::lock_guard lock(mutex_);
+        methods_.try_emplace(method_id, method);
+        tracks_.insert_or_assign(id, track);
+    }
+
+    void Forget(uint64_t id) {
+        std::lock_guard lock(mutex_);
+        arrays_.erase(id);
+        tracks_.erase(id);
+    }
+
+    void CopyElements(wa_host_call_ctx_t& ctx, const std::shared_ptr<AudioArrayStorage>& storage) {
+        const auto copy = storage->Copy(*ctx.dbt);
+        if (ctx.args[2]) dbt::GuestMemory(ctx).Write<jboolean>(ctx.args[2], JNI_TRUE);
+        const auto address = copy->GuestAddress();
+        std::lock_guard lock(mutex_);
+        copies_.emplace(address, CopyRecord{storage, copy});
+        ctx.ret0 = address;
+    }
+
+    bool ReleaseElements(wa_host_call_ctx_t& ctx, const std::shared_ptr<AudioArrayStorage>& storage) {
+        const auto mode = static_cast<jint>(ctx.args[3]);
+        if (mode != 0 && mode != JNI_ABORT && mode != JNI_COMMIT) return false;
+        std::shared_ptr<GuestBufferMemory> copy;
+        {
+            std::lock_guard lock(mutex_);
+            const auto found = copies_.find(ctx.args[2]);
+            if (found == copies_.end() || found->second.storage != storage) return false;
+            copy = found->second.copy;
+            if (mode != JNI_COMMIT) copies_.erase(found);
+        }
+        if (mode != JNI_ABORT) storage->Commit(*copy);
+        if (mode != JNI_COMMIT) storage->Recycle(copy);
+        return true;
+    }
+
+  private:
+    struct Thunk {
+        AudioWorkerJni* owner;
+        Call call;
+        uint64_t fallback;
+    };
+    struct CopyRecord {
+        std::shared_ptr<AudioArrayStorage> storage;
+        std::shared_ptr<GuestBufferMemory> copy;
+    };
+
+    static int32_t Dispatch(wa_host_call_ctx_t* ctx, void* user) {
+        const auto& thunk = *static_cast<const Thunk*>(user);
+        const auto* thread = dbt::CurrentThread(*ctx->dbt);
+        if (ctx->args[0] == thunk.owner->env_ &&
+            (thread->depth == 1 || dbt::CurrentNativeWorker(*ctx->dbt)) &&
+            thread->jni_attached && !thread->jni_pending_exception && thunk.owner->Try(thunk.call, *ctx)) {
+            return WA_OK;
+        }
+        // The original thunk retains its normal foreground affinity and
+        // managed callback deferral, including for non-AudioTrack calls.
+        ctx->ret0 = thunk.fallback;
+        return dbt::kHostTailCall;
+    }
+
+    std::shared_ptr<AudioArrayStorage> Array(uint64_t id) {
+        std::lock_guard lock(mutex_);
+        const auto found = arrays_.find(id);
+        return found == arrays_.end() ? nullptr : found->second.lock();
+    }
+
+    bool Try(Call call, wa_host_call_ctx_t& ctx) {
+        if (call == Call::GetBytes || call == Call::ReleaseBytes) {
+            const auto storage = Array(ctx.args[1]);
+            if (!storage) return false;
+            if (call == Call::ReleaseBytes) return ReleaseElements(ctx, storage);
+            CopyElements(ctx, storage);
+            return true;
+        }
+
+        std::shared_ptr<audio::TrackPlayback> track;
+        Method method;
+        {
+            std::lock_guard lock(mutex_);
+            const auto callable = methods_.find(ctx.args[2]);
+            if (callable == methods_.end()) return false;
+            const auto receiver = tracks_.find(ctx.args[1]);
+            if (receiver == tracks_.end() || !(track = receiver->second.lock())) return false;
+            method = callable->second;
+        }
+        if (method == Method::Head) {
+            ctx.ret0 = static_cast<uint32_t>(track->PlaybackHead());
+            return true;
+        }
+
+        const dbt::GuestMemory memory(ctx);
+        std::array<uint64_t, 4> args{};
+        const auto count = method == Method::Write ? 3 : 4;
+        if (call == Call::CallIntV) {
+            dbt::VaListReader reader(ctx, ctx.args[3]);
+            for (int i = 0; i < count; ++i) args[i] = reader.Next(ArgKind::Word);
+        } else if (call == Call::CallIntA) {
+            args[0] = memory.ReadWord(ctx.args[3]);
+            for (int i = 1; i < count; ++i) args[i] = memory.Read<uint32_t>(ctx.args[3] + i * sizeof(jvalue));
+        } else {
+            std::copy_n(ctx.args + 3, count, args.begin());
+        }
+        const auto storage = Array(args[0]);
+        const auto offset = static_cast<jint>(args[1]), bytes = static_cast<jint>(args[2]);
+        if (!storage || offset < 0 || bytes < 0 || uint64_t(offset) + bytes > storage->size ||
+            (method == Method::WriteWithMode && static_cast<uint32_t>(args[3]) > 1)) return false;
+
+        std::array<uint8_t, 4096> small;
+        std::vector<uint8_t> large;
+        if (size_t(bytes) > small.size()) large.resize(bytes);
+        const auto pcm = large.empty() ? std::span(small).first(bytes) : std::span(large);
+        if (!storage->Read(offset, pcm)) return false;
+        const auto written = track->WriteBytePcm(pcm);
+        if (!written) return false;
+        ctx.ret0 = static_cast<uint32_t>(*written);
+        return true;
+    }
+
+    const uint64_t env_;
+    std::array<Thunk, static_cast<size_t>(Call::Count)> thunks_{};
+    wa::FutexMutex mutex_;
+    std::unordered_map<uint64_t, std::weak_ptr<AudioArrayStorage>> arrays_;
+    std::unordered_map<uint64_t, CopyRecord> copies_;
+    std::unordered_map<uint64_t, Method> methods_;
+    std::unordered_map<uint64_t, std::weak_ptr<audio::TrackPlayback>> tracks_;
+};
+#endif
+
 class HybridJniBridge::Frame {
   public:
     explicit Frame(HybridJniBridge& owner)
@@ -212,6 +431,10 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
     java_vm_ = jni_env_ + width;
     const auto env_table = java_vm_ + width;
     const auto vm_table = env_table + env_names.size() * width;
+#ifdef __EMSCRIPTEN__
+    auto audio_worker = UsesBrowserScheduling() && arch == WA_ARCH_ARM64 ?
+        std::make_shared<AudioWorkerJni>(jni_env_) : nullptr;
+#endif
 
     const auto populate = [&](auto& thunks, const auto& names, uint64_t table, unsigned first, bool vm) {
         for (unsigned i = first; i < names.size(); ++i) {
@@ -243,6 +466,27 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
                 if (slot == Slot::IsSameObject || slot == Slot::DeleteLocalRef ||
                     slot == Slot::ExceptionCheck || slot == Slot::GetArrayLength)
                     dbt::RegisterFastHost(dbt, address, FastEnvCall);
+                if (audio_worker) {
+                    using Call = AudioWorkerJni::Call;
+                    switch (slot) {
+                    case Slot::GetByteArrayElements:
+                        address = audio_worker->Register(dbt, names[i], Call::GetBytes, address);
+                        break;
+                    case Slot::ReleaseByteArrayElements:
+                        address = audio_worker->Register(dbt, names[i], Call::ReleaseBytes, address);
+                        break;
+                    case Slot::CallIntMethod:
+                        address = audio_worker->Register(dbt, names[i], Call::CallInt, address);
+                        break;
+                    case Slot::CallIntMethodV:
+                        address = audio_worker->Register(dbt, names[i], Call::CallIntV, address);
+                        break;
+                    case Slot::CallIntMethodA:
+                        address = audio_worker->Register(dbt, names[i], Call::CallIntA, address);
+                        break;
+                    default: break;
+                    }
+                }
             }
 #endif
             memory_.WriteWord(table + i * width, address);
@@ -281,6 +525,9 @@ HybridJniBridge::HybridJniBridge(JniBridge& jni, wa_dbt& dbt, wa_softmmu_t* mmu,
         static_cast<HybridJniBridge*>(context)->DetachThread(thread);
     };
     dbt_.thread_exit_context = this;
+#ifdef __EMSCRIPTEN__
+    Vm().audio_worker_jni = std::move(audio_worker);
+#endif
 }
 
 HybridJniBridge::~HybridJniBridge() {
@@ -302,6 +549,9 @@ HybridJniBridge::~HybridJniBridge() {
         object->monitor_depth -= monitor.depth;
         jni_.DeleteGlobal(monitor.ref);
     }
+#ifdef __EMSCRIPTEN__
+    Vm().audio_worker_jni.reset();
+#endif
 }
 
 template<HybridJniBridge::AssetOp operation>
@@ -713,6 +963,9 @@ void HybridJniBridge::ForgetFrames(LocalFrames& locals, size_t depth) {
         for (const auto id : locals.frames.back()) {
             const auto found = refs_.find(id);
             if (found == refs_.end()) continue;
+#ifdef __EMSCRIPTEN__
+            if (const auto& audio_worker = Vm().audio_worker_jni) audio_worker->Forget(id);
+#endif
             if (found->second.retained) jni_.DeleteGlobal(found->second.ref);
             refs_.erase(found);
         }
@@ -766,7 +1019,8 @@ Field* HybridJniBridge::Field(uint64_t id) const {
 
 uint32_t HybridJniBridge::Track(jobject ref, jobjectRefType type) {
     if (!ref) return 0;
-    if (auto* object = JniBridge::Read(ref); object && object->type->super &&
+    auto* object = JniBridge::Read(ref);
+    if (object && object->type->super &&
         object->type->super->descriptor == "Ljava/lang/reflect/Executable;" && object->reflected_method) {
         const auto& field = object->type->super->fields.at(MemberKey("artMethod", "J"));
         if (!object->fields[field.slot].j()) {
@@ -784,7 +1038,16 @@ uint32_t HybridJniBridge::Track(jobject ref, jobjectRefType type) {
     try {
         if (type == JNILocalRefType) CurrentFrames().frames.back().push_back(id);
         refs_.emplace(id, Reference{ref, type, transaction_ ? transaction_->number : 0, retained});
+#ifdef __EMSCRIPTEN__
+        if (const auto& audio_worker = Vm().audio_worker_jni;
+            audio_worker && object && type != JNIWeakGlobalRefType && !object->HasArrayData() &&
+            object->type->descriptor == "[B") {
+            if (const auto* data = dynamic_cast<AudioArrayMemory*>(Vm().DirectArray(*object)))
+                audio_worker->PublishArray(id, data->storage);
+        }
+#endif
     } catch (...) {
+        refs_.erase(id);
         if (type == JNIGlobalRefType || retained) jni_.DeleteGlobal(ref);
         if (type == JNIWeakGlobalRefType) jni_.DeleteWeak(static_cast<jweak>(ref));
         throw;
@@ -845,6 +1108,9 @@ void HybridJniBridge::DeleteReference(uint64_t id, jobjectRefType type) {
     const auto found = refs_.find(static_cast<uint32_t>(id));
     if (id > UINT32_MAX || found == refs_.end() || found->second.type != type)
         throw GuestFault{WA_ERR_INVALID};
+#ifdef __EMSCRIPTEN__
+    if (const auto& audio_worker = Vm().audio_worker_jni) audio_worker->Forget(id);
+#endif
     const auto ref = found->second.ref;
     if (type == JNILocalRefType && !found->second.retained) jni_.DeleteLocal(ref);
     if (type == JNIGlobalRefType || found->second.retained) jni_.DeleteGlobal(ref);
@@ -1195,6 +1461,26 @@ void HybridJniBridge::DispatchCalls(Slot slot, wa_host_call_ctx_t& ctx) {
 #undef CALL
     case 5: {
 #ifdef __EMSCRIPTEN__
+        if (const auto& audio_worker = Vm().audio_worker_jni;
+            audio_worker && !is_static && !nonvirtual && receiver && !Env()->ExceptionCheck() &&
+            method->owner->descriptor == "Landroid/media/AudioTrack;") {
+            using AudioMethod = AudioWorkerJni::Method;
+            std::optional<AudioMethod> kind;
+            if (method->name == "getPlaybackHeadPosition" && method->signature == "()I") {
+                kind = AudioMethod::Head;
+            } else if (method->name == "write") {
+                if (method->signature == "([BII)I") kind = AudioMethod::Write;
+                if (method->signature == "([BIII)I") kind = AudioMethod::WriteWithMode;
+            }
+            const auto* object = JniBridge::Read(receiver);
+            if (kind && object && object->type == method->owner &&
+                refs_.at(static_cast<uint32_t>(ctx.args[1])).type != JNIWeakGlobalRefType) {
+                // The shim creates PCM peers only for non-offloaded tracks.
+                // The peer also defers writes that can change the static-mode Java state.
+                if (const auto track = ui_jni::detail::AudioTrackPlayback(env, receiver))
+                    audio_worker->PublishTrack(ctx.args[1], track, ctx.args[2], *kind);
+            }
+        }
         const bool can_wait = !is_static && receiver && dbt::CurrentThread(dbt_)->resumable &&
             dbt::CurrentThread(dbt_)->depth == 1 && !IsMainThread() && dbt_.bionic->browser_network;
         const bool input = can_wait && method->name == "dequeueInputBuffer" && method->signature == "(J)I";
@@ -1315,6 +1601,39 @@ void HybridJniBridge::DispatchArrays(Slot slot, wa_host_call_ctx_t& ctx) {
     const char type = array.type->component->kind;
     const auto size = vm.ArrayLength(array);
     const size_t width = PrimitiveWidth(type);
+
+#ifdef __EMSCRIPTEN__
+    if (const auto& audio_worker = vm.audio_worker_jni;
+        audio_worker && type == 'B' && (slot == Slot::GetByteArrayElements || slot == Slot::ReleaseByteArrayElements)) {
+        auto* data = dynamic_cast<AudioArrayMemory*>(vm.DirectArray(array));
+        if (slot == Slot::GetByteArrayElements) {
+            const bool strong = refs_.at(static_cast<uint32_t>(ctx.args[1])).type != JNIWeakGlobalRefType;
+            if (!data && strong && dbt_.native_workers && !IsMainThread() && array.HasArrayData() &&
+                size <= 256 * 1024) {
+                bool playback;
+                {
+                    std::lock_guard lock(dbt_.scheduler_mutex);
+                    playback = audio::IsAudioPlaybackThread(dbt::CurrentThread(dbt_)->name);
+                }
+                if (playback) {
+                    auto memory = std::make_unique<AudioArrayMemory>(array.PrimitiveArrayBytes());
+                    data = memory.get();
+                    vm.GetDirectArrays().emplace(&array, std::move(memory));
+                    array.jit_elements_data = nullptr;
+                    array.array_storage.reset();
+                    array.has_native_resources = true;
+                }
+            }
+            if (data) {
+                if (strong) audio_worker->PublishArray(ctx.args[1], data->storage);
+                audio_worker->CopyElements(ctx, data->storage);
+                return;
+            }
+        } else if (data && audio_worker->ReleaseElements(ctx, data->storage)) {
+            return;
+        }
+    }
+#endif
 
     const auto check_type = [&](char expected) {
         if (type != expected) vm.Fail("Ljava/lang/IllegalArgumentException;", "Incorrect primitive array type");
@@ -1437,6 +1756,12 @@ void HybridJniBridge::DispatchDirectBuffers(Slot slot, wa_host_call_ctx_t& ctx) 
         return;
     }
     const auto view = Vm().DirectBuffer(JniBridge::Read(Ref(ctx.args[1])));
+#ifdef __EMSCRIPTEN__
+    if (view && dynamic_cast<AudioArrayMemory*>(view->backing->get())) {
+        if (slot == Slot::GetDirectBufferCapacity) Return(ctx, static_cast<jlong>(-1));
+        return;
+    }
+#endif
     if (slot == Slot::GetDirectBufferCapacity) {
         Return(ctx, static_cast<jlong>(view ? view->capacity : -1));
         return;

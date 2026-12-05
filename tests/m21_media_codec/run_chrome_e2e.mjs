@@ -17,7 +17,8 @@ const root = await mkdtemp(join(output, 'm21-browser-'));
 const system = join(build, 'runtime/android_system');
 const cases = ['', '$JavaHevc', '$NdkAvc', '$NdkHevc', '$AsyncAvc', '$AsyncHevc', '$Rebind', '$DisplayHandoff',
   '$SurfaceControlHandoff'];
-assert(values.case === undefined || cases.includes(values.case));
+const audioProbe = '$NativeAudioProbe';
+assert(values.case === undefined || values.case === audioProbe || cases.includes(values.case));
 let browser, server;
 
 try {
@@ -92,7 +93,7 @@ try {
     filter: [{ type: 'worker' }] });
   await send('Emulation.setDeviceMetricsOverride', { width: 480, height: 480, deviceScaleFactor: 1, mobile: false });
 
-  for (const suffix of values.case === undefined ? cases : [values.case]) {
+  for (const suffix of values.case === audioProbe ? [] : values.case === undefined ? cases : [values.case]) {
     const name = suffix.slice(1) || 'JavaAvc';
     const ndk = suffix.startsWith('$Ndk');
     const rebind = suffix === '$Rebind';
@@ -233,6 +234,20 @@ try {
     console.log(JSON.stringify({ chrome, case: name, videoFps, videoIntervalMs, pixels, workersAfterClose: remaining.length,
       decoderTrace: Object.fromEntries(trace),
       ...done.stats }));
+  }
+  if (values.case === undefined || values.case === audioProbe) {
+    await send('Page.navigate', { url: `${server.origin}/?case=${encodeURIComponent(audioProbe)}` });
+    const { stats } = await waitFor('attached worker writes PCM through concurrent allocations',
+      ({ labels }) => labels?.some(({ text }) => text === 'Worker PCM passed'));
+    assert(stats.nativePool?.workers.some(worker => worker.threads.AudioTrackProbe?.instructions > 0),
+      'AudioTrack fixture must run on a native pool worker');
+    assert(stats.gcMinorCount > 0, 'The playback probe must exercise minor GC');
+    const handoffs = stats.nativePool.handoffs;
+    for (const slot of ['GetByteArrayElements', 'ReleaseByteArrayElements', 'CallIntMethodV', 'CallIntMethodA']) {
+      assert((handoffs[`callback:${slot}`] ?? 0) <= 4, `${slot} repeatedly handed off to the foreground`);
+    }
+    await evaluate('globalThis.mediaTest.close()');
+    console.log(JSON.stringify({ workerAudio: 'passed', handoffs }));
   }
 } finally {
   await browser?.close();

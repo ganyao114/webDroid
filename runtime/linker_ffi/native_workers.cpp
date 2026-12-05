@@ -2,8 +2,10 @@
 
 #ifdef __EMSCRIPTEN__
 
-#include <algorithm>
+#include "../android_system/guest_audio.h"
 #include "wasm_jit.h"
+
+#include <algorithm>
 
 #include <emscripten.h>
 #include <emscripten/threading.h>
@@ -341,7 +343,7 @@ void NativeWorkers::Disarm(GuestThread& thread) {
 
 void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
     if (thread.foreground_wait) return PushForeground(thread);
-    priority |= thread.audio_queue_worker || thread.nice <= -16;
+    priority |= thread.audio_queue_worker || thread.nice <= -16 || audio::IsPlaybackThread(thread.name);
     if (reactor_until_ != Deadline{}) {
         const auto now = Clock::now();
         if (reactor_until_ <= now) reactor_until_ = {};
@@ -619,7 +621,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
     if (caller.wait.kind != WaitKind::None && RefreshCurrentWait(caller)) return false;
     GuestThread* thread = nullptr;
     Deadline slice_end;
-    bool urgent_slice;
+    bool audio_relay = false;
     {
         std::lock_guard lock(dbt.scheduler_mutex);
         const auto now = Clock::now();
@@ -651,14 +653,18 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
                    (HasLocalEpollWake(*entry) || (entry->notification_deadline != kNoDeadline &&
                                                 entry->notification_deadline > now));
         };
+        const auto playback_ready = [](const GuestThread* entry) {
+            return audio::IsPlaybackThread(entry->name) ||
+                   std::string_view(entry->handoff_symbol).starts_with("graphics/media:AMediaCodec_");
+        };
         const auto urgent = [&](const GuestThread* entry) {
-            return reactor_ready(entry) || socket_ready(entry);
+            return playback_ready(entry) || reactor_ready(entry) || socket_ready(entry);
         };
         const bool run_owner = owner && owner->queue == GuestThread::Queue::Foreground && eligible(owner);
         auto next = run_owner ? owner->queue_position : std::ranges::find_if(foreground_, eligible);
         if (next == foreground_.end()) return false;
-        // Let TLS and socket work run in bursts, then admit an ordinary
-        // foreground turn so media producers and other relays can run.
+        // Service playback and reactor deadlines, with regular turns for
+        // ordinary foreground relays when the caller admits them.
         constexpr unsigned kMaxUrgentSlices = 3;
         const bool urgent_only = selection == WorkerSelection::Deadline || selection == WorkerSelection::Io;
         const bool rotate = !urgent_only && consecutive_urgent_slices_ >= kMaxUrgentSlices;
@@ -668,6 +674,10 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
             }) : foreground_.end();
             if (ordinary != foreground_.end()) {
                 next = ordinary;
+            } else if (const auto playback = std::find_if(next, foreground_.end(), [&](const auto* entry) {
+                return eligible(entry) && playback_ready(entry);
+            }); playback != foreground_.end()) {
+                next = playback;
             } else if (const auto reactor = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && reactor_ready(entry);
             }); reactor != foreground_.end()) {
@@ -681,9 +691,12 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
             }
         }
         thread = *next;
-        urgent_slice = urgent(thread);
+        const bool urgent_slice = urgent(thread);
         consecutive_urgent_slices_ = urgent_slice ? std::min(consecutive_urgent_slices_ + 1, kMaxUrgentSlices) : 0;
-        const auto quantum = urgent_slice ? 4ms : selection == WorkerSelection::Any ? 1ms : 2ms;
+        audio_relay = selection == WorkerSelection::Any && allow_callbacks && caller.wait.kind == WaitKind::None &&
+                      audio::IsAudioPlaybackThread(thread->name);
+        const auto quantum = audio_relay ? 1500us : playback_ready(thread) ? 1ms :
+            urgent_slice ? 4ms : selection == WorkerSelection::Any ? 1ms : 2ms;
         slice_end = std::min(deadline, now + quantum);
         thread->foreground_running = true;
         Move(*thread, GuestThread::Queue::Running);
@@ -691,7 +704,12 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
     thread->callback_deferred = false;
     const auto start = Clock::now();
     const auto before = dbt.foreground.stats.insns_executed;
-    const auto status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
+    auto status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
+    // An audio packet can need several managed queries and a write. Let one
+    // bounded relay finish adjacent calls before the producer rejoins the pool.
+    if (status == kThreadYielded && audio_relay && !dbt.defer_callbacks && Clock::now() < slice_end) {
+        status = RunNativeGuest(dbt, *thread, slice_end, false, true);
+    }
     const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     Complete(*thread, status, nullptr, {dbt.foreground.stats.insns_executed - before, elapsed});
     return true;

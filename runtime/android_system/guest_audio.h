@@ -3,9 +3,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <string_view>
 
 struct wa_audio_ring_header;
 
@@ -36,6 +40,16 @@ void PumpWorkers(bool track_playing);
 
 uint32_t SampleBytes(Encoding encoding);
 bool SupportsPcm(uint32_t rate, uint32_t channels, Encoding encoding);
+uint32_t MinimumBufferFrames(uint32_t rate);
+bool IsAudioPlaybackThread(std::string_view name);
+bool IsPlaybackThread(std::string_view name);
+
+class TrackPlayback {
+  public:
+    virtual ~TrackPlayback() = default;
+    virtual std::optional<int32_t> WriteBytePcm(std::span<const uint8_t> bytes) = 0;
+    virtual int32_t PlaybackHead() = 0;
+};
 
 class PcmStream {
   public:
@@ -49,11 +63,18 @@ class PcmStream {
     void Reset();
 
     uint32_t FrameBytes() const { return channels_ * SampleBytes(encoding_); }
-    uint32_t Rate() const { return rate_; }
-    uint64_t Written() const { return written_; }
+    uint32_t Rate() const;
+    uint64_t Written() const;
     uint64_t Position();
 
   private:
+    struct QueuedFrames {
+        uint64_t begin, end;
+        uint64_t source_end;
+        uint32_t rate;
+    };
+    void UpdatePosition(uint64_t read);
+
     Backend backend_;
     Encoding encoding_;
     uint32_t rate_, channels_;
@@ -61,8 +82,9 @@ class PcmStream {
     float previous_left_ = 0, previous_right_ = 0;
     float left_gain_ = 1, right_gain_ = 1;
     uint64_t written_ = 0;
-    double position_ = 0;
-    Clock::time_point updated_{};
+    std::deque<QueuedFrames> queued_;
+    uint64_t consumed_units_ = 0;
+    uint64_t position_ = 0;
     bool playing_ = false;
 };
 

@@ -1,19 +1,28 @@
 namespace {
 
 constexpr jint kBadValue = -2, kInvalidOperation = -3, kWouldBlock = -7;
-constexpr uint32_t kMinimumBufferMs = 40;
 
 using audio::Encoding;
 
-struct AudioTrack {
+struct AudioTrack final : audio::TrackPlayback {
+    AudioTrack(Encoding format, jint sample_rate, jint channels, jint session, jint size, bool static_mode,
+               bool browser_output)
+        : pcm(audio::Backend::AudioTrack, sample_rate, channels, format), encoding(format),
+          sample_rate(sample_rate), session(session), capacity(size), buffer_size(size),
+          start_threshold(size), static_mode(static_mode), prime_stream(browser_output && !static_mode), rate(sample_rate) {}
+
+    std::mutex mutex;
     audio::PcmStream pcm;
-    Encoding encoding;
-    jint sample_rate, session, capacity, buffer_size;
+    const Encoding encoding;
+    const jint sample_rate, session, capacity;
+    jint buffer_size;
     jint start_threshold, marker = 0, period = 0;
     jint loop_start = 0, loop_end = 0, loop_count = 0, loops_left = 0;
     uint32_t head_offset = 0, read_offset = 0;
     std::vector<uint8_t> pending;
-    bool static_mode, playing = false;
+    const bool static_mode, prime_stream;
+    bool playing = false, released = false, priming = false;
+    audio::Clock::time_point prime_deadline{};
     jint rate;
     jfloat speed = 1;
 
@@ -21,6 +30,15 @@ struct AudioTrack {
         if (!playing || pending.empty()) return;
         const auto bytes_per_frame = pcm.FrameBytes();
         auto frames = static_cast<uint32_t>(pending.size() / bytes_per_frame);
+        if (priming) {
+            // Accumulate a short cushion when packets arrive in a burst. Start
+            // small or slow streams within the same bounded startup window.
+            const auto now = audio::Clock::now();
+            if (prime_deadline == audio::Clock::time_point{}) prime_deadline = now + std::chrono::milliseconds(32);
+            const auto target = std::min({uint32_t(buffer_size), uint32_t(start_threshold), pcm.Rate() * 64 / 1000});
+            if (frames < target && now < prime_deadline) return;
+            priming = false;
+        }
         while (read_offset < frames) {
             const auto end = loops_left ? static_cast<uint32_t>(loop_end) : frames;
             const auto written = pcm.Write(std::span(pending).subspan(
@@ -40,6 +58,8 @@ struct AudioTrack {
 
     void ResetPosition(uint32_t position = 0) {
         pcm.Reset();
+        priming = prime_stream && playing;
+        prime_deadline = {};
         read_offset = head_offset = position;
         const auto end = static_cast<uint32_t>(loop_end);
         loops_left = position < end && end <= pending.size() / pcm.FrameBytes() ? loop_count : 0;
@@ -48,10 +68,28 @@ struct AudioTrack {
     uint64_t Head() { return head_offset + pcm.Position(); }
 
     uint32_t Write(std::span<const uint8_t> bytes) {
+        std::lock_guard lock(mutex);
+        return WriteLocked(bytes);
+    }
+
+    std::optional<int32_t> WriteBytePcm(std::span<const uint8_t> bytes) override {
+        std::lock_guard lock(mutex);
+        if (released || encoding == Encoding::Float) return kInvalidOperation;
+        if (static_mode) return std::nullopt;
+        return WriteLocked(bytes) * pcm.FrameBytes();
+    }
+
+    int32_t PlaybackHead() override {
+        std::lock_guard lock(mutex);
+        return released ? 0 : static_cast<int32_t>(Head());
+    }
+
+  private:
+    uint32_t WriteLocked(std::span<const uint8_t> bytes) {
         const auto frame_bytes = pcm.FrameBytes();
         if (!static_mode && playing) {
             Fill();
-            return pending.empty() ? pcm.Write(bytes) : 0;
+            if (!priming) return pending.empty() ? pcm.Write(bytes) : 0;
         }
         const auto limit = size_t(static_mode ? capacity : buffer_size) * frame_bytes;
         const auto occupied = static_mode ? 0 : pending.size();
@@ -62,6 +100,7 @@ struct AudioTrack {
             ResetPosition();
         } else {
             pending.insert(pending.end(), bytes.begin(), bytes.begin() + count);
+            if (priming) Fill();
         }
         return static_cast<uint32_t>(count / frame_bytes);
     }
@@ -73,7 +112,7 @@ struct AudioTracks {
     jfieldID handle;
     jlong next_id = 1;
     uint32_t next_session = 1;
-    std::unordered_map<jlong, AudioTrack> tracks;
+    std::unordered_map<jlong, std::shared_ptr<AudioTrack>> tracks;
 
     jint AllocateSession() {
         return next_session <= INT32_MAX ? static_cast<jint>(next_session++) : -1;
@@ -82,12 +121,12 @@ struct AudioTracks {
 
 namespace {
 
-AudioTrack* GetTrack(JNIEnv* env, jobject owner) {
+std::shared_ptr<AudioTrack> GetTrack(JNIEnv* env, jobject owner) {
     const auto* state = GetState(env);
     if (state && state->audio_tracks) {
         auto& store = *state->audio_tracks;
         const auto it = store.tracks.find(env->GetLongField(owner, store.handle));
-        if (it != store.tracks.end()) return &it->second;
+        if (it != store.tracks.end()) return it->second;
     }
     return nullptr;
 }
@@ -116,15 +155,17 @@ jint SetupTrack(JNIEnv* env, jobject owner, jobject, jobject, jintArray sample_r
         auto& store = *state->audio_tracks;
         const auto capacity = static_cast<jint>(bytes / frame_bytes);
         const auto size = mode == 0 ? capacity :
-            std::max(capacity, static_cast<jint>(rate * kMinimumBufferMs / 1000));
+            std::max(capacity, static_cast<jint>(audio::MinimumBufferFrames(rate)));
         const auto track_id = store.next_id++;
         if (!id) id = store.AllocateSession();
         if (id < 0) return kInvalidOperation;
-        store.tracks.emplace(track_id, AudioTrack{
-            .pcm = audio::PcmStream(audio::Backend::AudioTrack, rate, channels, encoding),
-            .encoding = encoding, .sample_rate = rate, .session = id, .capacity = size,
-            .buffer_size = size, .start_threshold = size, .static_mode = mode == 0, .rate = rate,
-        });
+#ifdef __EMSCRIPTEN__
+        const bool browser_output = interp::JniBridge::From(env).Vm().options.browser_worker_scheduling;
+#else
+        constexpr bool browser_output = false;
+#endif
+        store.tracks.emplace(track_id,
+            std::make_shared<AudioTrack>(encoding, rate, channels, id, size, mode == 0, browser_output));
         env->SetLongField(owner, store.handle, track_id);
         env->SetIntArrayRegion(sample_rate, 0, 1, &rate);
         env->SetIntArrayRegion(session, 0, 1, &id);
@@ -136,17 +177,26 @@ void ReleaseTrack(JNIEnv* env, jobject owner) {
     const auto* state = GetState(env);
     if (!state || !state->audio_tracks) return;
     auto& store = *state->audio_tracks;
-    store.tracks.erase(env->GetLongField(owner, store.handle));
+    const auto peer = store.tracks.extract(env->GetLongField(owner, store.handle));
+    if (peer) {
+        std::lock_guard lock(peer.mapped()->mutex);
+        peer.mapped()->released = true;
+    }
     env->SetLongField(owner, store.handle, 0);
 }
 
 enum class TrackAction { Start, Stop, Pause, Flush };
 
 template <TrackAction Action> void ControlTrack(JNIEnv* env, jobject owner) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return;
+    std::lock_guard lock(track->mutex);
     if constexpr (Action == TrackAction::Start) {
         track->playing = true;
+        if (track->prime_stream && track->pcm.Written() == 0) {
+            track->priming = true;
+            track->prime_deadline = {};
+        }
         track->pcm.SetPlaying(true);
         track->Fill();
     } else if constexpr (Action == TrackAction::Pause) {
@@ -164,7 +214,7 @@ template <TrackAction Action> void ControlTrack(JNIEnv* env, jobject owner) {
 
 template <class Array, class Entry, auto GetRegion>
 jint WriteArray(JNIEnv* env, jobject owner, Array data, jint offset, jint count, jint format, jboolean) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return kInvalidOperation;
     if (!data || offset < 0 || count < 0 || count > env->GetArrayLength(data) - offset ||
         static_cast<Encoding>(format) != track->encoding) return kBadValue;
@@ -215,33 +265,37 @@ jint WriteBuffer(JNIEnv* env, jobject owner, jobject data, jint offset, jint cou
 jint MinimumBuffer(JNIEnv*, jclass, jint rate, jint channels, jint encoding) {
     const auto format = static_cast<Encoding>(encoding);
     if (!audio::SupportsPcm(rate, channels, format)) return kBadValue;
-    return (rate * kMinimumBufferMs + 999) / 1000 * channels * audio::SampleBytes(format);
+    return audio::MinimumBufferFrames(rate) * channels * audio::SampleBytes(format);
 }
 
 void SetVolume(JNIEnv* env, jobject owner, jfloat left, jfloat right) {
-    if (auto* track = GetTrack(env, owner)) track->pcm.SetVolume(left, right);
+    if (const auto track = GetTrack(env, owner)) track->pcm.SetVolume(left, right);
 }
 
 template <auto Field> jint GetTrackInt(JNIEnv* env, jobject owner) {
-    const auto* track = GetTrack(env, owner);
-    return track ? track->*Field : kInvalidOperation;
+    const auto track = GetTrack(env, owner);
+    if (!track) return kInvalidOperation;
+    std::lock_guard lock(track->mutex);
+    return (*track).*Field;
 }
 
 template <auto Field, jint Minimum, bool Bounded = false>
 jint SetTrackInt(JNIEnv* env, jobject owner, jint value) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return kInvalidOperation;
     if (value < Minimum) return kBadValue;
     if constexpr (Bounded) value = std::min(track->capacity, std::max(value, 1));
-    track->*Field = value;
+    std::lock_guard lock(track->mutex);
+    (*track).*Field = value;
     if constexpr (Bounded) return value;
     return 0;
 }
 
 jint SetRate(JNIEnv* env, jobject owner, jint rate) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return kInvalidOperation;
     if (rate < 4000 || rate > 192000) return kBadValue;
+    std::lock_guard lock(track->mutex);
     track->rate = rate;
     track->speed = 1;
     track->pcm.SetRate(rate);
@@ -249,7 +303,7 @@ jint SetRate(JNIEnv* env, jobject owner, jint rate) {
 }
 
 void SetPlaybackParams(JNIEnv* env, jobject owner, jobject params) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track || !params) return;
     LocalFrame locals(env);
     const auto type = env->GetObjectClass(params);
@@ -268,7 +322,7 @@ void SetPlaybackParams(JNIEnv* env, jobject owner, jobject params) {
 }
 
 jobject GetPlaybackParams(JNIEnv* env, jobject owner) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return nullptr;
     LocalFrame locals(env);
     const auto type = env->FindClass("android/media/PlaybackParams");
@@ -289,20 +343,25 @@ jobject GetPlaybackParams(JNIEnv* env, jobject owner) {
 }
 
 jint PositionTrack(JNIEnv* env, jobject owner) {
-    auto* track = GetTrack(env, owner);
-    return track ? static_cast<jint>(track->Head()) : 0;
+    const auto track = GetTrack(env, owner);
+    return track ? track->PlaybackHead() : 0;
 }
 
 jlong WrittenTrack(JNIEnv* env, jobject owner) {
-    const auto* track = GetTrack(env, owner);
-    return track ? track->pcm.Written() + track->pending.size() / track->pcm.FrameBytes() - track->read_offset : 0;
+    const auto track = GetTrack(env, owner);
+    if (!track) return 0;
+    std::lock_guard lock(track->mutex);
+    return track->pcm.Written() + track->pending.size() / track->pcm.FrameBytes() - track->read_offset;
 }
 
 jint Timestamp(JNIEnv* env, jobject owner, jlongArray output) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return kInvalidOperation;
     if (!output || env->GetArrayLength(output) < 2) return kBadValue;
-    const auto head = track->Head();
+    const auto head = [&] {
+        std::lock_guard lock(track->mutex);
+        return track->Head();
+    }();
     if (!head) return kWouldBlock;
     const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(audio::Clock::now().time_since_epoch());
     const jlong values[]{static_cast<jlong>(head), time.count()};
@@ -311,32 +370,39 @@ jint Timestamp(JNIEnv* env, jobject owner, jlongArray output) {
 }
 
 jint SeekTrack(JNIEnv* env, jobject owner, jint position) {
-    auto* track = GetTrack(env, owner);
-    if (!track || !track->static_mode || track->playing) return kInvalidOperation;
+    const auto track = GetTrack(env, owner);
+    if (!track) return kInvalidOperation;
+    std::lock_guard lock(track->mutex);
+    if (!track->static_mode || track->playing) return kInvalidOperation;
     if (position < 0 || uint32_t(position) > track->pending.size() / track->pcm.FrameBytes()) return kBadValue;
     track->ResetPosition(position);
     return 0;
 }
 
 jint LoopTrack(JNIEnv* env, jobject owner, jint start, jint end, jint count) {
-    auto* track = GetTrack(env, owner);
-    if (!track || !track->static_mode || track->playing) return kInvalidOperation;
+    const auto track = GetTrack(env, owner);
+    if (!track) return kInvalidOperation;
+    std::lock_guard lock(track->mutex);
+    if (!track->static_mode || track->playing) return kInvalidOperation;
     if (count < -1 || (count && (start < 0 || end <= start || end > track->capacity))) return kBadValue;
     track->loop_start = count ? start : 0;
     track->loop_end = count ? end : 0;
     track->loop_count = count;
-    return SeekTrack(env, owner, track->head_offset);
+    if (track->head_offset > track->pending.size() / track->pcm.FrameBytes()) return kBadValue;
+    track->ResetPosition(track->head_offset);
+    return 0;
 }
 
 jint Latency(JNIEnv* env, jobject owner) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return 0;
+    std::lock_guard lock(track->mutex);
     const auto played = track->pcm.Position();
     return static_cast<jint>((track->pcm.Written() - played) * 1000 / track->pcm.Rate());
 }
 
 jobject TrackMetrics(JNIEnv* env, jobject owner) {
-    auto* track = GetTrack(env, owner);
+    const auto track = GetTrack(env, owner);
     if (!track) return nullptr;
     LocalFrame locals(env);
     const auto type = env->FindClass("android/os/PersistableBundle");
@@ -445,11 +511,16 @@ void PumpAudio(State& state, bool pump_native_workers) {
     bool playing = false;
     if (state.audio_tracks) {
         for (auto& [id, track] : state.audio_tracks->tracks) {
-            track.Fill();
-            playing |= track.playing;
+            std::lock_guard lock(track->mutex);
+            track->Fill();
+            playing |= track->playing;
         }
     }
     if (pump_native_workers) audio::PumpWorkers(playing);
 }
 
 } // namespace
+
+std::shared_ptr<audio::TrackPlayback> AudioTrackPlayback(JNIEnv* env, jobject owner) {
+    return GetTrack(env, owner);
+}

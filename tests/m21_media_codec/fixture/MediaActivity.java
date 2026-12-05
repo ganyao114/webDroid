@@ -83,6 +83,48 @@ public class MediaActivity extends Activity {
     private boolean restartPending;
     private boolean rebindRequested;
 
+    public static class NativeAudioProbe extends Activity {
+        private final byte[] pcm = new byte[192];
+        private final Handler handler = new Handler(Looper.getMainLooper());
+        private final byte[][] retained = new byte[128][];
+        private AudioTrack track;
+        private TextView status;
+        private int allocationTurns;
+
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            System.loadLibrary("m21_codec");
+            status = new TextView(this);
+            status.setText("Testing worker PCM");
+            setContentView(status);
+
+            int minimum = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            check(minimum == 11520, "120 ms PCM buffer at 48 kHz");
+            track = new AudioTrack(AudioManager.STREAM_MUSIC, 48000, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, pcm.length, AudioTrack.MODE_STREAM);
+            check(track.getBufferCapacityInFrames() == minimum / 2, "Raise an undersized streaming buffer");
+            track.play();
+            check(nativeStartAudioProbe(track, pcm), "Start attached audio worker");
+            handler.post(this::checkAudio);
+        }
+
+        private void checkAudio() {
+            for (int i = 0; i < 8192; ++i) retained[i % retained.length] = new byte[16 + (i % 8)];
+            int result = nativeAudioProbeResult();
+            check(result >= 0, "Worker JNI PCM result " + result);
+            if (++allocationTurns < 8 || result == 0) {
+                handler.postDelayed(this::checkAudio, 10);
+                return;
+            }
+            check(result == 1 && pcm[0] == 37, "PCM array retains the committed worker write");
+            track.stop();
+            check(track.getPlaybackHeadPosition() == 0, "Stopping clears the playback head");
+            track.release();
+            status.setText("Worker PCM passed");
+        }
+    }
+
     public static class JavaHevc extends MediaActivity {
         @Override boolean hevc() { return true; }
         @Override boolean recordDescription() { return true; }
@@ -777,6 +819,8 @@ public class MediaActivity extends Activity {
     }
 
     private static native boolean nativeLegacySurfaceBuffer(ByteBuffer buffer);
+    private static native boolean nativeStartAudioProbe(AudioTrack track, byte[] pcm);
+    private static native int nativeAudioProbeResult();
     private static native long nativeOpen(String mime, Surface surface, byte[] csd0, int width, int height);
     private static native int nativeQueue(long codec, byte[] frame, long pts, int flags);
     private static native long nativeOutput(long codec, boolean render, int width, int height);

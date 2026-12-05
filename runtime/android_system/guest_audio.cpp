@@ -52,15 +52,23 @@ struct Signal {
 wa::FutexMutex output_mutex;
 std::unique_ptr<RingStorage> output;
 std::array<Signal, 2> signals;
+uint64_t output_read = 0;
 #else
 thread_local wa::FutexMutex output_mutex;
 thread_local std::unique_ptr<RingStorage> output;
 thread_local std::array<Signal, 2> signals;
+thread_local uint64_t output_read = 0;
 #endif
 
 wa_audio_ring_header* OutputLocked() {
     if (!output) output.reset(new (std::nothrow) RingStorage);
     return output ? &output->header : nullptr;
+}
+
+uint64_t ReadPosition(wa_audio_ring_header& ring) {
+    const auto read = Cursor(ring.read_pos).load(std::memory_order_acquire);
+    output_read += read - static_cast<uint32_t>(output_read);
+    return output_read;
 }
 
 thread_local std::vector<std::weak_ptr<WorkerPump>> worker_pumps;
@@ -123,15 +131,29 @@ bool SupportsPcm(uint32_t rate, uint32_t channels, Encoding encoding) {
     return rate >= 4000 && rate <= 192000 && (channels == 1 || channels == 2) && SampleBytes(encoding);
 }
 
+uint32_t MinimumBufferFrames(uint32_t rate) {
+    constexpr uint32_t kMinimumBufferMs = 120;
+    return (rate * kMinimumBufferMs + 999) / 1000;
+}
+
+bool IsAudioPlaybackThread(std::string_view name) {
+    return name.starts_with("AOutle2") || name.starts_with("AudioTrack") || name == "audio_queue_worker";
+}
+
+bool IsPlaybackThread(std::string_view name) {
+    return IsAudioPlaybackThread(name) || name.starts_with("VOutle2") || name.starts_with("MediaCodec");
+}
+
 PcmStream::PcmStream(Backend backend, uint32_t rate, uint32_t channels, Encoding encoding)
     : backend_(backend), encoding_(encoding), rate_(rate), channels_(channels) {}
 
 uint32_t PcmStream::Write(std::span<const uint8_t> pcm) {
-    if (!SupportsPcm(rate_, channels_, encoding_) || pcm.empty()) return 0;
     std::lock_guard lock(output_mutex);
+    if (!SupportsPcm(rate_, channels_, encoding_) || pcm.empty()) return 0;
     auto* storage = OutputLocked();
     if (!storage) return 0;
-    Position();
+    const auto read = ReadPosition(*storage);
+    UpdatePosition(read);
     const auto sample_bytes = SampleBytes(encoding_);
     const auto frame_bytes = FrameBytes();
     auto& ring = *storage;
@@ -139,6 +161,14 @@ uint32_t PcmStream::Write(std::span<const uint8_t> pcm) {
     std::array<float, kBatchFrames * WA_AUDIO_CHANNELS> batch;
     const size_t frames = pcm.size() / frame_bytes;
     uint32_t accepted = 0;
+    const auto cursor = Cursor(ring.write_pos).load(std::memory_order_relaxed);
+    const auto begin = read + (cursor - static_cast<uint32_t>(read));
+    // Adjacent writes at the same rate share a range. Other tracks can submit
+    // to the same ring without contributing to this track's playback head.
+    if (queued_.empty() || queued_.back().end != begin || queued_.back().rate != rate_) {
+        queued_.push_back({begin, begin, written_, rate_});
+    }
+    auto& queued = queued_.back();
     while (accepted < frames) {
         const auto write = Cursor(ring.write_pos).load(std::memory_order_relaxed);
         const auto available = std::min(kBatchFrames, RingWritable(ring, write));
@@ -166,43 +196,74 @@ uint32_t PcmStream::Write(std::span<const uint8_t> pcm) {
             phase_ = total % rate_;
         }
         if (!filled) break;
-        signal.Include(batch.data(), WriteRing(ring, batch.data(), filled));
+        const auto submitted = WriteRing(ring, batch.data(), filled);
+        signal.Include(batch.data(), submitted);
+        queued.end += submitted;
     }
     written_ += accepted;
+    queued.source_end = written_;
+    if (queued.begin == queued.end) queued_.pop_back();
     return accepted;
 }
 
 void PcmStream::SetVolume(float left, float right) {
+    std::lock_guard lock(output_mutex);
     left_gain_ = left;
     right_gain_ = right;
 }
 
 void PcmStream::SetRate(uint32_t rate) {
-    Position();
+    std::lock_guard lock(output_mutex);
     phase_ = static_cast<uint32_t>(uint64_t(phase_) * rate / rate_);
     rate_ = rate;
 }
 
 void PcmStream::SetPlaying(bool playing) {
-    Position();
+    std::lock_guard lock(output_mutex);
+    if (output) UpdatePosition(ReadPosition(output->header));
     playing_ = playing;
 }
 
 void PcmStream::Reset() {
+    std::lock_guard lock(output_mutex);
+    queued_.clear();
     written_ = 0;
+    consumed_units_ = 0;
     position_ = 0;
     phase_ = 0;
-    updated_ = Clock::now();
+}
+
+void PcmStream::UpdatePosition(uint64_t read) {
+    if (!playing_) return;
+    while (!queued_.empty()) {
+        auto& head = queued_.front();
+        if (read <= head.begin) break;
+        const auto consumed = std::min(read, head.end);
+        consumed_units_ += (consumed - head.begin) * head.rate;
+        if (consumed < head.end) {
+            head.begin = consumed;
+            break;
+        }
+        consumed_units_ = head.source_end * WA_AUDIO_SAMPLE_RATE;
+        queued_.pop_front();
+    }
+    position_ = std::clamp(consumed_units_ / WA_AUDIO_SAMPLE_RATE, position_, written_);
+}
+
+uint32_t PcmStream::Rate() const {
+    std::lock_guard lock(output_mutex);
+    return rate_;
+}
+
+uint64_t PcmStream::Written() const {
+    std::lock_guard lock(output_mutex);
+    return written_;
 }
 
 uint64_t PcmStream::Position() {
-    const auto now = Clock::now();
-    if (playing_ && updated_ != Clock::time_point{}) {
-        const auto elapsed = std::chrono::duration<double>(now - updated_).count();
-        position_ = std::min<double>(written_, position_ + elapsed * rate_);
-    }
-    updated_ = now;
-    return static_cast<uint64_t>(position_);
+    std::lock_guard lock(output_mutex);
+    if (output) UpdatePosition(ReadPosition(output->header));
+    return position_;
 }
 
 } // namespace wa::audio

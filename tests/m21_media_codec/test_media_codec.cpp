@@ -1,11 +1,15 @@
 #include "foreground_test.h"
 #include "foreground_test_access.h"
+#include "guest_audio.h"
 #include "guest_media.h"
 #include "jni_bridge.h"
+#include "../../runtime/hal_browser/audio_ring.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <map>
 #include <thread>
@@ -14,6 +18,95 @@
 namespace {
 
 using namespace hybrid_test;
+
+void RunPlaybackClock() {
+    using namespace wa::audio;
+    auto& ring = *Ring();
+    // Cross the shared cursor's 32-bit wrap during the first write.
+    Cursor(ring.read_pos).store(UINT32_MAX - 3);
+    Cursor(ring.write_pos).store(UINT32_MAX - 3);
+    const auto drain = [&](uint32_t frames) {
+        const auto available = Cursor(ring.write_pos).load() - Cursor(ring.read_pos).load();
+        Require(available >= frames, "The consumer must have PCM to drain");
+        Cursor(ring.read_pos).fetch_add(frames, std::memory_order_release);
+    };
+    PcmStream track(Backend::AudioTrack, 24000, 1, Encoding::S16);
+    PcmStream other(Backend::OpenSLES, 48000, 1, Encoding::S16);
+    const std::array<uint8_t, 8> pcm{};
+    track.SetPlaying(true);
+    other.SetPlaying(true);
+    Require(other.Write(pcm) == 4 && track.Write(pcm) == 4, "Queue two PCM streams");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    Require(track.Position() == 0, "Wall time alone must not advance the playback head");
+    drain(4);
+    Require(other.Position() == 4 && track.Position() == 0, "Ignore another stream's frames across wrap");
+    drain(4);
+    Require(track.Position() == 2, "Convert consumed ring frames to the source rate");
+    track.SetPlaying(false);
+    drain(4);
+    Require(track.Position() == 2, "Pause holds the head while the output drains");
+    track.SetPlaying(true);
+    Require(track.Position() == 4, "Resume accounts for PCM the output actually consumed");
+
+    track.Write(pcm);
+    track.SetRate(48000);
+    track.Write(pcm);
+    drain(8);
+    Require(track.Position() == 8, "Queued PCM retains its original playback rate");
+    track.Reset();
+    track.Write(pcm);
+    drain(4);
+    Require(track.Position() == 0, "Flush removes the old playback range from the head");
+    drain(4);
+    Require(track.Position() == track.Written() && track.Position() == 4, "The head is clamped to submitted frames");
+    Require(MinimumBufferFrames(48000) == 5760 && MinimumBufferFrames(44101) == 5293,
+            "120 ms buffer floor rounds up to a full source frame");
+}
+
+void RunPlaybackGc() {
+    using namespace wa::interp;
+    constexpr size_t kOldCount = 384 * 1024;
+    constexpr size_t kDirtyCount = 256;
+    constexpr size_t kCollections = 24;
+    Vm vm({.gc_interval = 4096});
+    auto& runtime = JniBridge::From(vm.JniEnv()).Vm();
+    ScopedHandleScope roots(vm);
+    auto& plain = runtime.linker.Resolve("Ljava/lang/Object;");
+    vm.SetGcPaused(true);
+    auto* holders = roots.Hold(runtime.NewArray(runtime.linker.Resolve("[Ljava/lang/Object;"), kOldCount));
+    for (size_t i = 0; i < kOldCount; ++i) holders->SetReferenceElement(i, runtime.heap.Allocate(runtime, plain));
+    const auto before = vm.Collect();
+    vm.SetGcPaused(false);
+    vm.SetGcLatencySensitive(true);
+
+    std::array<double, kCollections> collection_cpu_ms{};
+    for (size_t collection = 0; collection < kCollections; ++collection) {
+        const auto old = holders->ReferenceArray();
+        for (size_t i = 0; i < kDirtyCount; ++i) {
+            auto* holder = old[i * (kOldCount / kDirtyCount)];
+            // Trace through both survivor ages, then leave a collection with
+            // no old holders to trace once the targets promote.
+            if (collection % 4 == 0) holder->payload = Value::Ref(runtime.heap.Allocate(runtime, plain));
+        }
+        while (!runtime.heap.ShouldCollect(runtime.options.gc_interval)) runtime.heap.Allocate(runtime, plain);
+        const auto start = std::clock();
+        vm.CollectIfNeeded();
+        collection_cpu_ms[collection] = double(std::clock() - start) * 1000 / CLOCKS_PER_SEC;
+        const size_t expected = collection % 4 == 3 ? 0 : kDirtyCount;
+        Require(runtime.heap.LastMinorOldObjectsTraced() == expected,
+                "Minor GC traces remembered holders until their targets promote");
+        runtime.heap.VerifyRememberedSet();
+    }
+    const auto after = vm.HeapStats();
+    Require(after.major_count == before.major_count && after.minor_count - before.minor_count == kCollections,
+            "Playback churn collects the nursery without major collections");
+    // Browser E2E measures wall pauses. Check collector work here so host
+    // preemption during a concurrent build cannot fail the unit test.
+    std::ranges::sort(collection_cpu_ms);
+    const auto cpu_p95 = collection_cpu_ms[kCollections - 1 - kCollections / 20];
+    Require(cpu_p95 < 5.0, "Playback minor GC CPU p95 was " + std::to_string(cpu_p95));
+    std::cout << "Playback minor GC CPU p95 " << cpu_p95 << " ms\n";
+}
 
 void CheckSystemDisplay(std::string_view expected) {
     const auto read_display = [](wa::interp::Vm& vm, wa::interp::Object*) {
@@ -296,6 +389,8 @@ void RunTimedRelease(char** assets, const char* path) {
 
 int main(int argc, char** argv) try {
     Require(argc == 6, "Expected upstream/fallback DEX, framework resources, and ARM64/ARMv7 APKs");
+    RunPlaybackClock();
+    RunPlaybackGc();
     RunTimedRelease(argv + 1, argv[4]);
     Run(argv + 1, argv[4], "", WA_CODEC_H264, 0, true);
     Run(argv + 1, argv[4], "$JavaHevc", WA_CODEC_HEVC, WA_CODEC_HVCC, true);
