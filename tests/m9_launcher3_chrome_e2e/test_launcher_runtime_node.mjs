@@ -9,8 +9,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LauncherAbi, frameTimeNs } from '../../web/launcher/abi_helpers.mjs';
 import { cubeName, fallbackDexName, frameworkDexName, launcherName, loadAndroidSystem, loadLauncherAssets, settingsName,
   systemAppNames, systemUiName } from '../../web/launcher/assets.mjs';
-import { stageApk } from '../../web/launcher/foreground_worker_apk.mjs';
+import { douyinPackageName, parseDouyinRateSettings, usesHardwareDecoder } from '../../web/launcher/douyin_rate_settings.mjs';
+import { createForegroundWorkerApk, stageApk } from '../../web/launcher/foreground_worker_apk.mjs';
 import { LauncherHost } from '../../web/launcher/launcher_host.mjs';
+import { signalCount } from '../../web/launcher/net_bridge_protocol.mjs';
 import { SceneLabelReader } from '../../web/launcher/scene_labels.mjs';
 import { mountLauncherPlayground } from '../../web/shell/launcher_playground.mjs';
 import { Action, Codec, CodecAction, CodecFlag, CodecStatus, CODEC_AU_SIZE, CODEC_REQUEST_CAPACITY, encoder,
@@ -382,6 +384,111 @@ function stagingStorage(t, locks) {
   });
   return state;
 }
+
+test('Douyin rate policy reads both Android preferences and Keva records in a worker', () => {
+  const key = 'bitrate_manager_sp_rate_setting';
+  const xml = `shared_prefs/${key}.xml`;
+  const keva = `files/keva/repo/${key}/${key}.blk`;
+  const hardware = '{"status_code":0,"player_type_v2":{"player_type":0,"h264_decode_type":1}}';
+  const entry = (text, modified) => ({ data: new TextEncoder().encode(text), modified });
+  const standard = parseDouyinRateSettings(new Map([[xml, entry(
+    `<map><string name="${key}">${hardware.replaceAll('"', '&#34;')}</string></map>`, 1)]]));
+  assert.equal(standard.storage, 'shared_prefs');
+  assert.deepEqual(standard.decoder, { player: 0, h264: 1, bytevc1: -1 });
+  assert(usesHardwareDecoder(standard));
+  assert.equal(parseDouyinRateSettings(new Map([[xml, entry(
+    `<map><string name="${key}">${hardware}</string>`, 1)]])), null);
+
+  const records = parseDouyinRateSettings(new Map([[keva, entry(
+    `${key}\0{"bad":\0${hardware}\0{"status_code":0}\0`, 2)]]));
+  assert.equal(records.storage, 'keva');
+  assert(usesHardwareDecoder(records));
+  const newer = parseDouyinRateSettings(new Map([[keva, entry(
+    `${key}\0${hardware}\0${hardware.replace('h264_decode_type":1', 'h264_decode_type":0')}\0`, 3)]]));
+  assert.equal(newer.modified, 3);
+  assert.equal(usesHardwareDecoder(newer), false);
+});
+
+for (const [description, videoUploads, saved] of [
+  ['checkpoints the guest before replacing its software player', 0, true],
+  ['drains the guest when its expedited checkpoint fails', 0, false],
+  ['keeps the guest when the player already displays hardware video', 1, true],
+]) test(`Douyin ${description}`, async t => {
+  stagingStorage(t);
+  const document = documentFrom('<body><div id="surface"></div></body>');
+  document.defaultView = new EventTarget();
+  const surface = document.querySelector('#surface');
+  const size = { width: 480, height: 800, densityDpi: 160, pixelRatio: 1 };
+  const checkpoint = Promise.withResolvers();
+  const replacementStarted = Promise.withResolvers();
+  const foregrounds = [], compositors = [], errors = [];
+  const memory = new SharedArrayBuffer(1024 * 1024);
+  class Worker extends EventTarget {
+    requests = [];
+    constructor(url) {
+      super();
+      this.foreground = url.pathname.endsWith('/foreground_worker.mjs');
+      (this.foreground ? foregrounds : compositors).push(this);
+    }
+    publish(data) { this.dispatchEvent(new MessageEvent('message', { data })); }
+    async postMessage({ id, op }) {
+      this.requests.push(op);
+      let result;
+      if (this.foreground && op === 'open') {
+        result = { compositorScene: { memory, input: 16 }, display: size,
+          networkSignals: new Int32Array(new SharedArrayBuffer(signalCount * Int32Array.BYTES_PER_ELEMENT)),
+          webviewRequests: 256_000, webviewEvents: 512_000 };
+      }
+      if (this === foregrounds[0] && op === 'prepareShutdown') result = await checkpoint.promise;
+      if (this === foregrounds[1] && op === 'start') replacementStarted.resolve();
+      this.publish({ id, result });
+    }
+    terminate() { this.terminated = true; }
+  }
+  for (const [name, value] of Object.entries({ Worker, ResizeObserver: class { observe() {} disconnect() {} } })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
+  }
+  let ready = 0;
+  const app = createForegroundWorkerApk({ surface, assets: {}, viewport: () => size,
+    launch: { package: douyinPackageName, apkName: 'fixture.apk' },
+    onReady: () => ++ready, onError: error => errors.push(error) });
+  const frame = (worker, labels, inputModal, uploads = 0) => worker.publish({ type: 'frame', size, layout: [], labels,
+    inputModal, stats: { presentedFrames: 1, videoUploads: uploads } });
+  try {
+    await app.start(new Blob(['fixture']));
+    const [guest] = foregrounds;
+    const state = { package: douyinPackageName, versionName: '41.3.0', inputEventsProcessed: 2,
+      appDataRestoredFiles: 0, douyinRateSettingsRestored: false,
+      douyinRateSettings: { decoder: { player: 0, h264: 1, bytevc1: 1 } }, douyinRateSettingsObservedAt: Date.now() };
+    guest.publish({ type: 'state', state });
+    frame(compositors[0], [{ text: '用户协议及隐私保护' }], true);
+    assert.equal(ready, 1);
+    assert(!guest.requests.includes('prepareShutdown'));
+
+    frame(compositors[0], [], false, videoUploads);
+    if (videoUploads) {
+      assert(!guest.requests.includes('prepareShutdown'));
+      assert.equal(foregrounds.length, 1);
+      assert.equal(app.stats().douyinRestartMs, undefined);
+      return;
+    }
+    assert(guest.requests.includes('prepareShutdown'));
+    assert.equal(foregrounds.length, 1);
+    assert.equal(guest.terminated, undefined);
+    checkpoint.resolve(saved);
+    await replacementStarted.promise;
+    assert.equal(guest.terminated, true);
+    assert.equal(compositors[0].terminated, true);
+    assert.equal(guest.requests.includes('drain'), !saved);
+    assert(app.stats().douyinCheckpointMs >= app.stats().douyinRestartMs);
+    assert.deepEqual(errors, []);
+  } finally {
+    checkpoint.resolve(false);
+    await app.close();
+  }
+});
 
 test('APK staging writes once and reuses the OPFS entry after close', async t => {
   const storage = stagingStorage(t, stagingLocks);

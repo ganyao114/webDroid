@@ -404,6 +404,7 @@ public class MediaActivity extends Activity {
                 MediaCodecInfo.CodecCapabilities caps = hardware.getCapabilitiesForType(mime);
                 check(caps.colorFormats[0] == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                         && caps.isFormatSupported(format), "Surface capabilities");
+                verifyVideoCapabilities(name, hardware, caps);
                 if (!hevc() && !surfaceControlHandoff()) dummy = new DummyOutput();
                 Surface output = dummy == null ? surface : dummy.surface;
                 if (async()) prepareCallback(format, output);
@@ -433,6 +434,43 @@ public class MediaActivity extends Activity {
         running = true;
         status.setText("Decoding video");
         Choreographer.getInstance().postFrameCallback(frame);
+    }
+
+    private void verifyVideoCapabilities(String name, MediaCodecInfo info, MediaCodecInfo.CodecCapabilities caps) {
+        check(name.equals(info.getName()) && name.equals(info.getCanonicalName()) && !info.isAlias(),
+                "Canonical decoder identity");
+        check(caps.getMaxSupportedInstances() == 4, "Concurrent decoder instances");
+        MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+        check(video.areSizeAndRateSupported(1920, 1080, 60)
+                && video.getSupportedWidths().getUpper() >= 1920 && video.getSupportedHeights().getUpper() >= 1080,
+                "1080p60 decoder capability");
+
+        int first = hevc() ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                : MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
+        int second = hevc() ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                : MediaCodecInfo.CodecProfileLevel.AVCProfileHigh;
+        int level = hevc() ? MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                : MediaCodecInfo.CodecProfileLevel.AVCLevel52;
+        boolean foundFirst = false;
+        boolean foundSecond = false;
+        for (MediaCodecInfo.CodecProfileLevel profile : caps.profileLevels) {
+            if (profile.level == level) {
+                foundFirst |= profile.profile == first;
+                foundSecond |= profile.profile == second;
+            }
+        }
+        check(foundFirst && foundSecond, "Decoder profiles and levels");
+
+        boolean enumerated = false;
+        for (int index = 0; index < MediaCodecList.getCodecCount(); ++index) {
+            MediaCodecInfo candidate = MediaCodecList.getCodecInfoAt(index);
+            if (name.equals(candidate.getName())) {
+                enumerated = candidate.isHardwareAccelerated() && !candidate.isSoftwareOnly()
+                        && candidate.getCapabilitiesForType(mime).getVideoCapabilities() != null;
+                break;
+            }
+        }
+        check(enumerated, "Legacy MediaCodecList hardware decoder enumeration");
     }
 
     private void prepareCallback(MediaFormat format, Surface surface) throws IOException {

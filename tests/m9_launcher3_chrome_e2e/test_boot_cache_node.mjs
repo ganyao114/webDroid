@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 
-import { inspectSavedAppData, readAppDataArchive, saveAppDataArchive } from '../../web/launcher/app_data.mjs';
+import { AppDataCache, inspectSavedAppData, readAppDataArchive, saveAppDataArchive } from '../../web/launcher/app_data.mjs';
 import { CACHE_SCHEMA_VERSION, JIT_FORMAT_VERSION, createBootCache, deriveApkKey } from '../../web/launcher/boot_cache.mjs';
 
 const packageName = 'org.wasmandroid.cachetest';
@@ -1442,6 +1442,113 @@ test('AppData publishes pending MEMFS writes before collecting dirty paths', asy
   assert.deepEqual(saved.get('log').data, Uint8Array.of(4));
 });
 
+test('AppData observes an mmap preference ahead of a blocked archive commit', async t => {
+  const storage = opfs();
+  const stats = { appDataFlushes: 0, appDataErrors: 0 };
+  const { locks } = storage.navigator;
+  const cache = new AppDataCache(storage.navigator.storage, locks, packageName, stats);
+  t.after(() => cache.close());
+  const module = appModule(t);
+  const name = 'files/keva/repo/rate.blk';
+  const path = `/data/user/0/${packageName}/${name}`;
+  const other = `/data/user/0/${packageName}/shared_prefs/other.xml`;
+  const observations = [];
+  await cache.hydrate(module, {
+    includes: file => file === name,
+    onChange(entries, restored) {
+      observations.push([restored, entries.get(name)?.data && new TextDecoder().decode(entries.get(name).data)]);
+    },
+  });
+  module.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+  module._wa_system_app_sync_preferences = () => {
+    assert.equal(module.waAppDataIsPreference(path), true);
+    assert.equal(module.waAppDataIsPreference(other), false);
+    module.FS.writeFile(path, 'preference written by the guest');
+  };
+  const release = Promise.withResolvers();
+  const archiveLock = locks.request(`wa-app-data-v1/${packageName}.bin`, {}, () => release.promise);
+  try {
+    cache.pollWatchedFiles(module);
+    assert.deepEqual(observations, [[true, undefined], [false, 'preference written by the guest']]);
+    assert.equal(stats.appDataFlushes, 0);
+    assert.equal(storage.directories.has('wa-app-data-v1'), false);
+    assert.equal(module.waAppDataIsPreference(other), true);
+    delete module._wa_system_app_sync_preferences;
+    cache.pollWatchedFiles(module);
+    assert.equal(observations.length, 2, 'An unchanged file must not be read again');
+    const checkpoint = cache.flush(module, { required: true });
+    release.resolve();
+    await checkpoint;
+    assert.equal(stats.appDataFlushes, 1);
+    const archive = storage.directories.get('wa-app-data-v1').get(`${packageName}.bin`);
+    const files = await readAppDataArchive(await archive.getFile(), true);
+    assert.equal(new TextDecoder().decode(files.get(name).data), observations[1][1]);
+    module.FS.unlink(path);
+    cache.pollWatchedFiles(module);
+    assert.deepEqual(observations[2], [false, undefined]);
+  } finally {
+    release.resolve();
+    await archiveLock;
+  }
+});
+
+test('A required app-data checkpoint reports unavailable storage', async t => {
+  const storage = { async getDirectory() { throw new Error('Storage denied'); } };
+  const stats = { appDataFlushes: 0, appDataErrors: 0 };
+  const cache = new AppDataCache(storage, undefined, packageName, stats);
+  t.after(() => cache.close());
+  const module = appModule(t);
+  await cache.hydrate(module);
+  await assert.rejects(cache.flush(module, { required: true }), /App data storage is unavailable/);
+  assert.equal(stats.appDataFlushes, 0);
+  assert.equal(stats.appDataErrors, 1);
+});
+
+test('App-data restoration gives an in-flight JIT preload time to finish', { timeout: 5_000 }, async t => {
+  const storage = opfs();
+  installStorage(t, undefined, storage.navigator);
+  const options = { appData: true };
+  const module = Object.assign(appModule(t), nativeRuntime());
+  const cold = createBootCache(packageName, apk, options);
+  await cold.hydrate(module);
+  const root = `/data/user/0/${packageName}`;
+  module.FS.mkdirTree(root);
+  module.FS.writeFile(`${root}/data`, 'saved');
+  cold.jit.put(pc, hash, wasm);
+  await cold.flush(module);
+  cold.close();
+
+  const [file] = storage.directories.get('wa-jit-cache-v1').values();
+  const read = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const open = file.createSyncAccessHandle;
+  file.createSyncAccessHandle = async options => {
+    started.resolve();
+    await read.promise;
+    return open(options);
+  };
+  t.after(() => read.resolve());
+
+  const warm = createBootCache(packageName, apk, options);
+  t.after(() => warm.close());
+  const restored = Promise.withResolvers();
+  const next = Object.assign(appModule(t), nativeRuntime());
+  const write = next.FS.writeFile;
+  next.FS.writeFile = function (path, data) {
+    write.call(this, path, data);
+    if (path === `${root}/data`) restored.resolve();
+  };
+  let hydrated = false;
+  const ready = warm.hydrate(next, Promise.resolve()).then(() => { hydrated = true; });
+  await Promise.all([started.promise, restored.promise]);
+  await new Promise(setImmediate);
+  assert.equal(hydrated, false);
+  read.resolve();
+  await ready;
+  assert.equal(warm.stats.jitCacheLoaded, 1);
+  assert.deepEqual(warm.jit.get(pc, hash), wasm);
+});
+
 test('OPFS snapshots only dirty files and saves preferences ahead of bulk playback writes', async t => {
   installStorage(t, undefined, opfs().navigator);
   const root = `/data/user/0/${packageName}`;
@@ -1525,7 +1632,9 @@ test('AppData defers bulk snapshots through playback and flushes when idle or cl
   FS.writeFile(`${root}/shared_prefs/settings`, 'settings');
   FS.writeFile(`${root}/data`, 'ordinary file');
   const bulkSyncs = [];
+  const preferenceSyncs = [];
   module._wa_system_app_sync_data = () => bulkSyncs.push(now);
+  module._wa_system_app_sync_preferences = () => preferenceSyncs.push(now);
   let playing = true;
   cache.scheduleFlush(module, () => playing);
 
@@ -1539,7 +1648,14 @@ test('AppData defers bulk snapshots through playback and flushes when idle or cl
   const saved = async () => readAppDataArchive(
     await storage.directories.get('wa-app-data-v1').get(`${packageName}.bin`).getFile(), true);
 
-  await advance(21);
+  await advance(4);
+  assert.equal(cache.stats.appDataFlushes, 1);
+  FS.writeFile(`${root}/shared_prefs/settings`, 'updated preference');
+  await advance(11);
+  assert.equal(cache.stats.appDataFlushes, 1);
+  await advance(6);
+  assert.equal(cache.stats.appDataFlushes, 2);
+  assert.deepEqual(preferenceSyncs, [4_000, 16_000]);
   assert.deepEqual(bulkSyncs, []);
   assert((await saved()).has('shared_prefs/settings'));
   assert(!(await saved()).has('data'));
@@ -1548,7 +1664,7 @@ test('AppData defers bulk snapshots through playback and flushes when idle or cl
   await advance(4);
   assert.deepEqual(bulkSyncs, []);
   await advance(4);
-  assert.deepEqual(bulkSyncs, [29_000]);
+  assert.deepEqual(bulkSyncs, [28_000]);
   assert((await saved()).has('data'));
 
   playing = true;
@@ -1557,5 +1673,5 @@ test('AppData defers bulk snapshots through playback and flushes when idle or cl
   await cache.flush(module, { required: true });
   assert((await saved()).has('late'));
   await advance(21);
-  assert.deepEqual(bulkSyncs, [29_000, 29_000]);
+  assert.deepEqual(bulkSyncs, [28_000, 29_000]);
 });

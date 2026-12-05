@@ -1,4 +1,6 @@
 import { AppDataCache } from './app_data.mjs';
+import { douyinPackageName, isDouyinRateSettingsPath,
+  parseDouyinRateSettings, usesHardwareDecoder } from './douyin_rate_settings.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 
 export const CACHE_SCHEMA_VERSION = 1;
@@ -36,6 +38,7 @@ const dexUseOffset = 80;
 const dexEntryBytes = 12;
 const dexWriteBytes = 2 * miB;
 const dexClassDirectory = 'wa-dex-classes-v1';
+const jitReaderTimeoutMs = 1000;
 
 async function sha256(bytes) {
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
@@ -1206,7 +1209,7 @@ export function createBootCache(packageName, source, options = {}) {
   let reader;
   const readOnWorker = options.readJitOnWorker && typeof Worker === 'function' ? args => {
     const client = reader ??= new WorkerClient(import.meta.url, jitReaderName);
-    const timeout = setTimeout(() => client.close(), 1000);
+    const timeout = setTimeout(() => client.close(), jitReaderTimeoutMs);
     return client.request('read', args).finally(() => clearTimeout(timeout));
   } : undefined;
   const jit = indexedDB || jitStorage
@@ -1223,6 +1226,19 @@ export function createBootCache(packageName, source, options = {}) {
     appDataRestoredFiles: 0, appDataRestoredBytes: 0, appDataSavedFiles: 0, appDataFlushes: 0, appDataErrors: 0,
   });
   const appData = options.appData && storage?.getDirectory ? new AppDataCache(storage, locks, packageName, stats) : undefined;
+  const watch = appData && packageName === douyinPackageName ? {
+    includes: isDouyinRateSettingsPath,
+    onChange(entries, restored) {
+      const settings = parseDouyinRateSettings(entries);
+      const hardware = usesHardwareDecoder(settings);
+      if (restored) stats.douyinRateSettingsRestored = hardware;
+      else {
+        stats.douyinRateSettings = settings;
+        stats.douyinRateSettingsObservedAt = Date.now();
+      }
+      return hardware;
+    },
+  } : undefined;
   const storageEstimate = appData && storage.estimate?.().catch(() => undefined);
   const jitPreloaded = Promise.all([jit?.preloaded, javaJit?.preloaded]).then(() => {
     reader?.close();
@@ -1253,7 +1269,7 @@ export function createBootCache(packageName, source, options = {}) {
   };
   const flush = (module, options) => Promise.all([flushBoot(module), flushAppData(module, options)]);
   let scheduled = false, stopped = false, timer, javaFlushTimer, appDataTimer, savingAppData = false;
-  let lastAppDataFlush = -Infinity, lastBulkFlush = -Infinity;
+  let nextAppDataFlush, lastBulkFlush = -Infinity;
   let bulkIdleSince = -Infinity;
   let lastJavaFlush = -Infinity;
   function stopScheduling() {
@@ -1273,8 +1289,19 @@ export function createBootCache(packageName, source, options = {}) {
   return { jit, javaJit, dex, dexClasses, stats, ready, flush, flushBoot, flushJavaJit, flushAppData,
     async hydrate(module, preloadBudget) {
       const artifacts = Promise.all([ready, jit?.hydrate(module), javaJit?.hydrate(module)]);
-      const [, estimate] = await Promise.all([appData?.hydrate(module), storageEstimate,
+      const [, estimate] = await Promise.all([appData?.hydrate(module, watch), storageEstimate,
         preloadBudget ? Promise.race([artifacts, preloadBudget]) : artifacts]);
+      if (preloadBudget && stats.appDataRestoredFiles > 0) {
+        // A returning guest can reuse verified code from its first calls.
+        // Give in-flight reads one additional bounded wait after restoration.
+        let timer;
+        try {
+          const deadline = new Promise(resolve => { timer = setTimeout(resolve, jitReaderTimeoutMs); });
+          await Promise.race([artifacts, deadline]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       module.waStorageEstimate = estimate;
     },
     scheduleFlush(module, isPlaying) {
@@ -1293,26 +1320,25 @@ export function createBootCache(packageName, source, options = {}) {
         clearTimeout(javaFlushTimer);
         javaFlushTimer = setTimeout(() => void flushJavaJit(module), 0);
       }
-      if (appData && appDataTimer === undefined) appDataTimer = setInterval(async () => {
-        // Each commit replaces the archive. Batch ordinary app files across
-        // multiple preference polls, even if playback hasn't started yet.
-        const now = performance.now();
-        if (isPlaying?.()) bulkIdleSince = undefined;
-        else bulkIdleSince ??= now;
-        if (savingAppData || now - lastAppDataFlush < 4000) {
-          // Observe shared preference writes promptly. The archive can wait
-          // for the next batch, with the file's modification time intact.
-          module._wa_system_app_sync_preferences?.();
-          return;
-        }
-        savingAppData = true;
-        lastAppDataFlush = now;
-        const preferencesOnly = bulkIdleSince === undefined || now - bulkIdleSince < 5_000 ||
-          now - lastBulkFlush < 12_000;
-        if (!preferencesOnly) lastBulkFlush = now;
-        try { await flushAppData(module, { preferencesOnly }); }
-        finally { savingAppData = false; }
-      }, 1000);
+      if (appData && appDataTimer === undefined) {
+        nextAppDataFlush = performance.now() + 4_000;
+        appDataTimer = setInterval(async () => {
+          appData.pollWatchedFiles(module);
+          const now = performance.now();
+          if (isPlaying?.()) bulkIdleSince = undefined;
+          else bulkIdleSince ??= now;
+          if (savingAppData || now < nextAppDataFlush) return;
+          // Every commit replaces the archive. Batch both preference and bulk
+          // writes while leaving explicit lifecycle checkpoints immediate.
+          savingAppData = true;
+          nextAppDataFlush = now + 12_000;
+          const preferencesOnly = bulkIdleSince === undefined || now - bulkIdleSince < 5_000 ||
+            now - lastBulkFlush < 24_000;
+          if (!preferencesOnly) lastBulkFlush = now;
+          try { await flushAppData(module, { preferencesOnly }); }
+          finally { savingAppData = false; }
+        }, 1000);
+      }
     },
     stopScheduling, closeBootArtifacts,
     close() {

@@ -339,6 +339,7 @@ export class AppDataCache {
   #load;
   #local;
   #dirty = new Map();
+  #watch;
   #untrack;
   #flush;
   #writer;
@@ -360,21 +361,36 @@ export class AppDataCache {
     }, 'shared').catch(() => { ++stats.appDataErrors; });
   }
 
-  async hydrate(module) {
+  async hydrate(module, watch) {
     const entries = await this.#load;
     this.#load = undefined;
     if (this.#closed || !module.FS) return;
     const { FS } = module;
     const unprotect = entries?.size ? restoreAppData(FS, this.#root, entries, this.stats) : undefined;
     this.#local = entries ?? new Map();
+    if (watch) {
+      const files = new Map([...this.#local].filter(([path]) => watch.includes(path)));
+      if (!watch.onChange(files, true)) this.#watch = { ...watch, files, dirty: new Set(), syncing: false };
+    }
     const untrack = trackChanges(FS, (path, recursive) => {
       const relative = path.startsWith(`${this.#root}/`) ? path.slice(this.#root.length + 1) : '';
       if (!relative && !(recursive && (path === this.#root || this.#root.startsWith(`${path}/`)))) return;
       if (relative.split('/').some(part => cacheDirectories.has(part.toLowerCase()))) return;
       this.#dirty.set(relative, recursive || this.#dirty.get(relative) || false);
+      if (!this.#watch) return;
+      const { files, dirty, includes } = this.#watch;
+      if (includes(relative)) dirty.add(relative);
+      if (recursive) {
+        for (const name of files.keys()) {
+          if (!relative || name.startsWith(`${relative}/`)) dirty.add(name);
+        }
+      }
     });
-    module.waAppDataIsPreference = path => path.startsWith(`${this.#root}/`) &&
-      isPreference(path.slice(this.#root.length + 1));
+    module.waAppDataIsPreference = path => {
+      if (!path.startsWith(`${this.#root}/`)) return false;
+      const relative = path.slice(this.#root.length + 1);
+      return this.#watch?.syncing ? this.#watch.includes(relative) : isPreference(relative);
+    };
     this.#untrack = () => {
       untrack();
       unprotect?.();
@@ -382,11 +398,34 @@ export class AppDataCache {
     };
   }
 
+  pollWatchedFiles(module) {
+    const watch = this.#watch;
+    if (!watch) return;
+    // Publish just the watched mmap files to MEMFS. Reading live bytes does
+    // not consume dirty entries or wait for the OPFS archive lock.
+    watch.syncing = true;
+    try { module._wa_system_app_sync_preferences?.(); }
+    finally { watch.syncing = false; }
+    if (!watch.dirty.size) return;
+    let changed = false;
+    for (const name of watch.dirty) {
+      const read = readEntry(module.FS, `${this.#root}/${name}`);
+      const current = read?.data ? read : undefined;
+      const previous = watch.files.get(name);
+      if (current ? unchanged(current, previous) : !previous) continue;
+      if (current) watch.files.set(name, current);
+      else watch.files.delete(name);
+      changed = true;
+    }
+    watch.dirty.clear();
+    if (changed) watch.onChange(watch.files, false);
+  }
+
   flush(module, { preferencesOnly = false, required = false } = {}) {
     if (this.#closed || !this.#local) return this.#flush;
     if (preferencesOnly && !module._wa_system_app_sync_preferences &&
         ![...this.#dirty.keys()].some(isPreference)) return this.#flush;
-    const save = (this.#flush ?? Promise.resolve()).then(() => this.#save(module, preferencesOnly));
+    const save = (this.#flush ?? Promise.resolve()).then(() => this.#save(module, preferencesOnly, required));
     const task = save.catch(() => {
       if (!this.#closed) ++this.stats.appDataErrors;
     });
@@ -395,9 +434,13 @@ export class AppDataCache {
     return required ? save : task;
   }
 
-  async #save(module, preferencesOnly) {
+  async #save(module, preferencesOnly, required) {
     const root = await this.storage;
-    if (!root || this.#closed) return;
+    if (this.#closed) return;
+    if (!root) {
+      if (required) throw new Error('App data storage is unavailable');
+      return;
+    }
     // Shared mmap writes become filesystem changes when the guest syncs them.
     if (preferencesOnly) module._wa_system_app_sync_preferences?.();
     else module._wa_system_app_sync_data?.();
@@ -446,6 +489,7 @@ export class AppDataCache {
     this.#writer?.close();
     this.#untrack?.();
     this.#dirty.clear();
+    this.#watch = undefined;
     this.#local = this.#load = undefined;
   }
 }

@@ -95,6 +95,7 @@ async function run() {
   let warmBoot = false;
   let server, browser, cdp, send, last, stopDecoderTrace, pageReady = false;
   let playbackSamples = 0;
+  let consentAt;
   let lastPromptTap = -Infinity;
   let guestLoginAttempt;
   const playbackMarks = new Map();
@@ -141,7 +142,7 @@ async function run() {
     cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }, session) => {
       if (observed.has(session)) captureError(exceptionDetails.exception?.description ?? exceptionDetails.text);
     });
-    cdp.on('Runtime.consoleAPICalled', ({ type, args }, session) => {
+    cdp.on('Runtime.consoleAPICalled', ({ type, args, timestamp }, session) => {
       if (!observed.has(session)) return;
       if (type === 'error' || type === 'assert') {
         captureError(args.map(arg => arg.value ?? arg.description).join(' '));
@@ -157,6 +158,8 @@ async function run() {
             const count = value.match(pattern)?.length ?? 0;
             report.nativePlayback[key] += count;
             if (warmBoot) report.warmNativePlayback[key] += count;
+            if (count && key === 'softwareDecoderCreations' && report.cold && !warmBoot)
+              report.cold.firstSoftwareDecoderMs ??= timestamp - report.cold.timeOrigin;
           }
           if (!value.startsWith(label)) continue;
           const exception = value.slice(label.length).trim();
@@ -199,7 +202,8 @@ async function run() {
     const consent = await waitFor('the cold launch privacy consent', ({ labels }) =>
       hasPrivacyDialog(labels) && labels.findLast(({ text }) => text === '同意'));
     const inputBeforeTap = last.stats.inputEventsProcessed;
-    const consentAt = await evaluate('Date.now()');
+    consentAt = await evaluate('Date.now()');
+    report.cold.consentMs = consentAt - report.cold.timeOrigin;
     await touch('touchStart', consent);
     await touch('touchEnd');
     report.privacyConsentTapped = true;
@@ -245,10 +249,11 @@ async function run() {
     }, async snapshot => {
       if (!await dismissConsent(snapshot)) await dismissBlockingDialog(snapshot);
     }, { budget: Math.min(timeout, effectiveRateBudget), allowTimeout: true });
-    if (last.stats) report.coldAfterConsent = metrics(last.stats);
+    if (last.stats?.bootMs !== undefined) report.coldAfterConsent = metrics(last.stats);
     const coldVideo = await playback('the first video after privacy consent', true,
-      ({ stats }) => stats.appDataRestoredFiles > 0);
+      ({ stats }) => stats.douyinRestartMs === undefined || stats.appDataRestoredFiles > 0);
     assert.equal(last.timeOrigin, report.cold.timeOrigin, 'Cold playback navigated away from the consent page');
+    if (report.cold.restartMs !== undefined) assert(last.stats.appDataRestoredFiles > 0, 'Replacement missed its checkpoint');
     assert(coldVideo.metrics.decoded > 0 && coldVideo.metrics.presented > 0 && coldVideo.metrics.videoUploads > 0);
     report.coldVideo = coldVideo.metrics;
     report.coldShutdownMode = await evaluate('douyinTest.app.close()');
@@ -280,30 +285,7 @@ async function run() {
     await pressKey('F2', 113);
     await waitFor('running warm-boot audio context', ({ stats }) => stats?.audio_state === 'running',
       dismissBlockingDialog);
-    let lastRefreshMs = last.time;
-    let refreshInput = last.stats.inputEventsProcessed;
-    const first = await playback('video 1', hardwareEnabled, undefined, async snapshot => {
-      const { labels, stats, time } = snapshot;
-      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
-      if (!stats || time - lastRefreshMs < 20_000 || stats.inputEventsProcessed < refreshInput ||
-          stats.decoded > 0 || !hasRecommendationFeed(labels)) return;
-      const retry = labels.some(({ text }) => networkErrors.has(text)) &&
-        labels.find(({ text }) => text === '重试');
-      // A restored feed can stay empty without showing a retry button.
-      const pullToRefresh = !retry && !report.feedPullToRefresh && !stats.configured && !feedAuthor(labels);
-      if (!retry && !pullToRefresh) return;
-      lastRefreshMs = time;
-      report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
-      if (retry) {
-        refreshInput = stats.inputEventsProcessed + 2;
-        await touch('touchStart', retry);
-        await touch('touchEnd');
-      } else {
-        report.feedPullToRefresh = true;
-        refreshInput = stats.inputEventsProcessed + 3;
-        await swipe(.32, .72);
-      }
-    });
+    const first = await playback('video 1', hardwareEnabled, undefined, warmFeedRefresh());
     report.video1 = first.metrics;
     const inputBeforeSwipe = last.stats.inputEventsProcessed;
     const uploadsBeforeSwipe = last.stats.videoUploads;
@@ -317,6 +299,7 @@ async function run() {
       return nextVideo;
     });
     report.video2 = second.metrics;
+    assert.equal(last.stats.douyinRestartMs, undefined, 'Warm playback reopened its restored guest');
     report.video2TransitionMs = performance.now() - swipeStarted;
     report.lastMetrics = metrics(last.stats);
     report.swipeInputEvents = last.stats.inputEventsProcessed - inputBeforeSwipe;
@@ -376,11 +359,24 @@ async function run() {
     }
     if (report.cold && !report.warm && !warmBoot && report.errors.length === 0) {
       try {
+        const saved = await evaluate('douyinTest.rateSettings()');
         await evaluate('douyinTest.app.close()');
+        if (usesHardwareDecoder(saved)) await startDecoderTrace(report.decoderTrace, 'media,blink.user_timing');
         report.warm = await boot('warm');
       } catch (warmError) {
         report.warmBootError = warmError.message;
         report.warmBootPhase = last?.phase;
+      } finally {
+        if (stopDecoderTrace && report.warm) {
+          const refreshFeed = warmFeedRefresh();
+          await pressKey('F2', 113).catch(() => {});
+          await waitFor('the first visible warm video from the saved settings',
+            snapshot => snapshot.stats?.videoUploads > 0 && !hasBlockingPrompt(snapshot) && hasRecommendationFeed(snapshot.labels),
+            async snapshot => { if (!await dismissBlockingDialog(snapshot)) await refreshFeed(snapshot); },
+            { budget: Math.min(timeout, scaleTimeoutBudget(rateSettingsBudget, hostScale)), allowTimeout: true })
+            .catch(warmError => { report.warmTimingError = warmError.message; });
+        }
+        await stopDecoderTrace?.().catch(traceError => { report.decoderTraceError = traceError.message; });
       }
     }
     console.error(JSON.stringify({ ...report, ...failure, ok: false }, null, 2));
@@ -394,16 +390,26 @@ async function run() {
   async function startDecoderTrace(trace, categories) {
     decoderTrace = trace;
     videoToolboxFrames.length = 0;
-    await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' });
+    await cdp.send('Tracing.start', { categories, transferMode: 'ReportEvents' }, undefined, 45_000);
     stopDecoderTrace = async () => {
       stopDecoderTrace = undefined;
       await endTrace();
+      const kind = trace === report.coldDecoderTrace ? 'cold' : 'warm';
+      const boot = report[kind];
+      const clock = playbackMarks.get(playbackMarkPrefix + kind);
+      if (boot && clock !== undefined && videoToolboxFrames.length) {
+        const firstOutput = videoToolboxFrames.reduce((first, ts) => Math.min(first, ts), Infinity);
+        boot.firstVideoToolboxOutputMs = boot.traceClockMs + (firstOutput - clock) / 1000;
+        if (!trace.ffmpeg && boot.firstVideoMs !== undefined && boot.firstVideoMs >= boot.firstVideoToolboxOutputMs) {
+          boot.firstVisibleVideoToolboxMs = boot.firstVideoMs;
+        }
+      }
       decoderTrace = undefined;
     };
   }
 
   async function endTrace() {
-    const [, [result]] = await Promise.all([cdp.send('Tracing.end'),
+    const [, [result]] = await Promise.all([cdp.send('Tracing.end', {}, undefined, 45_000),
       once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(45_000) })]);
     assert(!result?.dataLossOccurred, 'Chrome dropped trace events');
     return result;
@@ -494,8 +500,30 @@ async function run() {
       last.mark = mark;
       last.errors.forEach(captureError);
       const boot = report[warmBoot ? 'warm' : 'cold'];
-      if (boot?.timeOrigin === last.timeOrigin && last.stats?.videoUploads > 0)
-        boot.firstVideoMs ??= last.time;
+      if (boot?.timeOrigin === last.timeOrigin && last.stats) {
+        const { stats, labels } = last;
+        if (stats.videoUploads > 0 && hasRecommendationFeed(labels) && !hasBlockingPrompt(last)) {
+          boot.firstVideoMs ??= last.time;
+        }
+        if (!warmBoot && consentAt !== undefined) {
+          if (stats.appDataRestoredFiles === 0) boot.firstGuestAppDataFlushes = stats.appDataFlushes;
+          const settings = stats.douyinRateSettings;
+          if (settings) {
+            const key = usesHardwareDecoder(settings) ? 'liveHardwareRateSettings' : 'liveRateSettings';
+            report[key] ??= {
+              file: settings.name, decoder: settings.decoder,
+              modifiedMsAfterConsent: settings.modified - consentAt,
+              observedMsAfterConsent: stats.douyinRateSettingsObservedAt - consentAt,
+            };
+          }
+          boot.restartMs ??= stats.douyinRestartMs;
+          boot.checkpointMs ??= stats.douyinCheckpointMs;
+          if (boot.restartMs !== undefined && stats.appDataRestoredFiles > 0) {
+            boot.replacementBootMs ??= stats.bootMs;
+            if (stats.presentedFrames > 0 && !stats.startupPending) boot.replacementFirstFrameMs ??= last.time;
+          }
+        }
+      }
       if (warmBoot) {
         if (guestLoginAttempt && !hasGuestLogin(last) && hasRecommendationFeed(last.labels)) {
           if (last.stats?.inputEventsProcessed >= guestLoginAttempt.input)
@@ -556,14 +584,17 @@ async function run() {
     assert.equal(stats.dexFiles, 54);
     assert.equal(stats.dexClasses, 570034);
     assert.equal(stats.appDataErrors, 0);
+    const traceClockMs = await evaluate(`performance.mark(${JSON.stringify(playbackMarkPrefix + kind)}).startTime`);
+    const result = report[kind] = { firstFrameMs: state.ready,
+      firstVideoMs: stats.videoUploads > 0 && hasRecommendationFeed(state.labels) && !hasBlockingPrompt(state) ? state.time : undefined,
+      timeOrigin: state.timeOrigin, traceClockMs, ...metrics(stats) };
     if (kind === 'warm') {
       assert(stats.appDataRestoredFiles > 0 && stats.appDataRestoredBytes > 0, 'Warm boot missed private app data');
       assert(stats.dexClassCacheHits > 0, 'Warm boot missed the OPFS DEX class index');
       assert(stats.jitCacheLoaded > 0 && stats.jitCacheHits > 0, 'Warm boot missed the IndexedDB JIT cache');
       assert(stats.javaTier1CacheLoaded > 0 && stats.javaTier1CacheHits > 0, 'Warm boot missed the Java Wasm JIT cache');
     } else assert.equal(stats.appDataRestoredFiles, 0, 'Cold boot restored private app data');
-    return { firstFrameMs: state.ready, firstVideoMs: stats.videoUploads > 0 ? state.time : undefined,
-      timeOrigin: state.timeOrigin, ...metrics(stats) };
+    return result;
   }
 
   function touch(type, point) {
@@ -639,6 +670,7 @@ async function run() {
     if (!hasGuestLogin(snapshot)) {
       if (await dismissFeedPrompt(snapshot)) return true;
       if (!stats?.inputModal) return false;
+      if (!snapshot.labels.length || stats.startupPending || hasPrivacyDialog(snapshot.labels)) return true;
       if (time - lastPromptTap >= 2000) {
         lastPromptTap = time;
         await evaluate('douyinTest.app.sendBack()');
@@ -648,8 +680,8 @@ async function run() {
     if (!stats) return true;
     const activity = stats.activity;
     const previous = guestLoginAttempt?.activity === activity ? guestLoginAttempt : undefined;
-    if (previous && time - previous.time <
-        (stats.inputEventsProcessed >= previous.input ? 750 : 2000)) return true;
+    if (previous && (stats.inputEventsProcessed < previous.input || stats.drawnFrames <= previous.drawnFrames ||
+        time - previous.time < 2000)) return true;
 
     // The full-screen activity can handle Back as soon as it is active.
     // For a sheet, use the rendered close control when it can be located.
@@ -657,6 +689,7 @@ async function run() {
     const close = tryClose ? await guestLoginCloseControl() : null;
     const current = await evaluate('({ stats: douyinTest.app.stats(), labels: douyinTest.app.labels(), time: performance.now() })');
     if (current.stats?.activity !== activity || !hasGuestLogin(current)) return true;
+    if (!close && previous?.action === 'back' && activity !== guestLoginActivity && !current.stats.inputModal) return true;
     const action = close ? 'close' : 'back';
     if (close) {
       await touch('touchStart', close);
@@ -664,7 +697,8 @@ async function run() {
     } else if (!await evaluate('douyinTest.app.sendBack()')) {
       return true;
     }
-    guestLoginAttempt = { activity, action, time: current.time, input: current.stats.inputEventsProcessed + 2 };
+    guestLoginAttempt = { activity, action, time: current.time, input: current.stats.inputEventsProcessed + 2,
+      drawnFrames: current.stats.drawnFrames };
     (report.guestLoginActions ??= []).push(action);
     return true;
   }
@@ -679,6 +713,32 @@ async function run() {
       await touch('touchEnd');
     }
     return true;
+  }
+
+  function warmFeedRefresh() {
+    let lastRefreshMs = last.time;
+    let refreshInput = last.stats.inputEventsProcessed;
+    return async ({ labels, stats, time }) => {
+      assert(!hasPrivacyDialog(labels), 'Warm boot requested privacy consent again');
+      if (!stats || time - lastRefreshMs < 20_000 || stats.inputEventsProcessed < refreshInput ||
+          stats.decoded > 0 || !hasRecommendationFeed(labels)) return;
+      const retry = labels.some(({ text }) => networkErrors.has(text)) &&
+        labels.find(({ text }) => text === '重试');
+      // A restored feed can stay empty without showing a retry button.
+      const pullToRefresh = !retry && !report.feedPullToRefresh && !stats.configured && !feedAuthor(labels);
+      if (!retry && !pullToRefresh) return;
+      lastRefreshMs = time;
+      report.feedRefreshes = (report.feedRefreshes ?? 0) + 1;
+      if (retry) {
+        refreshInput = stats.inputEventsProcessed + 2;
+        await touch('touchStart', retry);
+        await touch('touchEnd');
+      } else {
+        report.feedPullToRefresh = true;
+        refreshInput = stats.inputEventsProcessed + 3;
+        await swipe(.32, .72);
+      }
+    };
   }
 
   async function swipe(startY, endY) {

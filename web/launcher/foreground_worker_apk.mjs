@@ -7,7 +7,7 @@ import { hostWorkers } from '../workers/worker_host.mjs';
 import { WorkerClient } from '../workers/worker_rpc.mjs';
 import { apkStagingDirectory } from './assets.mjs';
 import { deriveApkKey } from './boot_cache.mjs';
-import { douyinPackageName, readDouyinRateSettings, usesHardwareDecoder } from './douyin_rate_settings.mjs';
+import { douyinPackageName, usesHardwareDecoder } from './douyin_rate_settings.mjs';
 import { centerForegroundSurface, createForegroundSurface, foregroundViewport,
   waitForForegroundViewport } from './foreground_java_apk.mjs';
 import { closeNetworkTransport } from './net_bridge_protocol.mjs';
@@ -28,16 +28,16 @@ class DouyinForegroundApk {
   #session;
   #closed = false;
   #ready = false;
-  #initialSettings;
   #observeSettings = true;
-  #checkingSettings = false;
-  #checkedFlushes = 0;
+  #restartMs;
+  #checkpointMs;
+  #rateSettings;
+  #rateSettingsObservedAt;
 
   constructor(options) { this.options = options; }
 
   start(blob) {
     if (this.#closed) return;
-    this.#initialSettings = readDouyinRateSettings().catch(() => null);
     return this.#open(blob, true);
   }
 
@@ -59,47 +59,37 @@ class DouyinForegroundApk {
     return session.start(blob);
   }
 
-  #canApplySettings(session, state) {
-    // Leave the first-launch consent flow in the original guest.
-    return this.#observeSettings && this.#ready && state && !state.finishing && !state.inputModal &&
-      (state.appDataRestoredFiles > 0 || state.inputEventsProcessed > 0) && !hasDouyinConsentPrompt(session);
-  }
-
   #checkRateSettings(session, blob, state) {
-    if (!this.#observeSettings || this.#closed || this.#checkingSettings) return;
-    const flushes = state.appDataFlushes;
-    if (!(flushes > this.#checkedFlushes) || !this.#canApplySettings(session, state)) return;
-    if (state.versionName !== '41.3.0') {
+    if (state.douyinRateSettingsObservedAt !== undefined) {
+      this.#rateSettings = state.douyinRateSettings;
+      this.#rateSettingsObservedAt = state.douyinRateSettingsObservedAt;
+    }
+    if (!this.#observeSettings || this.#closed || !this.#ready || !state.versionName || state.finishing) return;
+    if (state.versionName !== '41.3.0' || state.douyinRateSettingsRestored || state.videoUploads > 0) {
       this.#observeSettings = false;
       return;
     }
-    this.#checkingSettings = true;
-    void this.#applyRateSettings(session, blob, flushes).catch(error => {
-      if (!this.#closed) this.options.onError(error);
-    }).finally(() => { this.#checkingSettings = false; });
-  }
+    if (!usesHardwareDecoder(state.douyinRateSettings) || state.inputModal || hasDouyinConsentPrompt(session) ||
+        !(state.appDataRestoredFiles > 0 || state.inputEventsProcessed > 0)) return;
 
-  async #applyRateSettings(session, blob, flushes) {
-    if (usesHardwareDecoder(await this.#initialSettings)) {
-      this.#observeSettings = false;
-      return;
-    }
-    if (this.#closed) return;
-    const saved = await readDouyinRateSettings().catch(() => null);
-    const state = session.stats();
-    if (this.#closed || !this.#canApplySettings(session, state)) return;
-    this.#checkedFlushes = flushes;
-    if (!usesHardwareDecoder(saved)) return;
-
-    // Reopen during startup so Douyin reads the server settings before either
-    // player is created. Once the user interacts with content, the next launch
-    // can apply the saved settings without interrupting the current activity.
+    // A running software player can keep the policy it read when it was
+    // created. Checkpoint the live guest files before reopening its process.
     this.#observeSettings = false;
-    await session.close();
-    if (!this.#closed) await this.#open(blob, false);
+    this.#restartMs = performance.now();
+    void session.close({ replacing: true }).then(() => {
+      this.#checkpointMs = performance.now();
+      if (!this.#closed) return this.#open(blob, false);
+    }).catch(error => {
+      if (!this.#closed) this.options.onError(error);
+    });
   }
 
-  stats() { return this.#session?.stats(); }
+  stats() {
+    const state = this.#session?.stats();
+    if (state) return { ...state, douyinRateSettings: this.#rateSettings,
+      douyinRateSettingsObservedAt: this.#rateSettingsObservedAt,
+      douyinRestartMs: this.#restartMs, douyinCheckpointMs: this.#checkpointMs };
+  }
   labels() { return this.#session?.labels() ?? []; }
   pixels() { return this.#session?.pixels() ?? null; }
   sendBack() { return this.#session?.sendBack() ?? false; }
@@ -416,7 +406,7 @@ export class ForegroundWorkerApk {
   }
   holdFrame() { return Promise.all([this.#worker?.request('hold'), this.#compositor?.stop()]); }
 
-  close() {
+  close({ replacing = false } = {}) {
     if (this.#abort.signal.aborted) return this.#shutdown;
     this.#abort.abort();
     this.#observer?.disconnect();
@@ -427,11 +417,11 @@ export class ForegroundWorkerApk {
     this.#state = undefined;
     this.#labels = [];
     this.#host?.remove();
-    this.#shutdown = this.#dispose();
+    this.#shutdown = this.#dispose(replacing);
     return this.#shutdown;
   }
 
-  async #dispose() {
+  async #dispose(replacing) {
     const worker = this.#worker;
     const closeTransport = () => {
       if (this.#networkSignals) closeNetworkTransport(this.#networkSignals);
@@ -446,6 +436,9 @@ export class ForegroundWorkerApk {
         try { appDataSaved = await worker.request('prepareShutdown') === true; }
         catch { /* Shutdown still attempts the final app-data save. */ }
       }
+      // A replacement can start from the durable checkpoint. Discard the
+      // isolated process and its helpers before reopening the archive.
+      if (replacing && appDataSaved) return 'checkpointed';
       // Give pending I/O a chance to finish after the app-data snapshot.
       clearTimeout(transportTimer);
       transportTimer = setTimeout(closeTransport, 3000);
