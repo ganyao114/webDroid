@@ -1,3 +1,4 @@
+#include "bionic_crypto.h"
 #include "bionic_internal.h"
 #include "boot_profile.h"
 #include "elf_image.h"
@@ -718,9 +719,6 @@ template <typename Word> class Loader {
         const auto name = StringAt(symbol.name);
         if (!name) return WA_ERR_INVALID;
         if (ResolveImport(*dbt, imports, *name, address) || (symbol.info >> 4) == STB_WEAK) {
-#if defined(__EMSCRIPTEN__) && defined(WA_GUEST_BORINGSSL)
-            address = AcceleratePbkdf2Import(*dbt, imports, *name, address);
-#endif
             cached = address;
             return WA_OK;
         }
@@ -820,6 +818,16 @@ template <typename Word> class Loader {
         } else if (!relative) {
             const auto status = ResolveSymbol(symbol, address);
             if (status != WA_OK) return status;
+            if constexpr (!Is32) {
+                if (symbol && !addend) {
+                    const auto target_symbol = Read<Symbol>(symbols, symbol * sizeof(Symbol));
+                    if ((target_symbol.info & 15) == STT_FUNC) {
+                        if (const auto name = StringAt(target_symbol.name))
+                            address = AccelerateCryptoRelocation(*dbt, memory, imports, image, *name, address,
+                                                                  target_symbol.section != SHN_UNDEF);
+                    }
+                }
+            }
         } else if (symbol) {
             return WA_ERR_INVALID;
         }

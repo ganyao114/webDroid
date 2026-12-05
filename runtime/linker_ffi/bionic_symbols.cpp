@@ -1,3 +1,4 @@
+#include "bionic_crypto.h"
 #include "bionic_internal.h"
 #include "guest_format.h"
 #include "softmmu_internal.h"
@@ -199,6 +200,7 @@ void Register(wa_dbt& dbt, std::string_view library, std::span<const Builtin> bi
 }
 
 BionicState::~BionicState() {
+    DestroyGuestCrypto(*this);
     DestroyOpenSl(*this);
     FlushSharedMappings();
     for (const auto& [address, stream] : files)

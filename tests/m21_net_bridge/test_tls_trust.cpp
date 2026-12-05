@@ -1,10 +1,14 @@
 #include "art_interp.h"
 #include "jni_bridge.h"
 #include "runtime_internal.h"
+#include "../../runtime/linker_ffi/bionic_crypto.h"
 #include "../../runtime/linker_ffi/bionic_internal.h"
+#include "../../runtime/linker_ffi/elf_image.h"
+#include "../../runtime/softmmu_opfs/softmmu_internal.h"
 
 #include <arpa/inet.h>
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -14,6 +18,8 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <openssl/nid.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 
 namespace {
@@ -29,6 +35,282 @@ constexpr auto kExtensions = "Landroid/net/http/X509TrustManagerExtensions;";
 
 void Require(bool condition, std::string_view message) {
     if (!condition) throw std::runtime_error(std::string(message));
+}
+
+std::vector<uint8_t> Hex(std::string_view hex) {
+    Require(hex.size() % 2 == 0, "Decode complete bytes in the crypto vector");
+    std::vector<uint8_t> bytes;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        unsigned byte = 0;
+        const auto [end, error] = std::from_chars(hex.data() + i, hex.data() + i + 2, byte, 16);
+        Require(error == std::errc{} && end == hex.data() + i + 2, "Decode crypto test vector");
+        bytes.push_back(static_cast<uint8_t>(byte));
+    }
+    return bytes;
+}
+
+// The provider uses small ARM64 functions so the test can exercise relocation
+// selection, the guest calling convention, and fallback without a commercial APK.
+class CryptoGuest {
+  public:
+    static constexpr uint64_t kCode = 0x10000000;
+    static constexpr uint64_t kData = 0x20000000;
+    static constexpr uint64_t kOut = kData + 0x3000;
+    static constexpr uint64_t kSize = kData + 0x4000;
+    static constexpr uint64_t kState = kData + 0x5000;
+    static constexpr uint64_t kDigest = kData + 0x6000;
+    static constexpr uint64_t kFallback = 127;
+    static constexpr std::array<uint32_t, 2> kReturnFallback{0xd2800fe0, 0xd65f03c0};
+
+    CryptoGuest() {
+        Require(mmu && dbt, "Create the crypto test guest");
+        Require(wa_softmmu_map_anon(mmu.get(), kCode, 0x4000, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC) == WA_OK &&
+                wa_softmmu_map_anon(mmu.get(), kData, 0x8000, WA_PROT_READ | WA_PROT_WRITE) == WA_OK,
+                "Map guest crypto buffers");
+        for (const auto name : {"X25519", "X25519_public_from_private", "SHA1", "SHA256", "MD5", "CRYPTO_chacha_20",
+                                "HMAC", "HKDF_extract", "HKDF_expand", "PKCS5_PBKDF2_HMAC", "PKCS5_PBKDF2_HMAC_SHA1"})
+            Define(name, kReturnFallback);
+
+        constexpr uint32_t ret = 0xd65f03c0;
+        Define("EVP_MD_type", std::array{0xb9400000u, ret}); // ldr w0, [x0]
+        Define("SHA256_Update", std::array{0xd2800fe0u, ret, 0u, 0u, 0u,
+                                            0x9100a002u, 0x9101a003u, 0x91009004u, 0x91008005u});
+        // The test provider reports successful init with a 16-byte tag, and
+        // uses the final stack argument as its open fallback return value.
+        Define("EVP_AEAD_CTX_init_with_direction", std::array{0x52800208u, 0x39094008u, 0xd2800020u, ret});
+        Define("EVP_AEAD_CTX_cleanup", std::array{0xf900001fu, ret}); // str xzr, [x0]
+        Define("EVP_AEAD_CTX_zero", std::array{0x52804b02u, 0xf900001fu, ret});
+        std::array<uint32_t, 37> open{};
+        open[0] = 0xf900005f; // str xzr, [x2]
+        open[1] = 0xf94007e0; // ldr x0, [sp, #8]
+        open[2] = ret;
+        open[0x90 / 4] = 0x39494008;
+        Define("EVP_AEAD_CTX_open", open);
+        Define("EVP_aead_aes_128_gcm_tls13", std::array{0xd2800040u, ret});
+        Define("EVP_aead_aes_256_gcm_tls12", std::array{0xd2800060u, ret});
+        Define("EVP_aead_chacha20_poly1305", std::array{0xd2800080u, ret});
+
+        dbt->images.push_back(std::move(provider));
+        caller.soname = "libttboringssl.so";
+        WriteWord<uint32_t>(kDigest, NID_sha256);
+    }
+
+    void Write(uint64_t address, std::span<const uint8_t> bytes) {
+        Require(wa_softmmu_write(mmu.get(), address, bytes.data(), bytes.size()) == WA_OK, "Write guest crypto bytes");
+    }
+    void Write(uint64_t address, std::string_view bytes) {
+        Write(address, {reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
+    }
+    template<class T>
+    void WriteWord(uint64_t address, const T& value) {
+        Write(address, {reinterpret_cast<const uint8_t*>(&value), sizeof(value)});
+    }
+    void Expect(uint64_t address, std::span<const uint8_t> bytes, std::string_view name) {
+        std::vector<uint8_t> actual(bytes.size());
+        Require(wa_softmmu_read(mmu.get(), address, actual.data(), actual.size()) == WA_OK &&
+                std::ranges::equal(actual, bytes), name);
+    }
+    template<class T>
+    T ReadWord(uint64_t address) {
+        T value{};
+        Require(wa_softmmu_read(mmu.get(), address, &value, sizeof(value)) == WA_OK, "Read guest crypto data");
+        return value;
+    }
+    uint64_t Resolve(std::string_view name, bool defined = false, std::string_view consumer = "libttboringssl.so") {
+        auto& image = dbt->images.front();
+        caller.soname = consumer;
+        const wa::dbt::ImportScope scope{{image.soname, {&image}}};
+        wa::softmmu::CpuAccess memory(mmu.get());
+        return wa::dbt::AccelerateCryptoRelocation(*dbt, memory, scope, defined ? image : caller, name,
+                                                  image.exports.at(std::string(name)), defined);
+    }
+    uint64_t Call(uint64_t address, std::initializer_list<uint64_t> args, std::span<const uint64_t> stack = {}) {
+        wa_guest_call_frame_t frame{};
+        std::ranges::copy(args, frame.gpr);
+        frame.stack = stack.data();
+        frame.stack_size = stack.size_bytes();
+        wa_guest_call_result_t result{};
+        Require(wa_dbt_call_abi(dbt.get(), address, &frame, &result) == WA_OK, "Call guest crypto binding");
+        return result.gpr[0];
+    }
+    uint64_t Call(std::string_view name, std::initializer_list<uint64_t> args, std::span<const uint64_t> stack = {}) {
+        const auto binding = Resolve(name);
+        Require(binding >= WA_HOST_STUB_BASE, name);
+        return Call(binding, args, stack);
+    }
+    uint64_t Virtual(std::string_view name) const {
+        return wa::dbt::FindVirtualSymbol(*dbt, "libz.so", name);
+    }
+
+  private:
+    template<size_t Size>
+    void Define(std::string_view name, const std::array<uint32_t, Size>& code) {
+        const auto address = kCode + 0x100 * provider.exports.size();
+        WriteWord(address, code);
+        provider.exports.emplace(name, address);
+    }
+
+    std::unique_ptr<wa_softmmu_t, decltype(&wa_softmmu_destroy)> mmu{
+        wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy};
+    std::unique_ptr<wa_dbt_t, decltype(&wa_dbt_destroy)> dbt{wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy};
+    wa::dbt::LoadedImage provider{.soname = "libttcrypto.so"};
+    wa::dbt::LoadedImage caller;
+};
+
+void VerifyGuestHashes(CryptoGuest& guest) {
+    constexpr auto input = CryptoGuest::kData + 4095; // Cross a guest page.
+    constexpr auto out = CryptoGuest::kOut;
+    guest.Write(input, "abc");
+    for (const auto& [name, expected] : {
+            std::pair{"SHA1", "a9993e364706816aba3e25717850c26c9cd0d89d"},
+            std::pair{"SHA256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+            std::pair{"MD5", "900150983cd24fb0d6963f7d28e17f72"}}) {
+        Require(guest.Call(name, {input, 3, out}) == out, name);
+        guest.Expect(out, Hex(expected), name);
+    }
+    Require(guest.Call("SHA256", {0, 0, out}) == out, "Hash empty guest input");
+    guest.Expect(out, Hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "Empty SHA-256");
+
+    constexpr auto state = CryptoGuest::kState;
+    SHA256_CTX initial;
+    SHA256_Init(&initial);
+    guest.WriteWord(state, initial);
+    std::vector<uint8_t> message(1000, 'a');
+    guest.Write(input, message);
+    const auto update = guest.Resolve("SHA256_Update", true);
+    Require(update >= WA_HOST_STUB_BASE, "Interpose a defined provider PLT entry");
+    Require(guest.Call(update, {state, input, 53}) == 1 &&
+            guest.Call(update, {state, input + 53, 947}) == 1 &&
+            guest.Call(update, {state, 0, 0}) == 1, "Update SHA-256 in the guest layout");
+    auto final = guest.ReadWord<SHA256_CTX>(state);
+    std::array<uint8_t, SHA256_DIGEST_LENGTH> digest;
+    SHA256_Final(digest.data(), &final);
+    Require(std::ranges::equal(digest, Hex("41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3")),
+            "Finish SHA-256 after native streaming updates");
+    initial.num = SHA256_CBLOCK;
+    guest.WriteWord(state, initial);
+    Require(guest.Call(update, {state, input, 1}) == CryptoGuest::kFallback, "Reject an invalid SHA-256 offset");
+}
+
+void VerifyGuestKeyDerivation(CryptoGuest& guest) {
+    constexpr auto key = CryptoGuest::kData, input = key + 256, salt = key + 512, info = key + 768;
+    constexpr auto out = CryptoGuest::kOut, size = CryptoGuest::kSize, digest = CryptoGuest::kDigest;
+    // RFC 4231 and RFC 5869.
+    guest.Write(key, std::vector<uint8_t>(20, 0x0b));
+    guest.Write(input, "Hi There");
+    Require(guest.Call("HMAC", {digest, key, 20, input, 8, out, size}) == out &&
+            guest.ReadWord<uint32_t>(size) == 32, "HMAC-SHA256 guest result and length");
+    guest.Expect(out, Hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"), "HMAC-SHA256");
+    guest.Write(input, std::vector<uint8_t>(22, 0x0b));
+    guest.Write(salt, Hex("000102030405060708090a0b0c"));
+    guest.Write(info, Hex("f0f1f2f3f4f5f6f7f8f9"));
+    Require(guest.Call("HKDF_extract", {out, size, digest, input, 22, salt, 13}) == 1 &&
+            guest.ReadWord<uint64_t>(size) == 32, "HKDF extract guest result and size_t");
+    guest.Expect(out, Hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"), "HKDF PRK");
+    Require(guest.Call("HKDF_expand", {out, 42, digest, out, 32, info, 10}) == 1, "HKDF expand with in-place PRK");
+    guest.Expect(out, Hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"),
+                 "HKDF OKM");
+
+    guest.Write(key, "password");
+    guest.Write(salt, "salt");
+    Require(guest.Call("PKCS5_PBKDF2_HMAC_SHA1", {key, 8, salt, 4, 1, 20, out}) == 1, "PBKDF2-SHA1");
+    guest.Expect(out, Hex("0c60c80f961f0e71f3a9b524af6012062fe037a6"), "RFC 6070");
+    Require(guest.Call("PKCS5_PBKDF2_HMAC", {key, 8, salt, 4, 1, digest, 32, out}) == 1, "PBKDF2-SHA256");
+    guest.Expect(out, Hex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"), "PBKDF2-SHA256");
+
+    guest.WriteWord<uint32_t>(digest, NID_undef);
+    Require(guest.Call("HMAC", {digest, key, 8, input, 22, out, size}) == CryptoGuest::kFallback,
+            "Keep unsupported digest descriptors in the guest");
+    guest.WriteWord<uint32_t>(digest, NID_sha256);
+}
+
+void VerifyGuestCurveAndStream(CryptoGuest& guest) {
+    constexpr auto key = CryptoGuest::kData, peer = key + 256, out = CryptoGuest::kOut;
+    // RFC 7748 X25519.
+    guest.Write(key, Hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+    guest.Write(peer, Hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"));
+    guest.Call("X25519_public_from_private", {out, key});
+    guest.Expect(out, Hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"), "X25519 public key");
+    Require(guest.Call("X25519", {out, key, peer}) == 1, "X25519 shared key");
+    guest.Expect(out, Hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"), "X25519 shared key");
+    constexpr std::array<uint8_t, 64> zero{};
+    guest.Write(peer, zero);
+    Require(guest.Call("X25519", {out, key, peer}) == 0, "X25519 rejects a low-order point");
+    guest.Expect(out, std::span(zero).first(32), "X25519 zero shared key");
+
+    // RFC 8439 section 2.3.2, with the output aliased to the input.
+    guest.Write(key, Hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
+    guest.Write(peer, Hex("000000090000004a00000000"));
+    guest.Write(out, zero);
+    guest.Call("CRYPTO_chacha_20", {out, out, zero.size(), key, peer, 1});
+    guest.Expect(out, Hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
+                          "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"), "ChaCha20");
+}
+
+void VerifyGuestAead(CryptoGuest& guest) {
+    constexpr auto key = CryptoGuest::kData, nonce = key + 256, aad = key + 512, input = key + 768;
+    constexpr auto state = CryptoGuest::kState, size = CryptoGuest::kSize, out = CryptoGuest::kOut;
+    constexpr std::array<uint8_t, 32> zero{};
+    const auto check = [&](uint64_t aead, std::span<const uint8_t> key_bytes, std::span<const uint8_t> nonce_bytes,
+                           std::span<const uint8_t> associated, std::vector<uint8_t> encrypted,
+                           std::span<const uint8_t> plaintext) {
+        guest.Call("EVP_AEAD_CTX_zero", {state});
+        guest.Write(key, key_bytes);
+        guest.Write(nonce, nonce_bytes);
+        guest.Write(aad, associated);
+        guest.Write(input, encrypted);
+        Require(guest.Call("EVP_AEAD_CTX_init_with_direction", {state, aead, key, key_bytes.size(), 0, 0}) == 1,
+                "Initialize guest and native AEAD contexts");
+        const std::array<uint64_t, 2> stack{aad, associated.size()};
+        const auto open = [&](uint64_t dst) {
+            return guest.Call("EVP_AEAD_CTX_open", {state, dst, size, encrypted.size(), nonce, 12, input, encrypted.size()},
+                              stack);
+        };
+        Require(open(out) == 1 && guest.ReadWord<uint64_t>(size) == plaintext.size(), "Authenticate AEAD record");
+        guest.Expect(out, plaintext, "AEAD plaintext");
+        Require(open(input) == 1, "Authenticate an in-place AEAD record");
+        guest.Expect(input, plaintext, "In-place AEAD plaintext");
+
+        encrypted.back() ^= 1;
+        guest.Write(input, encrypted);
+        Require(open(out) == associated.size() && guest.ReadWord<uint64_t>(size) == 0,
+                "Invalid tag falls back with both guest stack arguments");
+        encrypted.back() ^= 1;
+        guest.Write(input, encrypted);
+        guest.WriteWord<uint8_t>(state + 1, 1);
+        Require(open(out) == associated.size(), "A changed guest context invalidates the native state");
+        guest.WriteWord<uint8_t>(state + 1, 0);
+        guest.Call("EVP_AEAD_CTX_cleanup", {state});
+        Require(open(out) == associated.size(), "AEAD cleanup releases the native context");
+    };
+    check(2, std::span(zero).first(16), std::span(zero).first(12), {},
+          Hex("0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"), std::span(zero).first(16));
+    check(3, zero, std::span(zero).first(12), {},
+          Hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"), std::span(zero).first(16));
+    constexpr std::string_view plaintext =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    check(4, Hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+          Hex("070000004041424344454647"), Hex("50515253c0c1c2c3c4c5c6c7"),
+          Hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+              "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+              "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+              "3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"),
+          {reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()});
+    Require(guest.Resolve("EVP_AEAD_CTX_open", false, "libsscronet.so") < WA_HOST_STUB_BASE,
+            "AEAD interception is scoped to the audited TLS caller");
+}
+
+void VerifyGuestCrypto() {
+    CryptoGuest guest;
+    VerifyGuestHashes(guest);
+    VerifyGuestKeyDerivation(guest);
+    VerifyGuestCurveAndStream(guest);
+    VerifyGuestAead(guest);
+
+    guest.Write(CryptoGuest::kData, "123456789");
+    Require(guest.Call(guest.Virtual("crc32"), {0, CryptoGuest::kData, 9}) == 0xcbf43926 &&
+            guest.Call(guest.Virtual("adler32"), {1, CryptoGuest::kData, 9}) == 0x091e01de,
+            "Native zlib checksums through guest imports");
 }
 
 void VerifyAesGcm(Vm& vm) {
@@ -261,6 +543,8 @@ int main(int argc, char** argv) {
         peer_port = std::stoi(argv[1]);
         Require(peer_port > 0 && peer_port <= 65535, "Valid TLS fixture port");
 #endif
+        VerifyGuestCrypto();
+        std::cout << "Guest crypto vectors and zlib checksums matched\n";
         VerifyAesGcm(vm);
         Verify(vm, peer_port);
         std::cout << "AndroidCAStore loaded 145 roots, rejected wrong-host and untrusted chains, and exchanged TLS 1.3 data\n";

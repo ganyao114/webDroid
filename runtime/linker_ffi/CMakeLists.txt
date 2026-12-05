@@ -15,14 +15,13 @@ add_library(wa_linker_ffi STATIC
     bionic_symbols.cpp bionic_dl.cpp bionic_errno.cpp bionic_pthread.cpp
     bionic_stdio.cpp bionic_scan.cpp bionic_locale.cpp bionic_string.cpp bionic_math.cpp
     bionic_posix.cpp bionic_fd.cpp bionic_files.cpp bionic_mmap.cpp bionic_network.cpp bionic_gles.cpp
-    bionic_opensles.cpp bionic_crypto.cpp android_looper.cpp)
+    bionic_opensles.cpp bionic_crypto.cpp bionic_crypto_aead.cpp android_looper.cpp)
 target_link_libraries(wa_linker_ffi PUBLIC wa_libkern wa_softmmu
     PRIVATE svm_base svm_arm32_ir svm_arm64_ir svm_ir_optimize svm_wasm wa_guest_audio)
 target_include_directories(wa_linker_ffi PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../softmmu_opfs")
+target_compile_definitions(wa_linker_ffi PRIVATE $<$<TARGET_EXISTS:crypto>:WA_GUEST_BORINGSSL>)
+target_link_libraries(wa_linker_ffi PRIVATE $<TARGET_NAME_IF_EXISTS:crypto>)
 if(EMSCRIPTEN)
-    target_compile_definitions(wa_linker_ffi PRIVATE
-        $<$<TARGET_EXISTS:crypto>:WA_GUEST_BORINGSSL>)
-    target_link_libraries(wa_linker_ffi PRIVATE $<TARGET_NAME_IF_EXISTS:crypto>)
     target_compile_options(wa_linker_ffi PRIVATE
         -O3 -msimd128 -matomics -mbulk-memory -fwasm-exceptions)
     target_link_options(wa_linker_ffi INTERFACE -sALLOW_TABLE_GROWTH=1)
