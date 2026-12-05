@@ -191,7 +191,7 @@ int32_t Open(wa_host_call_ctx_t* ctx, void* original) {
     } catch (const std::bad_alloc&) {
     }
     // Preserve guest authentication errors and output clearing on rejection.
-    return CallGuestCrypto(*ctx, original, 2);
+    return TailCallGuestCrypto(*ctx, original);
 }
 
 bool HasAeadContextLayout(softmmu::CpuAccess& memory, const LoadedImage& provider) {

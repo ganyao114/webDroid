@@ -1203,6 +1203,13 @@ int32_t RunHost(wa_dbt& dbt, uint64_t pc, Arm64State& state, ForegroundSlice* po
     }
     const auto status = InvokeHost(dbt, pc, state.gprs[31], context, policy);
     if (CurrentThread(dbt)->jump_value) return RestoreJump(dbt, state);
+    if (status == kHostTailCall) {
+        // Resume the original guest function with the caller's registers and stack.
+        // A long fallback can yield at the same slice boundaries as any guest code.
+        state.pc = context.ret0;
+        state.reservation_valid = 0;
+        return WA_OK;
+    }
     if (status != WA_OK && status != kThreadYielded)
         return status;
     state.fpcr = context.fp_control;

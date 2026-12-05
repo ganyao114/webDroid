@@ -661,13 +661,12 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         // foreground turn so media producers and other relays can run.
         constexpr unsigned kMaxUrgentSlices = 3;
         const bool urgent_only = selection == WorkerSelection::Deadline || selection == WorkerSelection::Io;
-        const bool rotate = consecutive_urgent_slices_ >= kMaxUrgentSlices;
+        const bool rotate = !urgent_only && consecutive_urgent_slices_ >= kMaxUrgentSlices;
         if (!run_owner) {
             const auto ordinary = rotate ? std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && !urgent(entry);
             }) : foreground_.end();
             if (ordinary != foreground_.end()) {
-                if (urgent_only) return false;
                 next = ordinary;
             } else if (const auto reactor = std::find_if(next, foreground_.end(), [&](const auto* entry) {
                 return eligible(entry) && reactor_ready(entry);

@@ -36,6 +36,7 @@
 #include "runtime/exit.h"
 #include "wasm_jit.h"
 #ifdef WA_TEST_NATIVE_WORKERS
+#include "bionic_crypto.h"
 #include "native_workers.h"
 #include <emscripten/proxying.h>
 #include <emscripten/threading.h>
@@ -2024,6 +2025,52 @@ void TestMountedFileReopen() {
 }
 
 #ifdef WA_GUEST_BORINGSSL
+void TestGuestDigestFallback(wa_dbt& dbt, const std::function<void()>& drive_pool) {
+    using namespace wa::dbt;
+    using namespace std::chrono_literals;
+    constexpr uint64_t original = 0x00200000, caller = original + 64;
+    OK(wa_softmmu_map_anon(dbt.mmu, original, WA_PAGE_SIZE, WA_PROT_READ | WA_PROT_WRITE | WA_PROT_EXEC));
+    // Model a guest digest that needs more than the synchronous call budget.
+    Write(dbt.mmu, original, std::array{
+        0x52a00c03u, // mov w3, #0x600000
+        0x71000463u, // 1: subs w3, w3, #1
+        0x54ffffe1u, // b.ne 1b
+        0xaa0203e0u, // mov x0, x2
+        0xd65f03c0u, // ret
+    });
+    Write(dbt.mmu, caller, std::array{
+        0xf81f0ffeu, // str x30, [sp, #-16]!
+        0xaa0003f0u, // mov x16, x0
+        0xd2a00041u, // mov x1, #0x20000, above the native one-shot digest limit
+        0xd2800522u, // mov x2, #41
+        0xd63f0200u, // blr x16
+        0xf84107feu, // ldr x30, [sp], #16
+        0x91000400u, // add x0, x0, #1
+        0xd65f03c0u, // ret
+    });
+    auto& provider = dbt.images.emplace_back();
+    provider.soname = kGuestCryptoLibrary;
+    provider.exports.emplace("MD5", original);
+    const auto accelerated = [&] {
+        wa::softmmu::CpuAccess memory(dbt.mmu);
+        return AccelerateCryptoRelocation(dbt, memory, {}, provider, "MD5", original, true);
+    }();
+    CHECK(accelerated != original);
+
+    const auto id = Call(&dbt, Find(&dbt, "wa_native_worker_start"), {caller, accelerated});
+    CHECK(id);
+    const auto& thread = dbt.bionic->threads.at(id);
+    const auto limit = Clock::now() + 5s;
+    while (!thread.exited && Clock::now() < limit) {
+        drive_pool();
+        RunReadyWorker(dbt, WorkerSelection::Any, true, limit);
+    }
+    CHECK(thread.exited);
+    OK(thread.status);
+    CHECK(thread.result == 42);
+    CHECK(NativeWorkerTelemetry(dbt).find("crypto:") == std::string::npos);
+}
+
 void TestGuestPbkdf2() {
     Mmu mmu(wa_softmmu_create(nullptr, nullptr), wa_softmmu_destroy);
     Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
@@ -2062,6 +2109,40 @@ void TestGuestPbkdf2() {
     CHECK(result.gpr[0] == 7 && Read<Key>(mmu.get(), key) == expected);
 }
 #endif
+
+void TestUrgentForegroundTurns(wa_dbt& dbt, const std::function<void()>& drive_pool) {
+    using namespace wa::dbt;
+    using namespace std::chrono_literals;
+    const auto spawn = Find(&dbt, "wa_native_worker_start");
+    const auto run = Find(&dbt, "wa_native_worker_run");
+    const auto callback = +[](wa_host_call_ctx_t* ctx, void*) -> int32_t {
+        ctx->ret0 = 1;
+        return WA_OK;
+    };
+    uint64_t stub = 0;
+    OK(RegisterHost(dbt, "", "wa_test_urgent_callback", callback, nullptr, false, &stub));
+    const auto ordinary = Call(&dbt, spawn, {run, stub});
+    std::array<uint64_t, 4> urgent{};
+    for (auto& id : urgent) id = Call(&dbt, spawn, {run, stub});
+    drive_pool();
+    const auto foreground = [&](uint64_t id) {
+        return dbt.bionic->threads.at(id).queue == GuestThread::Queue::Foreground;
+    };
+    CHECK(foreground(ordinary));
+    CHECK(std::ranges::all_of(urgent, foreground));
+
+    // An I/O-only turn must be able to service a fourth ready socket callback
+    // even while a regular foreground callback is waiting for a general turn.
+    for (size_t i = 0; i < urgent.size(); ++i) {
+        const auto now = Clock::now();
+        for (auto id : urgent) dbt.bionic->threads.at(id).last_socket_read = now;
+        CHECK(dbt.native_workers->RunForeground(WorkerSelection::Io, true, now + 1s));
+    }
+    CHECK(std::ranges::none_of(urgent, foreground));
+    CHECK(foreground(ordinary));
+    CHECK(dbt.native_workers->RunForeground(WorkerSelection::Any, true, Clock::now() + 1s));
+    CHECK(!foreground(ordinary));
+}
 
 void TestNativeWorkerTimers(const char* fixture) {
     using namespace wa::dbt;
@@ -2171,9 +2252,14 @@ void TestNativeWorkerTimers(const char* fixture) {
     compute.release.store(true);
     owner.join();
     CHECK(dbt->bionic->threads.at(busy).result != 0);
-    TestResumableHostCalls(*dbt, [&] {
+    const auto drive_pool = [&] {
         for (unsigned index = 0; index < 3; ++index) pool.Turn(index);
-    });
+    };
+    TestResumableHostCalls(*dbt, drive_pool);
+    TestUrgentForegroundTurns(*dbt, drive_pool);
+#ifdef WA_GUEST_BORINGSSL
+    TestGuestDigestFallback(*dbt, drive_pool);
+#endif
     dbt.reset();
     wa_kern_set_ui_thread(0);
     std::cout << "Native worker timer handoff passed\n";

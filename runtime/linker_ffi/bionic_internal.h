@@ -66,6 +66,8 @@ Deadline BrowserDescriptorDeadline(const fd::DescriptorPtr& descriptor, bool sen
 
 inline constexpr int32_t kThreadParked = 1, kThreadYielded = 2, kThreadExited = 3,
                          kThreadJumped = 4, kThreadForeground = 5, kThreadGuestCallback = 6;
+// Consumed by the ARM64 host stub dispatcher before returning to the guest loop.
+inline constexpr int32_t kHostTailCall = 7;
 inline constexpr uint64_t kTlsCapacity = 256 * 1024;
 
 // A blocked trap keeps its PC and registers in GuestCpu. After wakeup the

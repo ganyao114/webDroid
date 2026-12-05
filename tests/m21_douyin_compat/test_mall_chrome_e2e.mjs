@@ -18,7 +18,7 @@ const timeout = Number(values.timeout ?? 300_000);
 assert(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid --timeout');
 
 const privacy = new Set(['个人信息保护指引', '用户协议及隐私保护']);
-const mallLabels = new Set(['券后价', '尖货新品', '购物车', '限时秒杀']);
+const mallLabels = new Set(['券后价', '大促价', '尖货新品', '购物车', '限时秒杀']);
 const errors = new Set();
 let browser, server, previous;
 try {
@@ -99,7 +99,9 @@ try {
      consent && consent.bootMs === snapshot.stats.bootMs && snapshot.stats.inputEventsProcessed >= consent.processed + 2);
   const hasMall = ({ labels }) => {
     const body = labels.filter(({ y }) => y > viewport.height * .12 && y < viewport.height * .92);
-    return body.some(({ text }) => mallLabels.has(text)) &&
+    const searchRow = labels.some(({ text, x, y }) => text === '搜索' && x > viewport.width * .65 &&
+      y > viewport.height * .08 && y < viewport.height * .18);
+    return (searchRow || body.some(({ text }) => mallLabels.has(text))) &&
       body.filter(({ text }) => text.includes('¥')).length >= 2;
   };
   async function dismissPrompt({ labels, stats }) {

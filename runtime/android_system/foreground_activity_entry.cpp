@@ -65,6 +65,12 @@ constexpr std::string_view kAssetPath = "/android_asset/";
 constexpr std::string_view kUserDataPath = "/data/user/0/";
 constexpr size_t kMaxWebViewFileSize = 2 * 1024 * 1024;
 
+#ifdef __EMSCRIPTEN__
+EM_JS(void, RecordBrowserFrameTick, (double milliseconds), {
+    globalThis.waDbtTiming?.ticks.push(milliseconds);
+});
+#endif
+
 double MillisecondsSince(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
@@ -1405,7 +1411,12 @@ static int32_t TickForeground(int64_t nanos, bool browser_frame) {
         const int32_t status = s.Draw(s.last_time, browser_frame);
         if (status == WA_OK) {
             s.frame_input_read = static_cast<uint32_t>(s.input_events);
-            s.frame_ms[s.frames % s.frame_ms.size()] = MillisecondsSince(start);
+            const auto elapsed = MillisecondsSince(start);
+            s.frame_ms[s.frames % s.frame_ms.size()] = elapsed;
+#ifdef __EMSCRIPTEN__
+            // A suspended worker pump can draw the frame in place of tickAsync.
+            if (browser_frame) RecordBrowserFrameTick(elapsed);
+#endif
             ++s.frames;
         }
         return status;

@@ -145,7 +145,7 @@ int32_t Pbkdf2(wa_host_call_ctx_t* ctx, void* original) {
             return WA_OK;
     } catch (const std::bad_alloc&) {
     }
-    return CallGuestCrypto(*ctx, original);
+    return TailCallGuestCrypto(*ctx, original);
 }
 
 template<auto Function, size_t DigestSize>
@@ -277,7 +277,7 @@ int32_t Accelerate(wa_host_call_ctx_t* ctx, void* original) {
     } catch (const std::bad_alloc&) {
         // The original guest library can still use its own allocator.
     }
-    return CallGuestCrypto(*ctx, original);
+    return TailCallGuestCrypto(*ctx, original);
 }
 
 enum class CryptoAbi { Bytes, Digest, Sha256 };
@@ -323,21 +323,9 @@ uint64_t CryptoStub(wa_dbt& dbt, std::string_view name, uint64_t entry, wa_host_
 
 } // namespace
 
-int32_t CallGuestCrypto(wa_host_call_ctx_t& ctx, void* original, size_t stack_words) {
-#ifdef __EMSCRIPTEN__
-    // The recursive guest entry locks the foreground DBT. Retry there if a pool worker hit a fallback.
-    if (CurrentNativeWorker(*ctx.dbt)) throw FileHandoff{"crypto"};
-#endif
-    wa_guest_call_frame_t frame{};
-    std::ranges::copy(ctx.args, frame.gpr);
-    std::array<uint64_t, 2> stack{};
-    frame.stack = stack.data();
-    frame.stack_size = stack_words * sizeof(stack[0]);
-    GuestMemory(ctx).Read(ctx.sp, stack.data(), frame.stack_size);
-    wa_guest_call_result_t result{};
-    const auto status = wa_dbt_call_abi(ctx.dbt, reinterpret_cast<uintptr_t>(original), &frame, &result);
-    if (status == WA_OK) ctx.ret0 = result.gpr[0];
-    return status;
+int32_t TailCallGuestCrypto(wa_host_call_ctx_t& ctx, void* original) {
+    ctx.ret0 = reinterpret_cast<uintptr_t>(original);
+    return kHostTailCall;
 }
 
 uint64_t AcceleratePbkdf2Import(wa_dbt& dbt, const ImportScope& imports, std::string_view name, uint64_t entry) {

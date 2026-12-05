@@ -333,10 +333,8 @@ serveWorker({
           display = { width, height, densityDpi };
           abi.resize(display);
         }
-        const timing = globalThis.waDbtTiming;
         const start = performance.now();
         await abi.tickAsync(Math.max(0, start - startedAt));
-        if (timing) timing.ticks.push(performance.now() - start);
         refreshState();
         // A frame can wake Java, native threads, or media even after an idle pump.
         return 0;

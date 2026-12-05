@@ -17,7 +17,7 @@ void DestroyGuestCrypto(const BionicState& state) noexcept;
 inline constexpr std::string_view kGuestCryptoLibrary = "libttcrypto.so";
 inline constexpr size_t kMaxCryptoBuffer = 64 * 1024;
 
-int32_t CallGuestCrypto(wa_host_call_ctx_t& ctx, void* original, size_t stack_words = 0);
+int32_t TailCallGuestCrypto(wa_host_call_ctx_t& ctx, void* original);
 wa_host_symbol_fn FindAeadBinding(softmmu::CpuAccess& memory, const LoadedImage& provider,
                                  std::string_view caller, std::string_view name);
 
