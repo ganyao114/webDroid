@@ -369,6 +369,36 @@ async function waitForUdp(check) {
   assert.fail('UDP operation timed out');
 }
 
+test('a wildcard UDP connection reports its routed source and retains the bound port', { timeout: 8000 }, async () => {
+  const proxy = await startServer();
+  let running;
+  const bridge = createNetBridge({ url: `${proxy.origin}/ws-net`, worker: {
+    postMessage(options) { running = runNetworkWorker(options, null); }, terminate() {},
+  } });
+  try {
+    assert(await bridge.ready(2000));
+    for (const [family, wildcard, routed] of [[2, '0.0.0.0', '127.0.0.1'], [10, '::', '::ffff:127.0.0.1']]) {
+      const stream = {};
+      assert.equal(bridge.attach(stream, family, {}, undefined, 2), 0);
+      const socket = stream.waNetSocket;
+      assert.equal(socket.local.host, wildcard);
+      assert.equal(socket.connect(2, '127.0.0.2', 443, true), -Errno.EINPROGRESS);
+      await waitForUdp(() => { bridge.pump(); return socket.peer; });
+      const { host, port } = socket.local;
+      assert.equal(host, routed);
+      assert(port > 0);
+      assert.equal(socket.connect(0, '', 0, true), 0);
+      assert.equal(socket.local.host, wildcard);
+      assert.equal(socket.local.port, port);
+      socket.close();
+    }
+  } finally {
+    bridge.close();
+    await running;
+    await proxy.close();
+  }
+});
+
 for (const [address, family, wireFamily] of [['127.0.0.1', 2, 4], ['::1', 10, 6]]) {
   test(`hosted IPv${wireFamily} UDP stays packet-oriented across the WebSocket worker`, { timeout: 8000 }, async () => {
     const proxy = await startServer();

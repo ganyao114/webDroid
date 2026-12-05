@@ -274,7 +274,7 @@ struct BionicState {
     uint64_t last_deadline_relay = 1;
     unsigned playback_slices = 0;
     Deadline next_reactor_playback{};
-    bool media_playing = false;
+    std::atomic<bool> media_playing{false};
 #else
     Deadline next_poll_probe{};
 #endif

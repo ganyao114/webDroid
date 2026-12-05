@@ -453,6 +453,7 @@ async function preloadJitRecord(file, shared, closed, database, key, context) {
 class JitCache {
   #entries = new Map();
   #pending = new Map();
+  #pcObservers = new Set();
   #abi;
   #context;
   #file;
@@ -508,8 +509,26 @@ class JitCache {
         this.#index = indexJitChunk(fallback, this.#abi, this.#workerLookups, this.#entries);
         this.#migrate = !!this.#index?.loaded && !!this.#file;
       }
-      if (this.#index) this.stats.jitCacheLoaded += this.#index.loaded;
+      if (this.#index) {
+        this.stats.jitCacheLoaded += this.#index.loaded;
+        for (const observe of this.#pcObservers) this.#observeIndex(observe);
+      }
     }).catch(() => {});
+  }
+
+  #observeIndex(observe) {
+    if (!this.#index?.loaded) return;
+    const { keys, ranges } = this.#index;
+    for (let slot = 0; slot < keys.length / 3; ++slot) {
+      if (ranges[slot * 6 + 5]) observe(keys[slot * 3]);
+    }
+  }
+
+  observePcs(observe) {
+    this.#observeIndex(observe);
+    for (const key of this.#entries.keys()) observe(key >> 64n);
+    this.#pcObservers.add(observe);
+    return () => this.#pcObservers.delete(observe);
   }
 
   get(pc, hash) {
@@ -529,9 +548,14 @@ class JitCache {
 
   put(pc, hash, bytes) {
     if (this.#closed || this.#abi === undefined || !(bytes instanceof Uint8Array) || bytes.byteLength < 8) return;
-    const key = jitKey(BigInt.asUintN(64, pc), BigInt.asUintN(64, hash));
+    pc = BigInt.asUintN(64, pc);
+    const key = jitKey(pc, BigInt.asUintN(64, hash));
+    const added = !this.#entries.has(key);
     this.#entries.set(key, bytes);
     this.#pending.set(key, bytes);
+    if (added) {
+      for (const observe of this.#pcObservers) observe(pc);
+    }
   }
 
   connectNativeWorkers(module) {
@@ -619,6 +643,7 @@ class JitCache {
 
   close() {
     this.#closed = true;
+    this.#pcObservers.clear();
     this.#pending.clear();
     this.#entries.clear();
     this.#record = undefined;

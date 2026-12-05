@@ -2,8 +2,10 @@ export const Net = Object.freeze({
   DNS_RESOLVE: 1, TCP_CONNECT: 2, TCP_SEND: 3, TCP_CLOSE: 4, TCP_SHUTDOWN: 5,
   TCP_CREDIT: 6, TCP_OPTION: 7,
   UDP_BIND: 8, UDP_CONNECT: 9, UDP_SEND: 10, UDP_CLOSE: 11, UDP_CREDIT: 12,
+  UDP_CONNECT_ROUTE: 13,
   CONNECTED: 0x81, DATA: 0x82, EOF: 0x83, ERROR: 0x84, DNS_RESULT: 0x85, WRITTEN: 0x86,
   UDP_BOUND: 0x87, UDP_DATA: 0x88, UDP_ERROR: 0x89,
+  UDP_ROUTED: 0x8a, UDP_ROUTE_ERROR: 0x8b,
 });
 
 // Error values on the wire are Linux/Bionic errno, independent of the proxy host.

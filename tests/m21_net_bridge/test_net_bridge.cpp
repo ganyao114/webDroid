@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <emscripten.h>
 
@@ -152,6 +153,21 @@ int TestDatagrams() {
         const auto start = wa::dbt::Clock::now();
         UDP_CHECK(SocketCall("recv", {receiver, received, 1, 0}) == -1);
         UDP_CHECK(wa::dbt::Clock::now() - start >= std::chrono::milliseconds(15));
+        // A wildcard-bound socket must report the source of the route,
+        // including when an IPv6 descriptor connects to an IPv4 address.
+        const sockaddr_in alternate{.sin_family = AF_INET, .sin_port = Load<uint16_t>(local + 2),
+                                    .sin_addr = {htonl(0x7f000002)}};
+        UDP_CHECK(Store(local, alternate) && SocketCall("connect", {sender, local, sizeof(alternate)}) == 0);
+        UDP_CHECK(Store(address_size, length) && SocketCall("getsockname", {sender, source, address_size}) == 0);
+        UDP_CHECK(Load<uint32_t>(address_size) == length && Load<uint16_t>(source + 2) == source_port);
+        if (family == 2) {
+            UDP_CHECK(Load<sockaddr_in>(source).sin_addr.s_addr == loop4.sin_addr.s_addr);
+        } else {
+            in6_addr mapped{};
+            UDP_CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped) == 1);
+            const auto actual = Load<sockaddr_in6>(source);
+            UDP_CHECK(!std::memcmp(&actual.sin6_addr, &mapped, sizeof(mapped)));
+        }
         UDP_CHECK(SocketCall("close", {sender}) == 0 && SocketCall("close", {receiver}) == 0);
     }
     return 0;

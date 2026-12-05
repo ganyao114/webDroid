@@ -105,6 +105,7 @@ class WasmJit {
     };
     std::span<Heat, 4> Bucket(uint64_t pc) noexcept;
     std::span<const Heat, 4> Bucket(uint64_t pc) const noexcept;
+    bool MayHaveCachedUnit(uint64_t pc) const noexcept;
 
     struct DispatchCache;
     wa_dbt& dbt_;
@@ -116,6 +117,9 @@ class WasmJit {
     bool preparing_ = false;
     bool shared_memory_ = false;
     uint32_t profile_sequence_ = 1;
+    static constexpr uint32_t kEarlyPcBits = 1 << 19;
+    // The first word indicates whether this isolate has received any PCs.
+    std::array<uint32_t, 1 + kEarlyPcBits / 32> early_pcs_{};
     std::array<Heat, 32768> heat_{};
 };
 

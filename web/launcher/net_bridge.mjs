@@ -370,6 +370,10 @@ class DatagramSocket {
   #receiveCost = 0;
   #sendCredit = windowBytes;
   #binding = false;
+  #boundAddress;
+  #route;
+  #routedAddress;
+  #routeError = 0;
   #error = 0;
   #failure = 0;
   #readClosed = false;
@@ -384,10 +388,11 @@ class DatagramSocket {
     this.id = id;
     this.family = family;
     this.wireFamily = family === 10 ? 6 : 4;
-    this.local = { host: family === 10 ? '::' : '0.0.0.0', port: 0 };
+    this.#boundAddress = { host: family === 10 ? '::' : '0.0.0.0', port: 0 };
     this.references = 1;
   }
 
+  get local() { return this.#routedAddress ?? this.#boundAddress; }
   get remote() { return this.#binding || this.local.port !== 0; }
 
   #startBind(host, port) {
@@ -403,8 +408,11 @@ class DatagramSocket {
 
   #bound(cooperative) {
     const timeout = cooperative ? 0 : dnsTimeout;
-    return this.bridge.wait(() => this.#binding ? undefined : this.local.port ? 0 : -this.#takeError(Errno.EIO),
-      timeout, cooperative ? -Errno.EINPROGRESS : -Errno.ETIMEDOUT);
+    return this.bridge.wait(() => {
+      if (this.#binding || this.#route) return undefined;
+      if (this.#routeError || !this.local.port) return -this.#takeError(Errno.EIO);
+      return 0;
+    }, timeout, cooperative ? -Errno.EINPROGRESS : -Errno.ETIMEDOUT);
   }
 
   bind(family, host, port, cooperative = false) {
@@ -430,6 +438,7 @@ class DatagramSocket {
 
   connect(family, host, port, cooperative = false) {
     this.bridge.pump();
+    if (this.#route) return -Errno.EALREADY;
     const target = family ? this.#target(family, host, port) : undefined;
     if (typeof target === 'number') return target;
     if (!this.remote) {
@@ -437,15 +446,24 @@ class DatagramSocket {
       const status = this.#startBind(this.local.host, 0);
       if (status < 0) return status;
     }
-    if (!this.bridge.command(Net.UDP_CONNECT, this.id, target && targetBody(target.host, target.port, target.family)))
+    const route = target && ['0.0.0.0', '::', '::ffff:0.0.0.0'].includes(this.#boundAddress.host);
+    if (!this.bridge.command(route ? Net.UDP_CONNECT_ROUTE : Net.UDP_CONNECT, this.id,
+        target && targetBody(target.host, target.port, target.family)))
       return -Errno.ENETDOWN;
-    this.peer = target;
+    this.#routeError = 0;
+    if (route) this.#route = target;
+    else {
+      this.peer = target;
+      this.#routedAddress = undefined;
+    }
+    this.publishReadiness();
     return this.#bound(cooperative);
   }
 
   #canSend(charge) {
     const outstanding = windowBytes - this.#sendCredit;
-    return charge <= this.#sendCredit && (!outstanding || outstanding + charge <= this.#options.get('1:7')) &&
+    return !this.#route && charge <= this.#sendCredit &&
+      (!outstanding || outstanding + charge <= this.#options.get('1:7')) &&
       this.bridge.sendSpace() >= 1 + maxUdpTargetBytes + maxDatagramBytes;
   }
 
@@ -465,6 +483,7 @@ class DatagramSocket {
     if (typeof target === 'number') return target;
     return this.#wait(() => {
       if (this.#error || this.#failure) return -this.#takeError(this.#failure);
+      if (this.#route) return undefined;
       const peer = target ?? this.peer;
       if (!peer) return -Errno.EDESTADDRREQ;
       if (this.#writeClosed) return -Errno.EPIPE;
@@ -515,8 +534,18 @@ class DatagramSocket {
     if (type === Net.UDP_BOUND && this.#binding) {
       const address = readUdpTarget(body);
       if (!address?.port || address.family !== this.wireFamily) return this.fail(Errno.EIO);
-      this.local = address;
+      this.#boundAddress = address;
       this.#binding = false;
+    } else if (type === Net.UDP_ROUTED && this.#route) {
+      const address = readUdpTarget(body);
+      if (!address?.port || address.port !== this.#boundAddress.port || address.family !== this.wireFamily)
+        return this.fail(Errno.EIO);
+      this.#routedAddress = address;
+      this.peer = this.#route;
+      this.#route = undefined;
+    } else if (type === Net.UDP_ROUTE_ERROR && this.#route && body.length === 4) {
+      this.#routeError = readUint(body) || Errno.EIO;
+      this.#route = undefined;
     } else if (type === Net.UDP_DATA && this.local.port) {
       const packet = readUdpPacket(body);
       if (!packet?.endpoint?.port) return this.fail(Errno.EIO);
@@ -533,6 +562,7 @@ class DatagramSocket {
       this.#error = readUint(body) || Errno.EIO;
       if (this.#binding) {
         this.#binding = false;
+        this.#route = undefined;
         this.peer = undefined;
         this.#sendCredit = windowBytes;
       }
@@ -546,13 +576,16 @@ class DatagramSocket {
   fail(error) {
     if (this.#failure) return;
     this.#binding = false;
+    this.#route = undefined;
+    this.#routeError = 0;
     this.#error = this.#failure = error;
     this.publishReadiness();
   }
 
   #takeError(fallback) {
-    const error = this.#error;
-    this.#error = 0;
+    const error = this.#routeError || this.#error;
+    if (this.#routeError) this.#routeError = 0;
+    else this.#error = 0;
     this.publishReadiness();
     return error || fallback;
   }
@@ -560,7 +593,7 @@ class DatagramSocket {
   #readiness() {
     return (this.#pending.length || this.#readClosed || this.#failure ? pollIn : 0) |
       (this.#canSend(frameOverhead) || this.#writeClosed || this.#failure ? pollOut : 0) |
-      (this.#error ? pollError : 0) | (this.#failure ? pollHangup : 0);
+      (this.#error || this.#routeError ? pollError : 0) | (this.#failure ? pollHangup : 0);
   }
 
   setKernelNotifier(key, notify) {

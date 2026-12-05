@@ -284,54 +284,65 @@ EM_JS(int, InitJitUnits, (const wa_dbt* owner, const uint8_t* dispatcher, size_t
 });
 
 // The optional embedding hooks take unsigned BigInts. get is synchronous.
-enum JitCacheCapability { LookupCache = 1, StoreLocalCache = 2, StoreOwnerCache = 4 };
+enum JitCacheCapability { LookupCache = 1, StoreLocalCache = 2, StoreOwnerCache = 4, UnindexedCache = 8 };
 
 EM_JS(int, JitCacheCapabilities, (const wa_dbt* owner), {
     try {
         const hook = Module['waJitCache'];
         const bus = Module['waDbtNativeBuses']?.get(owner);
         const workerCache = bus && !bus.ownerThread && bus.units.has(-1n);
-        return (typeof hook?.get === 'function' || workerCache ? 1 : 0) |
-               (typeof hook?.put === 'function' ? 2 : workerCache ? 4 : 0);
+        const canLookup = typeof hook?.get === 'function';
+        const unindexed = canLookup && Module['waDbtJitPcFilters']?.get(owner)?.observedHook !== hook;
+        return (canLookup || workerCache ? 1 : 0) |
+               (typeof hook?.put === 'function' ? 2 : workerCache ? 4 : 0) |
+               (unindexed ? 8 : 0);
     } catch {
         return 0;
     }
 });
 
-EM_JS(bool, HasEarlyJitUnit, (const wa_dbt* owner, uint64_t pc), {
-    try {
-        const bus = Module['waDbtNativeBuses']?.get(owner);
-        if (bus?.units.has(pc)) return true;
-        const hook = Module['waJitCache'];
-        // The launcher exposes the number of preloaded units. Generic embedders
-        // can supply a synchronous cache without the launcher's statistics.
-        if (typeof hook?.get === 'function') return (hook.stats?.jitCacheLoaded ?? 1) > 0;
-        const snapshot = bus?.units.get(-1n);
-        if (!snapshot?.tableBuffer) return false;
-        // Reuse the immutable worker index and keep a bounded address filter.
-        // A miss here avoids pinning and hashing guest pages for unknown PCs.
-        const bits = 1 << 19;
-        const low = (a, b) => Math.imul((a >>> 1) ^ b, 0x9e3779b1) >>> 0;
-        const high = (a, b) => (Math.imul((a >>> 9) ^ a ^ b, 0x85ebca6b) >>> 0) ^ (a >>> 17);
-        if (!snapshot.earlyFilter) {
-            const filter = new Uint32Array(bits >>> 5);
-            const table = snapshot.ranges ||= new Uint32Array(snapshot.tableBuffer);
+// Each isolate records the PCs it can actually look up. These notifications
+// run on the same isolate as Observe, between Wasm calls.
+EM_JS(void, BindEarlyJitPcs, (const wa_dbt* owner, uint32_t* filter, unsigned mask), {
+    const index = filter >>> 2;
+    const add = (lo, hi) => {
+        const first = Math.imul((lo >>> 1) ^ hi, 0x9e3779b1) & mask;
+        const second = (Math.imul((lo >>> 9) ^ lo ^ hi, 0x85ebca6b) ^ (lo >>> 17)) & mask;
+        HEAPU32[index + 1 + (first >>> 5)] |= 1 << (first & 31);
+        HEAPU32[index + 1 + (second >>> 5)] |= 1 << (second & 31);
+        HEAPU32[index] = 1;
+    };
+    const addPc = pc => add(Number(BigInt.asUintN(32, pc)), Number(pc >> 32n));
+    const receive = unit => {
+        if (unit.pc !== -1n) {
+            addPc(unit.pc);
+        } else if (unit.tableBuffer) {
+            const table = unit.ranges ||= new Uint32Array(unit.tableBuffer);
             for (let i = 0; i < table.length; i += 6) {
-                if (!table[i + 5]) continue;
-                const first = low(table[i], table[i + 1]) & (bits - 1);
-                const second = high(table[i], table[i + 1]) & (bits - 1);
-                filter[first >>> 5] |= 1 << (first & 31);
-                filter[second >>> 5] |= 1 << (second & 31);
+                if (table[i + 5]) add(table[i], table[i + 1]);
             }
-            snapshot.earlyFilter = filter;
         }
-        const a = Number(BigInt.asUintN(32, pc)), b = Number(pc >> 32n);
-        const first = low(a, b) & (bits - 1), second = high(a, b) & (bits - 1);
-        const filter = snapshot.earlyFilter;
-        return !!((filter[first >>> 5] & (1 << (first & 31))) && (filter[second >>> 5] & (1 << (second & 31))));
+    };
+    const filters = Module['waDbtJitPcFilters'] ||= new Map();
+    const state = { receive };
+    filters.set(owner, state);
+    Module['waDbtNativeBuses']?.get(owner)?.units.forEach(receive);
+    try {
+        const hook = Module['waJitCache'];
+        if (typeof hook?.observePcs === 'function') {
+            state.unsubscribe = hook.observePcs(addPc);
+            state.observedHook = hook;
+        }
     } catch {
-        return false;
+        // The normal compilation threshold remains available to embedders.
     }
+});
+
+EM_JS(void, UnbindEarlyJitPcs, (const wa_dbt* owner), {
+    const filters = Module['waDbtJitPcFilters'];
+    const filter = filters?.get(owner);
+    filters?.delete(owner);
+    try { filter?.unsubscribe?.(); } catch {}
 });
 
 EM_JS(bool, HasSharedJitUnit, (const wa_dbt* owner, uint64_t generation, uint64_t pc), {
@@ -768,9 +779,11 @@ WasmJit::WasmJit(wa_dbt& dbt)
     : dbt_(dbt), shared_memory_(JitMemoryIsShared()) {
     softmmu::CpuAccess memory(dbt_.mmu);
     code_generation_ = memory.CodeGeneration();
+    BindEarlyJitPcs(&dbt_, early_pcs_.data(), kEarlyPcBits - 1);
 }
 
 WasmJit::~WasmJit() {
+    UnbindEarlyJitPcs(&dbt_);
     if (cache_) ClearJitUnits(&dbt_, cache_->next);
 }
 
@@ -780,6 +793,18 @@ std::span<const WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) const noexcept {
 
 std::span<WasmJit::Heat, 4> WasmJit::Bucket(uint64_t pc) noexcept {
     return std::span<Heat, 4>{const_cast<Heat*>(std::as_const(*this).Bucket(pc).data()), 4};
+}
+
+bool WasmJit::MayHaveCachedUnit(uint64_t pc) const noexcept {
+    if (!early_pcs_[0]) return false;
+    // Match BindEarlyJitPcs. A hit still requires the generation or code hash.
+    const auto lo = uint32_t(pc), hi = uint32_t(pc >> 32);
+    const auto first = ((lo >> 1) ^ hi) * 0x9e3779b1u & (kEarlyPcBits - 1);
+    const auto second = ((((lo >> 9) ^ lo ^ hi) * 0x85ebca6bu) ^ (lo >> 17)) & (kEarlyPcBits - 1);
+    const auto contains = [&](uint32_t bit) {
+        return early_pcs_[1 + (bit >> 5)] & (uint32_t{1} << (bit & 31));
+    };
+    return contains(first) && contains(second);
 }
 
 bool WasmJit::Observe(uint64_t pc, bool deadline_worker, bool reactor_worker) noexcept {
@@ -800,7 +825,7 @@ bool WasmJit::Observe(uint64_t pc, bool deadline_worker, bool reactor_worker) no
         }
         if (!coolest || (entry.hits != kRejected && entry.hits < coolest->hits)) coolest = &entry;
     }
-    const bool probe = HasEarlyJitUnit(&dbt_, pc);
+    const bool probe = MayHaveCachedUnit(pc);
     *coolest = {pc, probe ? kProbeCache : uint8_t{1}};
     return probe || threshold == 1;
 }
@@ -884,7 +909,8 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
             ++Counters(dbt_).jit_units_installed;
             *entry = {};
         };
-        if (pool && HasSharedJitUnit(&dbt_, generation, pc) && select_slot() &&
+        const bool possibly_cached = probe_only || MayHaveCachedUnit(pc);
+        if (pool && possibly_cached && HasSharedJitUnit(&dbt_, generation, pc) && select_slot() &&
             InstallSharedJitUnit(&dbt_, slot, generation, pc)) {
             install_entry();
             return true;
@@ -907,7 +933,8 @@ bool WasmJit::Prepare(uint64_t pc, bool shared_only) {
             }
             return *pinned;
         };
-        if ((capabilities & LookupCache) && !(entry->pc & kProbedCache) && pin() && select_slot()) {
+        if ((capabilities & LookupCache) && (possibly_cached || (capabilities & UnindexedCache)) &&
+            !(entry->pc & kProbedCache) && pin() && select_slot()) {
             if (LookupCachedJitUnit(&dbt_, pc, hash, abi, slot)) {
                 installed = true;
                 install_entry();

@@ -74,9 +74,14 @@ bool HasLocalEpollWake(const GuestThread& thread) {
     return poller && poller->local_epoch.load(std::memory_order_acquire) != thread.epoll_local_epoch;
 }
 
-bool ReactorReady(const GuestThread& thread, Deadline now) {
-    return HasLocalEpollWake(thread) ||
-           (!thread.epoll_wait_set.expired() && RecentlyServicedSocket(thread, now));
+bool IsPlaybackHandoff(const GuestThread& thread) {
+    return audio::IsPlaybackThread(thread.name) ||
+           std::string_view(thread.handoff_symbol).starts_with("graphics/media:AMediaCodec_");
+}
+
+bool IsReactorThread(const GuestThread& thread) {
+    // A reactor can be relaying JNI calls after consuming its epoll wake.
+    return !thread.epoll_wait_set.expired() && !audio::IsPlaybackThread(thread.name);
 }
 
 bool RunnableOnPool(const GuestThread* thread) {
@@ -320,14 +325,14 @@ void NativeWorkers::Arm(GuestThread& thread) {
             size_t promoted = 0;
             for (auto it = ready_.begin(); it != ready_.end();) {
                 auto& reactor = **it++;
-                if (!ReactorReady(reactor, now)) continue;
+                if (!IsReactorThread(reactor)) continue;
                 reactor.notification_deadline = wait.deadline;
                 Move(reactor, GuestThread::Queue::HandoffPriority);
                 ++promoted;
             }
             SignalWork(promoted);
             for (auto* reactor : foreground_) {
-                if (ReactorReady(*reactor, now)) reactor->notification_deadline = wait.deadline;
+                if (IsReactorThread(*reactor)) reactor->notification_deadline = wait.deadline;
             }
         }
     }
@@ -343,11 +348,13 @@ void NativeWorkers::Disarm(GuestThread& thread) {
 
 void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
     if (thread.foreground_wait) return PushForeground(thread);
-    priority |= thread.audio_queue_worker || thread.nice <= -16 || audio::IsPlaybackThread(thread.name);
+    const bool playing = dbt.bionic->media_playing.load(std::memory_order_relaxed);
+    priority |= thread.audio_queue_worker || thread.nice <= -16 ||
+                (playing && audio::IsPlaybackThread(thread.name));
     if (reactor_until_ != Deadline{}) {
         const auto now = Clock::now();
         if (reactor_until_ <= now) reactor_until_ = {};
-        else if (ReactorReady(thread, now)) {
+        else if (IsReactorThread(thread)) {
             thread.notification_deadline = reactor_until_;
             priority = true;
         }
@@ -355,9 +362,21 @@ void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
     Move(thread, priority ? GuestThread::Queue::HandoffPriority : GuestThread::Queue::Ready);
 }
 
+void NativeWorkers::EnqueueAfterWait(GuestThread& thread, Deadline now) {
+    const auto& wait = thread.wait;
+    const bool readiness = HasDescriptorWait(thread) || wait.kind == WaitKind::Dns;
+    const bool signaled = !wait.error && (readiness || thread.kern_wait._state);
+    // A reactor can post a verifier through a native condition or futex.
+    // Its producer can need a foreground call of its own.
+    if (signaled && reactor_until_ > now && wait.kind != WaitKind::Mutex &&
+        !audio::IsPlaybackThread(thread.name))
+        thread.notification_deadline = reactor_until_;
+    Enqueue(thread, wait.short_condition || signaled);
+}
+
 void NativeWorkers::PushForeground(GuestThread& thread) {
     const auto now = Clock::now();
-    if (reactor_until_ > now && ReactorReady(thread, now))
+    if (reactor_until_ > now && IsReactorThread(thread))
         thread.notification_deadline = reactor_until_;
     Move(thread, GuestThread::Queue::Foreground);
     SignalForeground();
@@ -407,16 +426,7 @@ void NativeWorkers::Refresh(Deadline now) {
     processed_epoch_ = epoch;
     for (auto it = parked_.begin(); it != parked_.end();) {
         auto& thread = **it++;
-        if (RefreshWait(thread, now, false)) {
-            const auto& wait = thread.wait;
-            const bool readiness = HasDescriptorWait(thread) || wait.kind == WaitKind::Dns;
-            const bool signaled = !wait.error && (readiness || thread.kern_wait._state);
-            // A reactor can post a verifier through a native condition or
-            // futex. Its producer can need a foreground call of its own.
-            if (signaled && reactor_until_ > now && wait.kind != WaitKind::Mutex)
-                thread.notification_deadline = reactor_until_;
-            Enqueue(thread, wait.short_condition || signaled);
-        }
+        if (RefreshWait(thread, now, false)) EnqueueAfterWait(thread, now);
     }
     RefreshDeadline();
 }
@@ -550,7 +560,9 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, NativeWorker* 
     } else if (status == kThreadParked) {
         thread.foreground_wait &= !worker && !thread.wait.resume_after_call;
         if (!thread.foreground_wait) thread.defer_handoff = false;
-        if (RefreshWait(thread, Clock::now(), false)) Enqueue(thread);
+        // The descriptor or condition can signal before the worker parks.
+        const auto now = Clock::now();
+        if (RefreshWait(thread, now, false)) EnqueueAfterWait(thread, now);
         else ParkThread(thread);
         const auto owner = dbt.bionic->threads.find(owner_id);
         if (owner != dbt.bionic->threads.end() && owner->second.queue == GuestThread::Queue::Ready) {
@@ -648,14 +660,18 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         const auto socket_ready = [now](const GuestThread* entry) {
             return HasLocalEpollWake(*entry) || RecentlyServicedSocket(*entry, now);
         };
-        const auto reactor_ready = [&](const GuestThread* entry) {
-            return selection != WorkerSelection::Io && reactor_pending &&
-                   (HasLocalEpollWake(*entry) || (entry->notification_deadline != kNoDeadline &&
-                                                entry->notification_deadline > now));
+        // Decoder setup can create media threads during network startup.
+        // Once a stream is live, let media relays run in checkpoints as well.
+        const bool playing = dbt.bionic->media_playing.load(std::memory_order_relaxed);
+        const auto playback_ready = [playing](const GuestThread* entry) {
+            return playing && IsPlaybackHandoff(*entry);
         };
-        const auto playback_ready = [](const GuestThread* entry) {
-            return audio::IsPlaybackThread(entry->name) ||
-                   std::string_view(entry->handoff_symbol).starts_with("graphics/media:AMediaCodec_");
+        const auto reactor_ready = [&](const GuestThread* entry) {
+            if (selection == WorkerSelection::Io || !reactor_pending) return false;
+            if (HasLocalEpollWake(*entry)) return true;
+            return !IsPlaybackHandoff(*entry) &&
+                   (IsReactorThread(*entry) || (entry->notification_deadline != kNoDeadline &&
+                                               entry->notification_deadline > now));
         };
         const auto urgent = [&](const GuestThread* entry) {
             return playback_ready(entry) || reactor_ready(entry) || socket_ready(entry);

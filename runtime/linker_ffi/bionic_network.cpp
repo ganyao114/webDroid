@@ -303,9 +303,9 @@ struct Address {
 // and both ring cursors on the client side are shared by the Wasm pthreads.
 enum class NetOp : uint8_t {
     Resolve = 1, Connect, Send, Close, Shutdown, Credit, Option,
-    UdpBind, UdpConnect, UdpSend, UdpClose, UdpCredit,
+    UdpBind, UdpConnect, UdpSend, UdpClose, UdpCredit, UdpConnectRoute,
     Connected = 0x81, Data, Eof, Error, DnsResult, Written,
-    UdpBound, UdpData, UdpError,
+    UdpBound, UdpData, UdpError, UdpRouted, UdpRouteError,
 };
 
 constexpr uint32_t kGuestId = 0x80000000;
@@ -458,6 +458,9 @@ struct GuestSocket {
     const int type;
     uint32_t id = 0;
     InternetEndpoint local, peer;
+    std::optional<InternetEndpoint> udp_route_target;
+    std::string udp_routed_host;
+    int udp_route_error = 0;
     State state = State::New;
     std::weak_ptr<fd::Descriptor> descriptor;
     std::weak_ptr<GuestSocket> pair;
@@ -561,7 +564,8 @@ class GuestNetwork {
 
     bool CanSendDatagram(const GuestSocket& socket, size_t charge) {
         const auto outstanding = kNetworkWindow - socket.send_credit;
-        return charge <= socket.send_credit && (!outstanding || outstanding + charge <= size_t(socket.send_buffer)) &&
+        return !socket.udp_route_target && charge <= socket.send_credit &&
+               (!outstanding || outstanding + charge <= size_t(socket.send_buffer)) &&
                SendSpace() >= kUdpBody;
     }
 
@@ -573,7 +577,7 @@ class GuestNetwork {
         if (socket.Datagram()) {
             return (CanSendDatagram(socket, kNetworkFrameCost) || socket.write_closed ? kSocketOut : 0) |
                    (!socket.received.empty() || socket.read_closed ? kSocketIn : 0) |
-                   (socket.error ? WA_EPOLLERR : 0);
+                   (socket.error || socket.udp_route_error ? WA_EPOLLERR : 0);
         }
         if (socket.state != State::Connected) return 0;
         const auto peer = socket.pair.lock();
@@ -624,6 +628,8 @@ class GuestNetwork {
     void Fail(Turn& turn, GuestSocket& socket, int error) {
         if (socket.state == GuestSocket::State::Failed) return;
         socket.state = GuestSocket::State::Failed;
+        socket.udp_route_target.reset();
+        socket.udp_route_error = 0;
         socket.error = socket.failure = error;
         Publish(turn, socket);
     }
@@ -644,6 +650,19 @@ class GuestNetwork {
             socket.local = std::move(*local);
             socket.state = State::Connected;
             pulses = kSocketOut;
+        } else if (frame.op == NetOp::UdpRouted && socket.udp_route_target) {
+            auto local = ReadTarget(body);
+            if (!local || body.size() > kUdpTarget || body[2] != WireFamily(socket.family) ||
+                !local->port || local->port != socket.local.port)
+                return Fail(turn, socket, GuestErrno(EIO));
+            socket.udp_routed_host = std::move(local->host);
+            socket.peer = *std::exchange(socket.udp_route_target, std::nullopt);
+            pulses = kSocketOut;
+        } else if (frame.op == NetOp::UdpRouteError && socket.udp_route_target && body.size() == 4) {
+            uint32_t error;
+            std::memcpy(&error, body.data(), sizeof(error));
+            socket.udp_route_error = error ? error : GuestErrno(EIO);
+            socket.udp_route_target.reset();
         } else if (frame.op == NetOp::UdpData && socket.state == State::Connected) {
             const auto prefix = body.empty() ? 0u : 1u + body.front();
             if (prefix <= 1 || prefix > body.size() || body[0] > kUdpTarget)
@@ -675,6 +694,7 @@ class GuestNetwork {
                 socket.remote = false;
                 socket.state = State::New;
                 socket.peer = {};
+                socket.udp_route_target.reset();
                 socket.send_credit = kNetworkWindow;
             }
         }
@@ -760,7 +780,8 @@ class GuestNetwork {
     }
 
     int TakeError(Turn& turn, GuestSocket& socket, int fallback) {
-        const auto error = std::exchange(socket.error, 0);
+        const auto error = socket.udp_route_error ? std::exchange(socket.udp_route_error, 0)
+                                                  : std::exchange(socket.error, 0);
         Publish(turn, socket);
         return error ? error : fallback;
     }
@@ -818,6 +839,7 @@ class GuestNetwork {
             return -TakeError(turn, socket, socket.failure);
         if (Closed()) return NetError(ENETDOWN);
         if (socket.write_closed) return NetError(EPIPE);
+        if (socket.udp_route_target) return WA_ERR_AGAIN;
         InternetEndpoint target;
         if (to) {
             if (const auto status = DatagramTarget(socket, *to, target); status < 0) return status;
@@ -1011,6 +1033,7 @@ class GuestNetwork {
         Pump();
         Turn turn(mutex_);
         if (Closed()) return NetError(ENETDOWN);
+        if (socket.udp_route_target) return NetError(EALREADY);
         InternetEndpoint endpoint;
         const bool disconnect = address.data()->sa_family == AF_UNSPEC;
         if (!disconnect) {
@@ -1023,11 +1046,19 @@ class GuestNetwork {
         }
         const auto target = disconnect ? std::vector<uint8_t>{} :
                                         TargetBytes(endpoint.host, endpoint.port, WireFamily(socket.family));
-        if (!control_.empty() || !wire_->commands.Push(NetOp::UdpConnect, socket.id, target)) return WA_ERR_AGAIN;
-        NotifyNetwork(wire_->work);
-        socket.peer = std::move(endpoint);
-        PublishSpace(turn);
-        return socket.state == GuestSocket::State::Connecting ? NetError(EINPROGRESS) : 0;
+        const auto& local = socket.local.host;
+        const bool route = !disconnect && (local == "0.0.0.0" || local == "::" || local == "::ffff:0.0.0.0");
+        if (!Command(turn, route ? NetOp::UdpConnectRoute : NetOp::UdpConnect, socket.id, target))
+            return NetError(ENETDOWN);
+        socket.udp_route_error = 0;
+        if (route) {
+            socket.udp_route_target = std::move(endpoint);
+        } else {
+            socket.peer = std::move(endpoint);
+            socket.udp_routed_host.clear();
+        }
+        Publish(turn, socket);
+        return route || socket.state == GuestSocket::State::Connecting ? NetError(EINPROGRESS) : 0;
     }
 
     int Connect(const std::shared_ptr<GuestSocket>& handle, int family, const char* name, uint16_t port) {
@@ -1067,7 +1098,8 @@ class GuestNetwork {
     int FinishConnect(GuestSocket& socket) {
         Pump();
         Turn turn(mutex_);
-        if (socket.state == GuestSocket::State::Connecting) return 0;
+        if (socket.state == GuestSocket::State::Connecting || socket.udp_route_target) return 0;
+        if (socket.udp_route_error) return -TakeError(turn, socket, 0);
         if (socket.state == GuestSocket::State::Connected) return 1;
         return -TakeError(turn, socket, socket.failure ? socket.failure : GuestErrno(ENOTCONN));
     }
@@ -1158,8 +1190,7 @@ class GuestNetwork {
         if (peer && !socket.paired && socket.peer.host.empty()) return NetError(ENOTCONN);
         const auto& endpoint = peer ? socket.peer : socket.local;
         std::string_view ip = endpoint.host;
-        if (socket.Datagram() && !peer && !socket.peer.host.empty() && (ip == "::" || ip == "0.0.0.0") &&
-            !Loopback(socket.peer.host).empty()) ip = socket.peer.host;
+        if (!peer && !socket.udp_routed_host.empty()) ip = socket.udp_routed_host;
         if (capacity <= ip.size()) return NetError(EINVAL);
         std::memcpy(host, ip.data(), ip.size());
         host[ip.size()] = '\0';
@@ -1250,10 +1281,10 @@ class GuestNetwork {
         return socket.readable;
     }
 
-    bool DatagramBinding(const GuestSocket& socket) {
+    bool DatagramAddressPending(const GuestSocket& socket) {
         Pump();
         std::lock_guard lock(mutex_);
-        return socket.Datagram() && socket.state == GuestSocket::State::Connecting;
+        return socket.Datagram() && (socket.state == GuestSocket::State::Connecting || socket.udp_route_target);
     }
 
     void Close(GuestSocket& socket) noexcept {
@@ -1819,7 +1850,7 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
                 auto& dbt = *ctx.dbt;
                 auto& thread = *CurrentThread(dbt);
                 if (const auto socket = GuestSocketOf(fd.descriptor); socket && (*socket)->Datagram() &&
-                    (thread.wait.kind == WaitKind::Connect || Network().DatagramBinding(**socket))) {
+                    (thread.wait.kind == WaitKind::Connect || Network().DatagramAddressPending(**socket))) {
                     if (thread.wait.kind != WaitKind::Connect) thread.io_deadline = SocketDeadline(fd, true);
                     if (WaitForConnect(dbt, fd, true, true) < 0) return PosixResult(ctx, -1);
                 }

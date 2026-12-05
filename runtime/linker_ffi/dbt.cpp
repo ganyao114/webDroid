@@ -2411,7 +2411,9 @@ int32_t wa::dbt::RunNativeGuest(wa_dbt& dbt, GuestThread& thread, Deadline deadl
                 if (!adjacent_owner_calls) return kThreadYielded;
                 // Batch nearby owner calls within this turn. The next runnable
                 // slice goes back to the pool even if this thread calls JNI often.
-                const auto end = std::min(deadline, Clock::now() + std::chrono::microseconds(250));
+                const auto now = Clock::now();
+                const bool timed = thread.notification_deadline != kNoDeadline && thread.notification_deadline > now;
+                const auto end = std::min(deadline, now + std::chrono::microseconds(timed ? 2000 : 250));
                 return RunSlice(dbt, thread, cpu, true, nullptr, 16'384, end, JitCompilation::SharedOnly, &slice);
             }
             const bool reactor = thread.notification_deadline != kNoDeadline &&

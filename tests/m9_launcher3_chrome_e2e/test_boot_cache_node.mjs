@@ -382,9 +382,18 @@ test('JIT flush packs one record with uint64 keys and restores synchronous warm 
 
   const reads = database.reads;
   const warm = nativeCache();
+  const observed = [];
+  const stopObserving = warm.jit.observePcs(address => observed.push(address));
+  assert.deepEqual(observed, []);
   await warm.ready;
   assert.equal(database.reads - reads, 1);
   assert.equal(warm.stats.jitCacheLoaded, 2);
+  assert.deepEqual(new Set(observed), new Set([pc, pc + 1n]));
+  warm.jit.put(pc + 2n, hash, wasm);
+  assert.equal(observed.at(-1), pc + 2n);
+  stopObserving();
+  warm.jit.put(pc + 3n, hash, wasm);
+  assert.equal(observed.at(-1), pc + 2n);
   assert(warm.stats.bootCacheLoadMs >= 0);
   assert.deepEqual(warm.jit.get(pc, hash), wasm);
   assert(new WebAssembly.Module(warm.jit.get(pc + 1n, hash)) instanceof WebAssembly.Module);
@@ -1385,6 +1394,38 @@ test('MEMFS hydration shares archive bytes until writes and restores metadata us
 });
 
 const largeSystem = new URL('../../build-wasm/android_system_large.mjs', import.meta.url);
+
+test('restoring a large app archive batches adjacent files and reads large files separately', async () => {
+  const mib = 1024 * 1024;
+  const files = Array.from({ length: 20 }, (_, i) => {
+    const bytes = new Uint8Array(mib);
+    bytes[0] = i;
+    bytes[mib - 1] = 255 - i;
+    return [`file-${i}`, bytes, 0o600, i];
+  });
+  const large = new Uint8Array(17 * mib);
+  large.set([42], large.length - 1);
+  const handle = await seedAppData(opfs(), [
+    ...files, ['large', large, 0o640, 20], ['tail', Uint8Array.of(7), 0o600, 21],
+  ]);
+  const archive = await handle.getFile();
+  const slice = archive.slice.bind(archive);
+  const reads = [];
+  archive.slice = (start, end) => {
+    reads.push(end - start);
+    return slice(start, end);
+  };
+
+  const restored = await readAppDataArchive(archive, true);
+  assert.deepEqual(reads.slice(2), [16 * mib, 4 * mib, large.length, 1]);
+  assert.equal(restored.get('file-0').data.buffer, restored.get('file-15').data.buffer);
+  assert.notEqual(restored.get('file-15').data.buffer, restored.get('file-16').data.buffer);
+  for (const [path, bytes, mode, modified] of files) {
+    assert.deepEqual(restored.get(path), { data: bytes, mode, modified });
+  }
+  assert.equal(restored.get('large').data.at(-1), 42);
+  assert.deepEqual(restored.get('tail').data, Uint8Array.of(7));
+});
 
 test('app data commits reuse archive ranges and preference reads slice only selected files', async t => {
   const storage = opfs();

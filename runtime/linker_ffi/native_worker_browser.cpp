@@ -51,9 +51,13 @@ EM_JS(void, ConnectWorkers, (wa_dbt* owner, const pthread_t* threads, unsigned c
     const peers = Array.from({ length: count }, (_, i) => PThread.pthreads[HEAPU32[(threads >>> 2) + i]]);
     const ports = peers.map(() => []);
     function receive({ data }) {
+        const filter = Module['waDbtJitPcFilters']?.get(owner);
         for (const unit of data) {
             const old = bus.units.get(unit.pc);
-            if (!old || old.generation <= unit.generation) bus.units.set(unit.pc, unit);
+            if (!old || old.generation <= unit.generation) {
+                bus.units.set(unit.pc, unit);
+                filter?.receive(unit);
+            }
         }
     }
     for (let i = 0; i < count; ++i) {
@@ -143,9 +147,13 @@ EM_JS(void, StartWorkerLoop, (wa_dbt* owner, NativeWorker* worker, const uint32_
         }
         for (const port of bus.ports) {
             port.onmessage = ({ data }) => {
+                const filter = Module['waDbtJitPcFilters']?.get(owner);
                 for (const unit of data) {
                     const old = bus.units.get(unit.pc);
-                    if (!old || old.generation <= unit.generation) bus.units.set(unit.pc, unit);
+                    if (!old || old.generation <= unit.generation) {
+                        bus.units.set(unit.pc, unit);
+                        filter?.receive(unit);
+                    }
                 }
             };
         }

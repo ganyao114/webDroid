@@ -75,6 +75,7 @@ class NativeWorkers {
     Queue& GetQueue(GuestThread::Queue state);
     void Move(GuestThread& thread, GuestThread::Queue to);
     void Enqueue(GuestThread& thread, bool priority = false);
+    void EnqueueAfterWait(GuestThread& thread, Deadline now);
     void PushForeground(GuestThread& thread);
     void ParkThread(GuestThread& thread);
     void Refresh(Deadline now);

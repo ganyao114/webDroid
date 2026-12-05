@@ -992,6 +992,10 @@ EM_JS(int, CheckInvalidatedUnitTable, (const wa_dbt_t* dbt), {
 });
 
 EM_JS(void, SetMockJitCache, (int mode), {
+    if (mode === -2) {
+        delete Module['waJitCache'].observePcs;
+        return;
+    }
     if (mode < 0) {
         delete Module['waJitCache'];
         delete Module['testJitCache'];
@@ -1001,10 +1005,14 @@ EM_JS(void, SetMockJitCache, (int mode), {
         Module['testJitCache'].mode = mode;
         return;
     }
-    const cache = { mode, entries: new Map(), hits: 0, misses: 0, puts: 0, valid: true };
+    const cache = { mode, entries: new Map(), observers: new Set(), hits: 0, misses: 0, puts: 0, valid: true };
     Module['testJitCache'] = cache;
     Module['waJitCache'] = {
-        stats: { get jitCacheLoaded() { return cache.entries.size; } },
+        observePcs(observe) {
+            for (const entry of cache.entries.values()) observe(entry.pc);
+            cache.observers.add(observe);
+            return () => cache.observers.delete(observe);
+        },
         get(pc, hash) {
             cache.valid &&= typeof pc === 'bigint' && typeof hash === 'bigint' &&
                             BigInt.asUintN(64, hash) === hash;
@@ -1038,7 +1046,8 @@ EM_JS(void, SetMockJitCache, (int mode), {
                 WebAssembly.Module.imports(compiled).some(entry =>
                     entry.module === 'svm' && entry.name === 'unit_table' && entry.kind === 'table') &&
                 WebAssembly.Module.imports(compiled).some(entry => entry.name === 'sym_19');
-            cache.entries.set(pc + '/' + hash, { bytes, module: compiled });
+            cache.entries.set(pc + '/' + hash, { pc, bytes, module: compiled });
+            for (const observe of cache.observers) observe(pc);
         },
     };
 });
@@ -1520,12 +1529,12 @@ void TestPersistentJitCache() {
     CHECK(mmu != nullptr);
     MapJitCode(mmu.get(), pc, code);
     SetMockJitCache(0);
-    const auto run = [&](uint64_t expected, bool emits) {
+    const auto run = [&](uint64_t expected, bool emits, bool early_hit = true) {
         Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
         CHECK(dbt != nullptr);
         wa::BootProfile profile;
         const wa::BootProfile::Capture capture(profile);
-        for (unsigned i = 0; i < (emits ? 256u : 1u); ++i)
+        for (unsigned i = 0; i < (emits || !early_hit ? 256u : 1u); ++i)
             CHECK(Call(dbt.get(), pc) == std::bit_cast<uint64_t>(1.0) + expected);
         const auto stats = DbtStats(dbt.get());
         CHECK(stats.jit_entries > 0 && !stats.jit_compile_failures);
@@ -1533,33 +1542,43 @@ void TestPersistentJitCache() {
         CHECK((stats.wasm_bytes_emitted > 0) == emits);
         if (!emits) {
             CHECK(profile.dbt_stats.jit_emit_ms == 0);
-            CHECK(wa::dbt::Counters(*dbt).tier0_dispatches == 0);
+            CHECK((wa::dbt::Counters(*dbt).tier0_dispatches == 0) == early_hit);
         }
     };
     run(7, true);
-    CHECK(CheckMockJitCache(0, 1, 1));
+    CHECK(CheckMockJitCache(0, 0, 1));
+    {
+        Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+        CHECK(dbt != nullptr);
+        auto jit = std::make_unique<wa::dbt::WasmJit>(*dbt);
+        CHECK(!jit->Observe(pc + 0x1000, true));
+        CHECK(jit->Observe(pc, true));
+    }
     run(7, false);
-    CHECK(CheckMockJitCache(1, 1, 1));
+    CHECK(CheckMockJitCache(1, 0, 1));
     SetMockJitCache(1);
     run(7, false);
-    CHECK(CheckMockJitCache(2, 1, 1));
+    CHECK(CheckMockJitCache(2, 0, 1));
     SetMockJitCache(2);
     run(7, true);
-    CHECK(CheckMockJitCache(3, 1, 2));
+    CHECK(CheckMockJitCache(3, 0, 2));
     SetMockJitCache(3);
     run(7, true);
-    CHECK(CheckMockJitCache(4, 1, 3));
+    CHECK(CheckMockJitCache(4, 0, 3));
     SetMockJitCache(0);
     run(7, false);
-    CHECK(CheckMockJitCache(5, 1, 3));
+    CHECK(CheckMockJitCache(5, 0, 3));
 
     OK(wa::softmmu::Protect(mmu.get(), pc, WA_PAGE_SIZE, kCodeRWX));
     Write(mmu.get(), pc + 9 * sizeof(uint32_t), uint32_t{0x52800120}); // mov w0, #9
     OK(wa::softmmu::Protect(mmu.get(), pc, WA_PAGE_SIZE, kCodeRX));
     run(9, true);
-    CHECK(CheckMockJitCache(5, 2, 4));
+    CHECK(CheckMockJitCache(5, 1, 4));
     run(9, false);
-    CHECK(CheckMockJitCache(6, 2, 4));
+    CHECK(CheckMockJitCache(6, 1, 4));
+    SetMockJitCache(-2);
+    run(9, false, false);
+    CHECK(CheckMockJitCache(7, 1, 4));
     SetMockJitCache(-1);
     std::cout << "Persistent JIT cache passed module and byte hits, corrupt entries, and code changes\n";
 }
@@ -2157,20 +2176,58 @@ void TestUrgentForegroundTurns(wa_dbt& dbt, const std::function<void()>& drive_p
     auto& pool = *dbt.native_workers;
     const auto deadline = Clock::now() + 1200ms;
     const auto browser_network = dbt.bionic->browser_network;
+    const auto epoll = wa_kern_fd_table_epoll_create(dbt.bionic->fds.get(), 0);
+    CHECK(epoll >= 0);
+    auto poller = wa::fd::get(dbt.bionic->fds.get(), epoll);
+    CHECK(poller != nullptr);
     dbt.bionic->browser_network = true;
     {
         std::lock_guard lock(dbt.scheduler_mutex);
+        auto& audio = dbt.bionic->threads.at(playback);
+        audio.name = "AudioTrack";
+        audio.notification_deadline = deadline;
+        auto& reactor = dbt.bionic->threads.at(verifier);
+        reactor.epoll_wait_set = poller;
+        reactor.last_epoll_activity = Clock::now() - 2s;
         GuestThread waiter;
         waiter.wait = {WaitKind::Cond, 0, deadline};
         waiter.socket_read_since_condition = true;
         pool.Arm(waiter);
-        dbt.bionic->threads.at(playback).name = "AudioTrack";
-        dbt.bionic->threads.at(verifier).notification_deadline = deadline;
+        CHECK(reactor.notification_deadline == deadline);
     }
     CHECK(pool.RunForeground(WorkerSelection::Deadline, true, deadline));
     CHECK(!foreground(verifier) && foreground(playback));
-    CHECK(pool.RunForeground(WorkerSelection::Deadline, true, deadline));
+    CHECK(!pool.RunForeground(WorkerSelection::Deadline, true, deadline));
+    CHECK(!pool.RunForeground(WorkerSelection::Io, true, deadline));
+    const bool was_playing = dbt.bionic->media_playing.exchange(true);
+    CHECK(pool.RunForeground(WorkerSelection::Io, true, deadline));
     CHECK(!foreground(playback));
+    dbt.bionic->media_playing = was_playing;
+
+    const auto early_wake = +[](wa_host_call_ctx_t* ctx, void* context) -> int32_t {
+        auto& thread = *CurrentThread(*ctx->dbt);
+        if (thread.wait.kind == WaitKind::Io) {
+            CHECK(thread.wait.ready);
+            thread.wait = {};
+            thread.fd_wait.reset();
+            ctx->ret0 = 1;
+            return WA_OK;
+        }
+        auto& descriptor = *static_cast<wa::fd::DescriptorPtr*>(context);
+        thread.fd_wait = descriptor;
+        thread.fd_epoch = descriptor->epoch.load();
+        ArmWait(*ctx->dbt, WaitKind::Io, 0, kNoDeadline);
+        descriptor->epoch.signal();
+        return kThreadParked;
+    };
+    uint64_t wake_stub = 0;
+    OK(RegisterHost(dbt, "", "wa_test_early_socket_wake", early_wake, &poller, false, &wake_stub,
+                    false, HostAffinity::WorkerSafe));
+    const auto producer = Call(&dbt, spawn, {run, wake_stub});
+    drive_pool();
+    const auto& resumed = dbt.bionic->threads.at(producer);
+    CHECK(resumed.exited && resumed.result == 1 && resumed.notification_deadline == deadline);
+    OK(wa_kern_fd_table_close(dbt.bionic->fds.get(), epoll));
     dbt.bionic->browser_network = browser_network;
 }
 

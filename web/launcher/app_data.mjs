@@ -53,18 +53,41 @@ async function readArchiveIndex(file) {
 
 export async function readAppDataArchive(file, loadBytes = false, include) {
   const entries = await readArchiveIndex(file);
-  const bytes = loadBytes && !include && file.size <= maxSharedArchiveBytes
-    ? new Uint8Array(await file.arrayBuffer()) : undefined;
+  if (loadBytes && !include) {
+    // File offsets are contiguous. Restore groups of small files with one
+    // OPFS read and give larger files their own backing buffer.
+    const batch = [];
+    let start, end;
+    const readBatch = async () => {
+      const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      for (const entry of batch) {
+        const { offset, size } = entry.data;
+        entry.data = bytes.subarray(offset - start, offset - start + size);
+      }
+      batch.length = 0;
+    };
+    for (const entry of entries.values()) {
+      if (!entry.data) continue;
+      const { offset, size } = entry.data;
+      if (!size) {
+        entry.data = new Uint8Array();
+        continue;
+      }
+      if (batch.length && offset + size - start > maxSharedArchiveBytes) await readBatch();
+      if (!batch.length) start = offset;
+      batch.push(entry);
+      end = offset + size;
+    }
+    if (batch.length) await readBatch();
+    return entries;
+  }
   for (const [name, entry] of entries) {
     if (include && !include(name)) {
       entries.delete(name);
     } else if (entry.data) {
       const { offset, size } = entry.data;
-      if (bytes) entry.data = bytes.subarray(offset, offset + size);
-      else {
-        const slice = file.slice(offset, offset + size);
-        entry.data = loadBytes ? new Uint8Array(await slice.arrayBuffer()) : slice;
-      }
+      const slice = file.slice(offset, offset + size);
+      entry.data = loadBytes ? new Uint8Array(await slice.arrayBuffer()) : slice;
     }
   }
   return entries;

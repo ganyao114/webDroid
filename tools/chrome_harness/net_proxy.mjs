@@ -174,13 +174,45 @@ function proxyClient(ws, head, done) {
   const udpError = (id, code) => send(Net.UDP_ERROR, id, uintBody(code));
   const udpErrno = cause => Errno[cause.code] ?? Errno.EIO;
 
+  function closeUdpSocket(socket) {
+    try { socket.close(); }
+    catch (cause) { if (cause.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw cause; }
+  }
+
   function closeDatagram(peer) {
     if (peer.closed) return;
     peer.closed = true;
     peer.queued.length = 0;
     datagrams.delete(peer.id);
-    try { peer.socket.close(); }
-    catch (cause) { if (cause.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw cause; }
+    closeUdpSocket(peer.socket);
+  }
+
+  function setDatagramPeer(peer, target) {
+    peer.target = target;
+    peer.connected = target && endpointKey(ipKey(target.host), target.port);
+  }
+
+  async function routeDatagram(peer, target) {
+    let probe;
+    try {
+      // A UDP connect selects the local route without transmitting a packet.
+      // Keep the forwarding socket unconnected so sendto can select another peer.
+      probe = createSocket({ type: peer.family === 4 ? 'udp4' : 'udp6', ipv6Only: peer.ipv6Only });
+      await new Promise((resolve, reject) => {
+        probe.once('error', reject);
+        probe.connect(target.port, target.host, cause => cause ? reject(cause) : resolve());
+      });
+      if (peer.closed || peer.route !== target) return;
+      const { address } = probe.address();
+      const { port } = peer.socket.address();
+      setDatagramPeer(peer, target);
+      send(Net.UDP_ROUTED, peer.id, targetBody(address, port, peer.family));
+    } catch (cause) {
+      if (!peer.closed && peer.route === target) send(Net.UDP_ROUTE_ERROR, peer.id, uintBody(udpErrno(cause)));
+    } finally {
+      if (probe) closeUdpSocket(probe);
+      if (peer.route === target) peer.route = undefined;
+    }
   }
 
   function writeDatagram(peer, data, target, charge) {
@@ -235,6 +267,7 @@ function proxyClient(ws, head, done) {
         peer.bound = true;
         const { address, port } = socket.address();
         send(Net.UDP_BOUND, id, targetBody(address, port, peer.family));
+        if (peer.route) void routeDatagram(peer, peer.route);
         for (const [data, destination, charge] of peer.queued) writeDatagram(peer, data, destination, charge);
         peer.queued.length = 0;
       });
@@ -255,13 +288,20 @@ function proxyClient(ws, head, done) {
       const credit = readUint(body);
       if (!credit || credit > windowBytes - peer.receiveCredit) return false;
       peer.receiveCredit += credit;
-    } else if (type === Net.UDP_CONNECT) {
+    } else if (type === Net.UDP_CONNECT || type === Net.UDP_CONNECT_ROUTE) {
       const target = body.length ? readUdpTarget(body) : undefined;
-      if (target === null || target && (!target.port || isIP(target.host) !== target.family)) return false;
+      if (target === null || type === Net.UDP_CONNECT_ROUTE && !target ||
+          target && (!target.port || isIP(target.host) !== target.family)) return false;
       if (peer) {
         if (target && target.family !== peer.family) return false;
-        peer.target = target;
-        peer.connected = target && endpointKey(ipKey(target.host), target.port);
+        if (type === Net.UDP_CONNECT_ROUTE) {
+          if (peer.route) return false;
+          peer.route = target;
+          if (peer.bound) void routeDatagram(peer, target);
+        } else {
+          peer.route = undefined;
+          setDatagramPeer(peer, target);
+        }
       }
     } else if (type === Net.UDP_SEND) {
       const packet = readUdpPacket(body);
@@ -312,7 +352,7 @@ function proxyClient(ws, head, done) {
     const frame = readFrame(packet);
     if (!frame || closing) return false;
     const { type, id, body } = frame;
-    if (type >= Net.UDP_BIND && type <= Net.UDP_CREDIT) return datagramCommand(type, id, body);
+    if (type >= Net.UDP_BIND && type <= Net.UDP_CONNECT_ROUTE) return datagramCommand(type, id, body);
     if (type === Net.DNS_RESOLVE || type === Net.TCP_CONNECT) {
       const target = readTarget(body);
       if (!target || sockets.has(id) || datagrams.has(id) || dns.has(id)) return false;
