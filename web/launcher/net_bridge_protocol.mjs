@@ -19,6 +19,8 @@ export const maxFrameBytes = maxDataBytes + 5;
 export const windowBytes = 512 * 1024;
 export const frameOverhead = 256;
 export const maxDnsAddresses = 32;
+// The high half of the connection ID space belongs to guest descriptors in Wasm.
+export const guestIdBit = 0x80000000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -86,17 +88,19 @@ export function readEndpoints(bytes) {
 }
 
 export const BridgeState = Object.freeze({ STARTING: 0, OPEN: 1, CLOSED: 2 });
-export const Signal = Object.freeze({ CLIENT: 0, WORKER: 1, STATE: 2 });
+export const Signal = Object.freeze({ CLIENT: 0, WORKER: 1, STATE: 2, FOREGROUND: 3 });
+export const signalCount = Object.keys(Signal).length;
 
-export function wake(signals, index) {
+export function wake(signals, index, count = Infinity) {
   Atomics.add(signals, index, 1);
-  Atomics.notify(signals, index);
+  Atomics.notify(signals, index, count);
 }
 
 // Publish the Wasm observer before notifying the launcher to run the guest.
-export function wakeClient(signals, nativeSignal) {
-  if (nativeSignal) Atomics.add(nativeSignal, 0, 1);
+export function wakeClient(signals, nativeSignal, foreground = true) {
+  if (nativeSignal) wake(nativeSignal, 0);
   wake(signals, Signal.CLIENT);
+  if (foreground) wake(signals, Signal.FOREGROUND);
 }
 
 export function closeNetworkTransport(signals, nativeSignal) {
@@ -105,16 +109,16 @@ export function closeNetworkTransport(signals, nativeSignal) {
   wakeClient(signals, nativeSignal);
 }
 
-// One producer and one consumer per ring. The write index publishes a complete
-// length-prefixed message, including messages that wrap around the buffer.
+// One producer and one consumer per ring. Guest callers take a Wasm mutex
+// before accessing their end of a ring. Publishing an index commits the frame.
 export class FrameRing {
   static allocate(capacity = 1024 * 1024) {
     return new SharedArrayBuffer(8 + capacity);
   }
 
-  constructor(buffer) {
-    this.indices = new Int32Array(buffer, 0, 2);
-    this.bytes = new Uint8Array(buffer, 8);
+  constructor(buffer, offset = 0, capacity = buffer.byteLength - offset - 8) {
+    this.indices = new Int32Array(buffer, offset, 2);
+    this.bytes = new Uint8Array(buffer, offset + 8, capacity);
     this.mask = this.bytes.byteLength - 1;
     if (this.bytes.byteLength < maxFrameBytes + 4 || (this.bytes.byteLength & this.mask))
       throw new RangeError('Invalid network ring capacity');

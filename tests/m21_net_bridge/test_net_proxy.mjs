@@ -10,8 +10,8 @@ import { test } from 'node:test';
 
 import { startServer } from '../../tools/chrome_harness/serve.mjs';
 import { createNetBridge } from '../../web/launcher/net_bridge.mjs';
-import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, endpointBody, frameOverhead,
-  maxFrameBytes, netFrame, readEndpoints, readFrame, readUint, targetBody, uintBody, wake,
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, endpointBody, frameOverhead, guestIdBit,
+  maxFrameBytes, netFrame, readEndpoints, readFrame, readUint, signalCount, targetBody, uintBody, wake,
   wireText } from '../../web/launcher/net_bridge_protocol.mjs';
 import { runNetworkWorker } from '../../web/launcher/net_bridge_worker.mjs';
 
@@ -158,6 +158,55 @@ test('a proxy can connect after a caller stops waiting for startup', async () =>
   }
 });
 
+test('guest rings in Wasm memory deliver events directly while the pool is active', { timeout: 5000 }, async () => {
+  const server = await startServer();
+  const port = new EventTarget();
+  let running;
+  const bridge = createNetBridge({ url: new URL('/ws-net', server.origin), worker: {
+    postMessage(data) {
+      if (data.url) running = runNetworkWorker(data, port);
+      else port.dispatchEvent(new MessageEvent('message', { data }));
+    },
+    terminate() {},
+  } });
+  try {
+    assert(await bridge.ready(4000));
+    const memory = new WebAssembly.Memory({ initial: 5, maximum: 6, shared: true });
+    const capacity = 128 * 1024;
+    const work = 0, client = 4, state = 8, commands = 64, events = commands + 8 + capacity;
+    bridge.bindGuestTransport({ memory, work, client, state, commands, events, capacity });
+    bridge.setGuestPoolActive(1, true);
+    memory.grow(1);
+    const workSignal = new Int32Array(memory.buffer, work, 1);
+    const clientSignal = new Int32Array(memory.buffer, client, 1);
+    const outgoing = new FrameRing(memory.buffer, commands, capacity);
+    const incoming = new FrameRing(memory.buffer, events, capacity);
+
+    const foreground = Atomics.load(bridge.signals, Signal.FOREGROUND);
+    assert(outgoing.write(netFrame(Net.DNS_RESOLVE, guestIdBit, targetBody('localhost', 0, 4))));
+    wake(workSignal, 0);
+    let reply;
+    const until = performance.now() + 4000;
+    while (performance.now() < until) {
+      const observed = Atomics.load(clientSignal, 0);
+      reply = incoming.read();
+      if (reply) break;
+      await Atomics.waitAsync(clientSignal, 0, observed, until - performance.now()).value;
+    }
+    assert(reply, 'The DNS reply should wake a Wasm waiter');
+    const { type, id, body } = readFrame(reply);
+    assert.equal(type, Net.DNS_RESULT);
+    assert.equal(id, guestIdBit);
+    assert.equal(wireText(body), '127.0.0.1');
+    assert.equal(Atomics.load(bridge.signals, Signal.FOREGROUND), foreground);
+    assert.equal(bridge.incoming.read(), undefined);
+  } finally {
+    bridge.close();
+    await running;
+    await server.close();
+  }
+});
+
 test('WebSocket close publishes queued data after the event ring drains', { timeout: 5000 }, async t => {
   const payload = new Uint8Array(maxFrameBytes - 5).fill(0xa5);
   const data = netFrame(Net.DATA, 1, payload);
@@ -190,7 +239,7 @@ test('WebSocket close publishes queued data after the event ring drains', { time
     }
   };
   t.after(() => { globalThis.WebSocket = Socket; });
-  const signals = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+  const signals = new Int32Array(new SharedArrayBuffer(signalCount * Int32Array.BYTES_PER_ELEMENT));
   const events = FrameRing.allocate(128 * 1024);
   const incoming = new FrameRing(events);
   const worker = runNetworkWorker({

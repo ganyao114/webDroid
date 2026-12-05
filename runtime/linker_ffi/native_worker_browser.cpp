@@ -45,7 +45,8 @@ EM_JS(void, OpenOwnerBus, (wa_dbt* owner, const uint32_t* signal), {
 
 // MessagePorts carry compiled modules directly between workers. Each worker
 // joins the mesh before its first scheduling turn.
-EM_JS(void, ConnectWorkers, (wa_dbt* owner, const pthread_t* threads, unsigned count), {
+EM_JS(void, ConnectWorkers, (wa_dbt* owner, const pthread_t* threads, unsigned count,
+                             const uint32_t* network_signal), {
     const bus = Module['waDbtNativeBuses'].get(owner);
     const peers = Array.from({ length: count }, (_, i) => PThread.pthreads[HEAPU32[(threads >>> 2) + i]]);
     const ports = peers.map(() => []);
@@ -66,8 +67,13 @@ EM_JS(void, ConnectWorkers, (wa_dbt* owner, const pthread_t* threads, unsigned c
             ports[j].push(pair.port2);
         }
     }
+    if (count && network_signal && typeof Module['waNetBridge']?.setGuestPoolActive === 'function') {
+        bus.guestPool = true;
+        Module['waNetBridge'].setGuestPoolActive(owner, true);
+    }
     for (let i = 0; i < count; ++i) peers[i].postMessage({
         waDbtOwner: owner, ports: ports[i], apk: Module['waDbtApkHandle'],
+        networkSignal: network_signal,
     }, ports[i]);
 });
 
@@ -76,6 +82,8 @@ EM_JS(void, CloseBus, (wa_dbt* owner), {
     const bus = buses?.get(owner);
     if (!bus) return;
     buses.delete(owner);
+    if (bus.guestPool) Module['waNetBridge']?.setGuestPoolActive?.(owner, false);
+    if (bus.networkWord) Atomics.notify(HEAP32, bus.networkWord);
     for (const port of bus.ports) port.close();
     bus.apk?.close();
     if (bus.apk) delete Module['waDbtApkAccess'];
@@ -119,6 +127,20 @@ EM_JS(void, StartWorkerLoop, (wa_dbt* owner, NativeWorker* worker, const uint32_
         removeListener();
         const bus = { ports: data.ports, units: new Map() };
         buses.set(owner, bus);
+        if (data.networkSignal) {
+            // The transport wakes one waiting pthread per notification. Any
+            // pool worker can drain the rings and make socket waiters runnable.
+            const networkWord = bus.networkWord = data.networkSignal >>> 2;
+            void (async () => {
+                let observed = Atomics.load(HEAP32, networkWord);
+                while (buses.get(owner) === bus) {
+                    await Atomics.waitAsync(HEAP32, networkWord, observed).value;
+                    if (buses.get(owner) !== bus) break;
+                    observed = Atomics.load(HEAP32, networkWord);
+                    if (Atomics.exchange(HEAP32, word, 1) === 0) Atomics.notify(HEAP32, word, 1);
+                }
+            })();
+        }
         for (const port of bus.ports) {
             port.onmessage = ({ data }) => {
                 for (const unit of data) {
@@ -186,7 +208,7 @@ class BrowserNativeWorkers final : public NativeWorkers {
         pthread_attr_destroy(&attributes);
         // Publish the completed vector before any worker can take a turn.
         std::lock_guard lock(dbt.scheduler_mutex);
-        ConnectWorkers(&dbt, ids.data(), ids.size());
+        ConnectWorkers(&dbt, ids.data(), ids.size(), dbt.bionic->browser_network ? BrowserGuestNetworkSignal() : nullptr);
         return !ids.empty();
     }
 

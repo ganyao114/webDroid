@@ -187,10 +187,10 @@ function onVsync() {
 
 async function watchNetwork(bridge) {
   const { signals } = bridge;
-  let observed = Atomics.load(signals, Signal.CLIENT);
+  let observed = Atomics.load(signals, Signal.FOREGROUND);
   while (netBridge === bridge && Atomics.load(signals, Signal.STATE) !== BridgeState.CLOSED) {
-    await Atomics.waitAsync(signals, Signal.CLIENT, observed).value;
-    observed = Atomics.load(signals, Signal.CLIENT);
+    await Atomics.waitAsync(signals, Signal.FOREGROUND, observed).value;
+    observed = Atomics.load(signals, Signal.FOREGROUND);
     if (netBridge === bridge) {
       bridge.pump();
       scheduleWorkerPump();

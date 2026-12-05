@@ -2248,11 +2248,11 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
         };
         OK(wa::dbt::RegisterHost(*dbt, "", "wa_test_pool_location", on_pool, nullptr, false, &probe,
                                  false, wa::dbt::HostAffinity::WorkerSafe));
-        const auto residency = Find(dbt.get(), "wa_native_workers_residency");
-        const auto affinity_status = Call(dbt.get(), residency, {stub, probe});
-        if (affinity_status) std::cerr << "Guest residency fixture returned " << affinity_status << '\n';
+        const auto affinity = Find(dbt.get(), "wa_native_workers_callback_affinity");
+        const auto affinity_status = Call(dbt.get(), affinity, {stub, probe});
+        if (affinity_status) std::cerr << "Guest callback affinity fixture returned " << affinity_status << '\n';
         CHECK(affinity_status == 0 && callback.calls == 17);
-        std::cout << "residency " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
+        std::cout << "callback-affinity " << wa::dbt::NativeWorkerTelemetry(*dbt) << '\n';
 
         dbt->bionic->find_guest_file = [dbt = dbt.get()](std::string_view path)
             -> std::optional<wa::dbt::GuestMountedFile> {
@@ -2332,9 +2332,61 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
 
         uint64_t jni_stub = 0;
         OK(wa::dbt::RegisterHost(*dbt, "JNIEnv", "CallIntMethodV", Callback::Invoke, &callback, false, &jni_stub));
-        const auto playback_residency = Find(dbt.get(), "wa_native_workers_playback_residency");
-        CHECK(Call(dbt.get(), playback_residency, {jni_stub, probe}) == 0 && callback.calls == 20);
+        const auto playback_affinity = Find(dbt.get(), "wa_native_workers_playback_affinity");
+        CHECK(Call(dbt.get(), playback_affinity, {jni_stub, probe}) == 0 && callback.calls == 20);
     }
+    dbt.reset();
+    wa_kern_set_ui_thread(0);
+}
+
+void TestNativeNetwork(const char* fixture, uint32_t ports) {
+    using namespace wa::dbt;
+    wa_kern_set_ui_thread(1);
+    wa_dbt_configure_native_workers(4);
+    std::ifstream input(fixture, std::ios::binary);
+    CHECK(input.good());
+    BackingFile file{.bytes = {std::istreambuf_iterator<char>(input), {}}, .file_id = 42};
+    Mmu mmu(wa_softmmu_create(BackingFile::Read, &file), wa_softmmu_destroy);
+    Dbt dbt(wa_dbt_create(WA_ARCH_ARM64, mmu.get()), wa_dbt_destroy);
+    CHECK(mmu && dbt && dbt->bionic->browser_network);
+    RoutedSymbol route{WA_ARCH_ARM64, dbt.get(), mmu.get()};
+    OK(wa_dbt_register_symbol(dbt.get(), "libwa_virtual.so", "wa_fixture_route", RoutedSymbol::Call, &route));
+    uint64_t base = 0;
+    OK(wa_dbt_load_elf(dbt.get(), file.file_id, file.bytes.data(), file.bytes.size(), 0x12000000, &base));
+    InitializeNativeWorkers(*dbt);
+    CHECK(dbt->native_workers != nullptr);
+
+    const auto entry = Find(dbt.get(), "wa_native_worker_tls_relay");
+    for (unsigned i = 0; i < 4; ++i) {
+        std::map<uint64_t, GuestThread> pending;
+        const auto id = dbt->bionic->next_thread++;
+        auto& thread = pending[id];
+        thread.id = id;
+        thread.name = "tls-relay-" + std::to_string(i);
+        OK(StartThread(*dbt, thread, entry, ports));
+        PublishThread(*dbt, pending.extract(id));
+    }
+
+    // Keep the foreground out of the guest scheduler and transport pump for
+    // the whole exchange. All four relays must finish on native workers.
+    const auto deadline = Clock::now() + std::chrono::seconds(40);
+    for (;;) {
+        {
+            std::lock_guard lock(dbt->scheduler_mutex);
+            const auto& threads = dbt->bionic->threads;
+            if (std::ranges::all_of(threads, [](const auto& item) { return item.second.exited; })) {
+                for (const auto& [id, thread] : threads) {
+                    if (thread.status || thread.result)
+                        std::cerr << thread.name << ' ' << thread.status << ' ' << thread.result << '\n';
+                    CHECK(thread.status == WA_OK && !thread.result);
+                }
+                break;
+            }
+        }
+        CHECK(Clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::cout << "network " << NativeWorkerTelemetry(*dbt) << '\n';
     dbt.reset();
     wa_kern_set_ui_thread(0);
 }
@@ -2344,6 +2396,10 @@ void TestNativeWorkers(const char* fixture, unsigned worker_count) {
 
 int main(int argc, char** argv) {
 #ifdef WA_TEST_NATIVE_WORKERS
+    if (argc == 4 && std::string_view(argv[1]) == "--native-network") {
+        TestNativeNetwork(argv[2], static_cast<uint32_t>(std::stoul(argv[3])));
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--native-timers") {
         TestNativeWorkerTimers(argv[2]);
         return 0;

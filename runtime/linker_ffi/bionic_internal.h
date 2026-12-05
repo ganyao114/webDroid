@@ -39,6 +39,7 @@ inline constexpr auto kNoDeadline = Deadline::max();
 bool BrowserSocketsEnabled();
 bool BrowserNetworkClosed();
 int32_t BrowserNetworkSignal();
+const uint32_t* BrowserGuestNetworkSignal();
 void WaitForBrowserNetwork(wa_dbt& dbt, int32_t observed, Deadline until);
 void YieldToBrowserIfNeeded();
 class BrowserEventLoopTurn {
@@ -59,6 +60,8 @@ void RefreshEpollNotifications(wa_dbt& dbt);
 bool IsBrowserHostFd(int fd);
 void BindBrowserFd(const fd::DescriptorPtr& descriptor);
 void PumpBrowserSocketReadiness();
+void PumpBrowserGuestNetwork();
+Deadline BrowserDescriptorDeadline(const fd::DescriptorPtr& descriptor, bool sending);
 #endif
 
 inline constexpr int32_t kThreadParked = 1, kThreadYielded = 2, kThreadExited = 3,
@@ -108,52 +111,6 @@ struct GuestWait {
 struct GuestCpu;
 #ifdef __EMSCRIPTEN__
 struct NativeCallbackFrame;
-
-struct ForegroundResidency {
-    static constexpr unsigned kPromotionCalls = 3;
-    static constexpr uint64_t kPromotionGap = 500'000;
-    static constexpr uint64_t kComputeLimit = 4'000'000;
-    static constexpr uint64_t kHardComputeLimit = 8'000'000;
-    static constexpr auto kComputeTime = std::chrono::milliseconds(50);
-    static constexpr auto kQuietTime = std::chrono::milliseconds(4000);
-
-    bool ComputeLimitReached(uint64_t instructions, Clock::duration elapsed) const noexcept {
-        const auto total = instructions_since_call + instructions;
-        return resident && (total >= (prefer_pool ? kPromotionGap : kHardComputeLimit) ||
-                            (total >= kComputeLimit && compute_since_call + elapsed >= kComputeTime));
-    }
-
-    void Charge(uint64_t instructions, Clock::duration elapsed) noexcept {
-        if (!streak) return;
-        if (ComputeLimitReached(instructions, elapsed) ||
-            (!resident && instructions_since_call + instructions >= kPromotionGap)) {
-            *this = {};
-            return;
-        }
-        instructions_since_call += instructions;
-        if (resident) compute_since_call += elapsed;
-    }
-
-    void ExpireQuiet(Deadline now) noexcept {
-        if (streak && now - last_call >= kQuietTime) *this = {};
-    }
-
-    void NoteCall(Deadline now, bool retry, bool playback_jni) noexcept {
-        if (!retry && streak < kPromotionCalls) resident = ++streak == kPromotionCalls;
-        if (!streak) return;
-        prefer_pool = playback_jni;
-        last_call = now;
-        instructions_since_call = 0;
-        compute_since_call = {};
-    }
-
-    bool resident = false;
-    bool prefer_pool = false;
-    unsigned streak = 0;
-    uint64_t instructions_since_call = 0;
-    Clock::duration compute_since_call{};
-    Deadline last_call{};
-};
 #endif
 struct NativeLooper;
 struct GuestSignalStack {
@@ -203,8 +160,6 @@ struct GuestThread {
     std::atomic<bool> wake_pending{false};
     bool foreground_wait = false;
     bool foreground_running = false; // Protected by scheduler_mutex while the thread is running.
-    // Owned by the executing worker, or by the scheduler while queued.
-    ForegroundResidency foreground_residency;
     bool foreground_call_pending = false;
     bool defer_handoff = false;
     bool foreground_exit = false;
@@ -292,6 +247,11 @@ struct BionicState {
     int32_t processor_count = 1;
 #ifdef __EMSCRIPTEN__
     bool browser_network = false;
+    struct ForegroundActivity {
+        uint64_t instructions = 0;
+        double milliseconds = 0;
+    };
+    StringMap<ForegroundActivity> native_foreground_threads; // Protected by scheduler_mutex.
     Deadline next_poll_probe{};
     int32_t poll_signal = 0;
     uint32_t local_poll_signal = 0;
@@ -457,7 +417,8 @@ int ParkFd(wa_dbt& dbt, WaitKind kind, const fd::DescriptorPtr& descriptor, uint
            Deadline deadline, int64_t next_probe);
 int32_t PollFds(wa_dbt& dbt, std::span<wa_kern_pollfd_t> poll, Deadline deadline, uint64_t key = 0);
 void FinishFdWait(GuestThread& thread);
-bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags = 0);
+bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags = 0,
+                   std::optional<uint32_t> observed = {});
 std::optional<GuestMountedFile> FindMountedFile(const wa_dbt& dbt, std::string_view path);
 int OpenMountedFile(const GuestMountedFile& file, int flags);
 int AdoptFd(wa_dbt& dbt, int host, bool owned = true, int replace = -1, uint32_t open_flags = 0);

@@ -4,6 +4,8 @@
 #include <linux/futex.h>
 #include <malloc.h>
 #include <math.h>
+#include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -12,8 +14,10 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/eventfd.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -300,57 +304,128 @@ int wa_native_workers_nested(uint64_t (*callback)(uint64_t)) {
     return nested_result;
 }
 
-struct ResidencyFixture {
+struct CallbackAffinityFixture {
     uint64_t (*foreground)(uint64_t);
     int (*on_pool)(void);
 };
 
-static void* ResidencyThread(void* arg) {
-    const struct ResidencyFixture* fixture = arg;
+static void* CallbackAffinityThread(void* arg) {
+    const struct CallbackAffinityFixture* fixture = arg;
     if (!fixture->on_pool()) return (void*)1;
     for (unsigned phase = 0; phase < 2; ++phase) {
-        for (uint64_t call = 0; call < 6; ++call) {
-            if (fixture->foreground(call) != (call ^ 0x4827) || (fixture->on_pool() != 0) != (call < 2))
-                return (void*)2;
-        }
+        for (uint64_t call = 0; call < 6; ++call)
+            if (fixture->foreground(call) != (call ^ 0x4827)) return (void*)2;
         const struct timespec brief_wait = {.tv_nsec = 1000000};
-        if (nanosleep(&brief_wait, NULL) || fixture->on_pool()) return (void*)3;
+        if (nanosleep(&brief_wait, NULL) || !fixture->on_pool()) return (void*)3;
         if (phase == 0) {
             if (!wa_native_worker_compute(0x913, 1 << 22) || !fixture->on_pool()) return (void*)4;
         }
     }
-    const struct timespec idle = {.tv_sec = 2};
-    if (nanosleep(&idle, NULL) || fixture->on_pool()) return (void*)5;
-    const struct timespec quiet = {.tv_sec = 2, .tv_nsec = 100000000};
-    if (nanosleep(&quiet, NULL) || !fixture->on_pool()) return (void*)6;
     return NULL;
 }
 
-int wa_native_workers_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
-    struct ResidencyFixture fixture = {foreground, on_pool};
+int wa_native_workers_callback_affinity(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
+    struct CallbackAffinityFixture fixture = {foreground, on_pool};
     pthread_t thread;
     void* result = NULL;
-    if (pthread_create(&thread, NULL, ResidencyThread, &fixture) || pthread_join(thread, &result)) return 7;
+    if (pthread_create(&thread, NULL, CallbackAffinityThread, &fixture) || pthread_join(thread, &result)) return 7;
     return (int)(uintptr_t)result;
 }
 
-static void* PlaybackResidencyThread(void* arg) {
-    const struct ResidencyFixture* fixture = arg;
+static void* PlaybackAffinityThread(void* arg) {
+    const struct CallbackAffinityFixture* fixture = arg;
     for (uint64_t call = 0; call < 3; ++call) {
         if (fixture->foreground(call) != (call ^ 0x4827)) return (void*)1;
     }
-    if (fixture->on_pool()) return (void*)2;
     if (!wa_native_worker_compute(0x913, 1 << 18) || !fixture->on_pool()) return (void*)3;
     return NULL;
 }
 
-int wa_native_workers_playback_residency(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
-    struct ResidencyFixture fixture = {foreground, on_pool};
+int wa_native_workers_playback_affinity(uint64_t (*foreground)(uint64_t), int (*on_pool)(void)) {
+    struct CallbackAffinityFixture fixture = {foreground, on_pool};
     pthread_t thread;
     void* result = NULL;
-    if (pthread_create(&thread, NULL, PlaybackResidencyThread, &fixture) || pthread_join(thread, &result)) return 4;
+    if (pthread_create(&thread, NULL, PlaybackAffinityThread, &fixture) || pthread_join(thread, &result)) return 4;
     return (int)(uintptr_t)result;
 }
+
+#if defined(__aarch64__)
+static int OpenRelayStream(unsigned port) {
+    char service[6];
+    unsigned digit = sizeof(service) - 1;
+    service[digit] = '\0';
+    do { service[--digit] = '0' + port % 10; } while ((port /= 10) != 0);
+    const struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
+    struct addrinfo* addr = NULL;
+    if (getaddrinfo("localhost", service + digit, &hints, &addr)) return -1;
+    const int fd = socket(addr->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    const int connected = fd < 0 ? -1 : connect(fd, addr->ai_addr, addr->ai_addrlen);
+    freeaddrinfo(addr);
+    if (fd < 0) return -1;
+    struct pollfd ready = {.fd = fd, .events = POLLOUT};
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (connected && (errno != EINPROGRESS || poll(&ready, 1, 5000) != 1 ||
+                      getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) || error)) {
+        close(fd);
+        return -1;
+    }
+    const int alias = dup(fd);
+    close(fd);
+    if (alias < 0) return -1;
+    if (fcntl(alias, F_SETFL, 0)) {
+        close(alias);
+        return -1;
+    }
+    return alias;
+}
+
+static int RelayStreams(int a, int b) {
+    const int epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (epoll < 0) return __LINE__;
+    const int sockets[] = {a, b};
+    unsigned open = 2;
+    int failure = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct epoll_event watch = {.events = EPOLLIN | EPOLLRDHUP, .data.u32 = i};
+        if (epoll_ctl(epoll, EPOLL_CTL_ADD, sockets[i], &watch)) failure = __LINE__;
+    }
+    while (!failure && open) {
+        struct epoll_event ready;
+        if (epoll_wait(epoll, &ready, 1, 10000) != 1) { failure = __LINE__; break; }
+        const int from = sockets[ready.data.u32], to = sockets[1 - ready.data.u32];
+        char buffer[8192];
+        const ssize_t count = recv(from, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (count < 0) {
+            if (errno != EAGAIN) failure = __LINE__;
+        } else if (count == 0) {
+            if (epoll_ctl(epoll, EPOLL_CTL_DEL, from, NULL) || shutdown(to, SHUT_WR)) failure = __LINE__;
+            --open;
+        } else {
+            for (ssize_t sent = 0; sent < count;) {
+                struct iovec part = {.iov_base = buffer + sent, .iov_len = count - sent};
+                const struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1};
+                const ssize_t size = sendmsg(to, &message, MSG_NOSIGNAL);
+                if (size <= 0) { failure = __LINE__; break; }
+                sent += size;
+            }
+        }
+    }
+    if (close(epoll) && !failure) failure = __LINE__;
+    return failure;
+}
+
+void* wa_native_worker_tls_relay(void* ports) {
+    const unsigned packed = (unsigned)(uintptr_t)ports;
+    const int client = OpenRelayStream(packed & 0xffff);
+    if (client < 0) return (void*)(uintptr_t)__LINE__;
+    const int server = OpenRelayStream(packed >> 16);
+    int result = server < 0 ? __LINE__ : RelayStreams(client, server);
+    if (server >= 0 && close(server) && !result) result = __LINE__;
+    if (close(client) && !result) result = __LINE__;
+    return (void*)(uintptr_t)result;
+}
+#endif
 
 uint64_t wa_native_worker_start(void* (*entry)(void*), void* argument) {
     pthread_t thread;

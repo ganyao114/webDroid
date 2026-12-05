@@ -1,8 +1,10 @@
 #include "bionic_internal.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <charconv>
+#include <deque>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -67,12 +69,6 @@ EM_JS(void, SetBrowserFdNotifier, (int fd, void* context, int enable), {
 
 EM_JS(void, PumpBrowserReadiness, (), { Module['waNetBridge']?.pump(); });
 
-EM_JS(void, PairBrowserSockets, (int first, int second), {
-    const a = FS.getStream(first).waNetSocket, b = FS.getStream(second).waNetSocket;
-    a.pairWith(b);
-    b.pairWith(a);
-});
-
 EM_JS(int, BrowserSetAddress, (int fd, int family, const char* host, int port, int bind), {
     const file = FS.getStream(fd);
     if (bind) return file.waNetSocket.bind(family, UTF8ToString(host), port);
@@ -109,9 +105,9 @@ EM_JS(int, BrowserEndpoint, (int fd, int peer, char* host, size_t capacity, int*
     return address.port;
 });
 
-EM_JS(int, BrowserShutdown, (int fd, int how), { return FS.getStream(fd).waNetSocket.shutdown(how); });
+EM_JS(int, JsBrowserShutdown, (int fd, int how), { return FS.getStream(fd).waNetSocket.shutdown(how); });
 
-EM_JS(int, BrowserOption, (int fd, int set, int level, int option, int32_t* values, int count), {
+EM_JS(int, JsBrowserOption, (int fd, int set, int level, int option, int32_t* values, int count), {
     const socket = FS.getStream(fd).waNetSocket;
     const data = HEAP32.subarray(values >>> 2, (values >>> 2) + count);
     const result = socket.option(level, option, set ? Array.from(data) : undefined);
@@ -120,7 +116,7 @@ EM_JS(int, BrowserOption, (int fd, int set, int level, int option, int32_t* valu
     return 0;
 });
 
-EM_JS(int, BrowserTimeout, (int fd, int set, int index, double* values), {
+EM_JS(int, JsBrowserTimeout, (int fd, int set, int index, double* values), {
     const data = HEAPF64.subarray(values >>> 3, (values >>> 3) + 2);
     const result = FS.getStream(fd).waNetSocket.timeout(index, set ? Array.from(data) : undefined);
     if (typeof result === 'number') return result;
@@ -133,41 +129,6 @@ EM_JS(int, BrowserResolve, (const char* host, int port, int family, char* output
     return Module['waNetBridge'].resolve(UTF8ToString(host), port, family,
                                         HEAPU8.subarray(start, start + (length >>> 0)));
 });
-
-EM_JS(double, BrowserStartResolve, (const char* host, int port, int family), {
-    return Module['waNetBridge'].startResolve(UTF8ToString(host), port, family);
-});
-
-EM_JS(int, BrowserResolveReady, (uint32_t request), {
-    return Module['waNetBridge'].resolveReady(request >>> 0);
-});
-
-EM_JS(int, BrowserReadResolve, (uint32_t request, char* output, size_t length), {
-    const start = output >>> 0;
-    return Module['waNetBridge'].readResolve(request >>> 0,
-        HEAPU8.subarray(start, start + (length >>> 0)));
-});
-
-EM_JS(void, BrowserFinishResolve, (uint32_t request), {
-    Module['waNetBridge'].finishResolve(request >>> 0);
-});
-
-int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, std::span<char> output) {
-    auto& request = CurrentThread(dbt)->dns_request;
-    if (!request) {
-        const auto started = BrowserStartResolve(node, port, family);
-        if (started < 0) return static_cast<int>(started);
-        request = static_cast<uint32_t>(started);
-    }
-    const auto deadline = Clock::now() + std::chrono::seconds(30);
-    int error = 0;
-    if (CurrentThread(dbt)->wait.kind == WaitKind::Dns || !BrowserResolveReady(request)) {
-        error = Park(dbt, WaitKind::Dns, request, deadline);
-    }
-    const int result = error ? -error : BrowserReadResolve(request, output.data(), output.size());
-    CancelBrowserDns(std::exchange(request, 0));
-    return result;
-}
 
 int BrowserResult(int result) {
     if (result >= 0) return result;
@@ -338,10 +299,912 @@ struct Address {
 };
 
 #ifdef __EMSCRIPTEN__
-int ReadBrowserEndpoint(int fd, bool peer, Address& address) {
+// The WebSocket worker owns the other end of these rings. Guest descriptors
+// and both ring cursors on the client side are shared by the Wasm pthreads.
+enum class NetOp : uint8_t {
+    Resolve = 1, Connect, Send, Close, Shutdown, Credit, Option,
+    Connected = 0x81, Data, Eof, Error, DnsResult, Written,
+};
+
+constexpr uint32_t kGuestId = 0x80000000;
+constexpr size_t kNetworkWindow = 512 * 1024, kNetworkFrameCost = 256, kNetworkPayload = 64 * 1024;
+constexpr uint32_t kNetworkRingSize = 1024 * 1024;
+constexpr uint32_t kNetworkOpen = 1, kNetworkClosed = 2;
+constexpr uint32_t kSocketIn = WA_EPOLLIN | 0x40, kSocketOut = WA_EPOLLOUT | 0x100;
+
+void NotifyNetwork(uint32_t& signal) {
+    wa::atomic(signal).fetch_add(1, std::memory_order_release);
+    wa_futex_wake(&signal, UINT32_MAX);
+}
+
+struct NetworkFrame {
+    NetOp op;
+    uint32_t id;
+    std::vector<uint8_t> body;
+};
+
+struct NetworkRing {
+    uint32_t read = 0, write = 0;
+    std::array<uint8_t, kNetworkRingSize> data{};
+    static constexpr uint32_t kMask = kNetworkRingSize - 1;
+    static constexpr uint32_t kHeader = 9; // Length, opcode, ID.
+
+    uint32_t Space() {
+        return kNetworkRingSize - (write - wa::atomic(read).load(std::memory_order_acquire));
+    }
+
+    void CopyIn(uint32_t position, std::span<const uint8_t> bytes) {
+        if (bytes.empty()) return;
+        const auto offset = position & kMask;
+        const auto tail = std::min<size_t>(bytes.size(), kNetworkRingSize - offset);
+        std::memcpy(data.data() + offset, bytes.data(), tail);
+        if (tail < bytes.size()) std::memcpy(data.data(), bytes.data() + tail, bytes.size() - tail);
+    }
+
+    void CopyOut(uint32_t position, std::span<uint8_t> bytes) const {
+        if (bytes.empty()) return;
+        const auto offset = position & kMask;
+        const auto tail = std::min<size_t>(bytes.size(), kNetworkRingSize - offset);
+        std::memcpy(bytes.data(), data.data() + offset, tail);
+        if (tail < bytes.size()) std::memcpy(bytes.data() + tail, data.data(), bytes.size() - tail);
+    }
+
+    bool Push(NetOp op, uint32_t id, std::span<const uint8_t> body) {
+        if (body.size() + kHeader > Space()) return false;
+        const uint32_t size = body.size() + 5;
+        std::array<uint8_t, kHeader> header;
+        std::memcpy(header.data(), &size, sizeof(size));
+        header[4] = static_cast<uint8_t>(op);
+        std::memcpy(header.data() + 5, &id, sizeof(id));
+        const auto position = write;
+        CopyIn(position, header);
+        CopyIn(position + kHeader, body);
+        wa::atomic(write).store(position + kHeader + body.size(), std::memory_order_release);
+        return true;
+    }
+
+    std::optional<NetworkFrame> Pop(uint32_t limit) {
+        const auto position = read;
+        if (position == limit) return std::nullopt;
+        std::array<uint8_t, kHeader> header;
+        CopyOut(position, header);
+        uint32_t size, id;
+        std::memcpy(&size, header.data(), sizeof(size));
+        std::memcpy(&id, header.data() + 5, sizeof(id));
+        if (size < 5 || size > kNetworkPayload + 5 || size + 4 > limit - position || id < kGuestId)
+            throw GuestFault{WA_ERR_INTERNAL};
+        NetworkFrame frame{static_cast<NetOp>(header[4]), id, std::vector<uint8_t>(size - 5)};
+        CopyOut(position + kHeader, frame.body);
+        wa::atomic(read).store(position + size + 4, std::memory_order_release);
+        return frame;
+    }
+};
+static_assert(offsetof(NetworkRing, data) == 8);
+
+struct NetworkTransport {
+    alignas(64) uint32_t work = 0;
+    alignas(64) uint32_t client = 0;
+    uint32_t state = 0;
+    NetworkRing commands, events;
+};
+
+EM_JS(bool, BindGuestTransport, (NetworkRing* commands, NetworkRing* events,
+                                 const uint32_t* work, const uint32_t* client, const uint32_t* state,
+                                 unsigned capacity), {
+    const bridge = Module['waNetBridge'];
+    if (typeof bridge?.bindGuestTransport !== 'function') return false;
+    bridge.bindGuestTransport({
+        memory: wasmMemory, commands: commands >>> 0, events: events >>> 0,
+        work: work >>> 0, client: client >>> 0, state: state >>> 0, capacity,
+    });
+    return true;
+});
+
+struct InternetEndpoint {
+    std::string host;
+    uint16_t port = 0;
+};
+
+std::vector<uint8_t> TargetBytes(std::string_view host, uint16_t port, uint8_t family = 0) {
+    std::vector<uint8_t> bytes{static_cast<uint8_t>(port), static_cast<uint8_t>(port >> 8), family};
+    bytes.insert(bytes.end(), host.begin(), host.end());
+    return bytes;
+}
+
+bool ValidTarget(std::string_view host) {
+    return !host.empty() && host.size() <= 253 && std::ranges::all_of(host, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == ':' || c == '%' || c == '-';
+    });
+}
+
+std::optional<InternetEndpoint> ReadTarget(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 4) return std::nullopt;
+    const std::string_view host(reinterpret_cast<const char*>(bytes.data() + 3), bytes.size() - 3);
+    if (!ValidTarget(host)) return std::nullopt;
+    return InternetEndpoint{std::string(host), static_cast<uint16_t>(bytes[0] | (bytes[1] << 8))};
+}
+
+std::string_view Loopback(std::string_view ip) {
+    if (ip.starts_with("::ffff:")) ip.remove_prefix(7);
+    if (ip.starts_with("127.") || ip == "::1") return ip;
+    if (ip == "0.0.0.0") return "127.0.0.1";
+    if (ip == "::") return "::1";
+    return {};
+}
+
+InternetEndpoint MapEndpoint(int family, std::string_view ip, uint16_t port) {
+    auto host = std::string(ip);
+    if (family == AF_INET6 && ip.find(':') == std::string_view::npos) host.insert(0, "::ffff:");
+    return {std::move(host), port};
+}
+
+int NetError(int native_errno) { return -GuestErrno(native_errno); }
+
+struct GuestSocket {
+    enum class State { New, Connecting, Connected, Failed, Listening };
+
+    const int family;
+    uint32_t id = 0;
+    InternetEndpoint local, peer;
+    State state = State::New;
+    std::weak_ptr<fd::Descriptor> descriptor;
+    std::weak_ptr<GuestSocket> pair;
+    std::deque<std::shared_ptr<GuestSocket>> pending;
+    std::deque<std::vector<uint8_t>> received;
+    uint16_t bound_port = 0;
+    unsigned backlog = 0;
+    size_t head = 0, readable = 0, receive_cost = 0, send_credit = kNetworkWindow;
+    int error = 0, failure = 0;
+    uint32_t mask = 0;
+    bool paired = false, remote = false, read_closed = false, write_closed = false, eof = false;
+    int send_buffer = kNetworkWindow, receive_buffer = kNetworkWindow, low_water = 1, max_segment = 1460;
+    int no_delay = 0, keepalive = 0, reuse_addr = 0, reuse_port = 0, ipv6_only = 0;
+    std::array<int32_t, 2> linger{};
+    std::array<std::array<double, 2>, 2> timeout{};
+
+    explicit GuestSocket(int family)
+        : family(family), local{family == AF_INET6 ? "::" : family == AF_INET ? "0.0.0.0" : ""} {}
+
+    bool Ended() const { return eof || read_closed || state == State::Failed; }
+
+    void Queue(std::vector<uint8_t> data) {
+        const auto size = data.size();
+        received.push_back(std::move(data));
+        readable += size;
+        receive_cost += size + kNetworkFrameCost;
+    }
+};
+
+class GuestNetwork {
+    struct DnsRequest {
+        std::shared_ptr<fd::Epoch> activity;
+        std::vector<uint8_t> result;
+        int error = 0;
+        bool ready = false;
+    };
+
+    // A notification pins the descriptor until after unlocking. Its last pin
+    // can run the socket's close callback on this pthread.
+    struct Turn {
+        fd::DescriptorPtr first_pin;
+        std::vector<fd::DescriptorPtr> pins;
+        std::unique_lock<wa::FutexMutex> lock;
+        explicit Turn(wa::FutexMutex& mutex) : lock(mutex) {}
+
+        fd::DescriptorPtr& Pin(const std::weak_ptr<fd::Descriptor>& descriptor) {
+            auto& pin = first_pin ? pins.emplace_back() : first_pin;
+            pin = descriptor.lock();
+            return pin;
+        }
+    };
+
+    std::unique_ptr<NetworkTransport> wire_;
+    wa::FutexMutex mutex_;
+    std::atomic<bool> started_{false};
+    std::atomic<uint32_t> observed_{0};
+    std::unordered_map<uint32_t, std::weak_ptr<GuestSocket>> remote_;
+    std::unordered_map<uint32_t, DnsRequest> dns_;
+    std::unordered_map<uint16_t, GuestSocket*> bound_;
+    std::deque<NetworkFrame> control_;
+    uint32_t next_id_ = kGuestId;
+    uint16_t ephemeral_ = 49152;
+    bool writable_ = true;
+    bool stopped_ = false;
+
+    uint32_t NextId() {
+        do { next_id_ = (next_id_ + 1) | kGuestId; }
+        while (remote_.contains(next_id_) || dns_.contains(next_id_));
+        return next_id_;
+    }
+
+    bool Closed() const {
+        return wa::atomic(wire_->state).load(std::memory_order_acquire) == kNetworkClosed;
+    }
+
+    void Stop() {
+        wa::atomic(wire_->state).store(kNetworkClosed, std::memory_order_release);
+        NotifyNetwork(wire_->work);
+        NotifyNetwork(wire_->client);
+    }
+
+    size_t SendSpace() {
+        // Keep room for receive credit and lifecycle frames during bulk sends.
+        constexpr size_t reserve = 16 * 1024 + NetworkRing::kHeader;
+        const auto space = wire_->commands.Space();
+        return control_.empty() && space > reserve ? space - reserve : 0;
+    }
+
+    size_t WriteSize(const GuestSocket& socket) {
+        if (socket.send_credit <= kNetworkFrameCost) return 0;
+        return std::min({kNetworkPayload, socket.send_credit - kNetworkFrameCost,
+                         size_t(socket.send_buffer), socket.paired ? kNetworkPayload : SendSpace()});
+    }
+
+    uint32_t Readiness(const GuestSocket& socket) {
+        using State = GuestSocket::State;
+        if (socket.state == State::Listening) return socket.pending.empty() ? 0 : kSocketIn;
+        if (socket.state == State::Failed)
+            return kSocketIn | kSocketOut | WA_EPOLLHUP | WA_EPOLLRDHUP | (socket.error ? WA_EPOLLERR : 0);
+        if (socket.state != State::Connected) return 0;
+        const auto peer = socket.pair.lock();
+        const bool writable = socket.write_closed || (socket.paired && (!peer || peer->read_closed)) || WriteSize(socket);
+        const bool readable = socket.readable >= size_t(socket.low_water) || socket.Ended() ||
+                              socket.receive_cost + kNetworkFrameCost >= kNetworkWindow;
+        return (writable ? kSocketOut : 0) | (readable ? kSocketIn : 0) |
+               (socket.Ended() ? WA_EPOLLRDHUP : 0) | (socket.Ended() && socket.write_closed ? WA_EPOLLHUP : 0);
+    }
+
+    void Publish(Turn& turn, GuestSocket& socket, uint32_t pulses = 0, bool local = false, bool initial = false) {
+        const auto mask = Readiness(socket);
+        const bool changed = mask != socket.mask;
+        if (!changed && !pulses && !initial) return;
+        if (!socket.descriptor.expired()) {
+            const auto& pin = turn.Pin(socket.descriptor);
+            if (pin) {
+                if (changed || (pulses & mask) || initial) fd::notify(pin, mask, pulses & mask, local);
+                else {
+                    // A small read can finish before the poll low-water mark.
+                    pin->epoch.signal();
+                    pin->activity->signal();
+                }
+            }
+        }
+        socket.mask = mask;
+    }
+
+    void PublishSpace(Turn& turn) {
+        const bool space = SendSpace() != 0;
+        if (space == std::exchange(writable_, space)) return;
+        for (const auto& [id, weak] : remote_)
+            if (const auto socket = weak.lock()) Publish(turn, *socket);
+    }
+
+    bool Command(Turn& turn, NetOp op, uint32_t id, std::span<const uint8_t> body = {}) {
+        if (Closed()) return false;
+        if (control_.empty() && wire_->commands.Push(op, id, body)) NotifyNetwork(wire_->work);
+        else control_.push_back({op, id, {body.begin(), body.end()}});
+        PublishSpace(turn);
+        return true;
+    }
+
+    void Fail(Turn& turn, GuestSocket& socket, int error) {
+        if (socket.state == GuestSocket::State::Failed) return;
+        socket.state = GuestSocket::State::Failed;
+        socket.error = socket.failure = error;
+        Publish(turn, socket);
+    }
+
+    void Event(Turn& turn, GuestSocket& socket, NetworkFrame frame) {
+        using State = GuestSocket::State;
+        uint32_t pulses = 0;
+        if (frame.op == NetOp::Connected && socket.state == State::Connecting) {
+            const std::span<const uint8_t> bytes(frame.body);
+            const auto split = bytes.empty() ? 0u : 1u + bytes.front();
+            if (!split || split > bytes.size()) return Fail(turn, socket, GuestErrno(EIO));
+            auto local = ReadTarget(bytes.subspan(1, split - 1));
+            auto peer = ReadTarget(bytes.subspan(split));
+            if (!local || !peer) return Fail(turn, socket, GuestErrno(EIO));
+            socket.local = std::move(*local);
+            socket.peer = std::move(*peer);
+            socket.state = State::Connected;
+        } else if (frame.op == NetOp::Data && !socket.read_closed) {
+            if (frame.body.empty() || socket.receive_cost + frame.body.size() + kNetworkFrameCost > kNetworkWindow)
+                return Fail(turn, socket, GuestErrno(EIO));
+            socket.Queue(std::move(frame.body));
+            pulses = kSocketIn;
+        } else if (frame.op == NetOp::Written && frame.body.size() == 4) {
+            uint32_t credit;
+            std::memcpy(&credit, frame.body.data(), sizeof(credit));
+            socket.send_credit += std::min<size_t>(credit, kNetworkWindow - socket.send_credit);
+            pulses = kSocketOut;
+        } else if (frame.op == NetOp::Eof) {
+            socket.eof = true;
+        } else if (frame.op == NetOp::Error && frame.body.size() == 4) {
+            uint32_t error;
+            std::memcpy(&error, frame.body.data(), sizeof(error));
+            return Fail(turn, socket, error ? error : GuestErrno(EIO));
+        }
+        Publish(turn, socket, pulses);
+    }
+
+    void FinishDns(DnsRequest& request, int error) {
+        request.error = error;
+        request.ready = true;
+        request.activity->signal();
+    }
+
+    void Drain(Turn& turn, uint32_t signal) {
+        const auto limit = wa::atomic(wire_->events.write).load(std::memory_order_acquire);
+        const auto start = wire_->events.read;
+        while (auto frame = wire_->events.Pop(limit)) {
+            if (const auto request = dns_.find(frame->id); request != dns_.end()) {
+                auto& dns = request->second;
+                if (frame->op == NetOp::DnsResult) {
+                    dns.result = std::move(frame->body);
+                    FinishDns(dns, 0);
+                } else if (frame->op == NetOp::Error && frame->body.size() == 4) {
+                    uint32_t error;
+                    std::memcpy(&error, frame->body.data(), sizeof(error));
+                    FinishDns(dns, error ? error : GuestErrno(EIO));
+                }
+            } else if (const auto it = remote_.find(frame->id); it != remote_.end()) {
+                if (const auto socket = it->second.lock()) Event(turn, *socket, std::move(*frame));
+            }
+        }
+        bool advanced = wire_->events.read != start;
+        while (!Closed() && !control_.empty()) {
+            const auto& frame = control_.front();
+            if (!wire_->commands.Push(frame.op, frame.id, frame.body)) break;
+            control_.pop_front();
+            advanced = true;
+        }
+        if (advanced) NotifyNetwork(wire_->work);
+        PublishSpace(turn);
+        if (Closed() && !stopped_) {
+            control_.clear();
+            for (const auto& [id, weak] : remote_)
+                if (const auto socket = weak.lock()) Fail(turn, *socket, GuestErrno(ENETDOWN));
+            for (auto& [id, request] : dns_)
+                if (!request.ready) FinishDns(request, GuestErrno(ENETDOWN));
+            stopped_ = true;
+        }
+        observed_.store(signal, std::memory_order_release);
+    }
+
+    int TakeError(Turn& turn, GuestSocket& socket, int fallback) {
+        const auto error = std::exchange(socket.error, 0);
+        Publish(turn, socket);
+        return error ? error : fallback;
+    }
+
+    int BindLocked(GuestSocket& socket, std::string_view host, uint16_t port) {
+        if (socket.state != GuestSocket::State::New || socket.local.port) return NetError(EINVAL);
+        if (Loopback(host).empty()) return NetError(EADDRNOTAVAIL);
+        if (!port) {
+            for (unsigned i = 0; i < 16384; ++i) {
+                const auto candidate = ephemeral_;
+                ephemeral_ = candidate == UINT16_MAX ? 49152 : candidate + 1;
+                if (!bound_.contains(candidate)) { port = candidate; break; }
+            }
+            if (!port) return NetError(EADDRNOTAVAIL);
+        }
+        auto name = std::string(host);
+        if (!bound_.emplace(port, &socket).second) return NetError(EADDRINUSE);
+        socket.local = {std::move(name), port};
+        socket.bound_port = port;
+        return 0;
+    }
+
+    int ConnectLocal(Turn& turn, GuestSocket& client, GuestSocket& listener, std::string_view host, uint16_t port,
+                     const std::shared_ptr<GuestSocket>& client_pin) {
+        const bool ipv6 = host.find(':') != std::string_view::npos;
+        const auto& bound = listener.local.host;
+        const bool matches = bound == "0.0.0.0" ? !ipv6 : bound == "::" ? ipv6 || !listener.ipv6_only
+                                                                           : Loopback(bound) == host;
+        if (listener.state != GuestSocket::State::Listening || !matches ||
+            listener.pending.size() >= listener.backlog) return NetError(ECONNREFUSED);
+        const auto& local = client.local.host;
+        const auto source = local == "::" || local == "0.0.0.0" ? (ipv6 ? "::1" : "127.0.0.1") : Loopback(local);
+        auto from = MapEndpoint(client.family, source, client.local.port);
+        auto destination = MapEndpoint(client.family, host, port);
+        auto peer = std::make_shared<GuestSocket>(listener.family);
+        peer->local = MapEndpoint(peer->family, host, port);
+        peer->peer = MapEndpoint(peer->family, source, client.local.port);
+        if (!from.port) {
+            if (const auto result = BindLocked(client, from.host, 0); result < 0) return result;
+            from.port = peer->peer.port = client.local.port;
+        }
+        listener.pending.push_back(peer);
+        client.local = std::move(from);
+        client.peer = std::move(destination);
+        client.pair = peer;
+        peer->pair = client_pin;
+        client.paired = peer->paired = true;
+        client.state = peer->state = GuestSocket::State::Connected;
+        Publish(turn, listener, kSocketIn, true);
+        Publish(turn, client, kSocketOut, true);
+        return 0;
+    }
+
+    void CloseLocked(Turn& turn, GuestSocket& socket) {
+        if (socket.bound_port) bound_.erase(socket.bound_port);
+        for (const auto& pending : socket.pending) CloseLocked(turn, *pending);
+        socket.pending.clear();
+        if (auto peer = socket.pair.lock()) {
+            socket.read_closed = socket.write_closed = true;
+            peer->eof = true;
+            Publish(turn, *peer, kSocketOut, true);
+        }
+        if (socket.remote) {
+            remote_.erase(socket.id);
+            Command(turn, NetOp::Close, socket.id);
+        }
+    }
+
+  public:
+    void Start() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard lock(mutex_);
+        if (wire_) return;
+        auto wire = std::make_unique<NetworkTransport>();
+        if (!BindGuestTransport(&wire->commands, &wire->events,
+                                &wire->work, &wire->client, &wire->state, kNetworkRingSize)) return;
+        wire_ = std::move(wire);
+        started_.store(true, std::memory_order_release);
+    }
+
+    const uint32_t* Signal() const {
+        return started_.load(std::memory_order_acquire) ? &wire_->client : nullptr;
+    }
+
+    bool Connected() const {
+        return wa::atomic(wire_->state).load(std::memory_order_acquire) == kNetworkOpen;
+    }
+
+    void Pump() {
+        if (!started_.load(std::memory_order_acquire)) return;
+        const auto signal = wa::atomic(wire_->client).load(std::memory_order_acquire);
+        if (observed_.load(std::memory_order_acquire) == signal) return;
+        Turn turn(mutex_);
+        const auto latest = wa::atomic(wire_->client).load(std::memory_order_acquire);
+        if (observed_.load(std::memory_order_relaxed) == latest) return;
+        try {
+            Drain(turn, latest);
+        } catch (const std::bad_alloc&) {
+            Stop();
+        } catch (const GuestFault&) {
+            wa::atomic(wire_->events.read).store(wa::atomic(wire_->events.write).load(), std::memory_order_release);
+            Stop();
+        }
+    }
+
+    void Attach(GuestSocket& socket, const fd::DescriptorPtr& descriptor) {
+        Turn turn(mutex_);
+        socket.descriptor = descriptor;
+        Publish(turn, socket, 0, false, true);
+    }
+
+    void Pair(const std::shared_ptr<GuestSocket>& a, const std::shared_ptr<GuestSocket>& b) {
+        Turn turn(mutex_);
+        a->pair = b;
+        b->pair = a;
+        a->paired = b->paired = true;
+        a->state = b->state = GuestSocket::State::Connected;
+        Publish(turn, *a, kSocketOut, true);
+        Publish(turn, *b, kSocketOut, true);
+    }
+
+    int Bind(GuestSocket& socket, int family, const char* host, uint16_t port) {
+        if (socket.family != family) return NetError(EAFNOSUPPORT);
+        Turn turn(mutex_);
+        return BindLocked(socket, host, port);
+    }
+
+    int Listen(GuestSocket& socket, int backlog) {
+        Turn turn(mutex_);
+        using State = GuestSocket::State;
+        if (socket.family == AF_UNIX || (socket.state != State::New && socket.state != State::Listening))
+            return NetError(EINVAL);
+        if (!socket.local.port) {
+            const auto result = BindLocked(socket, socket.local.host, 0);
+            if (result < 0) return result;
+        }
+        socket.backlog = std::max(1, backlog);
+        socket.state = State::Listening;
+        Publish(turn, socket);
+        return 0;
+    }
+
+    int Accept(GuestSocket& socket, std::shared_ptr<GuestSocket>& accepted) {
+        Turn turn(mutex_);
+        if (socket.state != GuestSocket::State::Listening) return NetError(EINVAL);
+        if (socket.pending.empty()) return WA_ERR_AGAIN;
+        accepted = std::move(socket.pending.front());
+        socket.pending.pop_front();
+        Publish(turn, socket);
+        return 0;
+    }
+
+    int Connect(const std::shared_ptr<GuestSocket>& handle, int family, const char* name, uint16_t port) {
+        auto& socket = *handle;
+        using State = GuestSocket::State;
+        Pump();
+        Turn turn(mutex_);
+        if (socket.state == State::Connected) return NetError(EISCONN);
+        if (socket.state == State::Connecting) return NetError(EALREADY);
+        if (socket.state == State::Failed) return -socket.failure;
+        if (socket.state != State::New) return NetError(EINVAL);
+        if (socket.family != family && (socket.family != AF_INET6 || family != AF_INET))
+            return NetError(EAFNOSUPPORT);
+        const auto endpoint = MapEndpoint(socket.family, name, port);
+        if (socket.family == AF_INET6 && socket.ipv6_only && endpoint.host.starts_with("::ffff:"))
+            return NetError(ENETUNREACH);
+        const auto local = Loopback(endpoint.host);
+        if (const auto it = bound_.find(port); !local.empty() && it != bound_.end())
+            return ConnectLocal(turn, socket, *it->second, local, port, handle);
+        if (Closed()) return NetError(ENETDOWN);
+        if (!port || !ValidTarget(endpoint.host)) return NetError(EINVAL);
+        const auto target = TargetBytes(endpoint.host, port);
+        socket.id = NextId();
+        remote_.emplace(socket.id, handle);
+        socket.remote = true;
+        if (!Command(turn, NetOp::Connect, socket.id, target)) {
+            Fail(turn, socket, GuestErrno(ENETDOWN));
+            return NetError(ENETDOWN);
+        }
+        socket.state = State::Connecting;
+        constexpr std::array<uint8_t, 2> nodelay{1, 1}, keepalive{2, 1};
+        if (socket.no_delay) Command(turn, NetOp::Option, socket.id, nodelay);
+        if (socket.keepalive) Command(turn, NetOp::Option, socket.id, keepalive);
+        return NetError(EINPROGRESS);
+    }
+
+    int FinishConnect(GuestSocket& socket) {
+        Pump();
+        Turn turn(mutex_);
+        if (socket.state == GuestSocket::State::Connecting) return 0;
+        if (socket.state == GuestSocket::State::Connected) return 1;
+        return -TakeError(turn, socket, socket.failure ? socket.failure : GuestErrno(ENOTCONN));
+    }
+
+    int Send(GuestSocket& socket, std::span<const uint8_t> bytes, unsigned flags) {
+        if (flags & 1) return NetError(EOPNOTSUPP);
+        if (bytes.empty()) return 0;
+        Pump();
+        Turn turn(mutex_);
+        using State = GuestSocket::State;
+        if (socket.state == State::Connecting) return WA_ERR_AGAIN;
+        if (socket.state == State::Failed) return -TakeError(turn, socket, GuestErrno(EPIPE));
+        if (socket.state != State::Connected) return NetError(ENOTCONN);
+        const auto other = socket.pair.lock();
+        if (socket.write_closed || (socket.paired && (!other || other->read_closed))) return NetError(EPIPE);
+        const auto count = std::min(bytes.size(), WriteSize(socket));
+        if (!count) return WA_ERR_AGAIN;
+        if (other) {
+            other->Queue({bytes.begin(), bytes.begin() + count});
+            Publish(turn, *other, kSocketIn, true);
+        } else {
+            if (!wire_->commands.Push(NetOp::Send, socket.id, bytes.first(count))) return WA_ERR_AGAIN;
+            NotifyNetwork(wire_->work);
+            PublishSpace(turn);
+        }
+        socket.send_credit -= count + kNetworkFrameCost;
+        Publish(turn, socket);
+        return count;
+    }
+
+    int Receive(GuestSocket& socket, std::span<uint8_t> bytes, unsigned flags, bool nonblocking) {
+        if (flags & 1) return NetError(EOPNOTSUPP);
+        if (bytes.empty()) return 0;
+        Pump();
+        Turn turn(mutex_);
+        using State = GuestSocket::State;
+        if (socket.state == State::New || socket.state == State::Listening) return NetError(ENOTCONN);
+        const bool peek = flags & 2, immediate = nonblocking || (flags & 0x40);
+        const bool wait_all = !immediate && (flags & 0x100);
+        if (peek || wait_all) bytes = bytes.first(std::min(bytes.size(), kNetworkWindow - 2 * kNetworkFrameCost));
+        const auto minimum = wait_all ? bytes.size() : std::min(bytes.size(), size_t(socket.low_water));
+        if (!socket.readable || (!immediate && !socket.Ended() && socket.readable < minimum &&
+                                 socket.receive_cost + kNetworkFrameCost < kNetworkWindow)) {
+            if (socket.state == State::Failed && !socket.readable) return -TakeError(turn, socket, socket.failure);
+            return socket.Ended() && !socket.readable ? 0 : WA_ERR_AGAIN;
+        }
+
+        uint32_t credit = 0;
+        size_t copied = 0, chunks = 0, head = socket.head;
+        for (const auto& chunk : socket.received) {
+            const auto count = std::min(bytes.size() - copied, chunk.size() - head);
+            std::memcpy(bytes.data() + copied, chunk.data() + head, count);
+            copied += count;
+            credit += count;
+            head += count;
+            if (head == chunk.size()) {
+                ++chunks;
+                credit += kNetworkFrameCost;
+                head = 0;
+            }
+            if (copied == bytes.size()) break;
+        }
+        if (peek) return copied;
+        for (; chunks; --chunks) socket.received.pop_front();
+        socket.head = head;
+        socket.readable -= copied;
+        socket.receive_cost -= credit;
+        if (auto peer = socket.pair.lock()) {
+            peer->send_credit += credit;
+            Publish(turn, *peer, kSocketOut, true);
+        } else if (!socket.eof && socket.state == State::Connected && socket.remote) {
+            const std::span body(reinterpret_cast<const uint8_t*>(&credit), sizeof(credit));
+            Command(turn, NetOp::Credit, socket.id, body);
+        }
+        Publish(turn, socket);
+        return copied;
+    }
+
+    int Endpoint(GuestSocket& socket, bool peer, char* host, size_t capacity, int* family) {
+        Pump();
+        std::lock_guard lock(mutex_);
+        if (peer && !socket.paired && socket.peer.host.empty()) return NetError(ENOTCONN);
+        const auto& endpoint = peer ? socket.peer : socket.local;
+        if (capacity <= endpoint.host.size()) return NetError(EINVAL);
+        std::memcpy(host, endpoint.host.c_str(), endpoint.host.size() + 1);
+        *family = GuestFamily(socket.family);
+        return endpoint.port;
+    }
+
+    int Shutdown(GuestSocket& socket, int how) {
+        if (how < 0 || how > 2) return NetError(EINVAL);
+        Pump();
+        Turn turn(mutex_);
+        if (socket.state != GuestSocket::State::Connected) return NetError(ENOTCONN);
+        const uint8_t value = how;
+        if (socket.remote && !Command(turn, NetOp::Shutdown, socket.id, {&value, 1})) return NetError(ENETDOWN);
+        if (how != SHUT_WR) {
+            socket.read_closed = true;
+            socket.received.clear();
+            socket.head = socket.readable = socket.receive_cost = 0;
+        }
+        if (how != SHUT_RD) socket.write_closed = true;
+        if (auto peer = socket.pair.lock()) {
+            if (socket.write_closed) peer->eof = true;
+            Publish(turn, *peer, kSocketOut, true);
+        }
+        Publish(turn, socket);
+        return 0;
+    }
+
+    int Option(GuestSocket& socket, bool set, int level, int option, int32_t* values) {
+        Pump();
+        Turn turn(mutex_);
+        if (socket.family == AF_UNIX && level != 1) return NetError(ENOPROTOOPT);
+        int* field = nullptr;
+        uint8_t remote = 0;
+        bool bounded = false;
+        if (level == 1) {
+            switch (option) {
+            case 2: field = &socket.reuse_addr; break;
+            case 7: field = &socket.send_buffer; bounded = true; break;
+            case 8: field = &socket.receive_buffer; bounded = true; break;
+            case 9: field = &socket.keepalive; remote = 2; break;
+            case 15: field = &socket.reuse_port; break;
+            case 18: field = &socket.low_water; bounded = true; break;
+            case 13:
+                if (set) std::copy_n(values, 2, socket.linger.begin());
+                else std::ranges::copy(socket.linger, values);
+                return 0;
+            case 3: case 4: case 19: case 30:
+                if (set) return NetError(ENOPROTOOPT);
+                *values = option == 4 ? TakeError(turn, socket, 0) :
+                          option == 30 ? socket.state == GuestSocket::State::Listening : 1;
+                return 0;
+            }
+        } else if (level == 6) {
+            if (option == 1) { field = &socket.no_delay; remote = 1; }
+            else if (option == 2) field = &socket.max_segment;
+        } else if (level == 41 && option == 26 && socket.family == AF_INET6) field = &socket.ipv6_only;
+        if (!field) return NetError(ENOPROTOOPT);
+        if (!set) {
+            *values = *field;
+            return 0;
+        }
+        if (*values < 0) return NetError(EINVAL);
+        const std::array body{remote, uint8_t(*values != 0)};
+        if (remote && socket.remote && !Command(turn, NetOp::Option, socket.id, body)) return NetError(ENETDOWN);
+        *field = bounded ? std::clamp(*values, 1, int(kNetworkWindow - 4 * kNetworkFrameCost)) : *values;
+        Publish(turn, socket);
+        return 0;
+    }
+
+    int Timeout(GuestSocket& socket, bool set, bool sending, double* values) {
+        std::lock_guard lock(mutex_);
+        auto& timeout = socket.timeout[sending];
+        if (!set) std::ranges::copy(timeout, values);
+        else if (values[0] < 0 || values[1] < 0 || values[1] >= 1'000'000) return NetError(EINVAL);
+        else std::copy_n(values, 2, timeout.begin());
+        return 0;
+    }
+
+    int Available(const GuestSocket& socket) {
+        Pump();
+        std::lock_guard lock(mutex_);
+        return socket.readable;
+    }
+
+    void Close(GuestSocket& socket) noexcept {
+        Turn turn(mutex_);
+        try {
+            CloseLocked(turn, socket);
+        } catch (const std::bad_alloc&) {
+            Stop();
+        }
+    }
+
+    int64_t Resolve(std::string_view host, uint16_t port, uint8_t family, std::shared_ptr<fd::Epoch> activity) {
+        if (!ValidTarget(host)) return NetError(ENOENT);
+        const auto target = TargetBytes(host, port, family);
+        Turn turn(mutex_);
+        if (Closed()) return NetError(ENETDOWN);
+        const auto id = NextId();
+        dns_.emplace(id, DnsRequest{std::move(activity)});
+        try {
+            if (Command(turn, NetOp::Resolve, id, target)) return id;
+        } catch (...) {
+            dns_.erase(id);
+            throw;
+        }
+        dns_.erase(id);
+        return NetError(ENETDOWN);
+    }
+
+    bool DnsReady(uint32_t id) {
+        std::lock_guard lock(mutex_);
+        const auto it = dns_.find(id);
+        return it == dns_.end() || it->second.ready;
+    }
+
+    int ReadDns(uint32_t id, std::span<char> output) {
+        std::lock_guard lock(mutex_);
+        const auto it = dns_.find(id);
+        if (it == dns_.end()) return NetError(ENOENT);
+        const auto& request = it->second;
+        if (request.error) return -request.error;
+        if (!request.ready) return WA_ERR_AGAIN;
+        if (request.result.size() > output.size()) return NetError(ENOBUFS);
+        std::ranges::copy(request.result, output.begin());
+        return request.result.size();
+    }
+
+    void CancelDns(uint32_t id) {
+        std::lock_guard lock(mutex_);
+        dns_.erase(id);
+    }
+};
+
+GuestNetwork& Network() {
+    static GuestNetwork network;
+    return network;
+}
+
+using SocketHandle = std::shared_ptr<GuestSocket>;
+
+const wa_kern_fd_backend_t kGuestSocketBackend{
+    .ops = {
+        .read = [](void* context, void* data, size_t size) -> int64_t {
+            auto& socket = **static_cast<SocketHandle*>(context);
+            const auto pin = socket.descriptor.lock();
+            const bool nonblocking = pin && (pin->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK);
+            return Network().Receive(socket, {static_cast<uint8_t*>(data), size}, 0, nonblocking);
+        },
+        .write = [](void* context, const void* data, size_t size) -> int64_t {
+            return Network().Send(**static_cast<SocketHandle*>(context), {static_cast<const uint8_t*>(data), size}, 0);
+        },
+        .ioctl = [](void* context, uint64_t request, uint64_t argument) -> int64_t {
+            if (request != 0x541b) return NetError(ENOTTY);
+            if (!argument) return WA_ERR_FAULT;
+            const auto value = Network().Available(**static_cast<SocketHandle*>(context));
+            std::memcpy(reinterpret_cast<void*>(argument), &value, sizeof(value));
+            return 0;
+        },
+        .close = [](void* context) {
+            const std::unique_ptr<SocketHandle> handle(static_cast<SocketHandle*>(context));
+            Network().Close(**handle);
+        },
+    },
+    .stat = [](void*, wa_stat_t* stat) -> int32_t {
+        *stat = {.mode = S_IFSOCK | 0777};
+        return 0;
+    },
+};
+
+const SocketHandle* GuestSocketOf(const fd::DescriptorPtr& fd) {
+    if (!fd || !fd->external || fd->external->type != &kGuestSocketBackend) return nullptr;
+    return static_cast<const SocketHandle*>(fd->external->context);
+}
+
+int AdoptGuestSocket(wa_dbt& dbt, const SocketHandle& socket, uint32_t flags) {
+    const auto table = dbt.bionic->fds.get();
+    fd::DescriptorPtr descriptor;
+    try {
+        descriptor = fd::make(table, fd::Kind::External, WA_O_RDWR | flags);
+        auto backend = std::make_unique<fd::External>();
+        backend->context = new SocketHandle(socket);
+        backend->type = &kGuestSocketBackend;
+        backend->backend = kGuestSocketBackend;
+        descriptor->external = std::move(backend);
+        // Finish the socket's back-reference before publishing the fd number.
+        Network().Attach(*socket, descriptor);
+    } catch (...) {
+        if (!descriptor || !descriptor->external) Network().Close(*socket);
+        throw;
+    }
+    return NativeFdResult(fd::insert(table, descriptor, flags));
+}
+
+bool IsBrowserSocket(const HostFdRef& fd) {
+    return GuestSocketOf(fd.descriptor) || (fd.raw >= 0 && IsBrowserSocket(fd.raw));
+}
+
+int BrowserOption(const HostFdRef& fd, bool set, int level, int option, int32_t* values, int count) {
+    if (const auto socket = GuestSocketOf(fd.descriptor)) return Network().Option(**socket, set, level, option, values);
+    return JsBrowserOption(fd.raw, set, level, option, values, count);
+}
+
+int BrowserTimeout(const HostFdRef& fd, bool set, bool sending, double* values) {
+    if (const auto socket = GuestSocketOf(fd.descriptor)) return Network().Timeout(**socket, set, sending, values);
+    return JsBrowserTimeout(fd.raw, set, sending, values);
+}
+
+int BrowserShutdown(const HostFdRef& fd, int how) {
+    if (const auto socket = GuestSocketOf(fd.descriptor)) return Network().Shutdown(**socket, how);
+    return JsBrowserShutdown(fd.raw, how);
+}
+
+template <bool Send> int64_t TransferBrowser(wa_dbt& dbt, const HostFdRef& fd, std::span<uint8_t> bytes,
+                                            unsigned flags) {
+    const auto socket = GuestSocketOf(fd.descriptor);
+    int result;
+    do {
+        const auto observed = fd.descriptor->epoch.load();
+        if (socket) {
+            if constexpr (Send) result = Network().Send(**socket, bytes, flags);
+            else result = Network().Receive(**socket, bytes, flags,
+                                            (fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK) != 0);
+        } else if constexpr (Send) result = BrowserSend(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK);
+        else result = BrowserReceive(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK);
+        result = BrowserResult(result);
+        if (!RetrySocketIo(dbt, fd, result, Send, flags, observed)) break;
+    } while (true);
+    return result;
+}
+
+int ResolveOnGuestThread(wa_dbt& dbt, const char* node, int port, int family, std::span<char> output) {
+    auto& thread = *CurrentThread(dbt);
+    auto& request = thread.dns_request;
+    if (!request) {
+        const auto table = dbt.bionic->fds.get();
+        // DNS uses the same scheduler notification channel as descriptor I/O.
+        auto activity = fd::make(table, fd::Kind::External, 0)->activity;
+        const auto started = Network().Resolve(node, port, family, std::move(activity));
+        if (started < 0) return static_cast<int>(started);
+        request = static_cast<uint32_t>(started);
+    }
+    Network().Pump();
+    const auto deadline = Clock::now() + std::chrono::seconds(30);
+    int error = 0;
+    if (thread.wait.kind == WaitKind::Dns || !BrowserDnsReady(request))
+        error = Park(dbt, WaitKind::Dns, request, deadline);
+    const int result = error ? -error : Network().ReadDns(request, output);
+    CancelBrowserDns(std::exchange(request, 0));
+    return result;
+}
+
+int ReadBrowserEndpoint(const HostFdRef& fd, bool peer, Address& address) {
     std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
     int family;
-    const auto port = BrowserResult(BrowserEndpoint(fd, peer, host.data(), host.size(), &family));
+    const auto socket = GuestSocketOf(fd.descriptor);
+    const auto port = BrowserResult(socket ? Network().Endpoint(**socket, peer, host.data(), host.size(), &family)
+                                           : BrowserEndpoint(fd, peer, host.data(), host.size(), &family));
     if (port < 0) return -1;
     address.data()->sa_family = HostFamily(family);
     if (family == 1) {
@@ -366,7 +1229,7 @@ int ReadBrowserEndpoint(int fd, bool peer, Address& address) {
     return -1;
 }
 
-int SetBrowserAddress(int fd, const Address& address, bool bind = false) {
+int SetBrowserAddress(const HostFdRef& fd, const Address& address, bool bind = false) {
     std::array<char, INET6_ADDRSTRLEN + IF_NAMESIZE> host;
     const int family = address.data()->sa_family;
     const void* ip;
@@ -392,6 +1255,9 @@ int SetBrowserAddress(int fd, const Address& address, bool bind = false) {
             if (!if_indextoname(in->sin6_scope_id, host.data() + end + 1)) return -1;
         }
     }
+    if (const auto socket = GuestSocketOf(fd.descriptor))
+        return BrowserResult(bind ? Network().Bind(**socket, family, host.data(), port)
+                                  : Network().Connect(*socket, family, host.data(), port));
     return BrowserResult(BrowserSetAddress(fd, GuestFamily(family), host.data(), port, bind));
 }
 
@@ -421,17 +1287,40 @@ Deadline SocketDeadline(const HostFdRef& fd, bool sending) {
         ? now + duration_cast<Clock::duration>(timeout) : kNoDeadline;
 }
 
+HostFdRef SocketDescription([[maybe_unused]] wa_dbt& dbt, fd::DescriptorPtr descriptor) {
+    if (!descriptor || descriptor->closed.load(std::memory_order_acquire)) return {};
+#ifdef __EMSCRIPTEN__
+    if (GuestSocketOf(descriptor)) return {std::move(descriptor), -1};
+#endif
+    if (const auto* host = fd::posix_fd(descriptor)) {
+#ifdef __EMSCRIPTEN__
+        if (CurrentNativeWorker(dbt)) throw FileHandoff{DescriptorHandoffReason(descriptor)};
+#endif
+        return {std::move(descriptor), host->fd};
+    }
+    return {};
+}
+
+HostFdRef NetworkFd(wa_dbt& dbt, uint64_t number) {
+#ifdef __EMSCRIPTEN__
+    auto fd = SocketDescription(dbt, fd::get(dbt.bionic->fds.get(), static_cast<int32_t>(number)));
+    if (!fd.descriptor) errno = EBADF;
+    return fd;
+#else
+    return HostFd(dbt, number);
+#endif
+}
+
 HostFdRef SocketFd(wa_dbt& dbt, uint64_t number) {
-    const auto& thread = *CurrentThread(dbt);
+    auto& thread = *CurrentThread(dbt);
     if (thread.fd_wait && (thread.wait.kind == WaitKind::Io || thread.wait.kind == WaitKind::Connect)) {
-        const auto* host = fd::posix_fd(thread.fd_wait);
-        if (host && !thread.fd_wait->closed.load(std::memory_order_acquire))
-            return {thread.fd_wait, host->fd};
-        FinishFdWait(*CurrentThread(dbt));
+        auto fd = SocketDescription(dbt, thread.fd_wait);
+        if (fd.descriptor) return fd;
+        FinishFdWait(thread);
         errno = EBADF;
         return {};
     }
-    return HostFd(dbt, number);
+    return NetworkFd(dbt, number);
 }
 
 int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
@@ -462,7 +1351,12 @@ int ConnectSocket(wa_dbt& dbt, const HostFdRef& fd, const Address& address) {
 
     for (;;) {
         const auto observed = fd.descriptor->epoch.load();
-        const auto connected = FinishHostedStreamSocket(fd);
+        int connected;
+#ifdef __EMSCRIPTEN__
+        if (const auto socket = GuestSocketOf(fd.descriptor)) connected = BrowserResult(Network().FinishConnect(**socket));
+        else
+#endif
+        connected = FinishHostedStreamSocket(fd);
         if (connected != 0) {
             FinishFdWait(thread);
             return connected > 0 ? 0 : -1;
@@ -552,18 +1446,32 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
         return Fail(ctx, EINVAL);
     if constexpr (Pair) {
 #ifdef __EMSCRIPTEN__
-        if (family == AF_UNIX && type == SOCK_STREAM && protocol == 0 && BrowserNetworkAvailable()) {
-            const auto first = OpenBrowserSocket(family, ctx.args[1]);
+        if (family == AF_UNIX && type == SOCK_STREAM && protocol == 0 && ctx.dbt->bionic->browser_network) {
+            auto& dbt = *ctx.dbt;
+            const auto left = std::make_shared<GuestSocket>(family);
+            const auto right = std::make_shared<GuestSocket>(family);
+            Network().Pair(left, right);
+            const auto first = AdoptGuestSocket(dbt, left, ctx.args[1] & ~0xfu);
             if (first < 0) return PosixResult(ctx, -1);
-            const auto second = OpenBrowserSocket(family, ctx.args[1]);
-            if (second < 0) {
-                const auto error = errno;
-                close(first);
-                return Fail(ctx, error);
+            int second = -1;
+            try {
+                second = AdoptGuestSocket(dbt, right, ctx.args[1] & ~0xfu);
+                if (second < 0) {
+                    const auto error = errno;
+                    CloseFd(dbt, first);
+                    return Fail(ctx, error);
+                }
+                const int32_t descriptors[]{first, second};
+                GuestMemory(ctx).Write(ctx.args[3], descriptors, sizeof(descriptors));
+            } catch (...) {
+                CloseFd(dbt, first);
+                if (second >= 0) CloseFd(dbt, second);
+                throw;
             }
-            PairBrowserSockets(first, second);
-            return StorePipe(ctx, first, second, ctx.args[3], ctx.args[1]);
+            return;
         }
+        if (ctx.dbt->bionic->browser_network) return Fail(ctx, EOPNOTSUPP);
+        if (CurrentNativeWorker(*ctx.dbt)) throw FileHandoff{"platform-fd"};
 #endif
         int descriptors[2];
         if (socketpair(family, type, protocol, descriptors))
@@ -573,11 +1481,13 @@ template <bool Pair> void Socket(wa_host_call_ctx_t& ctx) {
         StorePipe(ctx, descriptors[0], descriptors[1], ctx.args[3], ctx.args[1]);
     } else {
 #ifdef __EMSCRIPTEN__
-        if ((family == AF_INET || family == AF_INET6) && BrowserNetworkAvailable()) {
+        if (ctx.dbt->bionic->browser_network) {
+            if (family != AF_INET && family != AF_INET6) return Fail(ctx, EAFNOSUPPORT);
             if (type != SOCK_STREAM || (protocol && protocol != IPPROTO_TCP))
                 return Fail(ctx, EPROTONOSUPPORT);
-            return PosixResult(ctx, AdoptFd(*ctx.dbt, OpenBrowserSocket(family, ctx.args[1]), true, -1, ctx.args[1]));
+            return PosixResult(ctx, AdoptGuestSocket(*ctx.dbt, std::make_shared<GuestSocket>(family), ctx.args[1] & ~0xfu));
         }
+        if (CurrentNativeWorker(*ctx.dbt)) throw FileHandoff{"platform-fd"};
 #endif
         const auto fd = socket(family, type, protocol);
         SocketFlags(fd, ctx.args[1]);
@@ -590,7 +1500,7 @@ template <bool Bind> void SetAddress(wa_host_call_ctx_t& ctx) {
     Address address;
     if (!address.Read(mem, ctx.args[1], ctx.args[2])) return PosixResult(ctx, -1);
     const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
-    if (fd < 0) return PosixResult(ctx, -1);
+    if (!fd.descriptor) return PosixResult(ctx, -1);
     if constexpr (!Bind) {
         PosixResult(ctx, ConnectSocket(*ctx.dbt, fd, address));
     } else {
@@ -605,7 +1515,7 @@ enum class Addr { Accept, Accept4, Peer, Local };
 template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
-    if (fd < 0)
+    if (!fd.descriptor)
         return PosixResult(ctx, -1);
     Address address;
     address.size = sizeof(address.value);
@@ -619,11 +1529,31 @@ template <Addr op> void GetAddress(wa_host_call_ctx_t& ctx) {
     if (IsBrowserSocket(fd)) {
         if constexpr (accepting) {
             auto& dbt = *ctx.dbt;
+            if (const auto socket = GuestSocketOf(fd.descriptor)) {
+                SocketHandle accepted;
+                do { result = BrowserResult(Network().Accept(**socket, accepted)); }
+                while (RetrySocketIo(dbt, fd, result, false));
+                if (result < 0) return PosixResult(ctx, result);
+                const auto number = AdoptGuestSocket(dbt, accepted, flags);
+                if (number < 0) return PosixResult(ctx, number);
+                try {
+                    if (ReadBrowserEndpoint(SocketFd(dbt, number), true, address) < 0) {
+                        const auto error = errno;
+                        CloseFd(dbt, number);
+                        return Fail(ctx, error);
+                    }
+                    address.Write(mem, ctx.args[1], ctx.args[2]);
+                } catch (...) {
+                    CloseFd(dbt, number);
+                    throw;
+                }
+                return PosixResult(ctx, number);
+            }
             do { result = OpenBrowserSocket(AF_INET, flags, fd); }
             while (RetrySocketIo(dbt, fd, result, false));
             if (result >= 0) {
                 try {
-                    if (ReadBrowserEndpoint(result, true, address) < 0) {
+                    if (ReadBrowserEndpoint({{}, result}, true, address) < 0) {
                         const auto error = errno;
                         close(result);
                         return Fail(ctx, error);
@@ -672,7 +1602,7 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
     const auto fd = SocketFd(*ctx.dbt, args.Next());
-    if (fd < 0)
+    if (!fd.descriptor)
         return PosixResult(ctx, -1);
     const auto buffer = args.Next(), size = args.Next(), flags = args.Next();
     if (size > kPacketLimit)
@@ -692,8 +1622,7 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
         }
 #ifdef __EMSCRIPTEN__
         if (browser) {
-            do { result = BrowserResult(BrowserSend(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK)); }
-            while (RetrySocketIo(*ctx.dbt, fd, result, true, flags));
+            result = TransferBrowser<true>(*ctx.dbt, fd, bytes, flags);
         }
         else
 #endif
@@ -711,8 +1640,7 @@ template <Packet op> void Transfer(wa_host_call_ctx_t& ctx) {
         from.size = sizeof(from.value);
 #ifdef __EMSCRIPTEN__
         if (browser) {
-            do { result = BrowserResult(BrowserReceive(fd, bytes.data(), bytes.size(), flags, O_NONBLOCK)); }
-            while (RetrySocketIo(*ctx.dbt, fd, result, false, flags));
+            result = TransferBrowser<false>(*ctx.dbt, fd, bytes, flags);
             if (result >= 0 && address && ReadBrowserEndpoint(fd, true, from) < 0) from.size = 0;
         } else
 #endif
@@ -779,8 +1707,8 @@ std::optional<Option> SocketOption(int level, int name) {
 template <bool Set> void Options(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     CallReader args(ctx);
-    const auto fd = HostFd(*ctx.dbt, args.Next());
-    if (fd < 0)
+    const auto fd = NetworkFd(*ctx.dbt, args.Next());
+    if (!fd.descriptor)
         return PosixResult(ctx, -1);
     const auto level = static_cast<int>(args.Next()), name = static_cast<int>(args.Next());
     const auto option = SocketOption(level, name);
@@ -909,7 +1837,7 @@ int AiFlags(int flags) {
 int LookupAddress(const char* node, const char* service, const addrinfo* hints, addrinfo** result,
                   [[maybe_unused]] wa_dbt* dbt = nullptr) {
 #ifdef __EMSCRIPTEN__
-    if (BrowserNetworkAvailable()) {
+    if (dbt ? dbt->bionic->browser_network : BrowserNetworkAvailable()) {
         addrinfo options = hints ? *hints : addrinfo{};
         // The proxy performs DNS in the host's network namespace.
         options.ai_flags &= ~AI_ADDRCONFIG;
@@ -1067,8 +1995,8 @@ template <ResolverNetwork Network = ResolverNetwork::Default> void GetAddrInfo(w
 void SetSocketNetwork(wa_host_call_ctx_t& ctx) {
     CallReader args(ctx);
     const auto network = args.Next(ArgKind::Long);
-    const auto fd = HostFd(*ctx.dbt, args.Next());
-    if (fd < 0) return PosixResult(ctx, -1);
+    const auto fd = NetworkFd(*ctx.dbt, args.Next());
+    if (!fd.descriptor) return PosixResult(ctx, -1);
     if (!SupportedNetwork(network)) return Fail(ctx, ENETUNREACH);
     // The descriptor already uses the sole hosted route.
 #ifdef __EMSCRIPTEN__
@@ -1397,7 +2325,7 @@ struct GuestMessage {
 template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx) {
     const GuestMemory mem(ctx);
     const auto fd = SocketFd(*ctx.dbt, ctx.args[0]);
-    if (fd < 0)
+    if (!fd.descriptor)
         return PosixResult(ctx, -1);
     const auto flags = MessageFlags(ctx.args[Multiple ? 3 : 2]);
     const auto count = Multiple ? ctx.args[2] : 1;
@@ -1425,11 +2353,9 @@ template <bool Send, bool Multiple = false> void Message(wa_host_call_ctx_t& ctx
             if constexpr (Send) {
                 auto target = data.begin();
                 for (const auto& buffer : message.buffers) target = std::ranges::copy(buffer, target).out;
-                do { received = BrowserResult(BrowserSend(fd, data.data(), size, guest_flags, O_NONBLOCK)); }
-                while (RetrySocketIo(*ctx.dbt, fd, received, true, guest_flags));
+                received = TransferBrowser<true>(*ctx.dbt, fd, data, guest_flags);
             } else {
-                do { received = BrowserResult(BrowserReceive(fd, data.data(), size, guest_flags, O_NONBLOCK)); }
-                while (RetrySocketIo(*ctx.dbt, fd, received, false, guest_flags));
+                received = TransferBrowser<false>(*ctx.dbt, fd, data, guest_flags);
                 if (received >= 0) {
                     const auto* source = data.data();
                     size_t remaining = received;
@@ -1486,11 +2412,14 @@ void CmsgNext(wa_host_call_ctx_t& ctx) {
 }
 
 template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
-    const auto fd = HostFd(*ctx.dbt, ctx.args[0]);
+    const auto fd = NetworkFd(*ctx.dbt, ctx.args[0]);
+    if (!fd.descriptor) return PosixResult(ctx, -1);
 #ifdef __EMSCRIPTEN__
-    if (fd >= 0 && IsBrowserSocket(fd)) {
+    if (IsBrowserSocket(fd)) {
         if constexpr (F == ::shutdown)
             return PosixResult(ctx, BrowserResult(BrowserShutdown(fd, ctx.args[1])));
+        else if (const auto socket = GuestSocketOf(fd.descriptor))
+            return PosixResult(ctx, BrowserResult(Network().Listen(**socket, ctx.args[1])));
         else return PosixResult(ctx, BrowserResult(BrowserListen(fd, ctx.args[1])));
     }
 #endif
@@ -1500,8 +2429,13 @@ template <auto F> void PairInts(wa_host_call_ctx_t& ctx) {
 } // namespace
 
 #ifdef __EMSCRIPTEN__
-bool BrowserSocketsEnabled() { return BrowserNetworkAvailable(); }
+bool BrowserSocketsEnabled() {
+    if (!BrowserNetworkAvailable()) return false;
+    Network().Start();
+    return true;
+}
 bool BrowserNetworkClosed() { return BrowserNetworkIsClosed(); }
+const uint32_t* BrowserGuestNetworkSignal() { return Network().Signal(); }
 
 int32_t BrowserNetworkSignal() { return LoadClientSignal(); }
 
@@ -1535,13 +2469,22 @@ void WaitForBrowserNetwork(wa_dbt& dbt, int32_t observed, Deadline until) {
     else if (!wa_kern_is_ui_thread()) WaitOnClientSignal(observed, delay);
 }
 
-bool BrowserDnsReady(uint32_t request) { return BrowserResolveReady(request); }
+bool BrowserDnsReady(uint32_t request) { return Network().DnsReady(request); }
 
-void CancelBrowserDns(uint32_t request) { BrowserFinishResolve(request); }
+void CancelBrowserDns(uint32_t request) { Network().CancelDns(request); }
 
 bool IsBrowserHostFd(int fd) { return IsBrowserSocket(fd); }
 
-void PumpBrowserSocketReadiness() { PumpBrowserReadiness(); }
+void PumpBrowserGuestNetwork() { Network().Pump(); }
+
+void PumpBrowserSocketReadiness() {
+    PumpBrowserReadiness();
+    PumpBrowserGuestNetwork();
+}
+
+Deadline BrowserDescriptorDeadline(const fd::DescriptorPtr& descriptor, bool sending) {
+    return GuestSocketOf(descriptor) ? SocketDeadline({descriptor, -1}, sending) : kNoDeadline;
+}
 
 extern "C" EMSCRIPTEN_KEEPALIVE void wa_bionic_browser_socket_ready(void* context, uint32_t events,
                                                                       uint32_t pulses, int local) {
@@ -1557,10 +2500,15 @@ void BindBrowserFd(const fd::DescriptorPtr& descriptor) {
 }
 #endif
 
-bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags) {
+bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sending, unsigned flags,
+                   std::optional<uint32_t> observed) {
     auto& thread = *CurrentThread(dbt);
     const auto host = fd::posix_fd(fd.descriptor);
-    const bool browser = host && host->detach;
+    const bool browser = (host && host->detach)
+#ifdef __EMSCRIPTEN__
+                         || GuestSocketOf(fd.descriptor)
+#endif
+                         ;
 #ifdef __EMSCRIPTEN__
     if (result > 0 && browser) {
         if (sending) RefreshEpollNotifications(dbt);
@@ -1569,11 +2517,16 @@ bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sendin
 #endif
     int64_t next = -1;
     if (host && !browser && result >= 0) fd::refresh(*fd.descriptor, next);
-    if (host && result < 0 && errno == EAGAIN && !(flags & 0x40) &&
+    if ((host || browser) && result < 0 && errno == EAGAIN && !(flags & 0x40) &&
         !(fd.descriptor->flags.load(std::memory_order_acquire) & WA_O_NONBLOCK)) {
+        if (browser && fd.descriptor->closed.load(std::memory_order_acquire)) {
+            FinishFdWait(thread);
+            errno = EBADF;
+            return false;
+        }
         if (thread.io_deadline == Deadline{}) thread.io_deadline = SocketDeadline(fd, sending);
         if (Clock::now() < thread.io_deadline) {
-            const auto epoch = fd.descriptor->epoch.load();
+            const auto epoch = observed.value_or(fd.descriptor->epoch.load());
             const auto interest = sending ? WA_EPOLLOUT : WA_EPOLLIN;
             if (browser && !(flags & 0x100)) {
                 std::lock_guard lock(fd.descriptor->ready_mutex);
@@ -1595,7 +2548,7 @@ bool RetrySocketIo(wa_dbt& dbt, const HostFdRef& fd, int64_t result, bool sendin
 
 bool HostedNetworkAvailable() {
 #ifdef __EMSCRIPTEN__
-    return BrowserNetworkConnected();
+    return Network().Signal() ? Network().Connected() : BrowserNetworkConnected();
 #else
     ifaddrs* first = nullptr;
     if (getifaddrs(&first)) return false;
@@ -1627,7 +2580,7 @@ int OpenHostedStreamSocket(const sockaddr* address, size_t size) {
     Address endpoint;
     std::memcpy(&endpoint.value, address, size);
     endpoint.size = size;
-    result = SetBrowserAddress(fd, endpoint);
+    result = SetBrowserAddress({{}, fd}, endpoint);
 #else
     fd = socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) return -1;
@@ -1648,7 +2601,7 @@ int FinishHostedStreamSocket(int fd) {
     int32_t error = 0;
 #ifdef __EMSCRIPTEN__
     if (IsBrowserSocket(fd)) {
-        if (BrowserResult(BrowserOption(fd, 0, 1, 4, &error, 1)) < 0) return -1;
+        if (BrowserResult(JsBrowserOption(fd, 0, 1, 4, &error, 1)) < 0) return -1;
         if (error) error = HostErrno(error);
     } else
 #endif
@@ -1676,7 +2629,7 @@ int SetHostedStreamSocketOption(int fd, int level, int option, int value) {
         errno = ENOPROTOOPT;
         return -1;
     }
-    return BrowserResult(BrowserOption(fd, 1, guest_level, guest_option, &value, 1));
+    return BrowserResult(JsBrowserOption(fd, 1, guest_level, guest_option, &value, 1));
 #else
     return setsockopt(fd, level, option, &value, sizeof(value));
 #endif
@@ -1684,7 +2637,7 @@ int SetHostedStreamSocketOption(int fd, int level, int option, int value) {
 
 int ShutdownHostedStreamSocket(int fd, int how) {
 #ifdef __EMSCRIPTEN__
-    return BrowserResult(BrowserShutdown(fd, how));
+    return BrowserResult(JsBrowserShutdown(fd, how));
 #else
     return shutdown(fd, how);
 #endif

@@ -124,8 +124,9 @@ if (!flags.length) {
     const relay = relayLog && JSON.parse(relayLog.slice('relay '.length));
     const nestedLog = report.logs.find(line => line.startsWith('nested '));
     const nested = nestedLog && JSON.parse(nestedLog.slice('nested '.length));
-    const residencyLog = report.logs.find(line => line.startsWith('residency '));
-    const residency = residencyLog && JSON.parse(residencyLog.slice('residency '.length));
+    const affinityPrefix = 'callback-affinity ';
+    const affinityLog = report.logs.find(line => line.startsWith(affinityPrefix));
+    const callbackAffinity = affinityLog && JSON.parse(affinityLog.slice(affinityPrefix.length));
     const fileIoLog = report.logs.find(line => line.startsWith('file-io '));
     const fileIo = fileIoLog && JSON.parse(fileIoLog.slice('file-io '.length));
     const platformIoLog = report.logs.find(line => line.startsWith('platform-io '));
@@ -160,9 +161,10 @@ if (!flags.length) {
         const callback = 'callback:wa_test_pool_callback';
         assert.deepEqual(nested?.handoffs, { ...relay.handoffs, [callback]: relay.handoffs[callback] + 1 },
           'The nested calls should hand off only the foreground callback');
-        assert.deepEqual(residency?.handoffs, { ...nested.handoffs, [callback]: nested.handoffs[callback] + 6 },
-          'Resident calls and worker-safe probes should execute without handoffs');
-        assert.deepEqual(fileIo?.handoffs, residency.handoffs,
+        const callbackHandoffs = callbackAffinity.handoffs[callback] - nested.handoffs[callback];
+        assert(callbackHandoffs >= 2 && callbackHandoffs <= 12, 'Each group should hand off its first callback');
+        assert.deepEqual(callbackAffinity.handoffs, { ...nested.handoffs, [callback]: nested.handoffs[callback] + callbackHandoffs });
+        assert.deepEqual(fileIo?.handoffs, callbackAffinity.handoffs,
           'Virtual FD and mounted VFS operations should make zero foreground handoffs');
         const platformHandoffs = { ...platformIo?.handoffs };
         // A replacing dup or close may have to publish pending writes, depending
@@ -205,7 +207,7 @@ if (!flags.length) {
       failure = error;
     }
     console.log(JSON.stringify({ chrome: product, hostContention, ...report, ok: !failure, error: failure?.message,
-      exceptions, pools, workerBalance, speedup, relay, nested, residency, fileIo, platformIo, bufferedIo, observers,
+      exceptions, pools, workerBalance, speedup, relay, nested, callbackAffinity, fileIo, platformIo, bufferedIo, observers,
       bufferedForegroundHandoffs,
       accessFills: accessFills.map(sample => sample.handoffs), accessWarms: accessWarms.map(sample => sample.handoffs),
       consoleIo: consoleIo?.handoffs, burstTurns }, null, 2));

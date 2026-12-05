@@ -1,5 +1,5 @@
-import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, maxDataBytes,
-  netFrame, readEndpoints, readFrame, readTarget, readUint, targetBody, uintBody, wake,
+import { BridgeState, Errno, FrameRing, Net, Signal, closeNetworkTransport, frameOverhead, guestIdBit, maxDataBytes,
+  netFrame, readEndpoints, readFrame, readTarget, readUint, signalCount, targetBody, uintBody, wake,
   windowBytes } from './net_bridge_protocol.mjs';
 
 const State = Object.freeze({ NEW: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, LISTENING: 4 });
@@ -372,6 +372,8 @@ class NetBridge {
   #flushing = false;
   #terminated = false;
   #nativeClientSignal;
+  #guest;
+  #guestPools = new Set();
   #bindings = new Map();
   #ephemeral = 49152;
   #writers = new Set();
@@ -388,7 +390,7 @@ class NetBridge {
 
   constructor(url, worker) {
     this.worker = worker;
-    const control = new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT);
+    const control = new SharedArrayBuffer(signalCount * Int32Array.BYTES_PER_ELEMENT);
     const commands = FrameRing.allocate(), events = FrameRing.allocate();
     this.signals = new Int32Array(control);
     this.outgoing = new FrameRing(commands);
@@ -406,6 +408,25 @@ class NetBridge {
   get connected() { return Atomics.load(this.signals, Signal.STATE) === BridgeState.OPEN; }
 
   clientSignal() { return Atomics.load(this.signals, Signal.CLIENT); }
+
+  bindGuestTransport({ memory, commands, events, capacity, work, client, state }) {
+    const buffer = memory.buffer;
+    const binding = this.#guest = {
+      work: new Int32Array(buffer, work, 1),
+      client: new Int32Array(buffer, client, 1),
+      state: new Int32Array(buffer, state, 1),
+    };
+    Atomics.store(binding.state, 0, Atomics.load(this.signals, Signal.STATE));
+    this.worker.postMessage({ guest: { memory, commands, events, capacity, work, client, state } });
+  }
+
+  setGuestPoolActive(owner, active) {
+    const hadPool = this.#guestPools.size > 0;
+    if (active) this.#guestPools.add(owner);
+    else this.#guestPools.delete(owner);
+    const guestPoolActive = this.#guestPools.size > 0;
+    if (this.#guest && !this.closed && hadPool !== guestPoolActive) this.worker.postMessage({ guestPoolActive });
+  }
 
   bindNativeClientSignal(memory, address) {
     if (!(memory.buffer instanceof SharedArrayBuffer)) return false;
@@ -443,7 +464,7 @@ class NetBridge {
   }
 
   #id() {
-    do { this.#nextId = (this.#nextId + 1) >>> 0; }
+    do { this.#nextId = (this.#nextId + 1) % guestIdBit; }
     while (!this.#nextId || this.sockets.has(this.#nextId) || this.#dns.has(this.#nextId));
     return this.#nextId;
   }
@@ -658,6 +679,11 @@ class NetBridge {
     if (this.#terminated) return;
     this.#terminated = true;
     this.#controls.length = 0;
+    if (this.#guest) {
+      Atomics.store(this.#guest.state, 0, BridgeState.CLOSED);
+      wake(this.#guest.work, 0);
+      wake(this.#guest.client, 0);
+    }
     closeNetworkTransport(this.signals, this.#nativeClientSignal);
     this.worker.terminate();
   }

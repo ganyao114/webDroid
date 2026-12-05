@@ -46,7 +46,7 @@ bool HasDescriptorWait(const GuestThread& thread) {
 }
 
 bool WaitsOnKernel(const GuestThread& thread) {
-    return thread.kern_wait._state || HasDescriptorWait(thread);
+    return thread.kern_wait._state || HasDescriptorWait(thread) || thread.wait.kind == WaitKind::Dns;
 }
 
 bool IsMediaWait(WaitKind kind) {
@@ -56,8 +56,7 @@ bool IsMediaWait(WaitKind kind) {
 Deadline WaitDeadline(const GuestThread& thread) {
     const auto& wait = thread.wait;
     if (wait.reacquire_mutex) return kNoDeadline;
-    // Only the active DNS or descriptor wait owns a probe deadline.
-    if (wait.kind == WaitKind::Dns || HasDescriptorWait(thread)) {
+    if (HasDescriptorWait(thread)) {
         return std::min(wait.deadline, thread.fd_probe);
     }
     return wait.deadline;
@@ -296,10 +295,6 @@ void NativeWorkers::Publish(GuestThread& thread) {
     }
     if (thread.wait.kind != WaitKind::None && !thread.wait.ready) {
         Arm(thread);
-        if (thread.wait.kind == WaitKind::Dns) {
-            thread.foreground_wait = true;
-            thread.fd_probe = Clock::now();
-        }
         // A wait inherited from before pool startup may already be ready.
         kernel_epoch_.fetch_add(1);
         ParkThread(thread);
@@ -341,15 +336,11 @@ void NativeWorkers::Arm(GuestThread& thread) {
 
 void NativeWorkers::Disarm(GuestThread& thread) {
     std::lock_guard lock(dbt.scheduler_mutex);
-    if (thread.wake_kind == WaitKind::Dns) thread.fd_probe = kNoDeadline;
     thread.wake_kind = WaitKind::None;
 }
 
 void NativeWorkers::Enqueue(GuestThread& thread, bool priority) {
-    // Only resident threads can change queues here. A partial promotion
-    // streak is checked on the next foreground slice before it counts a call.
-    if (thread.foreground_residency.resident) thread.foreground_residency.ExpireQuiet(Clock::now());
-    if (thread.foreground_wait || thread.foreground_residency.resident) return PushForeground(thread);
+    if (thread.foreground_wait) return PushForeground(thread);
     priority |= thread.audio_queue_worker || thread.nice <= -16;
     if (reactor_until_ != Deadline{}) {
         const auto now = Clock::now();
@@ -370,7 +361,7 @@ void NativeWorkers::PushForeground(GuestThread& thread) {
     SignalForeground();
 }
 
-bool NativeWorkers::RefreshWait(GuestThread& thread, Deadline now, bool foreground) {
+bool NativeWorkers::RefreshWait(GuestThread& thread, Deadline now, bool) {
     auto& wait = thread.wait;
     if (wait.kind == WaitKind::None || wait.ready) return true;
     if (thread.kern_wait._state) {
@@ -382,11 +373,7 @@ bool NativeWorkers::RefreshWait(GuestThread& thread, Deadline now, bool foregrou
         return wait.ready = true;
     }
     if (thread.wake_pending.exchange(false, std::memory_order_acquire)) return wait.ready = true;
-    if (wait.kind == WaitKind::Dns) {
-        if (!foreground) return WaitDeadline(thread) <= now;
-        if (BrowserDnsReady(thread.dns_request)) return wait.ready = true;
-        thread.fd_probe = now + 2ms;
-    }
+    if (wait.kind == WaitKind::Dns && BrowserDnsReady(thread.dns_request)) return wait.ready = true;
     // Let the resumed syscall recheck the descriptor. A poll implementation
     // can call an external backend, so never scan it under scheduler_mutex.
     if (IsDescriptorWait(wait.kind)) {
@@ -420,8 +407,7 @@ void NativeWorkers::Refresh(Deadline now) {
         auto& thread = **it++;
         if (RefreshWait(thread, now, false)) {
             const auto& wait = thread.wait;
-            const bool readiness = wait.kind == WaitKind::Epoll || wait.kind == WaitKind::Io ||
-                                   wait.kind == WaitKind::Connect;
+            const bool readiness = HasDescriptorWait(thread) || wait.kind == WaitKind::Dns;
             const bool signaled = !wait.error && (readiness || thread.kern_wait._state);
             // A reactor can post a verifier through a native condition or
             // futex. Its producer can need a foreground call of its own.
@@ -538,6 +524,13 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, NativeWorker* 
         } catch (const std::bad_alloc&) {
             // The total per-worker counters are independent of the thread breakdown.
         }
+    } else if (slice.instructions || slice.milliseconds) {
+        try {
+            auto& activity = dbt.bionic->native_foreground_threads[thread.name];
+            activity.instructions += slice.instructions;
+            activity.milliseconds += slice.milliseconds;
+        } catch (const std::bad_alloc&) {
+        }
     }
     const size_t before = ReadyCount();
     bool promoted_owner = false;
@@ -555,9 +548,7 @@ void NativeWorkers::Complete(GuestThread& thread, int32_t status, NativeWorker* 
     } else if (status == kThreadParked) {
         thread.foreground_wait &= !worker && !thread.wait.resume_after_call;
         if (!thread.foreground_wait) thread.defer_handoff = false;
-        if (thread.wait.kind == WaitKind::Dns && !thread.wait.ready && thread.fd_probe == kNoDeadline)
-            thread.fd_probe = Clock::now() + 2ms;
-        if (thread.wait.kind != WaitKind::Dns && RefreshWait(thread, Clock::now(), false)) Enqueue(thread);
+        if (RefreshWait(thread, Clock::now(), false)) Enqueue(thread);
         else ParkThread(thread);
         const auto owner = dbt.bionic->threads.find(owner_id);
         if (owner != dbt.bionic->threads.end() && owner->second.queue == GuestThread::Queue::Ready) {
@@ -584,7 +575,10 @@ double NativeWorkers::RunBurst(NativeWorker& worker) {
     const auto end = Clock::now() + 8ms;
     double delay = 0;
     current_worker = &worker;
-    while (auto* thread = Take(worker, end, delay)) {
+    for (;;) {
+        if (dbt.bionic->browser_network) PumpBrowserGuestNetwork();
+        auto* thread = Take(worker, end, delay);
+        if (!thread) break;
         const auto start = Clock::now();
         const auto before = worker.counters.stats.insns_executed;
         const auto active = executing_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -594,7 +588,6 @@ double NativeWorkers::RunBurst(NativeWorker& worker) {
         executing_.fetch_sub(1, std::memory_order_relaxed);
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         const auto insns = worker.counters.stats.insns_executed - before;
-        thread->foreground_residency.Charge(insns, {});
         Complete(*thread, status, &worker, {insns, elapsed});
     }
     current_worker = nullptr;
@@ -631,8 +624,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         std::lock_guard lock(dbt.scheduler_mutex);
         const auto now = Clock::now();
         if (now >= deadline) return false;
-        // Socket signaling may have made a resident thread runnable since
-        // the last pool turn.
+        // A kernel event may have made work runnable since the last pool turn.
         const size_t before = ReadyCount();
         Refresh(now);
         SignalWork(ReadyCount() - before);
@@ -652,9 +644,7 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         }
         const bool reactor_pending = reactor_until_ > now;
         const auto socket_ready = [now](const GuestThread* entry) {
-            return ((entry->foreground_call_pending || entry->foreground_wait) &&
-                    entry->handoff_symbol.starts_with("network:")) ||
-                   HasLocalEpollWake(*entry) || RecentlyServicedSocket(*entry, now);
+            return HasLocalEpollWake(*entry) || RecentlyServicedSocket(*entry, now);
         };
         const auto reactor_ready = [&](const GuestThread* entry) {
             return selection != WorkerSelection::Io && reactor_pending &&
@@ -699,20 +689,12 @@ bool NativeWorkers::RunForeground(WorkerSelection selection, bool allow_callback
         thread->foreground_running = true;
         Move(*thread, GuestThread::Queue::Running);
     }
-    if (thread->wait.kind == WaitKind::Dns && !RefreshCurrentWait(*thread)) {
-        Complete(*thread, kThreadParked);
-    } else {
-        thread->callback_deferred = false;
-        auto status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
-        // An early guest yield can leave more buffered I/O in the same turn.
-        // Keep the resident running while its quantum and the caller's wait allow it.
-        while (urgent_slice && status == kThreadYielded && thread->foreground_residency.resident &&
-               !Stopping() && Clock::now() < slice_end &&
-               (caller.wait.kind == WaitKind::None || !RefreshCurrentWait(caller))) {
-            status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
-        }
-        Complete(*thread, status);
-    }
+    thread->callback_deferred = false;
+    const auto start = Clock::now();
+    const auto before = dbt.foreground.stats.insns_executed;
+    const auto status = RunNativeGuest(dbt, *thread, slice_end, true, allow_callbacks);
+    const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    Complete(*thread, status, nullptr, {dbt.foreground.stats.insns_executed - before, elapsed});
     return true;
 }
 
@@ -832,10 +814,17 @@ std::string NativeWorkers::Telemetry() const {
         }
         out << "}}";
     }
-    out << "],\"handoffs\":{";
+    out << "],\"foregroundThreads\":{";
     {
         std::lock_guard lock(dbt.scheduler_mutex);
         bool first = true;
+        for (const auto& [name, activity] : dbt.bionic->native_foreground_threads) {
+            if (!std::exchange(first, false)) out << ',';
+            JsonString(out, name);
+            out << ":{\"activeMs\":" << activity.milliseconds << ",\"instructions\":" << activity.instructions << '}';
+        }
+        out << "},\"handoffs\":{";
+        first = true;
         for (const auto& [symbol, count] : handoffs_) {
             if (!std::exchange(first, false)) out << ',';
             JsonString(out, symbol);

@@ -119,7 +119,12 @@ wa_dbt::wa_dbt(wa_guest_arch_t arch, wa_softmmu_t* mmu)
     : arch(arch), mmu(mmu), bionic(std::make_unique<wa::dbt::BionicState>()),
       sync_domain(AcquireSyncDomain()) {
 #ifdef __EMSCRIPTEN__
-    bionic->browser_network = wa::dbt::BrowserSocketsEnabled();
+    try {
+        bionic->browser_network = wa::dbt::BrowserSocketsEnabled();
+    } catch (...) {
+        sync_domains[sync_domain].store(false, std::memory_order_release);
+        throw;
+    }
 #endif
 }
 wa_dbt::~wa_dbt() {
@@ -131,6 +136,9 @@ wa_dbt::~wa_dbt() {
     sync_domains[sync_domain].store(false, std::memory_order_release);
     heap.UnmapAll(*this);
     const auto unmap_stack = [&](const wa::dbt::GuestThread& thread) {
+#ifdef __EMSCRIPTEN__
+        if (thread.dns_request) wa::dbt::CancelBrowserDns(thread.dns_request);
+#endif
         if (thread.owns_stack && thread.stack_base)
             wa::softmmu::Unmap(mmu, thread.stack_base - WA_PAGE_SIZE, thread.stack_size + WA_PAGE_SIZE);
     };
@@ -881,24 +889,12 @@ rt::frontend::StepResult InterpretArm64Batch(Arm64State& state, ExecutionMemory&
 }
 
 #ifdef __EMSCRIPTEN__
-bool IsResidencyCall(std::string_view reason) {
-    return reason == "callback" || reason == "network" || reason == "graphics/media";
-}
-
 std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_view library,
                                   std::string_view name, const wa_host_call_ctx_t& call, bool on_pool) {
     if (library == "libdl.so") return "loader";
     if (library.starts_with("libEGL") || library.starts_with("libGLES") ||
         library == "libmediandk.so" || name.starts_with("ANativeWindow_")) return "graphics/media";
     if (!builtin) return "callback";
-
-    constexpr std::string_view network[] = {
-        "socket", "socketpair", "connect", "bind", "listen", "shutdown", "accept", "accept4",
-        "getsockname", "getpeername", "send", "recv", "sendto", "recvfrom", "sendmsg", "recvmsg",
-        "sendmmsg", "recvmmsg", "setsockopt", "getsockopt", "getaddrinfo", "android_getaddrinfofornet",
-        "gethostbyname", "getnameinfo", "getifaddrs", "res_query", "res_search",
-    };
-    if (std::ranges::find(network, name) != std::end(network)) return "network";
 
     constexpr std::string_view paths[] = {
         "statfs", "statvfs", "opendir", "fdopendir", "closedir", "readdir", "readdir64",
@@ -971,22 +967,7 @@ std::string_view ForegroundReason(const wa_dbt& dbt, bool builtin, std::string_v
 struct ForegroundSlice {
 #ifdef __EMSCRIPTEN__
     bool allow_callbacks;
-    uint64_t initial_steps;
-    Deadline start;
     Deadline end;
-
-    void Charge(GuestThread& thread, Deadline now) const noexcept {
-        thread.foreground_residency.Charge(initial_steps - thread.steps_left, now - start);
-    }
-
-    bool ComputeLimitReached(const GuestThread& thread, Deadline now) const noexcept {
-        return thread.foreground_residency.ComputeLimitReached(initial_steps - thread.steps_left, now - start);
-    }
-
-    void Restart(const GuestThread& thread, Deadline now) noexcept {
-        initial_steps = thread.steps_left;
-        start = now;
-    }
 #endif
 };
 
@@ -1065,12 +1046,6 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
         resumable_callback_turn.has_value(),
     };
     const ResumableHostCall::Scope resumable(resumable_callback ? &call : nullptr);
-#ifdef __EMSCRIPTEN__
-    const bool foreground_call = slice && !reason.empty();
-    const bool playback_jni = foreground_call && library == "JNIEnv" && dbt.bionic->media_playing;
-    const bool retry = thread.wait.kind != WaitKind::None;
-    if (foreground_call) slice->Charge(thread, Clock::now());
-#endif
     if (resumable_callback && retry_managed) {
         thread.wait = {};
 #ifdef __EMSCRIPTEN__
@@ -1105,13 +1080,6 @@ int32_t InvokeHost(wa_dbt& dbt, uint64_t pc, uint64_t sp, wa_host_call_ctx_t& co
         const bool managed_callback = thread.wait.kind == WaitKind::ManagedCallback;
         thread.foreground_wait = managed_callback || !reason.empty() || wa::fd::posix_fd(thread.fd_wait);
         thread.defer_handoff = thread.foreground_wait && (requires_callbacks || managed_callback);
-    }
-    if (foreground_call) {
-        const auto now = Clock::now();
-        // Keep nearby JNI calls on the VM owner. During playback, give the pool
-        // back a thread as soon as its JNI calls are too far apart to promote.
-        if (IsResidencyCall(reason)) thread.foreground_residency.NoteCall(now, retry, playback_jni);
-        slice->Restart(thread, now);
     }
 #endif
     return status;
@@ -1492,6 +1460,10 @@ int32_t Arm64Syscall(wa_dbt& dbt, Arm64State& state, uint64_t pc, ForegroundSlic
 #ifdef __EMSCRIPTEN__
         {24, "dup3"}, {25, "fcntl"}, {29, "ioctl"}, {48, "faccessat"}, {56, "openat"},
         {65, "readv"}, {66, "writev"}, {67, "pread64"}, {68, "pwrite64"}, {79, "fstatat"}, {439, "faccessat2"},
+        {198, "socket"}, {199, "socketpair"}, {200, "bind"}, {201, "listen"}, {202, "accept"},
+        {203, "connect"}, {204, "getsockname"}, {205, "getpeername"}, {206, "sendto"}, {207, "recvfrom"},
+        {208, "setsockopt"}, {209, "getsockopt"}, {210, "shutdown"}, {211, "sendmsg"}, {212, "recvmsg"},
+        {242, "accept4"}, {243, "recvmmsg"}, {269, "sendmmsg"},
 #endif
         {85, "timerfd_create"}, {86, "timerfd_settime"}, {87, "timerfd_gettime"}, {113, "clock_gettime"},
         {132, "sigaltstack"}, {167, "prctl"}, {172, "getpid"}, {174, "getuid"}, {178, "gettid"},
@@ -1601,7 +1573,7 @@ template <typename State> int32_t Run(wa_dbt& dbt, GuestCpu& cpu, State& state, 
 #ifdef __EMSCRIPTEN__
         if (deadline != kNoDeadline && slice <= next_deadline_check) {
             const auto now = Clock::now();
-            if (now >= deadline || (foreground && foreground->ComputeLimitReached(thread, now))) {
+            if (now >= deadline) {
                 slice = 0;
             }
             next_deadline_check = slice - std::min<uint64_t>(slice, 1024);
@@ -2407,45 +2379,30 @@ int32_t wa::dbt::RunNativeGuest(wa_dbt& dbt, GuestThread& thread, Deadline deadl
             } restore{thread.depth, std::exchange(thread.depth, frame ? frame->caller_depth : 0),
                       std::exchange(native_slice_thread, &thread)};
             if (foreground) {
-                const auto now = Clock::now();
-                auto& residency = thread.foreground_residency;
-                residency.ExpireQuiet(now);
-                ForegroundSlice slice{allow_callbacks, thread.steps_left, now, deadline};
+                ForegroundSlice slice{allow_callbacks, deadline};
                 const bool pending_call = std::exchange(thread.foreground_call_pending, false);
                 const bool retry_wait = std::exchange(thread.foreground_wait, false);
-                const bool startup = !dbt.bionic->media_playing;
-                const bool file_relay = startup && (pending_call || retry_wait) &&
-                    (thread.handoff_symbol.starts_with("filesystem:") || thread.handoff_symbol.starts_with("platform-fd:"));
                 thread.defer_handoff = false;
-                if (pending_call || retry_wait) {
-                    // A relay or a foreground retry stopped at the call's original PC.
+                if (!pending_call && !retry_wait) return kThreadYielded;
+                // A relay or a foreground retry stopped at the call's original PC.
+                {
                     thread.resumable = true;
                     const CallDepth depth{thread.depth};
                     auto& state = cpu.arm64;
                     const auto pc = state.pc;
-                    const auto trap_status = IsSyntheticPc(pc) ? RunHost(dbt, pc, state, &slice)
-                                                                : Arm64Syscall(dbt, state, pc, &slice);
-                    if (trap_status != WA_OK) return trap_status;
+                    const auto status = IsSyntheticPc(pc) ? RunHost(dbt, pc, state, &slice)
+                                                          : Arm64Syscall(dbt, state, pc, &slice);
+                    if (status != WA_OK) return status;
                 }
-                // A startup reader can continue draining buffered socket data
-                // in this turn while the pool learns its foreground affinity.
-                const auto after_call = Clock::now();
-                const bool cold_socket = startup && thread.last_socket_read != Deadline{} &&
-                                         after_call - thread.last_socket_read < kRecentSocketRead;
-                auto slice_end = deadline;
-                auto instructions = cold_socket ? kBrowserReactorTimeSlice : kTimedWakeTimeSlice;
-                if (!residency.resident && !cold_socket) {
-                    if (!file_relay) return kThreadYielded;
-                    // Adjacent file calls can share a relay during startup
-                    // without keeping the thread on the foreground worker.
-                    slice_end = std::min(deadline, after_call + std::chrono::microseconds(250));
-                    instructions = 16'384;
-                }
-                const auto compilation = residency.resident || cold_socket ? JitCompilation::Reactor
-                                                                           : JitCompilation::SharedOnly;
-                const auto status = RunSlice(dbt, thread, cpu, true, nullptr, instructions, slice_end, compilation, &slice);
-                slice.Charge(thread, Clock::now());
-                return status;
+                const auto reason = std::string_view(thread.handoff_symbol);
+                const bool adjacent_owner_calls = reason.starts_with("callback:") || reason.starts_with("graphics/media:") ||
+                    (!dbt.bionic->media_playing &&
+                     (reason.starts_with("filesystem:") || reason.starts_with("platform-fd:")));
+                if (!adjacent_owner_calls) return kThreadYielded;
+                // Batch nearby owner calls within this turn. The next runnable
+                // slice goes back to the pool even if this thread calls JNI often.
+                const auto end = std::min(deadline, Clock::now() + std::chrono::microseconds(250));
+                return RunSlice(dbt, thread, cpu, true, nullptr, 16'384, end, JitCompilation::SharedOnly, &slice);
             }
             const bool reactor = thread.notification_deadline != kNoDeadline &&
                                  thread.notification_deadline > Clock::now();
@@ -3057,6 +3014,13 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
     auto& thread = *CurrentThread(dbt);
     auto& wait = thread.wait;
 #ifdef __EMSCRIPTEN__
+    // read/write on an external browser descriptor use the kernel's generic
+    // descriptor wait. Honor the same socket deadlines as recv/send.
+    const bool stream_io = dbt.bionic->browser_network && (kind == WaitKind::EventRead || kind == WaitKind::EventWrite);
+    if (stream_io && thread.io_deadline == Deadline{})
+        thread.io_deadline = BrowserDescriptorDeadline(thread.fd_wait, kind == WaitKind::EventWrite);
+    const bool socket_timeout = stream_io && thread.io_deadline < deadline;
+    if (socket_timeout) deadline = thread.io_deadline;
     if (auto* pool = dbt.native_workers.get()) {
         ArmWait(dbt, kind, address, deadline);
         if (wait.kind != kind || wait.address != address) return GuestErrno(EDEADLK);
@@ -3076,7 +3040,7 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
         const auto error = wait.error;
         wait = {};
         pool->Disarm(thread);
-        return error;
+        return socket_timeout && error == GuestErrno(ETIMEDOUT) ? GuestErrno(EAGAIN) : error;
     }
 #endif
     if (wait.kind == WaitKind::None) {
@@ -3175,6 +3139,9 @@ int wa::dbt::Park(wa_dbt& dbt, WaitKind kind, uint64_t address, Deadline deadlin
     }
     const auto error = wait.error;
     wait = {};
+#ifdef __EMSCRIPTEN__
+    if (socket_timeout && error == GuestErrno(ETIMEDOUT)) return GuestErrno(EAGAIN);
+#endif
     return error;
 }
 
